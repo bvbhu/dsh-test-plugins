@@ -24,7 +24,7 @@
 // Run: node scripts/bundle-host.mjs
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { rmSync, readFileSync, writeFileSync, renameSync, existsSync } from "node:fs";
+import { rmSync, readFileSync, writeFileSync, renameSync, existsSync, readdirSync } from "node:fs";
 
 // esbuild is only a transitive dep in the workspace .pnpm store (tsdown pulls it in);
 // resolve it from a few candidate locations so this script runs from any cwd.
@@ -47,6 +47,18 @@ const { build } = await loadEsbuild();
 const here = dirname(fileURLToPath(import.meta.url));
 const pkg = join(here, "..");
 const libDir = join(pkg, "lib");
+
+// 构建前先清空本脚本拥有的产物。esbuild 只写新产物、不清理 outdir，历次
+// build 的旧 hash chunk（chunk-*.js / panel-host-*.js）会一直堆积成孤儿。
+// 保留：client.js/.map（归 bundle-client.mjs 所有，本脚本不重建）、*.d.ts
+// （tsc 产物，本脚本不碰）。这样 `npm run build` 前后 lib/ 面稳定，
+// 不会出现"上轮的孤儿又留在发布面"的问题。
+{
+  const preserved = new Set(["client.js", "client.js.map", "index.d.ts", "client.d.ts"]);
+  const before = readdirSync(libDir).filter((f) => !preserved.has(f));
+  for (const f of before) rmSync(join(libDir, f), { recursive: true, force: true });
+  if (before.length) console.log(`cleaned ${before.length} stale artifact(s) from lib/`);
+}
 
 // One entry per patch row. esbuild derives each output name from the entry
 // basename, so the row entries land as lib/core-row.js etc.; the RENAMES below
