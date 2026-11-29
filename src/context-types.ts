@@ -72,8 +72,6 @@ declare module "cordis" {
     provide(name: string, value: unknown): void;
     webServer: AsOneWebServer;
     llm: AsOneLlmService;
-    /** settings 行 provide 的 bot.mhy.* live 配置（Volatile 引用；见 settings-service.ts）。 */
-    asOneMhySettings: import("./settings-service.js").AsOneMhySettingsService;
     /**
      * 六个渠道子组件行各自 provide 的 live 渠道开关（用户 m11109 定案：
      * Trae / WorkBuddy / SenseNova / MiniMax / Qoder / CodeArts 每渠道一个

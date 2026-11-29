@@ -15,13 +15,14 @@ afterEach(() => {
 });
 
 describe("openDatabase(:memory:)", () => {
-	it("建出 8 张表并种上版本行", () => {
+	it("建出 9 张表并种上版本行", () => {
 		const rows = db.raw
 			.prepare(
 				"SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
 			)
 			.all() as Array<{ name: string }>;
 		expect(rows.map((r) => r.name)).toEqual([
+			"bot_setting",
 			"credential",
 			"logical_model",
 			"provider",
@@ -473,6 +474,35 @@ describe("setting", () => {
 		expect(db.setting.get("k1")?.v).toBe("v2");
 		db.setting.delete("k1");
 		expect(db.setting.get("k1")).toBeUndefined();
+	});
+});
+
+describe("bot_setting(bot 组配置独立表,与 setting 同形)", () => {
+	it("get/set/delete 往返,set 是 upsert", () => {
+		expect(db.botSetting.get("bot.mhy.yunzai.dir")).toBeUndefined();
+		db.botSetting.set("bot.mhy.yunzai.dir", "D:\\yunzai");
+		expect(db.botSetting.get("bot.mhy.yunzai.dir")?.v).toBe("D:\\yunzai");
+		db.botSetting.set("bot.mhy.yunzai.dir", "E:\\yunzai"); // upsert
+		expect(db.botSetting.get("bot.mhy.yunzai.dir")?.v).toBe("E:\\yunzai");
+		db.botSetting.delete("bot.mhy.yunzai.dir");
+		expect(db.botSetting.get("bot.mhy.yunzai.dir")).toBeUndefined();
+	});
+
+	it("entries 按前缀批量读(bot.tier. 一族一键)", () => {
+		db.botSetting.set("bot.tier.qq_official", "1");
+		db.botSetting.set("bot.tier.qq_internal", "2");
+		db.botSetting.set("bot.channel.snowLuma.port", "3000");
+		expect(db.botSetting.entries("bot.tier.").map((r) => r.k)).toEqual([
+			"bot.tier.qq_internal",
+			"bot.tier.qq_official",
+		]);
+	});
+
+	it("与 setting 表互不相通:setting 里的 bot.* 键读不到 bot_setting", () => {
+		db.setting.set("bot.wakeup.enabled", "1");
+		expect(db.botSetting.get("bot.wakeup.enabled")).toBeUndefined();
+		db.botSetting.set("bot.wakeup.enabled", "0");
+		expect(db.setting.get("bot.wakeup.enabled")?.v).toBe("1");
 	});
 });
 

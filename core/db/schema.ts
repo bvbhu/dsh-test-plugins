@@ -143,6 +143,22 @@ CREATE TABLE IF NOT EXISTS setting (
 INSERT OR IGNORE INTO setting (k, v) VALUES ('version', '4');
 
 -- ============================================================
+-- bot_setting 表 —— bot 组配置独立表(与网关 setting 解耦)
+-- ============================================================
+-- 用户 m02331 定案(2026-11-29):bot 相关配置暂定独立建表,与网关核心无关。
+-- 仍是同一个 as-one.db(唯一真源不变),只是 bot.* 键不再与网关设置混在一张表:
+--   - bot.channel.snowLuma.{autoStart,port,dir,heartbeatMs}
+--   - bot.mhy.yunzai.{dir,port,autoStart,heartbeatMs}
+--   - bot.mhy.signin.{enabled,time,ownerQQ}
+--   - bot.tier.* / bot.wakeup.* (运行时分级/唤醒名单)
+-- 形状与 setting 表完全一致(k TEXT PRIMARY KEY, v TEXT),repo 同形。
+-- 旧库迁移:scripts/migrate-bot-settings.mjs 把 setting 里的 bot.* 键搬过来。
+CREATE TABLE IF NOT EXISTS bot_setting (
+    k TEXT PRIMARY KEY,
+    v TEXT
+);
+
+-- ============================================================
 -- subagent_model_pending 表 —— as-one 自有扩展(休眠子代理的待切换模型)
 -- ============================================================
 -- 用户定案 A(2026-11-24):continuable 子代理休眠时没有 live Session,不能

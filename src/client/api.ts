@@ -190,3 +190,39 @@ export function selectSubagentModel(
 ): Promise<unknown> {
   return post<unknown>("selectModel", [sessionId, provider, model, reasoningEffort]);
 }
+
+// ── 面板设置(侧栏显隐开关 / plugins.row.config 行配置页用) ──────────────
+
+/** 面板设置读结果(只声明 client 需要的最小形状,完整契约见 panel/types.ts)。 */
+export interface PanelSettingsRead {
+  /** 键 → 字符串值(已按 SETTING_FIELDS 播种)。 */
+  values: Record<string, string>;
+}
+
+/** bot 组设置读结果(与网关 setting 同库不同表;用户 m02265/m02331 定案)。 */
+export interface PanelBotSettingsRead {
+  values: Record<string, string>;
+}
+
+/**
+ * 读面板设置(setting 表)。侧栏显隐开关在 apply 启动时调一次,
+ * `ui.sidebar_enabled === "0"` 时不注册 sidebar.panellist 入口。
+ */
+export function fetchPanelSettings(): Promise<PanelSettingsRead> {
+  return post<PanelSettingsRead>("getSettings", []);
+}
+
+/** 保存面板设置(仅提交 diff;未知键/越界会被宿主拒绝)。 */
+export function savePanelSettings(values: Record<string, string>): Promise<unknown> {
+  return post<unknown>("saveSettings", [values]);
+}
+
+/** 读 bot 组设置(bot_setting 表)。 */
+export function fetchBotSettings(): Promise<PanelBotSettingsRead> {
+  return post<PanelBotSettingsRead>("getBotSettings", []);
+}
+
+/** 保存 bot 组设置(bot_setting 表;宿主按 BOT_SETTING_FIELDS 校验)。 */
+export function saveBotSettings(values: Record<string, string>): Promise<unknown> {
+  return post<unknown>("saveBotSettings", [values]);
+}

@@ -1,5 +1,4 @@
 import { createServer, type Server, type ServerResponse } from "node:http";
-import z from "@deepseek-ai/schemastery";
 import { buildGatewayRoutes } from "./routes.js";
 import type { AsOneHttpRequest } from "./context-types.js";
 import type { AsOneCoreService } from "./core-service.js";
@@ -8,21 +7,48 @@ import type { Context } from "cordis";
 export const name = "@bvbhu/as-one/external-port";
 
 // 用户 m01374 定案：external-port 只保留独立固定端口，不再把 /v1/* 挂到宿主 webServer。
-// 端口/主机是可调值，必须能在 cordis.yml 里改到（2026-11-29 改为 Config schema），
-// 所以放在本行的 schemastery Config 中，由 Loader 校验并填默认值。
-// Config 在插件加载期读一次；改端口需要重载本插件才会重新 listen。
-export const Config = z.object({
-  port: z.number().min(1).max(65535).default(4000),
-  host: z.string().default("127.0.0.1"),
-});
-
-export interface ExternalPortConfig {
-  port: number;
-  host: string;
-}
+// 端口/主机的来源（用户 m02265/m02331 定案）：setting 表 `gateway.port` / `gateway.host`，
+// 启动时快照一次读入；改端口后重载插件生效（不接受运行时热改）。
+// - `gateway.port` 由设置页「其他 → 网关端口」维护（settings-page 角色登记）；
+//   缺失时按 getSettings 语义播种默认值「4000」。
+// - `gateway.host` 不在设置页登记（用户 m00240 定案），setting 缺失直接用默认值，不播种。
+const GATEWAY_PORT_SETTING = "gateway.port";
+const GATEWAY_HOST_SETTING = "gateway.host";
+const DEFAULT_GATEWAY_PORT = 4000;
+const DEFAULT_GATEWAY_HOST = "127.0.0.1";
 
 // inject 只留 asOneCore：本行自起 node:http，不依赖宿主 webServer。
 export const inject: string[] = ["asOneCore"];
+
+/** 只用到 db.setting 的读写口，避免把整个 AsOneDatabase 类型拖进行文件。 */
+interface GatewaySettingAccess {
+  setting: {
+    get(key: string): { v: unknown } | undefined;
+    set(key: string, value: string): void;
+  };
+}
+
+/**
+ * 读 `gateway.port`：缺失/空按 getSettings 语义播种默认值并返回；
+ * 存在但非 1..65535 整数时退回默认（不覆盖库里已有的非法值，由设置页负责校验）。
+ */
+export function readGatewayPort(db: GatewaySettingAccess): number {
+  const raw = db.setting.get(GATEWAY_PORT_SETTING)?.v;
+  const n = raw === undefined || raw === null || raw === "" ? NaN : Number(raw);
+  if (Number.isInteger(n) && n >= 1 && n <= 65535) return n;
+  if (raw === undefined || raw === null || raw === "") {
+    db.setting.set(GATEWAY_PORT_SETTING, String(DEFAULT_GATEWAY_PORT));
+    return DEFAULT_GATEWAY_PORT;
+  }
+  return DEFAULT_GATEWAY_PORT;
+}
+
+/** 读 `gateway.host`：缺失/空白直接用默认值，不播种（用户 m00240 定案）。 */
+export function readGatewayHost(db: GatewaySettingAccess): string {
+  const raw = db.setting.get(GATEWAY_HOST_SETTING)?.v;
+  const host = typeof raw === "string" ? raw.trim() : "";
+  return host.length > 0 ? host : DEFAULT_GATEWAY_HOST;
+}
 
 function normalizePath(raw: string | undefined): string {
   return (raw ?? "/").replace(/\/+$/, "") || "/";
@@ -41,10 +67,7 @@ function sendServerError(res: ServerResponse, err: unknown): void {
   res.end(JSON.stringify({ detail: message }));
 }
 
-export function apply(
-  ctx: Context,
-  config: ExternalPortConfig = { port: 4000, host: "127.0.0.1" },
-): void {
+export function apply(ctx: Context): void {
   const core = (ctx as unknown as { get(name: string): unknown }).get(
     "asOneCore",
   ) as AsOneCoreService | undefined;
@@ -54,6 +77,10 @@ export function apply(
     );
     return;
   }
+
+  // 启动时快照一次：端口/主机此刻定死，改设置后需重载插件才生效。
+  const port = readGatewayPort(core.runtime.db);
+  const host = readGatewayHost(core.runtime.db);
 
   const routes = buildGatewayRoutes(core.runtime, {
     logger: ctx.logger as unknown as Pick<Console, "warn" | "error">,
@@ -88,17 +115,17 @@ export function apply(
     const onError = (err: NodeJS.ErrnoException): void => {
       if (err.code === "EADDRINUSE") {
         ctx.logger?.error?.(
-          `[as-one] gateway port ${config.port} already in use (EADDRINUSE); external API unavailable. Change "port" in this row's config and reload the plugin.`,
+          `[as-one] gateway port ${port} already in use (EADDRINUSE); external API unavailable. 请在「设置页 → 其他 → 网关端口」修改后重载插件。`,
         );
       } else {
         ctx.logger?.error?.("[as-one] gateway server error:", err);
       }
     };
     server.on("error", onError);
-    server.listen(config.port, config.host, () => {
+    server.listen(port, host, () => {
       const address = server.address();
-      const bound = typeof address === "object" && address ? address.port : config.port;
-      ctx.logger?.info?.(`[as-one] external gateway listening on ${config.host}:${bound}`);
+      const bound = typeof address === "object" && address ? address.port : port;
+      ctx.logger?.info?.(`[as-one] external gateway listening on ${host}:${bound}`);
     });
 
     return async () => {

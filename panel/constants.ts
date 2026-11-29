@@ -155,6 +155,18 @@ export interface SettingFieldSpec {
  */
 export const SETTING_FIELDS: SettingFieldSpec[] = [
   {
+    // 对外网关固定端口（src/external-port-row.ts 的 readGatewayPort 读取此键）。
+    // ⚠️ 用户 m00240/m02265 定案：**只登记 gateway.port，绝不登记 gateway.host** ——
+    // host 由 external-port 行直接读 setting 缺失即用默认 127.0.0.1，不进设置页。
+    key: "gateway.port",
+    def: "4000",
+    kind: "int",
+    label: "网关端口",
+    min: 1,
+    max: 65535,
+    section: "gateway",
+  },
+  {
     key: "external_refresh.interval_hours",
     def: "5",
     kind: "float",
@@ -315,6 +327,13 @@ export const SETTING_FIELDS: SettingFieldSpec[] = [
     min: 1,
     max: 500,
   },
+  {
+    // 侧栏面板显示开关（用户 m02265/m02331 定案：设置页登记 +「其他」tab 显式渲染）。
+    key: "ui.sidebar_enabled",
+    def: "1",
+    kind: "bool",
+    label: "显示侧栏面板",
+  },
   // ── 重路由车道(辅助请求换模型) ────────────────────────────────────────
   // 键名与 `src/reroute.ts` 的 REROUTE_SETTING_KEYS 逐字对应;**默认空 = 不重路由**。
   // 值填 as-one 里的抽象模型名(逻辑模型名),例如 free。
@@ -373,5 +392,138 @@ export const SETTING_FIELDS: SettingFieldSpec[] = [
       { value: "quilt", label: "分块-合并" },
     ],
     section: "compaction",
+  },
+];
+
+/**
+ * Bot 配置字段表 —— 键集合单列,与 `SETTING_FIELDS`(网关 setting 表)彻底解耦。
+ *
+ * 用户 m02265/m02331 定案:bot.* 键存 `bot_setting` 表(同库独立表),设置页
+ * 「Bot」tab 走 getBotSettings/saveBotSettings,不再往 setting 表塞 bot 键。
+ * 默认值与 src/bot-channel-row.ts / src/bot-mhy-row.ts 的 DEFAULT_* 常量逐字对齐,
+ * 缺键时由 getBotSettings 播种并回显(与 getSettings 同语义)。
+ */
+export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
+  // SnowLuma OneBot v11 正向 WS 托管(src/bot-channel-row.ts)。
+  {
+    key: "bot.channel.snowLuma.autoStart",
+    def: "1",
+    kind: "bool",
+    label: "SnowLuma · 自启动",
+  },
+  {
+    key: "bot.channel.snowLuma.port",
+    def: "63717",
+    kind: "int",
+    label: "SnowLuma · 端口",
+    min: 1,
+    max: 65535,
+  },
+  {
+    key: "bot.channel.snowLuma.dir",
+    def: "D:\\projects\\bot\\SnowLuma-v1.14.13-win-x64-lite",
+    kind: "str",
+    label: "SnowLuma · 目录",
+  },
+  {
+    key: "bot.channel.snowLuma.heartbeatMs",
+    def: "60000",
+    kind: "int",
+    label: "SnowLuma · 心跳间隔（毫秒）",
+    min: 5000,
+    max: 3600000,
+  },
+  // Yunzai 托管(src/bot-mhy-row.ts)。
+  {
+    key: "bot.mhy.yunzai.dir",
+    def: "D:\\projects\\bot\\yunzai-qqbot\\app",
+    kind: "str",
+    label: "Yunzai · 目录",
+  },
+  {
+    key: "bot.mhy.yunzai.port",
+    def: "2536",
+    kind: "int",
+    label: "Yunzai · 端口",
+    min: 1,
+    max: 65535,
+  },
+  {
+    key: "bot.mhy.yunzai.autoStart",
+    def: "1",
+    kind: "bool",
+    label: "Yunzai · 自启动",
+  },
+  {
+    key: "bot.mhy.yunzai.heartbeatMs",
+    def: "60000",
+    kind: "int",
+    label: "Yunzai · 心跳间隔（毫秒）",
+    min: 5000,
+    max: 3600000,
+  },
+  {
+    key: "bot.mhy.signin.enabled",
+    def: "1",
+    kind: "bool",
+    label: "签到 · 启用",
+  },
+  {
+    key: "bot.mhy.signin.time",
+    def: "00:02",
+    kind: "str",
+    label: "签到 · 时刻（HH:MM）",
+  },
+  {
+    key: "bot.mhy.signin.ownerQQ",
+    def: "3187192488",
+    kind: "str",
+    label: "签到 · 主人 QQ",
+  },
+  // 分级名单 / 唤醒开关(compact-fix 已把 bot 行的读取从 setting 迁到 bot_setting,
+  // 键生成函数见 src/bot-channel-service.ts 的 botTierSettingKey / botWakeupEnabledSettingKey)。
+  // 这些键是按 QQ / 群号动态拼接的,这里登记「总开关 + 种子目标」作为面板可编辑入口;
+  // 任意 ID 的显式值仍由 bot 行的 setTier / setWakeupEnabled 写入,不在此枚举。
+  {
+    key: "bot.wakeup.enabled",
+    def: "1",
+    kind: "bool",
+    label: "唤醒 · 总开关",
+  },
+  {
+    key: "bot.tier.private.3187192488",
+    def: "assistant",
+    kind: "enum",
+    label: "分级 · 主人私聊 (3187192488)",
+    options: [
+      { value: "chat", label: "chat" },
+      { value: "assistant", label: "assistant" },
+    ],
+  },
+  {
+    key: "bot.tier.group.873745856",
+    def: "assistant",
+    kind: "enum",
+    label: "分级 · 群 873745856",
+    options: [
+      { value: "chat", label: "chat" },
+      { value: "assistant", label: "assistant" },
+    ],
+  },
+  {
+    key: "bot.tier.group.664364260",
+    def: "assistant",
+    kind: "enum",
+    label: "分级 · 群 664364260",
+    options: [
+      { value: "chat", label: "chat" },
+      { value: "assistant", label: "assistant" },
+    ],
+  },
+  {
+    key: "bot.wakeup.enabled.group.180568043",
+    def: "0",
+    kind: "bool",
+    label: "唤醒 · 静默群 180568043",
   },
 ];

@@ -33,7 +33,7 @@ import { getAllConnectors } from "@as-one/core/src/connectors/index.js";
 import { dayKey, parseContentMode } from "@as-one/core/src/request-log/index.js";
 import { computeTps } from "@as-one/core/src/request-log/tps.js";
 import { providerDisplayName } from "@as-one/core/src/config/provider-labels.js";
-import { KIND_BY_PROTOCOL, KNOWN_PROTOCOLS, REQUEST_LOG_CONTENT_MODES, SETTING_FIELDS } from "./constants.js";
+import { BOT_SETTING_FIELDS, KIND_BY_PROTOCOL, KNOWN_PROTOCOLS, REQUEST_LOG_CONTENT_MODES, SETTING_FIELDS } from "./constants.js";
 import type { SettingFieldSpec } from "./constants.js";
 import {
   clampDay,
@@ -51,6 +51,7 @@ import type { ModelView } from "./modelview.js";
 import type {
   AccountInfo,
   ApiResult,
+  BotSettingsRead,
   DataDirInfo,
   GatewayStatus,
   InflightLogicalGroup,
@@ -113,7 +114,9 @@ export interface OverviewDomain {
     listProviders(): Promise<ProviderState[]>;
     setAccountEnabled(providerId: string, index: number, enabled: boolean): Promise<void>;
     getSettings(): Promise<SettingsRead>;
-    saveSettings(payload: Record<string, Record<string, string>>): Promise<ApiResult>;
+    saveSettings(payload: Record<string, unknown>): Promise<ApiResult>;
+    getBotSettings(): Promise<BotSettingsRead>;
+    saveBotSettings(payload: Record<string, unknown>): Promise<ApiResult>;
     getRequestLog(): Promise<RequestLogStatus>;
     setRequestLog(patch: { enabled?: boolean; content_mode?: RequestLogContentMode }): Promise<ApiResult>;
     getDataDir(): Promise<DataDirInfo>;
@@ -466,6 +469,119 @@ function validateRulesArray(parsed: unknown, priorityKey: string): string | null
     }
   }
   return null;
+}
+
+/**
+ * 设置项校验 + 规范化 —— saveSettings / saveBotSettings 共用。
+ *
+ * 用户 m02265/m02331 定案:bot 配置从 setting 表拆到 bot_setting 表后,
+ * 校验逻辑必须一字不差地复用(未知键拒绝、越界拒绝、JSON 形状拒绝),
+ * 只是入库 repo 从 ctx.db.setting 换成 ctx.db.botSetting。
+ */
+function validateSettingWrites(
+  fields: ReadonlyArray<SettingFieldSpec>,
+  payload: Record<string, unknown>,
+): { writes: Array<{ key: string; value: string }> } | { error: string } {
+  const byKey = new Map(fields.map((f) => [f.key, f]));
+  // 1) 先把提交体拍平成 [完整键, 原始值],同时拒绝未知段 / 未知键。
+  //    两种提交形状都要收(用户 m02265/m02331 定案后 client 半也接同一端点):
+  //    - 面板 UI:嵌套 `{ gateway: { port: "4000" } }`;
+  //    - client / 行配置页:扁平 `{ "gateway.port": "4000" }`(savePanelSettings 直接发 values)。
+  //    判别依据:顶层键**本身就是完整键** → 扁平(即便值是 JSON 对象);否则按段展开。
+  const incoming: Array<{ spec: SettingFieldSpec; raw: unknown }> = [];
+  for (const outerKey of Object.keys(payload ?? {})) {
+    const data = payload[outerKey];
+    if (!byKey.has(outerKey) && data !== null && typeof data === "object" && !Array.isArray(data)) {
+      // 嵌套段:{ section: { shortKey: value } }。
+      for (const fieldKey of Object.keys(data)) {
+        const fullKey = fieldKey.includes(".") ? fieldKey : `${outerKey}.${fieldKey}`;
+        const spec = byKey.get(fullKey);
+        if (!spec) return { error: `未知设置项:${fullKey}` };
+        incoming.push({ spec, raw: (data as Record<string, unknown>)[fieldKey] });
+      }
+    } else {
+      // 扁平键:{ "a.b.c": value }。
+      const spec = byKey.get(outerKey);
+      if (!spec) return { error: `未知设置项:${outerKey}` };
+      incoming.push({ spec, raw: data });
+    }
+  }
+
+  // 2) 逐项校验 + 规范化成入库字符串。
+  const writes: Array<{ key: string; value: string }> = [];
+  for (const { spec, raw } of incoming) {
+    if (spec.kind === "bool") {
+      const truthy = raw === true || raw === 1 || raw === "1" || raw === "true" || raw === "True";
+      writes.push({ key: spec.key, value: truthy ? "1" : "0" });
+      continue;
+    }
+    if (spec.kind === "int" || spec.kind === "float") {
+      const text = typeof raw === "number" ? String(raw) : String(raw ?? "").trim();
+      const num = Number(text);
+      if (text === "" || !Number.isFinite(num)) {
+        return { error: `${spec.key} 必须是数字,收到:${JSON.stringify(raw)}` };
+      }
+      if (spec.kind === "int") {
+        if (!Number.isInteger(num)) {
+          return { error: `${spec.key} 必须是整数,收到:${text}` };
+        }
+        if (spec.min !== undefined && num < spec.min) {
+          return { error: `${spec.key} 不能小于 ${spec.min},收到:${num}` };
+        }
+        if (spec.max !== undefined && num > spec.max) {
+          return { error: `${spec.key} 不能大于 ${spec.max},收到:${num}` };
+        }
+        writes.push({ key: spec.key, value: String(num) });
+        continue;
+      }
+      if (spec.min !== undefined && num < spec.min) {
+        return { error: `${spec.key} 不能小于 ${spec.min},收到:${num}` };
+      }
+      if (spec.max !== undefined && num > spec.max) {
+        return { error: `${spec.key} 不能大于 ${spec.max},收到:${num}` };
+      }
+      writes.push({ key: spec.key, value: String(num) });
+      continue;
+    }
+    if (spec.kind === "json") {
+      let parsed: unknown;
+      // 表单送来的是 textarea 文本,但结构化值(list/dict)也照收 ——
+      // 直接调 API 的脚本天然想发对象,而 `String({...})` 拿去 JSON.parse 必炸。
+      if (typeof raw === "object" && raw !== null) {
+        parsed = raw;
+      } else {
+        try {
+          parsed = JSON.parse(String(raw ?? ""));
+        } catch (exc) {
+          return {
+            error: `${spec.key} 不是合法 JSON:${exc instanceof Error ? exc.message : String(exc)}`,
+          };
+        }
+      }
+      if (spec.key.startsWith("scheduler.rules_p")) {
+        const bad = validateRulesArray(parsed, spec.key);
+        if (bad !== null) return { error: bad };
+        writes.push({ key: spec.key, value: JSON.stringify(parsed, null, 2) });
+        continue;
+      }
+      if (spec.key === "scheduler.cooldown_overrides") {
+        const bad = validateCooldownOverrides(parsed);
+        if (bad !== null) return { error: bad };
+        writes.push({ key: spec.key, value: JSON.stringify(parsed, null, 2) });
+        continue;
+      }
+      if (spec.key === "scheduler.window_profiles") {
+        const bad = validateWindowProfiles(parsed);
+        if (bad !== null) return { error: bad };
+        writes.push({ key: spec.key, value: JSON.stringify(parsed, null, 2) });
+        continue;
+      }
+      writes.push({ key: spec.key, value: JSON.stringify(parsed, null, 2) });
+      continue;
+    }
+    writes.push({ key: spec.key, value: String(raw ?? "") });
+  }
+  return { writes };
 }
 
 
@@ -1178,8 +1294,12 @@ function validateRulesArray(parsed: unknown, priorityKey: string): string | null
 
     async getSettings(): Promise<SettingsRead> {
       const sections: Record<string, Record<string, string>> = {};
+      const values: Record<string, string> = {}; // client / 行配置页用的扁平视图,与 sections 同源。
+      // 一次性把 setting 表读进 Map —— 之前每个 spec 单独 get() 是 40+ 次 SQL。
+      // 用户 m02265/m02331 定案:批量读,语义不变(缺键照样播种)。
+      const existing = new Map(ctx.db.setting.entries("").map((row) => [row.k, row.v]));
       for (const spec of SETTING_FIELDS) {
-        let value = ctx.db.setting.get(spec.key)?.v ?? null;
+        let value = existing.get(spec.key) ?? null;
         if (value === null || value === "") {
           // 缺失就**播种**并把实际生效值回显(不是零)。
           //
@@ -1204,6 +1324,7 @@ function validateRulesArray(parsed: unknown, priorityKey: string): string | null
         const section = spec.section ?? (dot > 0 ? spec.key.slice(0, dot) : spec.key);
         const group = sections[section] ?? (sections[section] = {});
         group[spec.key] = value;
+        values[spec.key] = value;
       }
       const masterKey = ctx.keyProvider.getKey() ?? null;
       const specs: SettingSpec[] = SETTING_FIELDS.map((f) => ({
@@ -1217,6 +1338,7 @@ function validateRulesArray(parsed: unknown, priorityKey: string): string | null
       }));
       return {
         sections,
+        values,
         specs,
         master_key: masterKey,
         master_key_note: masterKey ? null : "未设置 ONE_API_KEY:当前无鉴权",
@@ -1232,100 +1354,10 @@ function validateRulesArray(parsed: unknown, priorityKey: string): string | null
      * 没有 `model` 永远命中不了任何端点。用户改了半天发现「没生效」,就是一个
      * 静默死开关;保存时报错才能让他当场知道。
      */
-    async saveSettings(payload: Record<string, Record<string, string>>): Promise<ApiResult> {
-      const byKey = new Map(SETTING_FIELDS.map((f) => [f.key, f]));
-      // 1) 先把提交体拍平成 [完整键, 原始值],同时拒绝未知段 / 未知键。
-      const incoming: Array<{ spec: SettingFieldSpec; raw: unknown }> = [];
-      for (const section of Object.keys(payload ?? {})) {
-        const fields = payload[section] ?? {};
-        if (fields === null || typeof fields !== "object") continue;
-        for (const fieldKey of Object.keys(fields)) {
-          const fullKey = fieldKey.includes(".") ? fieldKey : `${section}.${fieldKey}`;
-          const spec = byKey.get(fullKey);
-          if (!spec) {
-            return { ok: false, message: `未知设置项:${fullKey}` };
-          }
-          incoming.push({ spec, raw: (fields as Record<string, unknown>)[fieldKey] });
-        }
-      }
-
-      // 2) 逐项校验 + 规范化成入库字符串。
-      const writes: Array<{ key: string; value: string }> = [];
-      for (const { spec, raw } of incoming) {
-        if (spec.kind === "bool") {
-          const truthy = raw === true || raw === 1 || raw === "1" || raw === "true" || raw === "True";
-          writes.push({ key: spec.key, value: truthy ? "1" : "0" });
-          continue;
-        }
-        if (spec.kind === "int" || spec.kind === "float") {
-          const text = typeof raw === "number" ? String(raw) : String(raw ?? "").trim();
-          const num = Number(text);
-          if (text === "" || !Number.isFinite(num)) {
-            return { ok: false, message: `${spec.key} 必须是数字,收到:${JSON.stringify(raw)}` };
-          }
-          if (spec.kind === "int") {
-            if (!Number.isInteger(num)) {
-              return { ok: false, message: `${spec.key} 必须是整数,收到:${text}` };
-            }
-            if (spec.min !== undefined && num < spec.min) {
-              return { ok: false, message: `${spec.key} 不能小于 ${spec.min},收到:${num}` };
-            }
-            if (spec.max !== undefined && num > spec.max) {
-              return { ok: false, message: `${spec.key} 不能大于 ${spec.max},收到:${num}` };
-            }
-            writes.push({ key: spec.key, value: String(num) });
-            continue;
-          }
-          if (spec.min !== undefined && num < spec.min) {
-            return { ok: false, message: `${spec.key} 不能小于 ${spec.min},收到:${num}` };
-          }
-          if (spec.max !== undefined && num > spec.max) {
-            return { ok: false, message: `${spec.key} 不能大于 ${spec.max},收到:${num}` };
-          }
-          writes.push({ key: spec.key, value: String(num) });
-          continue;
-        }
-        if (spec.kind === "json") {
-          let parsed: unknown;
-          // 表单送来的是 textarea 文本,但结构化值(list/dict)也照收 ——
-          // 直接调 API 的脚本天然想发对象,而 `String({...})` 拿去 JSON.parse 必炸。
-          if (typeof raw === "object" && raw !== null) {
-            parsed = raw;
-          } else {
-            try {
-              parsed = JSON.parse(String(raw ?? ""));
-            } catch (exc) {
-              return {
-                ok: false,
-                message: `${spec.key} 不是合法 JSON:${exc instanceof Error ? exc.message : String(exc)}`,
-              };
-            }
-          }
-          if (spec.key.startsWith("scheduler.rules_p")) {
-            const bad = validateRulesArray(parsed, spec.key);
-            if (bad !== null) return { ok: false, message: bad };
-            // 规范化成缩进格式再入库:用户写紧凑 JSON 也能被识别,下次回显格式统一。
-            writes.push({ key: spec.key, value: JSON.stringify(parsed, null, 2) });
-            continue;
-          }
-          if (spec.key === "scheduler.cooldown_overrides") {
-            const bad = validateCooldownOverrides(parsed);
-            if (bad !== null) return { ok: false, message: bad };
-            writes.push({ key: spec.key, value: JSON.stringify(parsed, null, 2) });
-            continue;
-          }
-          if (spec.key === "scheduler.window_profiles") {
-            const bad = validateWindowProfiles(parsed);
-            if (bad !== null) return { ok: false, message: bad };
-            // 时段表也可能被规则引用 —— 改它同样要让调度器重读配置 + 刷注册表。
-            writes.push({ key: spec.key, value: JSON.stringify(parsed, null, 2) });
-            continue;
-          }
-          writes.push({ key: spec.key, value: JSON.stringify(parsed, null, 2) });
-          continue;
-        }
-        writes.push({ key: spec.key, value: String(raw ?? "") });
-      }
+    async saveSettings(payload: Record<string, unknown>): Promise<ApiResult> {
+      const result = validateSettingWrites(SETTING_FIELDS, payload);
+      if ("error" in result) return { ok: false, message: result.error };
+      const { writes } = result;
 
       for (const w of writes) ctx.db.setting.set(w.key, w.value);
       try {
@@ -1342,6 +1374,52 @@ function validateRulesArray(parsed: unknown, priorityKey: string): string | null
       return {
         ok: true,
         message: changed.length > 0 ? `已保存 ${changed.length} 项设置` : "没有需要保存的设置",
+        changed,
+      };
+    },
+
+    /**
+     * Bot 配置读取（用户 m02265/m02331 定案：bot.* 键独立存 bot_setting 表）。
+     * 与 getSettings 同语义：批量读一次、缺键播种默认值并回显、spec 同形状。
+     */
+    async getBotSettings(): Promise<BotSettingsRead> {
+      const sections: Record<string, Record<string, string>> = {};
+      const values: Record<string, string> = {}; // client / 行配置页用的扁平视图。
+      const existing = new Map(ctx.db.botSetting.entries("").map((row) => [row.k, row.v]));
+      for (const spec of BOT_SETTING_FIELDS) {
+        let value = existing.get(spec.key) ?? null;
+        if (value === null || value === "") {
+          ctx.db.botSetting.set(spec.key, spec.def);
+          value = spec.def;
+        }
+        const dot = spec.key.indexOf(".");
+        const section = spec.section ?? (dot > 0 ? spec.key.slice(0, dot) : spec.key);
+        const group = sections[section] ?? (sections[section] = {});
+        group[spec.key] = value;
+        values[spec.key] = value;
+      }
+      const specs: SettingSpec[] = BOT_SETTING_FIELDS.map((f) => ({
+        key: f.key,
+        kind: f.kind,
+        label: f.label,
+        ...(f.min === undefined ? {} : { min: f.min }),
+        ...(f.max === undefined ? {} : { max: f.max }),
+        ...(f.section === undefined ? {} : { section: f.section }),
+        ...(f.options === undefined ? {} : { options: f.options.map((o) => ({ ...o })) }),
+      }));
+      return { sections, values, specs };
+    },
+
+    /** Bot 配置写入 —— 复用 saveSettings 的整段校验,只把入库 repo 换成 botSetting。 */
+    async saveBotSettings(payload: Record<string, unknown>): Promise<ApiResult> {
+      const result = validateSettingWrites(BOT_SETTING_FIELDS, payload);
+      if ("error" in result) return { ok: false, message: result.error };
+      const { writes } = result;
+      for (const w of writes) ctx.db.botSetting.set(w.key, w.value);
+      const changed = writes.map((w) => w.key);
+      return {
+        ok: true,
+        message: changed.length > 0 ? `已保存 ${changed.length} 项 Bot 配置` : "没有需要保存的 Bot 配置",
         changed,
       };
     },

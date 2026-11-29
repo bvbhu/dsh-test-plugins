@@ -29,6 +29,17 @@ export interface AsOneMainEntrySpec {
 }
 
 /**
+ * 插件页行配置(`plugins.row.config`,key = `<包名>#<行 id>`)。
+ * 注册的"组件"实为渲染函数:props `{ t, view }`,`view==='summary'` 时
+ * 只渲染标题行(包描述缺失时插件页用),否则渲染整页表单。
+ */
+export interface AsOneRowConfigEntrySpec {
+  name: "plugins.row.config";
+  key: string;
+  locale: string;
+}
+
+/**
  * 输入框卡片里的工具行(`conversation.input.left`,list 型、会话作用域)。
  *
  * 用它而不是 `conversation.input.dock`:dock 渲染在输入框**外面**(上方),
@@ -53,9 +64,15 @@ export interface AsOneInputEntrySpec {
 export type AsOneSlotEntrySpec =
   | AsOneSidebarEntrySpec
   | AsOneMainEntrySpec
-  | AsOneInputEntrySpec;
+  | AsOneInputEntrySpec
+  | AsOneRowConfigEntrySpec;
 
-export type AsOneSlotName = "sidebar.panellist" | "main" | "conversation.input.left" | "conversation.input.right";
+export type AsOneSlotName =
+  | "sidebar.panellist"
+  | "main"
+  | "conversation.input.left"
+  | "conversation.input.right"
+  | "plugins.row.config";
 
 export interface AsOneSlotsService {
   /** 声明一个槽位注入:槽位宿主回调时注册条目,返回的 dispose 由宿主负责。 */

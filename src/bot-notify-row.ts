@@ -7,8 +7,9 @@
  *   时无事件属设计如此）；
  * - mhy 签到完成：**不在本行处理**——设计文档第六节规定由 bot-mhy 行经
  *   asOneBotChannel 直推主人；本行不再转发 as-one:bot:mhy-signin，避免重复通知。
- * - 会话完成：`turn/end` 且 reason.kind 缺失或为 completed（跳过 qq-* 会话；
- *   排队消息非空时跳过——依据 agent.ts 先 append turn/end 再判 inbox，队列此刻仍在）。
+ * - 会话完成：`turn/end` 且 reason.kind 缺失或为 completed；跳过 qq-* 会话、
+ *   子代理会话自身、父会话还有在跑子代理的父会话；排队消息非空时跳过——
+ *   依据 agent.ts 先 append turn/end 再判 inbox，队列此刻仍在。
  *
  * ## 完成通知的交互分流（不做状态机，纯按长度）
  * 主人回复「✅ 会话完成」通知后的等待窗口（10 分钟）内：
@@ -20,8 +21,8 @@
 
 import { readFileSync } from "node:fs";
 import { basename, join } from "node:path";
-
 import type { Context } from "cordis";
+import type { AsOneCoreService } from "./core-service.js";
 import type { AsOneBotChannelService, AsOneBotConfigService } from "./bot-channel-service.js";
 import { handoffOnce } from "./bot-channel-service.js";
 
@@ -95,6 +96,42 @@ function sessionIdOf(value: unknown): string {
 	if (typeof fromHeader === "string" && fromHeader !== "") return fromHeader;
 	const direct = v?.id;
 	return typeof direct === "string" ? direct : "";
+}
+
+/** 子代理会话标记与父会话号（header 镜像；取不到返回空串）。 */
+function sessionHeaderOf(value: unknown): { origin: string; parentSession: string } {
+	const header = (value as { header?: unknown } | null | undefined)?.header as
+		| { origin?: unknown; parentSession?: unknown }
+		| undefined;
+	return {
+		origin: typeof header?.origin === "string" ? header.origin : "",
+		parentSession: typeof header?.parentSession === "string" ? header.parentSession : "",
+	};
+}
+
+/**
+ * 完成通知是否应因子代理关系跳过（用户 m01818 定案「两边都跳过」）：
+ * 子代理会话自身完成不发；父会话还有归属它的子代理在跑（与 core 的
+ * subagentSessions 交集非空）也不发——此刻主人该看的是子代理的活儿，
+ * 父会话的「完成」只是中间态。保持纯函数便于单测。
+ */
+export function shouldSkipCompletionForSubagents(
+	session: unknown,
+	subagentSessions: ReadonlySet<string>,
+	childrenByParent: ReadonlyMap<string, ReadonlySet<string>>,
+): boolean {
+	const header = sessionHeaderOf(session);
+	if (header.origin === "subagent") return true;
+	// 完成会话就是父会话：用它自己的 id 查名下有没有还在跑的子代理。
+	// （childrenByParent 的键是子代理 header.parentSession，即父会话 id。）
+	const sessionId = sessionIdOf(session);
+	if (sessionId === "") return false;
+	const children = childrenByParent.get(sessionId);
+	if (!children) return false;
+	for (const child of children) {
+		if (subagentSessions.has(child)) return true;
+	}
+	return false;
 }
 
 /** 文本裁剪：压平空白 + trim + 超长截断（会话标题 80 字上限）。 */
@@ -196,6 +233,13 @@ export const name = "@bvbhu/as-one/bot-notify";
 export const inject = ["asOneBotChannel", "asOneBotConfig", "asOneCore", "agents", "webServer"];
 
 export function apply(ctx: Context): void {
+	const core = (ctx as unknown as { get(name: string): unknown }).get("asOneCore") as
+		| AsOneCoreService
+		| undefined;
+	/** core 只有 subagentSessions(id 集合)，parent→children 映射本行自己维护。 */
+	const subagentSessions = core?.subagentSessions ?? new Set<string>();
+	const childrenByParent = new Map<string, Set<string>>();
+
 	const bot = (ctx as unknown as { get(name: string): unknown }).get(
 		"asOneBotChannel",
 	) as AsOneBotChannelService | undefined;
@@ -357,6 +401,8 @@ export function apply(ctx: Context): void {
 				if (ev.type === "turn/end") {
 					// 桥自建的 qq-* 会话不是主人的正经工作会话，完成通知跳过。
 					if (sessionId.startsWith("qq-")) return;
+					// 子代理会话自身、父会话还有在跑子代理都跳过（用户 m01818 定案）。
+					if (shouldSkipCompletionForSubagents(session, subagentSessions, childrenByParent)) return;
 					const reason = (ev.data as TurnEndData | undefined)?.reason;
 					const okEnd = !reason || !reason.kind || reason.kind === "completed";
 					if (!okEnd) return;
@@ -404,7 +450,44 @@ export function apply(ctx: Context): void {
 				deliverToSession(notice.sessionId, text);
 			});
 
+			/** agent/created 的 payload 形状（与 core-row.ts 的判定同源）。 */
+			const offCreated = (ctx as unknown as {
+				on(
+					event: string,
+					listener: (payload: {
+						agent?: { id?: string; session?: { id?: string; header?: { origin?: unknown; parentSession?: unknown } } };
+					}) => void,
+				): () => void;
+			}).on("agent/created", ({ agent }) => {
+				const header = agent?.session?.header;
+				if (header?.origin !== "subagent") return;
+				const child = agent?.id ?? agent?.session?.id;
+				const parent = typeof header.parentSession === "string" ? header.parentSession : "";
+				// 父号缺失时无法归属，跳过映射（子代理自身完成仍按 origin 过滤）。
+				if (!child || !parent) return;
+				const children = childrenByParent.get(parent) ?? new Set<string>();
+				children.add(child);
+				childrenByParent.set(parent, children);
+			});
+
+			/** agent/disposed 时同步摘掉归属，避免陈旧子代理一直压着父会话通知。 */
+			const offDisposed = (ctx as unknown as {
+				on(
+					event: string,
+					listener: (payload: { agent?: { id?: string; session?: { id?: string } } }) => void,
+				): () => void;
+			}).on("agent/disposed", ({ agent }) => {
+				const child = agent?.id ?? agent?.session?.id;
+				if (!child) return;
+				for (const [parent, children] of childrenByParent) {
+					children.delete(child);
+					if (children.size === 0) childrenByParent.delete(parent);
+				}
+			});
+
 			return () => {
+				offDisposed();
+				offCreated();
 				offFrame();
 				offSession();
 			};

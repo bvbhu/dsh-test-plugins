@@ -9,15 +9,17 @@
  * - **SnowLuma 由本行托管**：spawn `node index.mjs`（cwd = SL 目录，其 launcher
  *   即此入口），**先探测端口再 spawn**（已在跑就不双开）；心跳（缺省 60s）探测
  *   进程活性，死了/卡死（端口连不通连续 N 轮）重拉；行卸载 tree-kill
- *   （Windows `taskkill /PID x /T /F`）。托管配置走本行 Config schema
- *   （DSH 设置页可编辑，volatile；用户 m01011 定案：Config 随子组件走）；
- *   setting 表键 `bot.channel.snowLuma.*` 为兜底（autoStart 缺省开、dir、port）。
+ *   （Windows `taskkill /PID x /T /F`）。托管配置**只读 bot_setting 表**
+ *   （用户 m02265/m02331 定案：bot 组配置统一真源为 bot_setting，键名沿用
+ *   bot.channel.snowLuma.*；旧 volatile Config schema 已删除——它正是
+ *   autoStart 报错的根因）。
  * - 行间零互 import（arch.test R1）：只 import type 共享类型模块
  *   ./bot-channel-service.js 与 ./core-service.js，不 import 任何其他行。
  * - 单向发送，不做状态机、不做故障降级；连不上就 warn 一次后 resolve。
  * - WS 断线指数退避自动重连，重连不 throw 出 effect。
- * - 分级名单走 setting 表键 bot.tier.private.<qq> / bot.tier.group.<gid>
- *   （值 'chat'|'assistant'），不新建数据库表。
+ * - 分级名单/唤醒开关走 bot_setting 表键 bot.tier.private.<qq> /
+ *   bot.tier.group.<gid>、bot.wakeup.enabled*（值 'chat'|'assistant'、
+ *   '1'|'0'），不新建数据库表。
  */
 
 import { spawn, spawnSync } from "node:child_process";
@@ -25,10 +27,8 @@ import { connect as netConnect } from "node:net";
 import { existsSync } from "node:fs";
 import type { ChildProcess } from "node:child_process";
 import type { Socket } from "node:net";
-import type { Volatile } from "@deepseek-ai/cordis";
 import type { Context } from "./context-types.js";
 import type { AsOneCoreService } from "./core-service.js";
-import z from "@deepseek-ai/schemastery";
 
 import { MiniWebSocket } from "./bot-ws-client.js";
 import { normalizeHistoryMessages } from "./bot-history.js";
@@ -94,14 +94,16 @@ const SEED_ASSISTANTS: Record<BotScope, string[]> = {
 };
 
 function makeConfigService(core: AsOneCoreService): AsOneBotConfigService {
-  const setting = core.runtime.db.setting;
+  // bot 组配置统一真源 = bot_setting 表（用户 m02265/m02331 定案）：
+  // 分级名单与唤醒开关都只读/只写这一张表，不再碰通用 setting 表。
+  const botSetting = core.runtime.db.botSetting;
   const written = new Set<string>();
 
   const isSeed = (scope: BotScope, id: string) => SEED_ASSISTANTS[scope].includes(id);
 
   const rawTier = (scope: BotScope, id: string): string | null => {
     try {
-      return setting.get(botTierSettingKey(scope, id))?.v ?? null;
+      return botSetting.get(botTierSettingKey(scope, id))?.v ?? null;
     } catch {
       return null;
     }
@@ -114,7 +116,7 @@ function makeConfigService(core: AsOneCoreService): AsOneBotConfigService {
     getTier(id: string, scope: BotScope): BotTier {
       const explicit = rawTier(scope, id);
       if (explicit !== null) return parseBotTier(explicit);
-      // 种子名单只在没有显式 setting 时生效；setTier 写入后以 setting 为准。
+      // 种子名单只在没有显式 bot_setting 配置时生效；setTier 写入后以表为准。
       return isSeed(scope, id) ? "assistant" : "chat";
     },
     listTiers() {
@@ -127,8 +129,8 @@ function makeConfigService(core: AsOneCoreService): AsOneBotConfigService {
           }
         }
       }
-      // 显式配置（含用户新增）来自 setting 表，无需建表。
-      for (const row of setting.entries("bot.tier.")) {
+      // 显式配置（含用户新增）来自 bot_setting 表，不再读通用 setting。
+      for (const row of botSetting.entries("bot.tier.")) {
         const match = /^bot\.tier\.(private|group)\.(.+)$/.exec(row.k);
         if (!match) continue;
         const scope = match[1] as BotScope;
@@ -142,28 +144,28 @@ function makeConfigService(core: AsOneCoreService): AsOneBotConfigService {
     setTier(id: string, tier: BotTier): void {
       const scope = resolveScope(id);
       const key = botTierSettingKey(scope, id);
-      setting.set(key, tier);
+      botSetting.set(key, tier);
       written.add(key);
     },
     isWakeupGloballyEnabled(): boolean {
       try {
-        return parseEnabledFlag(setting.get(GLOBAL_WAKEUP_SETTING_KEY)?.v);
+        return parseEnabledFlag(botSetting.get(GLOBAL_WAKEUP_SETTING_KEY)?.v);
       } catch {
         return true;
       }
     },
     setWakeupGloballyEnabled(enabled: boolean): void {
-      setting.set(GLOBAL_WAKEUP_SETTING_KEY, enabled ? "1" : "0");
+      botSetting.set(GLOBAL_WAKEUP_SETTING_KEY, enabled ? "1" : "0");
     },
     isWakeupEnabled(id: string, scope: BotScope): boolean {
       try {
-        return isWakeupEnabledFor(scope, id, (key) => setting.get(key)?.v ?? null);
+        return isWakeupEnabledFor(scope, id, (key) => botSetting.get(key)?.v ?? null);
       } catch {
         return true;
       }
     },
     setWakeupEnabled(id: string, scope: BotScope, enabled: boolean): void {
-      setting.set(botWakeupEnabledSettingKey(scope, id), enabled ? "1" : "0");
+      botSetting.set(botWakeupEnabledSettingKey(scope, id), enabled ? "1" : "0");
     },
     listDisabledWakeups(): Array<{ scope: BotScope; id: string }> {
       const out: Array<{ scope: BotScope; id: string }> = [];
@@ -172,7 +174,7 @@ function makeConfigService(core: AsOneCoreService): AsOneBotConfigService {
           if (!this.isWakeupEnabled(id, scope)) out.push({ scope, id });
         }
       }
-      for (const row of setting.entries("bot.wakeup.enabled.")) {
+      for (const row of botSetting.entries("bot.wakeup.enabled.")) {
         const match = /^bot\.wakeup\.enabled\.(private|group)\.(.+)$/.exec(row.k);
         if (!match) continue;
         const scope = match[1] as BotScope;
@@ -264,28 +266,10 @@ function resolveNodeExe(): string {
 }
 
 /**
- * Plugin config: the SnowLuma托管 settings exposed in the DSH settings UI.
- * 用户 m01011 定案：Config schema 随子组件走（settings 行已删除）。
- * resolve 后 volatile 字段为 Volatile<T> 引用（live 值）。
+ * SnowLuma 托管配置（resolver 输出纯值；**只读 bot_setting 表**）。
+ * 用户 m02265/m02331 定案：bot 组配置统一真源为 bot_setting，旧的
+ * schemastery volatile Config schema 已删除（autoStart 报错的根因）。
  */
-export interface SnowLumaPluginConfig {
-  autoStart: Volatile<boolean>;
-  port: Volatile<number>;
-  dir: Volatile<string>;
-  heartbeatMs: Volatile<number>;
-}
-
-/** DSH Loader 校验用 schema（全 volatile；dsh-settings describe() 自动投影设置页表单）。 */
-export const Config = z
-  .object({
-    autoStart: z.boolean().default(true).volatile(),
-    port: z.number().default(DEFAULT_SNOWLUMA_PORT).volatile(),
-    dir: z.string().default(DEFAULT_SNOWLUMA_DIR).volatile(),
-    heartbeatMs: z.number().default(DEFAULT_SNOWLUMA_HEARTBEAT_MS).volatile(),
-  })
-  .volatile();
-
-/** SnowLuma 托管配置（resolver 输出纯值；Config live 值 + setting 表兜底）。 */
 interface SnowLumaConfig {
   autoStart: boolean;
   port: number;
@@ -293,55 +277,35 @@ interface SnowLumaConfig {
   heartbeatMs: number;
 }
 
-/**
- * 沿 Volatile 对象走 dotted path（"autoStart"）取 live 值引用；任一段缺失 → undefined。
- * 与 bot-mhy-row 的 getVolatile 同形（行间零互 import，各行私有副本）。
- */
-function getVolatile(root: unknown, path: string): Volatile<unknown> | undefined {
-  let cur: unknown = root;
-  for (const part of path.split(".")) {
-    if (cur === null || typeof cur !== "object") return undefined;
-    cur = (cur as Record<string, unknown>)[part];
+/** 读 bot_setting 表的字符串值；缺失/读取失败 → undefined（调用方用缺省值）。 */
+function readBotSetting(
+  db: { get(key: string): { v?: string | null } | undefined },
+  key: string,
+): string | undefined {
+  try {
+    return db.get(key)?.v ?? undefined;
+  } catch {
+    return undefined;
   }
-  return cur as Volatile<unknown> | undefined;
 }
 
 /**
- * 解析 SnowLuma 托管配置。**双源**：
- *  1. 本行 Config（Volatile live 值，DSH 设置页可编辑）——首选；
- *  2. setting 表 `bot.channel.snowLuma.*`（兼容旧数据/设置页缺席时的兜底）。
- * 两源都读失败/空值一律走缺省，不让配置 bug 拖垮本行。
+ * 解析 SnowLuma 托管配置：仅从 bot_setting 表读取，键名沿用旧 setting 兜底键。
+ * 读失败/空值一律走缺省，不让配置 bug 拖垮本行。
  */
-function resolveSnowLumaConfig(
-  config: SnowLumaPluginConfig | undefined,
-  setting: { get(key: string): { v?: string | null } | undefined },
+export function resolveSnowLumaConfig(
+  db: { get(key: string): { v?: string | null } | undefined },
 ): SnowLumaConfig {
-  const str = (key: string, fallback: string): string => {
-    try {
-      return setting.get(key)?.v ?? fallback;
-    } catch {
-      return fallback;
-    }
-  };
-  /** Config live 值；设置页缺席/字段缺失/读取失败 → undefined（回退 setting 表）。 */
-  const cVal = (path: string): unknown => {
-    if (!config) return undefined;
-    try {
-      return getVolatile(config, path)?.get();
-    } catch {
-      return undefined;
-    }
-  };
-  const autoStartVal = cVal("autoStart");
-  const port = Number(String(cVal("port") ?? str("bot.channel.snowLuma.port", String(DEFAULT_SNOWLUMA_PORT))).trim());
+  const str = (key: string, fallback: string): string => readBotSetting(db, key) ?? fallback;
+  const autoStartRaw = str("bot.channel.snowLuma.autoStart", "1");
+  const port = Number(str("bot.channel.snowLuma.port", String(DEFAULT_SNOWLUMA_PORT)).trim());
   const heartbeat = Number(
-    String(cVal("heartbeatMs") ?? str("bot.channel.snowLuma.heartbeatMs", String(DEFAULT_SNOWLUMA_HEARTBEAT_MS))).trim(),
+    str("bot.channel.snowLuma.heartbeatMs", String(DEFAULT_SNOWLUMA_HEARTBEAT_MS)).trim(),
   );
   return {
-    autoStart:
-      autoStartVal !== undefined ? autoStartVal === true : str("bot.channel.snowLuma.autoStart", "1") !== "0",
+    autoStart: autoStartRaw !== "0",
     port: Number.isInteger(port) && port > 0 && port <= 65_535 ? port : DEFAULT_SNOWLUMA_PORT,
-    dir: String(cVal("dir") ?? str("bot.channel.snowLuma.dir", DEFAULT_SNOWLUMA_DIR)).trim() || DEFAULT_SNOWLUMA_DIR,
+    dir: str("bot.channel.snowLuma.dir", DEFAULT_SNOWLUMA_DIR).trim() || DEFAULT_SNOWLUMA_DIR,
     heartbeatMs: Number.isFinite(heartbeat)
       ? Math.min(Math.max(heartbeat, SNOWLUMA_HEARTBEAT_MIN_MS), SNOWLUMA_HEARTBEAT_MAX_MS)
       : DEFAULT_SNOWLUMA_HEARTBEAT_MS,
@@ -522,7 +486,12 @@ function toBotFrame(frame: unknown, selfIdRef: { current: string | null }): AsOn
   };
 }
 
-export function apply(ctx: Context, config: SnowLumaPluginConfig): void {
+/**
+ * 插件 apply：不再接收 schemastery Volatile config（用户 m02265/m02331 定案：
+ * volatile Config 的 autoStart 报错根因已通过删除 schema 消除），全部配置从
+ * bot_setting 表读取。
+ */
+export function apply(ctx: Context): void {
   const core = (ctx as unknown as { get(name: string): unknown }).get("asOneCore") as
     | AsOneCoreService
     | undefined;
@@ -536,7 +505,7 @@ export function apply(ctx: Context, config: SnowLumaPluginConfig): void {
       const botConfig = makeConfigService(core);
       const emitter = ctx as unknown as { emit(event: string, payload: unknown): void };
       /** SnowLuma 托管：先解析配置并起 supervisor，再连它暴露的 OneBot WS。 */
-      const snowLumaCfg = resolveSnowLumaConfig(config, core.runtime.db.setting);
+      const snowLumaCfg = resolveSnowLumaConfig(core.runtime.db.botSetting);
       const snowLuma = startSnowLumaSupervisor(ctx, snowLumaCfg);
       const snowLumaWsUrl = `ws://127.0.0.1:${snowLumaCfg.port}/?access_token=${SNOWLUMA_WS_TOKEN}`;
 

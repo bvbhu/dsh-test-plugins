@@ -19,6 +19,7 @@ export * from "./types";
 import type { RendererApi } from "./types";
 import type {
   ApiResult,
+  BotSettingsRead,
   ChannelAccount,
   ChannelCheckin,
   ChannelModelPatch,
@@ -62,6 +63,7 @@ import type {
 
 export type {
   ApiResult,
+  BotSettingsRead,
   ChannelAccount,
   ChannelCheckin,
   ChannelModelSpec,
@@ -331,8 +333,14 @@ export function createPanelApi(): RendererApi {
     async getSettings() {
       return call<SettingsRead>("getSettings");
     },
-    async saveSettings(payload: Record<string, Record<string, string>>) {
+    async saveSettings(payload: Record<string, unknown>) {
       return call<ApiResult>("saveSettings", payload);
+    },
+    async getBotSettings() {
+      return call<BotSettingsRead>("getBotSettings");
+    },
+    async saveBotSettings(payload: Record<string, unknown>) {
+      return call<ApiResult>("saveBotSettings", payload);
     },
     // 请求日志
     async getRequestLog() {

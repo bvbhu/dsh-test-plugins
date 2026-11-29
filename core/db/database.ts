@@ -13,6 +13,7 @@
  *   - logical_model: get/list/insert/update/delete
  *   - stats_daily: upsert(增量累加)/range(按日范围 query)
  *   - setting: get/set
+ *   - bot_setting: get/set(bot 组配置统一真源,用户 m02265/m02331 定案)
  */
 
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
@@ -24,6 +25,7 @@ import type {
 	LogicalModelRow,
 	StatsDailyRow,
 	SettingRow,
+	BotSettingRow,
 	StatsExternalRow,
 	SubagentModelPendingRow,
 } from "./types.js";
@@ -181,6 +183,19 @@ export interface AsOneDatabase {
 		get(key: string): SettingRow | undefined;
 		/** 按键前缀批量读(`account.enabled.` 这类「一族一键」的设置用)。 */
 		entries(prefix: string): SettingRow[];
+		set(key: string, value: string | null): void;
+		delete(key: string): void;
+	};
+
+	// ---- bot_setting(bot 组配置独立表,与 setting 同形)----------------
+	/**
+	 * bot.* 键的家(用户 m02265/m02331 定案):与网关 setting 解耦但同库同 repo 形状。
+	 * bot 行(通道/mhy)只读写这一张表,不再读 setting 的 bot.* 键。
+	 */
+	botSetting: {
+		get(key: string): BotSettingRow | undefined;
+		/** 按键前缀批量读(`bot.tier.` / `bot.channel.` 等用)。 */
+		entries(prefix: string): BotSettingRow[];
 		set(key: string, value: string | null): void;
 		delete(key: string): void;
 	};
@@ -683,6 +698,28 @@ export function openDatabase(target: string | ":memory:"): AsOneDatabase {
 			},
 		},
 
+		botSetting: {
+			get(key) {
+				return raw.prepare("SELECT * FROM bot_setting WHERE k = ?").get(key) as
+					| BotSettingRow
+					| undefined;
+			},
+			entries(prefix) {
+				// 同 setting:substr 不用 LIKE(键里可能有通配符字符)。
+				return raw
+					.prepare("SELECT * FROM bot_setting WHERE substr(k, 1, ?) = ? ORDER BY k")
+					.all(prefix.length, prefix) as unknown as BotSettingRow[];
+			},
+			set(key, value) {
+				raw.prepare(
+					"INSERT INTO bot_setting (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v",
+				).run(key, value);
+			},
+			delete(key) {
+				deleteRow("bot_setting", "k = ?", [key]);
+			},
+		},
+
 		subagentModelPending: {
 			get(sessionId) {
 				return raw
@@ -724,6 +761,7 @@ export type {
 	LogicalModelRow,
 	StatsDailyRow,
 	SettingRow,
+	BotSettingRow,
 	StatsExternalRow,
 	SubagentModelPendingRow,
 };

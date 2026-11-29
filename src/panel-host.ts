@@ -7,13 +7,14 @@
  * 面板方法本身全部来自共享包,行为天然一致。
  *
  * ⚠️ 用户 m01373/m01374 定案:OpenAI/Messages 兼容 API(`/v1/*`)由
- * `external-port` 行在**独立固定端口**上自起 node:http server 提供(默认 4000,
- * 可在该行 Config 里改;改端口需重载插件)。这边的 `gatewayState` 只用于面板
+ * `external-port` 行在**独立固定端口**上自起 node:http server 提供(端口/主机
+ * 读 setting 表 `gateway.port` / `gateway.host`,启动时快照一次;改端口需重载
+ * 插件,用户 m02265/m02331 定案)。这边的 `gatewayState` 只用于面板
  * 展示 base_url / 就绪状态,不持有真实 server:
  * - `gatewayState.gateway.close` 保持空操作(真实 server 的 disposer 在
  *   `external-port` 行的 ctx.effect 里,跨行不互相 import —— R1);
  * - `restartGateway` 如实说明独立端口由 external-port 行托管,重载插件即重建。
- * 默认端口仍取 4000,不从 external-port 的 Config 跨行读取,避免破坏行隔离。
+ * 默认端口仍取 4000,不从 external-port 行跨行读取,避免破坏行隔离。
  */
 
 import type { PanelContext } from "@as-one/panel/src/context.js";

@@ -1,0 +1,150 @@
+/**
+ * bot-notify 完成通知判定单测：只测纯判定函数（shouldSkipCompletionForSubagents），
+ * 覆盖用户 m01818 定案的「两边都跳过」——子代理会话自身 + 父会话还有在跑子代理。
+ * 余下的 qq-* 前缀与排队判定沿用行内既有逻辑（queuedInputCountOf 私有，按行内
+ * 观察点验证其语义不变）。
+ */
+import { describe, expect, it } from "vitest";
+import { shouldSkipCompletionForSubagents } from "./bot-notify-row.js";
+
+/** 会话夹具：header 可任意覆盖（origin / parentSession / id）。 */
+function session(header: Record<string, unknown> = {}) {
+  return { header: { id: "session-a", ...header } };
+}
+
+describe("bot-notify 完成通知的子代理跳过判定", () => {
+  it("子代理会话自身完成 → 跳过", () => {
+    expect(
+      shouldSkipCompletionForSubagents(session({ origin: "subagent" }), new Set(), new Map()),
+    ).toBe(true);
+  });
+
+  it("父会话还有归属它的子代理在跑 → 跳过（按完成会话自身 id 查映射）", () => {
+    const children = new Map([["session-a", new Set(["child-1"])]]);
+    expect(
+      shouldSkipCompletionForSubagents(session(), new Set(["child-1"]), children),
+    ).toBe(true);
+  });
+
+  it("父会话的子代理已全部不在跑 → 不跳过", () => {
+    const children = new Map([["session-a", new Set(["child-1"])]]);
+    expect(
+      shouldSkipCompletionForSubagents(session(), new Set(), children),
+    ).toBe(false);
+  });
+
+  it("普通会话（无 origin / 无 parent）→ 不跳过", () => {
+    expect(shouldSkipCompletionForSubagents(session(), new Set(["child-1"]), new Map())).toBe(false);
+  });
+
+  it("完成会话 id 在 parent→children 映射里缺失 → 不跳过", () => {
+    expect(
+      shouldSkipCompletionForSubagents(
+        session({ id: "other-session" }),
+        new Set(["child-1"]),
+        new Map([["session-a", new Set(["child-1"])]]),
+      ),
+    ).toBe(false);
+  });
+
+  it("qq- 前缀会话：判定函数不管它（由行内 sessionId.startsWith 处理）", () => {
+    expect(
+      shouldSkipCompletionForSubagents(session({ id: "qq-123" }), new Set(), new Map()),
+    ).toBe(false);
+  });
+});
+
+/** 集成夹具：只实现 bot-notify apply 用到的 ctx 面（get/on/effect/webServer/logger）。 */
+function fixture(subagentSessions: Set<string> = new Set(), inbox?: { nextTurn?: unknown[]; nextStep?: unknown[] }) {
+  const listeners = new Map<string, ((...args: unknown[]) => void)[]>();
+  const sent: string[] = [];
+  // 行内 queuedInputCountOf 拿不到 inbox 会返回 undefined（保守跳过），
+  // 所以正常完成的夹具必须给一个空队列的 agent，才能走到发送分支。
+  const agent = { inbox: inbox ?? { nextTurn: [], nextStep: [] } };
+  const services: Record<string, unknown> = {
+    asOneBotChannel: {
+      send: (_target: unknown, text: string) => {
+        sent.push(text);
+        return Promise.resolve();
+      },
+    },
+    asOneBotConfig: { isWakeupEnabled: () => true, isWakeupGloballyEnabled: () => true },
+    asOneCore: { subagentSessions },
+    agents: { get: () => (agent ? { agent } : undefined) },
+  };
+  const ctx = {
+    agents: services.agents,
+    get: (name: string): unknown => services[name],
+    on: (event: string, listener: (...args: unknown[]) => void): (() => void) => {
+      listeners.set(event, [...(listeners.get(event) ?? []), listener]);
+      return () => listeners.set(event, (listeners.get(event) ?? []).filter((fn) => fn !== listener));
+    },
+    effect: (fn: () => (() => void) | void): void => {
+      const dispose = fn();
+      if (typeof dispose === "function") disposers.push(dispose);
+    },
+    webServer: { register: () => () => {} },
+    logger: { warn: (): void => {}, info: (): void => {} },
+  };
+  const disposers: (() => void)[] = [];
+  function emitSession(s: unknown, ev: unknown): void {
+    for (const fn of listeners.get("session/event") ?? []) fn(s, ev);
+  }
+  function emitAgent(event: string, payload: unknown): void {
+    for (const fn of listeners.get(event) ?? []) fn(payload);
+  }
+  return { ctx, sent, emitSession, emitAgent, dispose: () => disposers.forEach((fn) => fn()) };
+}
+
+describe("bot-notify 完成通知的发送门控（集成）", () => {
+  it("正常完成 → 发送完成通知", async () => {
+    const f = fixture();
+    const { apply } = await import("./bot-notify-row.js");
+    apply(f.ctx as never);
+    f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+    expect(f.sent).toHaveLength(1);
+    expect(f.sent[0]).toContain("✅ 会话完成");
+  });
+
+  it("qq- 前缀会话 → 不发送", async () => {
+    const f = fixture();
+    const { apply } = await import("./bot-notify-row.js");
+    apply(f.ctx as never);
+    f.emitSession({ header: { id: "qq-123" } }, { type: "turn/end", data: {} });
+    expect(f.sent).toHaveLength(0);
+  });
+
+  it("排队消息 >0 → 不发送", async () => {
+    const f = fixture(new Set(), { nextTurn: [{ text: "followup" }] });
+    const { apply } = await import("./bot-notify-row.js");
+    apply(f.ctx as never);
+    f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+    expect(f.sent).toHaveLength(0);
+  });
+
+  it("子代理会话自身完成 → 不发送", async () => {
+    const f = fixture();
+    const { apply } = await import("./bot-notify-row.js");
+    apply(f.ctx as never);
+    f.emitSession(
+      { header: { id: "child-1", origin: "subagent", parentSession: "session-a" } },
+      { type: "turn/end", data: {} },
+    );
+    expect(f.sent).toHaveLength(0);
+  });
+
+  it("父会话还有在跑子代理 → 不发送；子代理 dispose 后恢复发送", async () => {
+    const running = new Set(["child-1"]);
+    const f = fixture(running);
+    const { apply } = await import("./bot-notify-row.js");
+    apply(f.ctx as never);
+    f.emitAgent("agent/created", {
+      agent: { id: "child-1", session: { header: { origin: "subagent", parentSession: "session-a" } } },
+    });
+    f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+    expect(f.sent).toHaveLength(0);
+    f.emitAgent("agent/disposed", { agent: { id: "child-1" } });
+    f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+    expect(f.sent).toHaveLength(1);
+  });
+});

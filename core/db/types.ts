@@ -131,6 +131,12 @@ export interface SettingRow {
 	v: string | null;
 }
 
+/** bot_setting 表:bot 组配置专用键值表(与 setting 同形;用户 m02265/m02331 定案)。 */
+export interface BotSettingRow {
+	k: string;
+	v: string | null;
+}
+
 /**
  * subagent_model_pending 表:休眠子代理的待切换模型(as-one 自有扩展)。
  *
@@ -156,4 +162,5 @@ export type AnyRow =
 	| StatsDailyRow
 	| StatsExternalRow
 	| SettingRow
+	| BotSettingRow
 	| SubagentModelPendingRow;

@@ -25,10 +25,11 @@ function indexNames(db: DatabaseSync, table: string): string[] {
 }
 
 describe("SCHEMA_V7 — 结构", () => {
-	it("建出 8 张表(provider/credential/real_model/logical_model/stats_daily/stats_external_daily/setting/subagent_model_pending)", () => {
+	it("建出 9 张表(provider/credential/real_model/logical_model/stats_daily/stats_external_daily/setting/bot_setting/subagent_model_pending)", () => {
 		const db = new DatabaseSync(":memory:");
 		db.exec(SCHEMA_V7);
 		expect(tableNames(db)).toEqual([
+			"bot_setting",
 			"credential",
 			"logical_model",
 			"provider",
@@ -41,12 +42,13 @@ describe("SCHEMA_V7 — 结构", () => {
 		db.close();
 	});
 
-	it("总列数 51(按实际 SQL 核对;stats_external_daily 8 列 / subagent_model_pending 5 列)", () => {
+	it("总列数 53(按实际 SQL 核对;stats_external_daily 8 列 / subagent_model_pending 5 列 / bot_setting 2 列)", () => {
 		const db = new DatabaseSync(":memory:");
 		db.exec(SCHEMA_V7);
 		const perTable: Record<string, number> = {};
 		for (const t of tableNames(db)) perTable[t] = columnNames(db, t).length;
 		expect(perTable).toEqual({
+			bot_setting: 2,
 			credential: 6,
 			logical_model: 4,
 			provider: 4,
@@ -57,7 +59,7 @@ describe("SCHEMA_V7 — 结构", () => {
 			subagent_model_pending: 5,
 		});
 		const total = Object.values(perTable).reduce((a, b) => a + b, 0);
-		expect(total).toBe(51);
+		expect(total).toBe(53);
 		db.close();
 	});
 

@@ -17,12 +17,12 @@
  * 跨行契约（只 import type，零运行时依赖其他行）：
  *   - bot-channel 行 provide `asOneBotChannel`（send）；通道缺失本行照常
  *     加载，spawn/签到逻辑不变，只跳过推送。
- *   - 核心行 provide `asOneCore`（runtime.getSetting 读 `bot.mhy.*` 配置）。
- *   - 本行自持 `asOneMhySettings`（Volatile live 配置）——**配置首选来源**
- *     （DSH 设置页可编辑；用户 m01011 定案：Config schema 随子组件走，
- *     settings 行已删除）；setting 表为兜底。
+ *   - 核心行 provide `asOneCore`（runtime.db.botSetting 读 `bot.mhy.*` 配置）。
+ *   - bot 组配置统一真源 = bot_setting 表（用户 m02265/m02331 定案）；
+ *     旧的 schemastery volatile Config schema 与 asOneMhySettings 自持服务
+ *     已删除（volatile Config 是 autoStart 报错根因）。
  *
- * 配置键（本行 Config schema 为首选，setting 表为兜底；同一逻辑键两套存储）：
+ * 配置键（全部只读 bot_setting 表，键名沿用旧 setting 兜底键）：
  *   bot.mhy.yunzai.dir          Yunzai app 目录（缺省 D:\projects\bot\yunzai-qqbot\app）
  *   bot.mhy.yunzai.port         探测端口（缺省读 app/config/config/server.yaml，再缺省 2536）
  *   bot.mhy.yunzai.autoStart    缺省开（探测先行，pm2 在跑时不会双开）
@@ -31,8 +31,7 @@
  *   bot.mhy.signin.time         每天签到时刻 HH:MM（缺省 "00:02"）
  *   bot.mhy.signin.ownerQQ      直推主人 QQ（缺省 3187192488）
  *
- * 运行期语义：配置在本行 apply 时解析一次（快照）。settings UI 改值后
- * Volatile live 变化不重启 supervisor——改 dir/port 需重启 DSH 生效。
+ * 运行期语义：配置在本行 apply 时解析一次（快照）。改 dir/port 需重启 DSH 生效。
  */
 
 import { spawn, spawnSync } from "node:child_process";
@@ -40,18 +39,14 @@ import { connect as netConnect } from "node:net";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ChildProcess } from "node:child_process";
-import type { Volatile } from "@deepseek-ai/cordis";
-
-import z from "@deepseek-ai/schemastery";
 
 import type { AsOneBotChannelService } from "./bot-channel-service.js";
 import type { AsOneCoreService } from "./core-service.js";
-import type { AsOneMhySettingsService } from "./settings-service.js";
 import type { Context } from "./context-types.js";
 
 export const name = "@bvbhu/as-one/bot-mhy";
-// asOneMhySettings 不再 inject：本行自持该服务（apply 里 provide），
-// 去自我依赖后装载顺序不受 settings 行影响（用户 m01011 定案）。
+// inject 保持不动（用户 m00224 纠正：autoStart 报错是 Config schema 形状问题，
+// 删 schema 即解决；asOneMhySettings 已随 volatile Config 一并删除）。
 export const inject = ["asOneBotChannel", "asOneCore"];
 
 /** Yunzai app 目录（trss-yunzai 3.1.3，可裸跑 `node app.js`）。 */
@@ -71,41 +66,6 @@ const PROBE_TIMEOUT_MS = 2_000;
 const DEFAULT_SIGNIN_TIME = "00:02";
 /** 主人 QQ（私聊直推目标）。 */
 const DEFAULT_OWNER_QQ = "3187192488";
-/**
- * Plugin config: the bot.mhy.* settings exposed in the DSH settings UI.
- * 用户 m01011 定案：Config schema 随子组件走（settings 行已删除）。
- * resolve 后 volatile 字段为 Volatile<T> 引用（live 值），apply 快照语义不变。
- */
-export interface MhyPluginConfig {
-  yunzai: {
-    dir: Volatile<string>;
-    port: Volatile<number>;
-    autoStart: Volatile<boolean>;
-    heartbeatMs: Volatile<number>;
-  };
-  signin: {
-    enabled: Volatile<boolean>;
-    time: Volatile<string>;
-    ownerQQ: Volatile<string>;
-  };
-}
-
-/** DSH Loader 校验用 schema（全 volatile；dsh-settings describe() 自动投影设置页表单）。 */
-export const Config = z
-  .object({
-    yunzai: z.object({
-      dir: z.string().default(DEFAULT_YUNZAI_DIR).volatile(),
-      port: z.number().default(DEFAULT_YUNZAI_PORT).volatile(),
-      autoStart: z.boolean().default(true).volatile(),
-      heartbeatMs: z.number().default(DEFAULT_HEARTBEAT_MS).volatile(),
-    }),
-    signin: z.object({
-      enabled: z.boolean().default(true).volatile(),
-      time: z.string().default(DEFAULT_SIGNIN_TIME).volatile(),
-      ownerQQ: z.string().default(DEFAULT_OWNER_QQ).volatile(),
-    }),
-  })
-  .volatile();
 
 /** sign-all.mjs 相对 app 目录的路径（脚本按 process.cwd() 拼 import 路径）。 */
 const SIGN_ALL_REL = join("plugins", "xiaoyao-cvs-plugin", "sign-all.mjs");
@@ -118,7 +78,7 @@ export interface BotMhySigninPayload {
   summary: string;
 }
 
-/** 本行配置（全部来自 setting 表，缺省兜底）。 */
+/** 本行配置（全部来自 bot_setting 表，缺省兜底）。 */
 interface MhyConfig {
   yunzaiDir: string;
   yunzaiPort: number;
@@ -199,74 +159,47 @@ function killTree(pid: number): boolean {
 }
 
 /**
- * 沿 settings.config 走 dotted path（"yunzai.dir"）取 Volatile 引用；
- * 任一段缺失 → undefined（调用方回退 setting 表）。
+ * 读 bot_setting 表字符串值；缺失/读取失败 → undefined（调用方用缺省值）。
+ * 用户 m02265/m02331 定案：bot 组配置统一真源为该表，不再读通用 setting。
  */
-function getVolatile(root: unknown, path: string): Volatile<unknown> | undefined {
-  let cur: unknown = root;
-  for (const part of path.split(".")) {
-    if (cur === null || typeof cur !== "object") return undefined;
-    cur = (cur as Record<string, unknown>)[part];
+function readBotSetting(
+  db: { get(key: string): { v?: string | null } | undefined },
+  key: string,
+): string | undefined {
+  try {
+    return db.get(key)?.v ?? undefined;
+  } catch {
+    return undefined;
   }
-  return cur as Volatile<unknown> | undefined;
 }
 
 /**
- * 解析本行配置。**双源**：
- *  1. 本行 Config（Volatile live 值，DSH 设置页可编辑）——首选；
- *  2. setting 表 `runtime.getSetting`（兼容旧数据/设置页缺席时的兜底）。
- * 两源都读失败/空值一律走缺省，不让配置 bug 拖垮本行。
+ * 解析本行配置：**只读 bot_setting 表**，键名沿用旧 setting 兜底键。
+ * 读失败/空值一律走缺省，不让配置 bug 拖垮本行。
  */
-async function resolveConfig(
-  runtime: { getSetting(key: string): string | null },
-  config: MhyPluginConfig | undefined,
+export async function resolveConfig(
+  db: { get(key: string): { v?: string | null } | undefined },
 ): Promise<MhyConfig> {
-  /** setting 表兜底（读失败/空值一律走缺省）。 */
-  const str = async (key: string, fallback: string): Promise<string> => {
-    try {
-      return runtime.getSetting(key) ?? fallback;
-    } catch {
-      return fallback;
-    }
-  };
+  const str = (key: string, fallback: string): string => readBotSetting(db, key) ?? fallback;
 
-  /** 本行 Config live 值；设置页缺席/字段缺失/读取失败 → undefined（回退 setting 表）。 */
-  const sVal = (path: string): unknown => {
-    if (!config) return undefined;
-    try {
-      return getVolatile(config, path)?.get();
-    } catch {
-      return undefined;
-    }
-  };
-
-  const yunzaiDir = String(sVal("yunzai.dir") ?? (await str("bot.mhy.yunzai.dir", DEFAULT_YUNZAI_DIR))).trim() || DEFAULT_YUNZAI_DIR;
-  const port = Number(
-    String(sVal("yunzai.port") ?? (await str("bot.mhy.yunzai.port", String(configuredYunzaiPort(yunzaiDir))))).trim(),
-  );
-  const heartbeatMs = Number(
-    String(sVal("yunzai.heartbeatMs") ?? (await str("bot.mhy.yunzai.heartbeatMs", String(DEFAULT_HEARTBEAT_MS)))).trim(),
-  );
-  const signinTime = String(sVal("signin.time") ?? (await str("bot.mhy.signin.time", DEFAULT_SIGNIN_TIME))).trim();
-
-  const autoStartVal = sVal("yunzai.autoStart");
-  const signinEnabledVal = sVal("signin.enabled");
+  const yunzaiDir = str("bot.mhy.yunzai.dir", DEFAULT_YUNZAI_DIR).trim() || DEFAULT_YUNZAI_DIR;
+  const port = Number(str("bot.mhy.yunzai.port", String(configuredYunzaiPort(yunzaiDir))).trim());
+  const heartbeatMs = Number(str("bot.mhy.yunzai.heartbeatMs", String(DEFAULT_HEARTBEAT_MS)).trim());
+  const signinTime = str("bot.mhy.signin.time", DEFAULT_SIGNIN_TIME).trim();
 
   return {
     yunzaiDir,
     yunzaiPort:
       Number.isInteger(port) && port > 0 && port <= 65_535 ? port : DEFAULT_YUNZAI_PORT,
-    yunzaiAutoStart:
-      autoStartVal !== undefined ? autoStartVal === true : (await str("bot.mhy.yunzai.autoStart", "1")) !== "0",
+    yunzaiAutoStart: str("bot.mhy.yunzai.autoStart", "1") !== "0",
     heartbeatMs:
       Number.isFinite(heartbeatMs)
         ? Math.min(Math.max(heartbeatMs, HEARTBEAT_MIN_MS), HEARTBEAT_MAX_MS)
         : DEFAULT_HEARTBEAT_MS,
-    signinEnabled:
-      signinEnabledVal !== undefined ? signinEnabledVal === true : (await str("bot.mhy.signin.enabled", "1")) !== "0",
+    signinEnabled: str("bot.mhy.signin.enabled", "1") !== "0",
     signinTime: /^([01]\d|2[0-3]):[0-5]\d$/.test(signinTime) ? signinTime : DEFAULT_SIGNIN_TIME,
     signinScript: join(yunzaiDir, SIGN_ALL_REL),
-    ownerQQ: String(sVal("signin.ownerQQ") ?? (await str("bot.mhy.signin.ownerQQ", DEFAULT_OWNER_QQ))).trim() || DEFAULT_OWNER_QQ,
+    ownerQQ: str("bot.mhy.signin.ownerQQ", DEFAULT_OWNER_QQ).trim() || DEFAULT_OWNER_QQ,
   };
 }
 
@@ -543,12 +476,11 @@ function runSignScript(script: string, cwd: string): Promise<{ ok: boolean; summ
   });
 }
 
-export function apply(ctx: Context, config: MhyPluginConfig): void {
-  // 本行自持 live 配置服务（用户 m01011 定案：settings 行已删除，Config 随本行走）。
-  // 先 provide 再 effect：其他行 inject asOneMhySettings 时等服务就绪。
-  ctx.provide("asOneMhySettings", {
-    config: config as unknown as AsOneMhySettingsService["config"],
-  });
+/**
+ * 插件 apply：不再接收 volatile Config（用户 m02265/m02331 定案：bot 配置
+ * 统一真源为 bot_setting 表），也不再 provide asOneMhySettings（无消费者）。
+ */
+export function apply(ctx: Context): void {
   const core = (ctx as unknown as { get(name: string): unknown }).get("asOneCore") as
     | AsOneCoreService
     | undefined;
@@ -573,10 +505,7 @@ export function apply(ctx: Context, config: MhyPluginConfig): void {
 
   ctx.effect(
     async () => {
-      const cfg = await resolveConfig(
-        core.runtime as { getSetting(key: string): string | null },
-        config,
-      );
+      const cfg = await resolveConfig(core.runtime.db.botSetting);
 
       const yunzai = startYunzaiSupervisor(ctx, cfg);
 

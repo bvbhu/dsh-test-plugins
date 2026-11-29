@@ -1086,7 +1086,11 @@ export function dispatchPanel(panel: Panel, method: string, args: unknown[]): Pr
     // 设置
     case "getSettings": return panel.getSettings();
     case "saveSettings":
-      return panel.saveSettings((a[0] ?? {}) as Record<string, Record<string, string>>);
+      return panel.saveSettings((a[0] ?? {}) as Record<string, unknown>);
+    // Bot 配置(独立 bot_setting 表)
+    case "getBotSettings": return panel.getBotSettings();
+    case "saveBotSettings":
+      return panel.saveBotSettings((a[0] ?? {}) as Record<string, unknown>);
     // 请求日志
     case "getRequestLog": return panel.getRequestLog();
     case "setRequestLog": return panel.setRequestLog((a[0] ?? {}) as { enabled?: boolean; content_mode?: "off" | "structure" | "full" | "edges" });

@@ -1115,11 +1115,25 @@ export interface SettingSpec {
 }
 
 export interface SettingsRead {
-  /** section 键 → 字段点号键 → 当前值字符串。 */
+  /** section 键 → 字段点号键 → 当前值字符串（面板 UI 用）。 */
   sections: Record<string, Record<string, string>>;
+  /** 完整点号键 → 当前值字符串（client / 行配置页用的扁平视图,与 sections 同源）。 */
+  values: Record<string, string>;
   specs: SettingSpec[];
   master_key?: string | null;
   master_key_note?: string | null;
+}
+
+/**
+ * Bot 配置读取结果（用户 m02265/m02331 定案：bot.* 键独立存 bot_setting 表）。
+ * 形状与 SettingsRead 对齐,前端可复用同一套 field() 渲染器。
+ */
+export interface BotSettingsRead {
+  /** section 键 → 完整点号键 → 当前值字符串（面板 UI 用）。 */
+  sections: Record<string, Record<string, string>>;
+  /** 完整点号键 → 当前值字符串（client / 行配置页用的扁平视图）。 */
+  values: Record<string, string>;
+  specs: SettingSpec[];
 }
 
 // ─────────────────────────── 数据目录 ───────────────────────────
@@ -1342,7 +1356,10 @@ export interface RendererApi {
   ): Promise<ApiResult>;
   // 设置
   getSettings(): Promise<SettingsRead>;
-  saveSettings(payload: Record<string, Record<string, string>>): Promise<ApiResult>;
+  saveSettings(payload: Record<string, unknown>): Promise<ApiResult>;
+  // Bot 配置（独立 bot_setting 表，与网关 setting 解耦）
+  getBotSettings(): Promise<BotSettingsRead>;
+  saveBotSettings(payload: Record<string, unknown>): Promise<ApiResult>;
   // 请求日志
   getRequestLog(): Promise<RequestLogStatus>;
   setRequestLog(patch: {
