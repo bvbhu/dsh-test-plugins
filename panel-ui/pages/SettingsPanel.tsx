@@ -488,126 +488,134 @@ function BindingRow(props: {
   const everyText = props.row.schedule ? formatScheduleEvery(props.row.schedule.everySeconds) : "30m";
   return (
     <li className="binding-row" key={props.index}>
-      <div className="binding-grid">
-        <label className="binding-field">
-          <span>路由</span>
-          <select
-            className="input selectInput"
-            value={kind}
-            disabled={props.busy}
-            onChange={(ev) => props.onPatch({ route: `${ev.target.value}:${number}` })}
-          >
-            <option value="private">私聊</option>
-            <option value="group">群</option>
-          </select>
-        </label>
-        <label className="binding-field">
-          <span>号码</span>
-          <input
-            className="input"
-            placeholder="QQ号 / 群号"
-            value={number}
-            disabled={props.busy}
-            onChange={(ev) => props.onPatch({ route: `${kind}:${ev.target.value}` })}
-          />
-        </label>
-        <label className="binding-field">
-          <span>模式</span>
-          <select
-            className="input selectInput"
-            value={props.row.mode}
-            disabled={props.busy}
-            onChange={(ev) =>
-              props.onPatch({ mode: ev.target.value as "chat" | "group-assistant" | "personal-assistant" })
-            }
-          >
-            <option value="chat">聊天</option>
-            <option value="group-assistant">群助理</option>
-            <option value="personal-assistant">个人助理</option>
-          </select>
-        </label>
-        <SessionPicker value={props.row.session} busy={props.busy} onChange={(session) => props.onPatch({ session })} />
-        <button type="button" className="rowBtn danger" disabled={props.busy} onClick={props.onRemove}>
-          删除
-        </button>
-        <button type="button" className="rowBtn" disabled={props.busy} onClick={() => setMore((v) => !v)}>
-          {more ? "收起" : "更多（唤醒词 / 定时）"}
-        </button>
+      {/* 主字段与操作区拆开（用户反馈窄宽换行错位；2026-11-29 重排）：
+          字段自身按容器宽度自动适配列数，按钮固定在行尾，不与字段一起流式换行。 */}
+      <div className="binding-main">
+        <div className="binding-field-grid">
+          <label className="binding-field">
+            <span>路由</span>
+            <select
+              className="input selectInput"
+              value={kind}
+              disabled={props.busy}
+              onChange={(ev) => props.onPatch({ route: `${ev.target.value}:${number}` })}
+            >
+              <option value="private">私聊</option>
+              <option value="group">群</option>
+            </select>
+          </label>
+          <label className="binding-field">
+            <span>号码</span>
+            <input
+              className="input"
+              placeholder="QQ号 / 群号"
+              value={number}
+              disabled={props.busy}
+              onChange={(ev) => props.onPatch({ route: `${kind}:${ev.target.value}` })}
+            />
+          </label>
+          <label className="binding-field">
+            <span>模式</span>
+            <select
+              className="input selectInput"
+              value={props.row.mode}
+              disabled={props.busy}
+              onChange={(ev) =>
+                props.onPatch({ mode: ev.target.value as "chat" | "group-assistant" | "personal-assistant" })
+              }
+            >
+              <option value="chat">聊天</option>
+              <option value="group-assistant">群助理</option>
+              <option value="personal-assistant">个人助理</option>
+            </select>
+          </label>
+          <SessionPicker value={props.row.session} busy={props.busy} onChange={(session) => props.onPatch({ session })} />
+        </div>
+        <div className="binding-row-actions">
+          <button type="button" className="rowBtn danger" disabled={props.busy} onClick={props.onRemove}>
+            删除
+          </button>
+          <button type="button" className="rowBtn" disabled={props.busy} onClick={() => setMore((v) => !v)}>
+            {more ? "收起" : "更多（唤醒词 / 定时）"}
+          </button>
+        </div>
       </div>
       {more ? (
         <div className="binding-extra">
-          {props.row.mode !== "personal-assistant" ? (
-            <label className="binding-field">
-              <span>唤醒词（逗号分隔）</span>
-              <input
-                className="input"
-                placeholder="爱莉, 爱莉希雅"
-                value={props.row.wakeWords.join(", ")}
-                disabled={props.busy}
-                onChange={(ev) =>
-                  props.onPatch({
-                    wakeWords: ev.target.value.split(/[,，、]/).map((w) => w.trim()).filter(Boolean),
-                  })
-                }
-              />
-            </label>
-          ) : null}
-          {props.row.mode === "chat" ? (
-            <>
+          <div className="binding-extra-grid">
+            {props.row.mode !== "personal-assistant" ? (
               <label className="binding-field">
-                <span>定时唤醒</span>
-                <label className="setting-check">
-                  <input
-                    type="checkbox"
-                    className="checkInput"
-                    checked={scheduleOn}
-                    disabled={props.busy}
-                    onChange={(ev) =>
-                      props.onPatch({
-                        schedule: ev.target.checked
-                          ? {
-                              everySeconds: 1800,
-                              prompt: "（定时唤醒）现在主动说一句话，像平常一样自然。",
-                            }
-                          : null,
-                      })
-                    }
-                  />
-                  {scheduleOn ? "已开启" : "关闭"}
-                </label>
+                <span>唤醒词（逗号分隔）</span>
+                <input
+                  className="input"
+                  placeholder="爱莉, 爱莉希雅"
+                  value={props.row.wakeWords.join(", ")}
+                  disabled={props.busy}
+                  onChange={(ev) =>
+                    props.onPatch({
+                      wakeWords: ev.target.value.split(/[,，、]/).map((w) => w.trim()).filter(Boolean),
+                    })
+                  }
+                />
               </label>
-              {scheduleOn ? (
-                <>
-                  <label className="binding-field">
-                    <span>间隔</span>
+            ) : null}
+            {props.row.mode === "chat" ? (
+              <>
+                <label className="binding-field">
+                  <span>定时唤醒</span>
+                  <label className="setting-check">
                     <input
-                      className="input"
-                      placeholder="30m"
-                      value={everyText}
-                      disabled={props.busy}
-                      onChange={(ev) => props.setScheduleEvery((d) => ({ ...d, [props.index]: ev.target.value }))}
-                    />
-                  </label>
-                  <label className="binding-field">
-                    <span>提示词</span>
-                    <input
-                      className="input"
-                      value={props.row.schedule?.prompt ?? ""}
+                      type="checkbox"
+                      className="checkInput"
+                      checked={scheduleOn}
                       disabled={props.busy}
                       onChange={(ev) =>
                         props.onPatch({
-                          schedule: {
-                            everySeconds: props.row.schedule?.everySeconds ?? 1800,
-                            prompt: ev.target.value,
-                          },
+                          schedule: ev.target.checked
+                            ? {
+                                everySeconds: 1800,
+                                prompt: "（定时唤醒）现在主动说一句话，像平常一样自然。",
+                              }
+                            : null,
                         })
                       }
                     />
+                    {scheduleOn ? "已开启" : "关闭"}
                   </label>
-                </>
-              ) : null}
-            </>
-          ) : null}
+                </label>
+                {scheduleOn ? (
+                  <>
+                    <label className="binding-field">
+                      <span>间隔</span>
+                      <input
+                        className="input"
+                        placeholder="30m"
+                        value={everyText}
+                        disabled={props.busy}
+                        onChange={(ev) => props.setScheduleEvery((d) => ({ ...d, [props.index]: ev.target.value }))}
+                      />
+                    </label>
+                    <label className="binding-field">
+                      <span>提示词</span>
+                      <input
+                        className="input"
+                        value={props.row.schedule?.prompt ?? ""}
+                        disabled={props.busy}
+                        onChange={(ev) =>
+                          props.onPatch({
+                            schedule: {
+                              everySeconds: props.row.schedule?.everySeconds ?? 1800,
+                              prompt: ev.target.value,
+                            },
+                          })
+                        }
+                      />
+                    </label>
+                  </>
+                ) : null}
+              </>
+            ) : null}
+          </div>
         </div>
       ) : null}
     </li>
@@ -1017,17 +1025,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     return spec.key.includes(".") ? spec.key.slice(0, spec.key.indexOf(".")) : spec.key;
   }
 
-  /**
-   * Bot 字段的段名取**前两段**（bot.channel / bot.mhy / bot.tier / bot.wakeup）。
-   * 与 `getBotSettings` 的 sections 键、以及「Bot」页各卡的 `botSpecsOf(prefix)`
-   * 前缀严格一致——三者错位就是「页面全空」那类 bug 的来源（用户 m01738）。
-   */
-  function botSectionOf(spec: SettingSpec): string {
-    if (spec.section) return spec.section;
-    const parts = spec.key.split(".");
-    return parts.length > 1 ? `${parts[0]}.${parts[1]}` : spec.key;
-  }
-
   function specsOf(section: string): SettingSpec[] {
     if (!data) return [];
     return data.specs.filter((s) => !s.hidden && sectionOf(s) === section);
@@ -1131,65 +1128,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
 
   function removeBinding(index: number): void {
     setBindingsDraft((rows) => rows.filter((_, i) => i !== index));
-  }
-
-  /* ── 分级/唤醒名单编辑（bot.tier.*Routes / bot.wakeup.*Routes；2026-11-29 定案） ── */
-
-  /** 名单字段是 JSON 数组字符串：读出草稿里的人读数组。 */
-  function routesOf(spec: SettingSpec): string[] {
-    // Bot 字段的段名是**两段**（bot.tier / bot.wakeup），与 botData.sections 的键
-    // 保持一致；用 sectionOf（只取第一段）会读到 undefined，名单永远显示为空。
-    const raw = botDraft[botSectionOf(spec)]?.[spec.key] ?? "[]";
-    try {
-      const parsed: unknown = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
-    } catch {
-      return [];
-    }
-  }
-
-  function setRoutes(spec: SettingSpec, routes: string[]): void {
-    setBotValue(botSectionOf(spec), spec, JSON.stringify(routes.filter((r) => r.trim() !== "")));
-  }
-
-  /** 可增删的路由名单编辑器（替代原始 JSON 输入框）。 */
-  function routeListEditor(spec: SettingSpec): React.JSX.Element {
-    const routes = routesOf(spec);
-    return (
-      <div className="route-list-editor" key={spec.key}>
-        <div className="route-list-head">
-          <span className="k">{spec.label}</span>
-          <button type="button" className="rowBtn" disabled={busy} onClick={() => setRoutes(spec, [...routes, ""])}>
-            + 添加
-          </button>
-        </div>
-        {routes.length > 0 ? (
-          <ul className="route-list">
-            {routes.map((route, i) => (
-              <li key={i}>
-                <input
-                  className="input"
-                  placeholder="private:QQ号 / group:群号"
-                  value={route}
-                  disabled={busy}
-                  onChange={(ev) => setRoutes(spec, routes.map((r, j) => (j === i ? ev.target.value : r)))}
-                />
-                <button
-                  type="button"
-                  className="rowBtn danger"
-                  disabled={busy}
-                  onClick={() => setRoutes(spec, routes.filter((_, j) => j !== i))}
-                >
-                  删除
-                </button>
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <div className="hint">空（名单外目标用默认行为）</div>
-        )}
-      </div>
-    );
   }
 
   /** 字段行:复用全站 `.kv-grid`(左 140px 标签 / 右控件),紧凑整齐。 */
@@ -2062,30 +2000,11 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                       {botSpecsOf("bot.chime").map((s) => botField("bot.chime", s))}
                     </div>
                   </section>
-                  {/* 调度分级 / 唤醒开关(compact-fix 已迁到 bot_setting 表,用户 m02265/m02331 定案) */}
-                  <section id="bot-tier-wakeup" className="card setting-card">
-                    <div className="card-head"><h2>分级与唤醒</h2></div>
-                    <div className="kv-grid">
-                      {botSpecsOf("bot.tier")
-                        .filter((s) => s.key !== "bot.tier.assistantRoutes")
-                        .map((s) => botField("bot.tier", s))}
-                      {botSpecsOf("bot.wakeup")
-                        .filter((s) => s.key !== "bot.wakeup.disabledRoutes")
-                        .map((s) => botField("bot.wakeup", s))}
-                    </div>
-                    {botSpecsOf("bot.tier").some((s) => s.key === "bot.tier.assistantRoutes")
-                      ? routeListEditor(botSpecsOf("bot.tier").find((s) => s.key === "bot.tier.assistantRoutes")!)
-                      : null}
-                    {botSpecsOf("bot.wakeup").some((s) => s.key === "bot.wakeup.disabledRoutes")
-                      ? routeListEditor(botSpecsOf("bot.wakeup").find((s) => s.key === "bot.wakeup.disabledRoutes")!)
-                      : null}
-                  </section>
                   {/* 会话绑定：bot-bindings.json 为唯一真源，面板编辑后整份写回。 */}
                   <section id="bot-bindings" className="card setting-card">
                     <div className="card-head"><h2>会话绑定</h2></div>
                     {bindings ? (
                       <div className="binding-editor">
-                        <div className="binding-file">{bindings.file}</div>
                         {bindings.errors.length > 0 ? (
                           <div className="ui-err">{bindings.errors.join("；")}</div>
                         ) : null}
@@ -2125,8 +2044,8 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                       <div className="hint">绑定表读取中…</div>
                     )}
                   </section>
-                  {/* 人设注入（用户 m05438 定案）：内容存文件，路径/启停可配置；
-                      chat 档每条消息投递前由 bot-persona 行拼人设段落（assistant 档不拼）。 */}
+                  {/* 人设注入（用户 m05438 定案，m07761 简化为只留路径）：内容存文件，
+                      路径空 = 不注入；chat 档投递前由 bot-persona 行拼人设段落。 */}
                   <section id="bot-persona" className="card setting-card">
                     <div className="card-head"><h2>人设</h2></div>
                     <div className="kv-grid">
@@ -2134,17 +2053,13 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                     </div>
                     {persona ? (
                       <div className="binding-editor">
-                        <div className="binding-file">
-                          {persona.enabled ? (persona.path || "（未配置路径）") : "（未启用）"}
-                        </div>
+                        <div className="binding-file">{persona.path || "（未配置路径）"}</div>
                         {persona.error ? (
                           <div className="ui-err">读取人设失败:{persona.error}</div>
                         ) : persona.text ? (
                           <pre className="persona-preview">{persona.text}</pre>
-                        ) : persona.enabled ? (
-                          <div className="hint">人设文件为空或不可读，投递时不注入。</div>
                         ) : (
-                          <div className="hint">启用并填写文件路径后，chat 档每条消息投递前会拼上该文件内容。</div>
+                          <div className="hint">填写文件路径后，chat 档每条消息投递前会拼上该文件内容；留空 = 不注入。</div>
                         )}
                       </div>
                     ) : (

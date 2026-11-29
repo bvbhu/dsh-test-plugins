@@ -1440,10 +1440,11 @@ function validateSettingWrites(
      */
     async getBotBindings(): Promise<BotBindingsRead> {
       if (!ctx.botBindings) {
-        return { file: "", bindings: [], errors: ["绑定表能力不可用：宿主未注入 botBindings"] };
+        return { bindings: [], errors: ["绑定表能力不可用：宿主未注入 botBindings"] };
       }
       const loaded = ctx.botBindings.load();
-      return { file: loaded.file, bindings: loaded.bindings, errors: loaded.errors };
+      // 用户 m07761 定案：路径不出现在设置页，面板方法不把 file 发给前端。
+      return { bindings: loaded.bindings, errors: loaded.errors };
     },
 
     /** 整份写回绑定表 —— 服务端复用 src/bot-bindings.ts 的 normalizeBinding 校验。 */

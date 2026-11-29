@@ -17,9 +17,9 @@
  *   ./bot-channel-service.js 与 ./core-service.js，不 import 任何其他行。
  * - 单向发送，不做状态机、不做故障降级；连不上就 warn 一次后 resolve。
  * - WS 断线指数退避自动重连，重连不 throw 出 effect。
- * - 分级名单/唤醒开关走 bot_setting 表键 bot.tier.private.<qq> /
- *   bot.tier.group.<gid>、bot.wakeup.enabled*（值 'chat'|'assistant'、
- *   '1'|'0'），不新建数据库表。
+ * - 用户 2026-11-29 定案：独立唤醒/静默名单（bot.tier.assistantRoutes /
+ *   bot.wakeup.disabledRoutes）已删除，路由/唤醒真源唯一为
+ *   ~/.as-one/bot-bindings.json；本行只提供唤醒总开关与主人 QQ。
  */
 
 import { spawn, spawnSync } from "node:child_process";
@@ -37,26 +37,14 @@ import type {
   AsOneBotConfigService,
   AsOneBotFrame,
   AsOneHistoryMessage,
-  BotScope,
   BotTarget,
-  BotTier,
 } from "./bot-channel-service.js";
 import {
-  botTierSettingKey,
-  parseBotTier,
   GLOBAL_WAKEUP_SETTING_KEY,
-  botWakeupEnabledSettingKey,
   parseEnabledFlag,
-  isWakeupEnabledFor,
-  SEED_DISABLED_WAKEUPS,
   DEFAULT_OWNER_QQ,
   OWNER_QQ_SETTING_KEY,
 } from "./bot-channel-service.js";
-import {
-  ASSISTANT_ROUTES_SETTING_KEY,
-  DISABLED_WAKEUP_ROUTES_SETTING_KEY,
-  readConfiguredRoutes,
-} from "./bot-routing-config.js";
 
 export const name = "as-one-bot-channel";
 export const inject = ["webServer", "asOneCore"];
@@ -95,91 +83,14 @@ const SOCKET_OPEN = 1; // ws.OPEN
 const SEND_TIMEOUT_MS = 10_000;
 
 /**
- * 历史分级名单种子（主人私聊 3187192488、群 873745856 / 664364260 → assistant）。
- * 用户 2026-11-29 定案：具体 QQ / 群号不再写死在代码里，改由
- * `bot_setting` 表 `bot.tier.assistantRoutes` JSON 数组配置，旧逐键兼容。
- * 此常量保留为空对象仅为历史注释锚点，不参与运行时判定。
+ * bot 配置服务（用户 2026-11-29 定案去冗余后）：只保留唤醒总开关 + 主人 QQ。
+ * 分级名单/唤醒名单/目标开关已删除，路由真源唯一为 ~/.as-one/bot-bindings.json。
+ * 配置读写统一真源 = bot_setting 表（用户 m02265/m02331 定案）。
  */
-const SEED_ASSISTANTS: Record<BotScope, string[]> = {
-  private: [],
-  group: [],
-};
-
 function makeConfigService(core: AsOneCoreService): AsOneBotConfigService {
-  // bot 组配置统一真源 = bot_setting 表（用户 m02265/m02331 定案）：
-  // 分级名单与唤醒开关都只读/只写这一张表，不再碰通用 setting 表。
   const botSetting = core.runtime.db.botSetting;
-  const written = new Set<string>();
-
-  /** 配置名单（bot_setting 表 JSON 数组）+ 旧种子（空）并集 —— 用户 2026-11-29 定案。 */
-  const configuredAssistantRoutes = (): Array<{ scope: BotScope; id: string }> => {
-    let raw: string | null = null;
-    try {
-      raw = botSetting.get(ASSISTANT_ROUTES_SETTING_KEY)?.v ?? null;
-    } catch {}
-    return readConfiguredRoutes((key) => (key === ASSISTANT_ROUTES_SETTING_KEY ? raw : null), ASSISTANT_ROUTES_SETTING_KEY);
-  };
-  const configuredDisabledRoutes = (): Array<{ scope: BotScope; id: string }> => {
-    let raw: string | null = null;
-    try {
-      raw = botSetting.get(DISABLED_WAKEUP_ROUTES_SETTING_KEY)?.v ?? null;
-    } catch {}
-    return readConfiguredRoutes((key) => (key === DISABLED_WAKEUP_ROUTES_SETTING_KEY ? raw : null), DISABLED_WAKEUP_ROUTES_SETTING_KEY);
-  };
-  const isSeed = (scope: BotScope, id: string) =>
-    configuredAssistantRoutes().some((e) => e.scope === scope && e.id === id) ||
-    SEED_ASSISTANTS[scope].includes(id);
-
-  const rawTier = (scope: BotScope, id: string): string | null => {
-    try {
-      return botSetting.get(botTierSettingKey(scope, id))?.v ?? null;
-    } catch {
-      return null;
-    }
-  };
-
-  const resolveScope = (id: string): BotScope =>
-    rawTier("group", id) !== null || isSeed("group", id) ? "group" : "private";
 
   return {
-    getTier(id: string, scope: BotScope): BotTier {
-      const explicit = rawTier(scope, id);
-      if (explicit !== null) return parseBotTier(explicit);
-      // 种子名单只在没有显式 bot_setting 配置时生效；setTier 写入后以表为准。
-      return isSeed(scope, id) ? "assistant" : "chat";
-    },
-    listTiers() {
-      const assistants = new Set<string>();
-      const chats = new Set<string>();
-      for (const scope of ["private", "group"] as const) {
-        const seeds = [
-          ...SEED_ASSISTANTS[scope],
-          ...configuredAssistantRoutes().filter((e) => e.scope === scope).map((e) => e.id),
-        ];
-        for (const id of seeds) {
-          if (rawTier(scope, id) === null && !written.has(botTierSettingKey(scope, id))) {
-            assistants.add(id);
-          }
-        }
-      }
-      // 显式配置（含用户新增）来自 bot_setting 表，不再读通用 setting。
-      for (const row of botSetting.entries("bot.tier.")) {
-        const match = /^bot\.tier\.(private|group)\.(.+)$/.exec(row.k);
-        if (!match) continue;
-        const scope = match[1] as BotScope;
-        const id = match[2];
-        const tier = parseBotTier(row.v);
-        if (tier === "assistant") assistants.add(id);
-        else chats.add(id);
-      }
-      return { assistants: [...assistants], chats: [...chats] };
-    },
-    setTier(id: string, tier: BotTier): void {
-      const scope = resolveScope(id);
-      const key = botTierSettingKey(scope, id);
-      botSetting.set(key, tier);
-      written.add(key);
-    },
     isWakeupGloballyEnabled(): boolean {
       try {
         return parseEnabledFlag(botSetting.get(GLOBAL_WAKEUP_SETTING_KEY)?.v);
@@ -189,39 +100,6 @@ function makeConfigService(core: AsOneCoreService): AsOneBotConfigService {
     },
     setWakeupGloballyEnabled(enabled: boolean): void {
       botSetting.set(GLOBAL_WAKEUP_SETTING_KEY, enabled ? "1" : "0");
-    },
-    isWakeupEnabled(id: string, scope: BotScope): boolean {
-      try {
-        return isWakeupEnabledFor(scope, id, (key) => botSetting.get(key)?.v ?? null);
-      } catch {
-        return true;
-      }
-    },
-    setWakeupEnabled(id: string, scope: BotScope, enabled: boolean): void {
-      botSetting.set(botWakeupEnabledSettingKey(scope, id), enabled ? "1" : "0");
-    },
-    listDisabledWakeups(): Array<{ scope: BotScope; id: string }> {
-      const out: Array<{ scope: BotScope; id: string }> = [];
-      const configuredDisabled = configuredDisabledRoutes();
-      for (const scope of ["private", "group"] as const) {
-        const seeds = [
-          ...SEED_DISABLED_WAKEUPS[scope],
-          ...configuredDisabled.filter((e) => e.scope === scope).map((e) => e.id),
-        ];
-        for (const id of seeds) {
-          if (!this.isWakeupEnabled(id, scope)) out.push({ scope, id });
-        }
-      }
-      for (const row of botSetting.entries("bot.wakeup.enabled.")) {
-        const match = /^bot\.wakeup\.enabled\.(private|group)\.(.+)$/.exec(row.k);
-        if (!match) continue;
-        const scope = match[1] as BotScope;
-        const id = match[2];
-        if (!this.isWakeupEnabled(id, scope) && !out.some((e) => e.scope === scope && e.id === id)) {
-          out.push({ scope, id });
-        }
-      }
-      return out;
     },
     ownerQQ(): string {
       try {

@@ -18,6 +18,8 @@
     "./bot-mhy": "./lib/bot-mhy.js",
     "./bot-chat": "./lib/bot-chat.js",
     "./bot-assistant": "./lib/bot-assistant.js",
+    "./bot-persona": "./lib/bot-persona.js",
+    "./bot-mode-policy": "./lib/bot-mode-policy.js",
     "./bot-session-tools": "./lib/bot-session-tools.js",
     "./bot-notify": "./lib/bot-notify.js",
     "./channel-trae": "./lib/channel-trae.js",

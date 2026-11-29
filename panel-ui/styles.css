@@ -4661,20 +4661,35 @@ body {
   flex-direction: column;
   gap: 10px;
 }
+/* 一条绑定 = 主字段区 + 固定行尾操作区（用户反馈窄宽时字段/按钮流式换行错位；
+   2026-11-29 重排）。字段栅格与按钮分离，窄宽各自成块、不再互相挤压。
+   .binding-file 归人设卡使用，不在此清理范围。 */
 .binding-row {
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 10px 12px;
+}
+.binding-main {
+  container-type: inline-size;
+  container-name: binding-main;
   display: flex;
   flex-wrap: wrap;
   align-items: flex-end;
-  gap: 10px;
+  gap: 12px;
 }
-.binding-grid {
-  flex: 1 1 540px;
+.binding-field-grid {
+  flex: 1 1 240px;
+  min-width: 0;
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
   gap: 10px 14px;
+}
+.binding-row-actions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding-bottom: 1px;
 }
 .binding-field {
   display: flex;
@@ -4688,8 +4703,12 @@ body {
   width: 100%;
   box-sizing: border-box;
 }
-.binding-row > .rowBtn {
-  flex: 0 0 auto;
+/* 宽栅格里会话选择器占两列（输入 + 浏览按钮），避免被压到 180px 内；
+   容器不足两列时回退到单列，防止生成隐式第二列把主字段挤出容器。 */
+@container binding-main (min-width: 540px) {
+  .binding-field-grid > .session-field {
+    grid-column: span 2;
+  }
 }
 .binding-actions {
   display: flex;
@@ -4700,7 +4719,7 @@ body {
 /* 会话选择器（用户 m04768 定案）：输入框 + 浏览按钮 + 绝对定位下拉。 */
 .session-field {
   position: relative;
-  flex: 1 1 240px;
+  min-width: 0;
 }
 .session-field > .input {
   padding-right: 64px;
@@ -4756,51 +4775,14 @@ body {
   color: var(--text-soft);
   word-break: break-all;
 }
-/* 「更多」折叠行：唤醒词 / 定时唤醒。 */
+/* 「更多」折叠区：唤醒词 / 定时唤醒，独立栅格、与主字段视觉分组。 */
 .binding-extra {
-  flex: 1 1 100%;
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: 10px 14px;
   margin-top: 10px;
   padding-top: 10px;
   border-top: 1px dashed var(--border);
 }
-
-/* ── 分级/唤醒名单编辑器（JSON 数组 → 可增删列表；2026-11-29 定案） ── */
-.route-list-editor {
-  margin-top: 12px;
-  padding-top: 12px;
-  border-top: 1px dashed var(--border);
-}
-.route-list-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  margin-bottom: 8px;
-}
-.route-list-head .k {
-  font-size: 13px;
-  color: var(--text);
-}
-.route-list {
-  list-style: none;
-  margin: 0 0 10px;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.route-list li {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.route-list li > .input {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-.route-list li > .rowBtn {
-  flex: 0 0 auto;
+.binding-extra-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px 14px;
 }

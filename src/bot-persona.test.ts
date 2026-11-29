@@ -2,10 +2,10 @@
  * bot-persona 行单测：人设启停/路径解析/文件读取缓存 + 投递前缀纯函数。
  *
  * 覆盖用户 m05438 定案的语义：
- *   - bot.persona.enabled / bot.persona.path 读 bot_setting 表；
+ *   - bot.persona.path 读 bot_setting 表（用户 2026-11-29 定案：删独立启停键，路径非空即启用）；
  *   - 绝对路径原样、相对路径按 ~/.as-one/ 解析；
  *   - 文件内容按 path+mtime 缓存（改文件或改路径都重读）；
- *   - 未启用 / 路径为空 / 文件不可读 → personaText 空串（不注入）；
+ *   - 路径为空 / 文件不可读 → personaText 空串（不注入）；
  *   - /as-one/persona 路由注册（exact）且返回 {enabled,path,text}。
  *
  * 夹具风格照 src/bot-notify.test.ts：手搭 ctx 面（get/provide/on/effect/
@@ -131,27 +131,30 @@ describe("bot-persona 行 apply", () => {
 		expect(route.path).toBe("/as-one/persona");
 	});
 
-	it("未启用（enabled 缺省/0/false）→ personaEnabled false，personaText 空串", () => {
-		const f = fixture({ "bot.persona.enabled": "0", "bot.persona.path": "/tmp/p.md" });
+	it("路径为空 → personaEnabled false，personaText 空串（用户 2026-11-29 定案：无独立启停键）", () => {
+		const f = fixture({});
 		const svc = f.services.get("asOneBotPersona") as AsOneBotPersonaService;
 		expect(svc.personaEnabled()).toBe(false);
 		expect(svc.personaText()).toBe("");
 		expect(svc.personaPrefix()).toBe("");
 	});
 
-	it("启用但路径为空 → 不注入", () => {
-		const f = fixture({ "bot.persona.enabled": "1" });
+	it("残留 bot.persona.enabled=0 不再影响：路径非空即启用", () => {
+		const home = mkdtempSync(join(tmpdir(), "as-one-persona-"));
+		cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+		const file = join(home, "persona.md");
+		writeFileSync(file, "内容", "utf8");
+		const f = fixture({ "bot.persona.enabled": "0", "bot.persona.path": file });
 		const svc = f.services.get("asOneBotPersona") as AsOneBotPersonaService;
 		expect(svc.personaEnabled()).toBe(true);
-		expect(svc.personaPath()).toBe("");
-		expect(svc.personaText()).toBe("");
+		expect(svc.personaText()).toBe("内容");
 	});
 
 	it("相对路径按 HOME/.as-one/ 解析；绝对路径原样", () => {
-		const f = fixture({ "bot.persona.enabled": "1", "bot.persona.path": "persona.md" });
+		const f = fixture({ "bot.persona.path": "persona.md" });
 		const svc = f.services.get("asOneBotPersona") as AsOneBotPersonaService;
 		expect(svc.personaPath()).toBe(join(f.home, ".as-one", "persona.md"));
-		const f2 = fixture({ "bot.persona.enabled": "1", "bot.persona.path": "D:\\x\\persona.md" });
+		const f2 = fixture({ "bot.persona.path": "D:\\x\\persona.md" });
 		const svc2 = f2.services.get("asOneBotPersona") as AsOneBotPersonaService;
 		expect(svc2.personaPath()).toBe("D:\\x\\persona.md");
 	});
@@ -161,17 +164,14 @@ describe("bot-persona 行 apply", () => {
 		cleanups.push(() => rmSync(home, { recursive: true, force: true }));
 		const file = join(home, "persona.md");
 		writeFileSync(file, "你是群里的猫娘", "utf8");
-		const f = fixture({
-			"bot.persona.enabled": "1",
-			"bot.persona.path": file,
-		});
+		const f = fixture({ "bot.persona.path": file });
 		const svc = f.services.get("asOneBotPersona") as AsOneBotPersonaService;
 		expect(svc.personaText()).toBe("你是群里的猫娘");
 		expect(svc.personaPrefix()).toBe("【人设】\n你是群里的猫娘\n\n");
 	});
 
 	it("文件不可读 → personaText 空串（静默降级，不抛）", () => {
-		const f = fixture({ "bot.persona.enabled": "1", "bot.persona.path": join(fixtureHome(), "nope.md") });
+		const f = fixture({ "bot.persona.path": join(fixtureHome(), "nope.md") });
 		const svc = f.services.get("asOneBotPersona") as AsOneBotPersonaService;
 		expect(svc.personaText()).toBe("");
 	});
@@ -185,7 +185,7 @@ describe("bot-persona 行 apply", () => {
 		const t0 = new Date(1_700_000_000_000);
 		writeFileSync(file, "v1", "utf8");
 		utimesSync(file, t0, t0);
-		const f = fixture({ "bot.persona.enabled": "1", "bot.persona.path": file });
+		const f = fixture({ "bot.persona.path": file });
 		const svc = f.services.get("asOneBotPersona") as AsOneBotPersonaService;
 		expect(svc.personaText()).toBe("v1");
 		// 内容改了但 mtime 拨回 t0 → path+mtime 双条件都未变 → 命中缓存。
@@ -203,7 +203,7 @@ describe("bot-persona 行 apply", () => {
 		cleanups.push(() => rmSync(home, { recursive: true, force: true }));
 		const file = join(home, "persona.md");
 		writeFileSync(file, "路由内容", "utf8");
-		const f = fixture({ "bot.persona.enabled": "1", "bot.persona.path": file });
+		const f = fixture({ "bot.persona.path": file });
 		const res = resOf();
 		f.routes[0].handler({}, res);
 		expect(res.status).toBe(200);

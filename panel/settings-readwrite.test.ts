@@ -137,16 +137,14 @@ describe("bot_setting 读写", () => {
     expect(botSetting.entriesCalls).toEqual([""]);
     // 显式值优先,不被默认覆盖。
     expect(read.values["bot.channel.snowLuma.port"]).toBe("9999");
-    // 其余键播种默认,含 tier/wakeup（2026-11-29:具体号不再写死,名单走 JSON 数组）。
-    expect(read.values["bot.wakeup.enabled"]).toBe("1");
-    expect(read.values["bot.tier.assistantRoutes"]).toBe("[]");
-    expect(read.values["bot.wakeup.disabledRoutes"]).toBe("[]");
-    expect(botSetting.rows.get("bot.wakeup.enabled")).toBe("1");
+    // 其余键仍按默认播种（m07761 后 tier/wakeup 已移出设置页，不再有对应 spec）。
+    expect(read.values["bot.persona.path"]).toBe("");
+    expect(botSetting.rows.get("bot.persona.path")).toBe("");
     // setting 表完全没被写过 bot 键。
     expect([...setting.rows.keys()].some((k) => k.startsWith("bot."))).toBe(false);
   });
 
-  it("getBotSettings 按两段段名分组（bot.channel / bot.mhy / bot.tier / bot.wakeup / bot.persona / bot.chime）", async () => {
+  it("getBotSettings 按两段段名分组（bot.channel / bot.mhy / bot.owner / bot.persona / bot.chime）", async () => {
     // 回归：段名曾按第一个点截断，全部落进 "bot"，而设置页按 bot.channel 读值
     // → 所有 Bot 字段显示为空（用户 m01738 截图的空表单）。
     const botSetting = makeRepo({ "bot.channel.snowLuma.port": "63717" });
@@ -160,18 +158,14 @@ describe("bot_setting 读写", () => {
       "bot.mhy",
       "bot.owner",
       "bot.persona",
-      "bot.tier",
-      "bot.wakeup",
     ]);
     // 每个值都能在「它所属的两段段名」下取回——这是 UI 的实际读取路径。
     expect(read.sections["bot.channel"]?.["bot.channel.snowLuma.port"]).toBe("63717");
     expect(read.sections["bot.mhy"]?.["bot.mhy.yunzai.port"]).toBe("2536");
     expect(read.sections["bot.owner"]?.["bot.owner.qq"]).toBe("3187192488");
-    expect(read.sections["bot.tier"]?.["bot.tier.assistantRoutes"]).toBe("[]");
-    expect(read.sections["bot.wakeup"]?.["bot.wakeup.disabledRoutes"]).toBe("[]");
-    // 人设键（用户 m05438）：默认关闭、路径为空 = 不注入。
-    expect(read.sections["bot.persona"]?.["bot.persona.enabled"]).toBe("0");
+    // 人设键（用户 m05438，m07761 简化为只留路径）：路径为空 = 不注入。
     expect(read.sections["bot.persona"]?.["bot.persona.path"]).toBe("");
+    expect(read.specs.some((s) => s.key === "bot.persona.enabled")).toBe(false);
     // 提示音键（用户 m07165 定案：内置名或外部文件路径；m06946：默认取生态
     // 用得多的 opencode 三音）—— 总开关默认开、事件音源缺省 = 事件同名内置音。
     expect(read.sections["bot.chime"]?.["bot.chime.enabled"]).toBe("1");
@@ -191,11 +185,11 @@ describe("bot_setting 读写", () => {
 
     const ok = await dom.methods.saveBotSettings({
       "bot.channel.snowLuma.port": "63888",
-      "bot.wakeup.enabled": "0",
+      "bot.persona.path": "my-persona.md",
     });
     expect(ok.ok).toBe(true);
     expect(botSetting.rows.get("bot.channel.snowLuma.port")).toBe("63888");
-    expect(botSetting.rows.get("bot.wakeup.enabled")).toBe("0");
+    expect(botSetting.rows.get("bot.persona.path")).toBe("my-persona.md");
     expect(setting.rows.size).toBe(0);
 
     // 未知键拒绝。

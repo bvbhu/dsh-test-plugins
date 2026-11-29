@@ -2,7 +2,7 @@
  * 会话绑定表面板方法回归（2026-11-29 用户定案：bot-bindings.json 为唯一真源，面板只做编辑）。
  *
  * 钉住：
- * 1. getBotBindings 透传宿主 load() 结果（文件/绑定/解析错误）。
+ * 1. getBotBindings 只回 bindings/errors，不把 file 路径暴露给前端（用户 m07761 定案）。
  * 2. saveBotBindings 透传宿主 save()，校验失败时把 errors 带回 ApiResult。
  * 3. searchBotSessions 透传宿主搜索。
  * 4. 宿主未注入 botBindings 能力时：读返回明确错误、写返回 ok:false、搜索返回空。
@@ -28,7 +28,7 @@ function ctxWith(botBindings?: PanelContext["botBindings"]): PanelContext {
 }
 
 const loaded = {
-  file: "/home/.as-one/bot-bindings.json",
+  file: "/home/.as-one/bot-bindings.json", // 宿主 load 仍返回 file，面板方法必须不转发
   bindings: [
     { route: "private:123", session: "session-a", mode: "personal-assistant", wakeWords: ["爱莉"], schedule: null },
   ],
@@ -46,10 +46,10 @@ const loaded = {
 };
 
 describe("getBotBindings / saveBotBindings / searchBotSessions", () => {
-  it("读：透传宿主 load 结果", async () => {
+  it("读：只回 bindings/errors，不暴露 file 路径", async () => {
     const dom = createOverviewDomain(ctxWith({ load: () => loaded, save: () => ({ ok: true, message: "x" }), searchSessions: () => [] }), deps);
     const read = await dom.methods.getBotBindings();
-    expect(read.file).toBe(loaded.file);
+    expect(read).not.toHaveProperty("file");
     expect(read.bindings).toEqual(loaded.bindings);
     expect(read.errors).toEqual([]);
   });

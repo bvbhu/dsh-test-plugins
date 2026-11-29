@@ -1153,9 +1153,8 @@ export interface BotBindingView {
   schedule: { everySeconds: number; prompt: string } | null;
 }
 
-/** 绑定表读取结果。 */
+/** 绑定表读取结果（用户 m07761 定案：不向前端暴露 bot-bindings.json 路径）。 */
 export interface BotBindingsRead {
-  file: string;
   bindings: BotBindingView[];
   errors: string[];
   /** 可选会话索引（服务端搜索用；前端也可直接调 searchBotSessions）。 */

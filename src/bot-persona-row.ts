@@ -2,10 +2,11 @@
  * bot-persona 行 —— 人设文件读取 + chat 档投递前缀（用户 m05438 定案）。
  *
  * patch 行 `@bvbhu/as-one/bot-persona`。人设内容存成文件（缺省 ~/.as-one/persona.md），
- * 设置页可配置文件路径与启停；运行时读文件内容作为提示词注入 chat 档投递文本。
+ * 设置页可配置文件路径；运行时读文件内容作为提示词注入 chat 档投递文本。
  * DSH 自带 dsh-persona 走全局挂载会与注册表相撞，而 bot 会话是已存在会话，
- * 投递时拼文本即可，故由本插件自己做注入（不做第二真源：路径与启停仍存
- * bot_setting 表，内容真源是文件本身）。
+ * 投递时拼文本即可，故由本插件自己做注入（不做第二真源：路径存 bot_setting
+ * 表，内容真源是文件本身）。
+ * 用户 2026-11-29 定案：删除独立启停开关 bot.persona.enabled，路径非空即启用。
  *
  * 消费方：bot-chat 行 inject 本行 provide 的 `asOneBotPersona`，在
  * `relay.deliver` 前把 personaPrefix() 前置到入站文本（chat 档专用，
@@ -27,8 +28,7 @@ export const name = "@bvbhu/as-one/bot-persona";
 /** 等待 bot 组配置真源（bot_setting 表）与宿主 webServer。 */
 export const inject = ["asOneCore", "webServer"];
 
-/** bot_setting 键：人设启停 / 文件路径。 */
-const PERSONA_ENABLED_KEY = "bot.persona.enabled";
+/** bot_setting 键：人设文件路径（用户 2026-11-29 定案：路径非空即启用，无独立启停键）。 */
 const PERSONA_PATH_KEY = "bot.persona.path";
 
 /** 人设段落头（投递时拼在用户消息前；让会话明确这是设定而非用户发言）。 */
@@ -93,10 +93,8 @@ export function apply(ctx: Context): void {
 	};
 
 	const service: AsOneBotPersonaService = {
-		personaEnabled: () => {
-			const v = read(PERSONA_ENABLED_KEY);
-			return v === null || v === undefined || v.trim() === "" ? false : v.trim().toLowerCase() !== "0";
-		},
+		/** 用户 2026-11-29 定案：路径非空即启用（残留 bot.persona.enabled 键不再读取）。 */
+		personaEnabled: () => service.personaPath() !== "",
 		personaPath: () => resolvePath(String(read(PERSONA_PATH_KEY) ?? "")),
 		personaText: () => {
 			if (!service.personaEnabled()) return "";

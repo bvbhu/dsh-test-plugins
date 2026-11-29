@@ -10,7 +10,7 @@
  * 跨行契约：只 import type / 共享模块，零运行时依赖其他行。
  */
 
-import type { AsOneBotChannelService, AsOneBotConfigService, AsOneBotFrame } from "./bot-channel-service.js";
+import type { AsOneBotChannelService, AsOneBotFrame } from "./bot-channel-service.js";
 import type { Context } from "./context-types.js";
 import { bindingFor, chatKeyOf, loadBindings, resolveSessionRef } from "./bot-bindings.js";
 import type { BotBinding, BotBindMode } from "./bot-bindings.js";
@@ -18,7 +18,7 @@ import { createRelay } from "./bot-relay.js";
 import type { RelayAgents, RelayRoute } from "./bot-relay.js";
 
 export const name = "@bvbhu/as-one/bot-assistant";
-export const inject = ["asOneBotChannel", "asOneBotConfig", "agents"];
+export const inject = ["asOneBotChannel", "agents"];
 
 /** 本行负责的档位（个人助理；旧 'assistant' 值已在 normalizeBinding 迁移到此档）。 */
 const MODE: BotBindMode = "personal-assistant";
@@ -49,11 +49,6 @@ export function apply(ctx: Context): void {
 		ctx.logger?.warn?.("[as-one] bot channel service unavailable, bot-assistant row skipped");
 		return;
 	}
-	const config =
-		(ctx as unknown as { get(name: string): unknown }).get("asOneBotConfig") as
-			| AsOneBotConfigService
-			| undefined;
-
 	ctx.effect(() => {
 		const agents = (ctx as unknown as { agents?: RelayAgents }).agents;
 		const relay = createRelay({ agents, channel, logger: ctx.logger });
@@ -94,7 +89,7 @@ export function apply(ctx: Context): void {
 				return;
 			}
 			if (binding.mode !== MODE) return; // 聊天档 → bot-chat 行
-			if (config?.isWakeupEnabled && !config.isWakeupEnabled(f.targetId, f.messageType)) return;
+			// 用户 2026-11-29 定案：绑定存在即可唤醒（独立唤醒名单机制已删除）。
 			// 助理档唤醒规则：私聊直接唤醒；群聊仅被 @ 唤醒。
 			if (f.messageType === "group" && !f.atBot) return;
 

@@ -26,6 +26,7 @@ import type { Context } from "cordis";
 import type { AsOneCoreService } from "./core-service.js";
 import type { AsOneBotChannelService, AsOneBotConfigService } from "./bot-channel-service.js";
 import { handoffOnce } from "./bot-channel-service.js";
+import { bindingFor, chatKeyOf, loadBindings } from "./bot-bindings.js";
 
 /** 主人 QQ 号缺省值（bot.owner.qq 未配置时使用；用户 2026-11-29 定案：改为可配置）。 */
 const OWNER_QQ_FALLBACK = "3187192488";
@@ -424,9 +425,11 @@ export function apply(ctx: Context): void {
 	};
 
 	const sendOwner = (text: string, chimeEvent?: string): void => {
-		// 总开关关闭时连通知也不发（严格静默）—— 音效同样不发。
+		// 用户 2026-11-29 定案「没绑定就是静默」：owner 通知不再走独立唤醒名单，
+		// 改为「owner 的 private:<qq> 在 bot-bindings.json 里有绑定才发」，否则静默。
+		// owner QQ 来自 config.ownerQQ()（bot_setting 键 bot.owner.qq，缺省 3187192488）。
 		const owner = ownerQQ();
-		if (config?.isWakeupEnabled && !config.isWakeupEnabled(owner, "private")) return;
+		if (!bindingFor(loadBindings().bindings, chatKeyOf("private", owner))) return;
 		if (chimeEvent !== undefined) pushChimeEvent(chimeEvent);
 		void Promise.resolve(bot.send({ kind: "private", id: owner }, text)).catch((err: unknown) => {
 			ctx.logger?.warn?.("[as-one] bot-notify send failed:", err);

@@ -102,7 +102,7 @@ function run(row: "chat" | "group-assistant" | "personal-assistant") {
 	const ctx = fakeCtx(
 		{
 			asOneBotChannel: { send: async (t: unknown, text: string) => sent.push({ t, text }), status: () => ({ connected: true, qq: null }) },
-			asOneBotConfig: { isWakeupEnabled: () => true, isWakeupGloballyEnabled: () => true },
+			asOneBotConfig: { isWakeupGloballyEnabled: () => true },
 		},
 		agents,
 	);

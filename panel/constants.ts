@@ -486,27 +486,8 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
     kind: "str",
     label: "签到 · 主人 QQ",
   },
-  // 分级 / 唤醒：用户 2026-11-29 定案——具体 QQ / 群号全部可配置，
-  // 不再写死种子键 / 标签。名单存 JSON 数组字符串（格式 ["private:123","group:456"]），
-  // 消费侧 src/bot-channel-service.ts / src/bot-channel-row.ts 保持旧逐键兼容。
-  {
-    key: "bot.wakeup.enabled",
-    def: "1",
-    kind: "bool",
-    label: "唤醒 · 总开关",
-  },
-  {
-    key: "bot.tier.assistantRoutes",
-    def: "[]",
-    kind: "json",
-    label: "助理名单（private:QQ / group:群号）",
-  },
-  {
-    key: "bot.wakeup.disabledRoutes",
-    def: "[]",
-    kind: "json",
-    label: "静默名单（private:QQ / group:群号）",
-  },
+  // 分级 / 唤醒 / 静默名单：用户 m07761 定案——设置页不再提供这些独立入口。
+  // 消费侧仍读旧键（src/bot-channel-service.ts / src/bot-channel-row.ts 保持兼容）。
   // 主人 QQ：bot-notify 的通知目标 + bot-session-tools 的跨会话工具准入门槛
   // 都读它（用户 2026-11-29 定案：具体 QQ 号可配置，不再各处写死）。
   {
@@ -515,15 +496,9 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
     kind: "str",
     label: "主人 QQ（通知与跨会话工具准入）",
   },
-  // 人设注入（用户 m05438 定案）：内容存文件，路径与启停存 bot_setting 表；
-  // bot-persona 行读文件内容作为 chat 档投递前缀，DSH 自带 dsh-persona 与
-  // 注册表相撞故由本插件自己注入。
-  {
-    key: "bot.persona.enabled",
-    def: "0",
-    kind: "bool",
-    label: "人设 · 启用（chat 档投递前注入）",
-  },
+  // 人设注入（用户 m05438 定案，m07761 简化）：只留文件路径，空 = 不注入
+  // （路径判定见 src/bot-persona-row.ts:104）。内容存文件，bot-persona 行读文件
+  // 作为 chat 档投递前缀；DSH 自带 dsh-persona 与本插件注册表相撞故自己注入。
   {
     key: "bot.persona.path",
     def: "",

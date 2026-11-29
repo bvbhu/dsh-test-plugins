@@ -4,8 +4,29 @@
  * 余下的 qq-* 前缀与排队判定沿用行内既有逻辑（queuedInputCountOf 私有，按行内
  * 观察点验证其语义不变）。
  */
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { invalidateBindingsCache } from "./bot-bindings.js";
 import { shouldSkipCompletionForSubagents } from "./bot-notify-row.js";
+
+/** 用户 2026-11-29 定案：owner 通知也要 owner 在 bot-bindings.json 有绑定才发。
+ *  两个夹具都临时写一份绑定表并通过 AS_ONE_BOT_BINDINGS 指给行，收尾清缓存。 */
+const notifyTemps: string[] = [];
+afterEach(() => {
+	for (const dir of notifyTemps.splice(0)) rmSync(dir, { recursive: true, force: true });
+	delete process.env.AS_ONE_BOT_BINDINGS;
+	invalidateBindingsCache();
+});
+function pointBindingsAtOwner(ownerQQ: string): void {
+	const home = mkdtempSync(join(tmpdir(), "as-one-notify-"));
+	notifyTemps.push(home);
+	const file = join(home, "bot-bindings.json");
+	writeFileSync(file, JSON.stringify({ bindings: [{ route: `private:${ownerQQ}`, session: "session-notify", mode: "chat" }] }), "utf8");
+	process.env.AS_ONE_BOT_BINDINGS = file;
+	invalidateBindingsCache();
+}
 
 /** 会话夹具：header 可任意覆盖（origin / parentSession / id）。 */
 function session(header: Record<string, unknown> = {}) {
@@ -60,6 +81,7 @@ function fixture(
   inbox?: { nextTurn?: unknown[]; nextStep?: unknown[] },
   botSetting?: Record<string, string>,
 ) {
+  pointBindingsAtOwner("3187192488"); // 缺省 owner：让 sendOwner 的 bindings 门控放行
   const listeners = new Map<string, ((...args: unknown[]) => void)[]>();
   const sent: string[] = [];
   // 行内 queuedInputCountOf 拿不到 inbox 会返回 undefined（保守跳过），
@@ -72,7 +94,7 @@ function fixture(
         return Promise.resolve();
       },
     },
-    asOneBotConfig: { isWakeupEnabled: () => true, isWakeupGloballyEnabled: () => true },
+    asOneBotConfig: { isWakeupGloballyEnabled: () => true },
     asOneCore: {
       subagentSessions,
       runtime: {
@@ -186,6 +208,7 @@ describe("bot-notify 完成通知的发送门控（集成）", () => {
 describe("bot-notify 主人 QQ 可配置（bot.owner.qq）", () => {
 	/** 记录通知目标的夹具（send 捕获 target 与正文；ownerQQ 可选覆盖配置）。 */
 	function notifyFixture(ownerQQ?: string) {
+		pointBindingsAtOwner(ownerQQ ?? "3187192488"); // sendOwner 的 bindings 门控放行当前 owner
 		const listeners = new Map<string, ((...args: unknown[]) => void)[]>();
 		const sent: { target: unknown; text: string }[] = [];
 		const agent = { inbox: { nextTurn: [], nextStep: [] } };
@@ -197,7 +220,6 @@ describe("bot-notify 主人 QQ 可配置（bot.owner.qq）", () => {
 				},
 			},
 			asOneBotConfig: {
-				isWakeupEnabled: () => true,
 				isWakeupGloballyEnabled: () => true,
 				...(ownerQQ ? { ownerQQ: () => ownerQQ } : {}),
 			},

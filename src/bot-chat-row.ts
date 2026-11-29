@@ -122,7 +122,7 @@ export function apply(ctx: Context): void {
 				return;
 			}
 			if (!isChatWakeMode(binding.mode)) return; // 个人助理档 → bot-assistant 行
-			if (config?.isWakeupEnabled && !config.isWakeupEnabled(f.targetId, f.messageType)) return;
+			// 用户 2026-11-29 定案：绑定存在即可唤醒（独立唤醒名单机制已删除）。
 
 			// 私聊视为 @：全部唤醒；群聊看 @ 与唤醒词。
 			const woken =
@@ -170,7 +170,7 @@ export function apply(ctx: Context): void {
 						continue;
 					}
 					if (now - last < binding.schedule.everySeconds * 1000) continue;
-					if (config?.isWakeupEnabled && !config.isWakeupEnabled(target.id, target.kind)) continue;
+					// 用户 2026-11-29 定案：绑定存在即可唤醒（独立唤醒名单机制已删除）。
 					const sessionId = sessionOf(binding);
 					if (sessionId === "") continue;
 					lastFired.set(binding.route, now);
