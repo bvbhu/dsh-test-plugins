@@ -258,6 +258,7 @@ export function apply(ctx: Context): void { /* 只做 effect 注册 */ }
 | `build-verify` | `pnpm verify` + `pnpm build` + `lib/` 产物自检 | 源码改动后需确认构建产物 |
 | `arch-scan` | `test/arch.test.ts` 行隔离静态扫描 | 改 `src/` 行结构后 |
 | `doc-update` | 更新 README/DETAILS/AGENTS.md 对应章节 | 架构或约定变化后 |
+| `plugin-update` | 读取 `docs/plugin-update-task.md`，执行 as-one 安装态更新全流程（推送核对 → remove → install → pnpm update → 产物校验），使用用户直连模型 | as-one 需更新安装态时 |
 
 ### 调用规则
 
