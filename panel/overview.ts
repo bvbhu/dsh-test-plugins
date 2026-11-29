@@ -1339,6 +1339,7 @@ function validateSettingWrites(
         ...(f.max === undefined ? {} : { max: f.max }),
         ...(f.section === undefined ? {} : { section: f.section }),
         ...(f.options === undefined ? {} : { options: f.options.map((o) => ({ ...o })) }),
+        ...(f.suggestions === undefined ? {} : { suggestions: f.suggestions.map((o) => ({ ...o })) }),
       }));
       return {
         sections,
@@ -1413,6 +1414,7 @@ function validateSettingWrites(
         ...(f.max === undefined ? {} : { max: f.max }),
         ...(f.section === undefined ? {} : { section: f.section }),
         ...(f.options === undefined ? {} : { options: f.options.map((o) => ({ ...o })) }),
+        ...(f.suggestions === undefined ? {} : { suggestions: f.suggestions.map((o) => ({ ...o })) }),
       }));
       return { sections, values, specs };
     },

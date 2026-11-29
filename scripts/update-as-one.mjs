@@ -220,6 +220,11 @@ function replaceInstalled() {
   }
   // lib/ 目录整体镜像（产物 + map + css）
   robocopyMirror(path.join(REPO, "lib"), path.join(INSTALLED, "lib"));
+  // assets/（提示音音效资产，用户 m07165 定案：内置音效随包分发、静态路由
+  // 暴露给浏览器播放）——目录镜像，与 lib/ 同口径。
+  if (fs.existsSync(path.join(REPO, "assets"))) {
+    robocopyMirror(path.join(REPO, "assets"), path.join(INSTALLED, "assets"));
+  }
 }
 
 /* ------------------------------------------------------------------ *

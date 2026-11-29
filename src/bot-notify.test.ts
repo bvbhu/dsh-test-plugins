@@ -112,7 +112,7 @@ function fixture(
   function emitAgent(event: string, payload: unknown): void {
     for (const fn of listeners.get(event) ?? []) fn(payload);
   }
-  /** 打 /as-one/chime/poll，回本轮队列里的音效名数组。 */
+  /** 打 /as-one/chime/poll，回本轮队列里的音效 URL 数组。 */
   function chimePoll(): string[] {
     let body = "";
     const res = {
@@ -123,7 +123,9 @@ function fixture(
     };
     routes.get("/as-one/chime/poll")?.(undefined, res);
     const parsed = JSON.parse(body) as { sounds?: unknown };
-    return Array.isArray(parsed.sounds) ? (parsed.sounds as string[]) : [];
+    return Array.isArray(parsed.sounds)
+      ? parsed.sounds.map((s) => String((s as { url?: string }).url ?? s))
+      : [];
   }
   return { ctx, sent, emitSession, emitAgent, chimePoll, dispose: () => disposers.forEach((fn) => fn()) };
 }
@@ -249,8 +251,8 @@ describe("bot-notify 主人 QQ 可配置（bot.owner.qq）", () => {
 	});
 });
 
-describe("bot-notify 提示音可配置（bot.chime.*，用户 m04768 定案）", () => {
-	it("默认映射：完成 → done、提问 → question（与历史行为一致）", async () => {
+describe("bot-notify 提示音可配置（bot.chime.*，用户 m07165 定案：内置名或外部路径）", () => {
+	it("默认映射：完成 → 内置 done 资产、提问 → 内置 question 资产", async () => {
 		const f = fixture(new Set(), undefined, {});
 		const { apply } = await import("./bot-notify-row.js");
 		apply(f.ctx as never);
@@ -259,7 +261,10 @@ describe("bot-notify 提示音可配置（bot.chime.*，用户 m04768 定案）"
 			type: "tool/call",
 			data: { name: "ask_user_question" },
 		});
-		expect(f.chimePoll()).toEqual(["done", "question"]);
+		expect(f.chimePoll()).toEqual([
+			"/as-one/chime/sounds/chime-done.mp3",
+			"/as-one/chime/sounds/chime-question.mp3",
+		]);
 	});
 
 	it("总开关 bot.chime.enabled=0 → 连音效也不发", async () => {
@@ -274,9 +279,9 @@ describe("bot-notify 提示音可配置（bot.chime.*，用户 m04768 定案）"
 		expect(f.chimePoll()).toEqual([]);
 	});
 
-	it("事件→音效映射可改：完成→question、提问→error", async () => {
+	it("事件→音源映射可改：完成→ringtone（dsh-turn-music 叮铃铃）、提问→error", async () => {
 		const f = fixture(new Set(), undefined, {
-			"bot.chime.sound.done": "question",
+			"bot.chime.sound.done": "ringtone",
 			"bot.chime.sound.question": "error",
 		});
 		const { apply } = await import("./bot-notify-row.js");
@@ -286,7 +291,22 @@ describe("bot-notify 提示音可配置（bot.chime.*，用户 m04768 定案）"
 			type: "tool/call",
 			data: { name: "ask_user_question" },
 		});
-		expect(f.chimePoll()).toEqual(["question", "error"]);
+		expect(f.chimePoll()).toEqual([
+			"/as-one/chime/sounds/turn-music-ringtone.mp3",
+			"/as-one/chime/sounds/chime-error.mp3",
+		]);
+	});
+
+	it("外部文件路径 → host 半 external 路由代播（绝对路径 + 编码）", async () => {
+		const f = fixture(new Set(), undefined, {
+			"bot.chime.sound.done": "C:\\Users\\Administrator\\Music\\ring.mp3",
+		});
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		expect(f.chimePoll()).toEqual([
+			"/as-one/chime/external?path=" + encodeURIComponent("C:\\Users\\Administrator\\Music\\ring.mp3"),
+		]);
 	});
 
 	it("映射 none → 该事件静音，其余事件不受影响", async () => {
@@ -298,6 +318,14 @@ describe("bot-notify 提示音可配置（bot.chime.*，用户 m04768 定案）"
 			type: "tool/call",
 			data: { name: "ask_user_question" },
 		});
-		expect(f.chimePoll()).toEqual(["question"]);
+		expect(f.chimePoll()).toEqual(["/as-one/chime/sounds/chime-question.mp3"]);
+	});
+
+	it("配置写错（非内置名也非路径）→ 静音兜底，不吞其余事件", async () => {
+		const f = fixture(new Set(), undefined, { "bot.chime.sound.done": "不存在的音效" });
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		expect(f.chimePoll()).toEqual([]);
 	});
 });

@@ -143,6 +143,12 @@ export interface SettingFieldSpec {
   section?: string;
   /** `kind: "enum"` 的候选项(值 + 中文标签);页面渲染成下拉框。 */
   options?: ReadonlyArray<{ value: string; label: string }>;
+  /**
+   * `kind: "str"` 的候选提示(值 + 中文标签):页面渲染成 datalist ——
+   * 输入框既能从候选里选内置音名,也能直接粘贴自定义路径(提示音音源用,
+   * 用户 m07165/m06946 定案:内置音名或外部文件路径二选一)。
+   */
+  suggestions?: ReadonlyArray<{ value: string; label: string }>;
 }
 /**
  * 设置页字段表 —— 逐字段对齐 `_SETTING_SPECS`。
@@ -524,8 +530,11 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
     kind: "str",
     label: "人设 · 文件路径（空 = 不注入；相对路径按 ~/.as-one/ 解析）",
   },
-  // 提示音（用户 m04768 定案：总开关 + 事件→音效映射可配置）。bot-notify 行
-  // 入队前读这三个键；音效资产固定三段（done/question/error），映射可改。
+  // 提示音（用户 m07165 定案：音源改为**外部文件路径可配置**，参考 dsh-turn-music
+  // 模式；用户 m06946 补充：默认挑生态里用得多的 = dsh-chime 沿用的 opencode
+  // 官方三音 done/question/error）。bot-notify 行入队前解析：值 = 内置音名
+  // (assets/sounds/)或任意音频文件绝对路径/~ 路径；none = 静音；留空 = 事件同名
+  // 内置音（历史行为）。
   {
     key: "bot.chime.enabled",
     def: "1",
@@ -535,25 +544,49 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
   {
     key: "bot.chime.sound.done",
     def: "done",
-    kind: "enum",
-    label: "提示音 · 会话完成",
-    options: [
+    kind: "str",
+    label: "提示音 · 会话完成（内置名或音频文件路径）",
+    suggestions: [
       { value: "none", label: "静音" },
-      { value: "done", label: "完成音" },
-      { value: "question", label: "注意音" },
-      { value: "error", label: "错误音" },
+      { value: "done", label: "完成音（opencode bip-bop）" },
+      { value: "question", label: "注意音（opencode yup）" },
+      { value: "error", label: "错误音（opencode nope）" },
+      { value: "bubble", label: "气泡音" },
+      { value: "ringtone", label: "叮铃铃（dsh-turn-music）" },
+      { value: "notify-turn", label: "回合通知" },
+      { value: "notify-intervention", label: "干预通知" },
     ],
   },
   {
     key: "bot.chime.sound.question",
     def: "question",
-    kind: "enum",
-    label: "提示音 · 提问/授权",
-    options: [
+    kind: "str",
+    label: "提示音 · 提问/授权（内置名或音频文件路径）",
+    suggestions: [
       { value: "none", label: "静音" },
-      { value: "done", label: "完成音" },
-      { value: "question", label: "注意音" },
-      { value: "error", label: "错误音" },
+      { value: "done", label: "完成音（opencode bip-bop）" },
+      { value: "question", label: "注意音（opencode yup）" },
+      { value: "error", label: "错误音（opencode nope）" },
+      { value: "bubble", label: "气泡音" },
+      { value: "ringtone", label: "叮铃铃（dsh-turn-music）" },
+      { value: "notify-turn", label: "回合通知" },
+      { value: "notify-intervention", label: "干预通知" },
+    ],
+  },
+  {
+    key: "bot.chime.sound.error",
+    def: "error",
+    kind: "str",
+    label: "提示音 · 出错轮结束（内置名或音频文件路径）",
+    suggestions: [
+      { value: "none", label: "静音" },
+      { value: "done", label: "完成音（opencode bip-bop）" },
+      { value: "question", label: "注意音（opencode yup）" },
+      { value: "error", label: "错误音（opencode nope）" },
+      { value: "bubble", label: "气泡音" },
+      { value: "ringtone", label: "叮铃铃（dsh-turn-music）" },
+      { value: "notify-turn", label: "回合通知" },
+      { value: "notify-intervention", label: "干预通知" },
     ],
   },
 ];

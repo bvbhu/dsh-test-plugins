@@ -172,10 +172,16 @@ describe("bot_setting 读写", () => {
     // 人设键（用户 m05438）：默认关闭、路径为空 = 不注入。
     expect(read.sections["bot.persona"]?.["bot.persona.enabled"]).toBe("0");
     expect(read.sections["bot.persona"]?.["bot.persona.path"]).toBe("");
-    // 提示音键（用户 m04768）：总开关默认开、事件音效缺省 = 事件同名。
+    // 提示音键（用户 m07165 定案：内置名或外部文件路径；m06946：默认取生态
+    // 用得多的 opencode 三音）—— 总开关默认开、事件音源缺省 = 事件同名内置音。
     expect(read.sections["bot.chime"]?.["bot.chime.enabled"]).toBe("1");
     expect(read.sections["bot.chime"]?.["bot.chime.sound.done"]).toBe("done");
     expect(read.sections["bot.chime"]?.["bot.chime.sound.question"]).toBe("question");
+    expect(read.sections["bot.chime"]?.["bot.chime.sound.error"]).toBe("error");
+    // str 字段带候选提示（datalist）：既可选内置音名，也可粘贴自定义路径。
+    const doneSpec = read.specs.find((s) => s.key === "bot.chime.sound.done");
+    expect(doneSpec?.kind).toBe("str");
+    expect(doneSpec?.suggestions?.some((o) => o.value === "ringtone")).toBe(true);
   });
 
   it("saveBotSettings 校验后写 bot_setting,与 setting 解耦", async () => {

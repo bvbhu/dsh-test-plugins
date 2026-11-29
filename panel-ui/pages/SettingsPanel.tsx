@@ -1075,6 +1075,26 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
           ))}
         </select>
       );
+    } else if ((spec.suggestions ?? []).length > 0) {
+      // str 字段带候选（提示音音源）：datalist 既可选内置名，也可直接粘贴
+      // 外部文件路径（用户 m07165 定案：内置音名或路径二选一）。
+      control = (
+        <>
+          <input
+            className="input"
+            type="text"
+            list={`bot-suggestions-${spec.key}`}
+            value={value}
+            disabled={busy}
+            onChange={(ev) => setBotValue(section, spec, ev.target.value)}
+          />
+          <datalist id={`bot-suggestions-${spec.key}`}>
+            {(spec.suggestions ?? []).map((opt) => (
+              <option key={opt.value} value={opt.value}>{opt.label}</option>
+            ))}
+          </datalist>
+        </>
+      );
     } else {
       control = (
         <input

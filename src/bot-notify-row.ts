@@ -20,7 +20,8 @@
  */
 
 import { readFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, dirname, extname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { Context } from "cordis";
 import type { AsOneCoreService } from "./core-service.js";
 import type { AsOneBotChannelService, AsOneBotConfigService } from "./bot-channel-service.js";
@@ -28,6 +29,48 @@ import { handoffOnce } from "./bot-channel-service.js";
 
 /** 主人 QQ 号缺省值（bot.owner.qq 未配置时使用；用户 2026-11-29 定案：改为可配置）。 */
 const OWNER_QQ_FALLBACK = "3187192488";
+
+/**
+ * 内置音效名 → assets/sounds/ 文件名（用户 m06946 定案：默认挑生态里用得多的
+ * opencode 三音，即 dsh-chime 沿用的官方原始 mp3；另收录 dsh-turn-music 的
+ * 叮铃铃与两个 notify 音供选）。
+ */
+const BUILTIN_SOUNDS: Record<string, string> = {
+  done: "chime-done.mp3",
+  question: "chime-question.mp3",
+  error: "chime-error.mp3",
+  bubble: "bubble-chime.wav",
+  ringtone: "turn-music-ringtone.mp3",
+  "notify-turn": "sound-notify-turn.wav",
+  "notify-intervention": "sound-notify-intervention.wav",
+};
+
+/** 资产目录：本文件位于 lib/（安装态）或 src/（开发态），上溯两级到包根的 assets/sounds。 */
+const ASSET_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "assets", "sounds");
+
+/** 扩展名 → Content-Type（静态音频路由用）。 */
+const AUDIO_CONTENT_TYPES: Record<string, string> = {
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".ogg": "audio/ogg",
+  ".m4a": "audio/mp4",
+  ".flac": "audio/flac",
+};
+
+/** `~` / `~/` 开头的主目录展开（Windows USERPROFILE 优先，与 homeDir 同源）。 */
+function expandHome(p: string): string {
+  const t = p.trim();
+  if (t === "~" || t.startsWith("~\\") || t.startsWith("~/")) {
+    const home = process.env.USERPROFILE || process.env.HOME || "";
+    return join(home, t.slice(1).replace(/^[/\\]+/, ""));
+  }
+  return t;
+}
+
+/** 绝对路径判定（win32 盘符 / UNC；其余平台 POSIX 前导斜杠）。 */
+function isAbsolutePath(p: string): boolean {
+  return /^[a-z]:/i.test(p) || p.startsWith("\\") || p.startsWith("/");
+}
 
 /** 完成通知后的等待窗口：主人在这个窗口内回复才算「回那条通知」。 */
 const REPLY_WINDOW_MS = 10 * 60_000;
@@ -333,14 +376,14 @@ export function apply(ctx: Context): void {
 
 	/**
 	 * 提示音队列（dsh-chime 合并）：通知真正发出时入队，client 半每 250ms
-	 * 经 `/as-one/chime/poll` 取走播放。事件 → 音效映射（用户 m04768 定案：
-	 * 总开关 bot.chime.enabled + 每事件音效 bot.chime.sound.<event> 可配置，
-	 * 值 done/question/error/none；缺省 = 事件同名（历史行为），none = 静音）。
+	 * 经 `/as-one/chime/poll` 取走播放。事件 → 音源映射（用户 m07165 定案：
+	 * 总开关 bot.chime.enabled + 每事件音源 bot.chime.sound.<event>，值为
+	 * **内置音名**（assets/sounds/ 内，见 BUILTIN_SOUNDS）或**外部音频文件
+	 * 绝对路径/~ 路径**（host 半静态路由代播，参考 dsh-turn-music 模式）；
+	 * 留空 = 事件同名内置音（历史行为），none = 静音）。
 	 * 只在 sendOwner 的通知点位传 chimeEvent，主人后续回话/失败提示不鸣音。
 	 */
-	/** 可选音效名 = 三段资产（done/question/error）；none = 静音。 */
-	const SOUND_NAMES = new Set(["done", "question", "error"]);
-	const chimePending: { sound: string; at: number }[] = [];
+	const chimePending: { url: string; at: number }[] = [];
 	const readChimeKey = (key: string): string | null => {
 		try {
 			const v = botSetting?.get(key)?.v;
@@ -355,19 +398,28 @@ export function apply(ctx: Context): void {
 		if (v === null || v.trim() === "") return true;
 		return !["0", "false", "off", "no"].includes(v.trim().toLowerCase());
 	};
-	/** 事件 → 音效名（none/未知值兜底：none 静音，未知回落事件同名不吞音）。 */
-	const chimeSoundOf = (event: string): string | null => {
-		const raw = readChimeKey(`bot.chime.sound.${event}`);
-		if (raw === null || raw.trim() === "") return event;
-		const v = raw.trim().toLowerCase();
-		if (v === "none") return null;
-		return SOUND_NAMES.has(v) ? v : event;
+	/**
+	 * 事件 → 可直接播放的 URL（内置音名 → 资产路由；外部路径 → external 路由；
+	 * none/留空按规则回落；既非内置名也非路径 → null 静音，配置写错的兜底）。
+	 */
+	const chimeSoundOf = (event: string): { url: string } | null => {
+		// 只把「比较用的名字」小写；外部文件路径必须保真（POSIX 大小写敏感）。
+		const raw = (readChimeKey(`bot.chime.sound.${event}`) ?? "").trim();
+		if (raw.toLowerCase() === "none") return null;
+		const name = raw === "" ? event : raw;
+		const builtin = BUILTIN_SOUNDS[name.toLowerCase()];
+		if (builtin) return { url: `/as-one/chime/sounds/${builtin}` };
+		const expanded = expandHome(raw);
+		if (expanded !== "" && isAbsolutePath(expanded)) {
+			return { url: `/as-one/chime/external?path=${encodeURIComponent(expanded)}` };
+		}
+		return null;
 	};
 	const pushChimeEvent = (event: string): void => {
 		if (!chimeEnabled()) return;
 		const sound = chimeSoundOf(event);
 		if (sound === null) return;
-		chimePending.push({ sound, at: Date.now() });
+		chimePending.push({ url: sound.url, at: Date.now() });
 		if (chimePending.length > 30) chimePending.splice(0, chimePending.length - 30);
 	};
 
@@ -387,11 +439,17 @@ export function apply(ctx: Context): void {
 		return text || `会话 ${labelOf(sessionId)} 还没有可总结的助手回复`;
 	};
 
-	// 提示音轮询路由（client 半每 250ms 取走队列；15s 新鲜窗口，超过即弃 ——
-	// 宿主重启或页面没开时兜底，避免陈旧音效到页面才响）。webServer handler
-	// 抛错会被宿主 catch 成 400，所以这里全程 try 兜底。
+	/**
+	 * 提示音路由组（client 半每 250ms 取走队列；15s 新鲜窗口，超过即弃 ——
+	 * 宿主重启或页面没开时兜底，避免陈旧音效到页面才响）。webServer handler
+	 * 抛错会被宿主 catch 成 400，所以这里全程 try 兜底。
+	 * - `/as-one/chime/poll`：队列下发（sounds[].url 已是可直接播放的地址）；
+	 * - `/as-one/chime/sounds/<file>`：内置资产（防目录穿越，只许纯文件名）；
+	 * - `/as-one/chime/external?path=<encoded>`：用户配置的外部文件路径代播
+	 *   （自用插件、路径由主人在设置页填写，与 dsh-turn-music 同款信任模型）。
+	 */
 	ctx.effect(() => {
-		const dispose = ctx.webServer.register({
+		const disposePoll = ctx.webServer.register({
 			kind: "exact",
 			path: "/as-one/chime/poll",
 			handler: (_req, res) => {
@@ -400,15 +458,64 @@ export function apply(ctx: Context): void {
 					const fresh = chimePending.filter((p) => now - p.at <= 15_000);
 					chimePending.length = 0;
 					res.writeHead(200, { "Content-Type": "application/json" });
-					res.end(JSON.stringify({ sounds: fresh.map((p) => p.sound) }));
+					res.end(JSON.stringify({ sounds: fresh.map((p) => ({ url: p.url })) }));
 				} catch (err) {
 					res.writeHead(200, { "Content-Type": "application/json" });
 					res.end(JSON.stringify({ sounds: [], error: String(err) }));
 				}
 			},
 		});
-		return dispose;
-	}, "@bvbhu/as-one/bot-notify: chime poll route");
+		const disposeAssets = ctx.webServer.register({
+			kind: "prefix",
+			path: "/as-one/chime/sounds/",
+			handler: (req, res) => {
+				try {
+					const file = String(req.url ?? "").slice("/as-one/chime/sounds/".length);
+					// 纯文件名才放行：路径分隔符与 .. 一律拒绝（目录穿越防护）。
+					if (file === "" || file.includes("/") || file.includes("\\") || file.includes("..")) {
+						res.statusCode = 404;
+						res.end();
+						return;
+					}
+					const abs = join(ASSET_DIR, file);
+					const buf = readFileSync(abs);
+					res.writeHead(200, { "Content-Type": AUDIO_CONTENT_TYPES[extname(abs).toLowerCase()] ?? "application/octet-stream" });
+					res.end(buf);
+				} catch {
+					res.statusCode = 404;
+					res.end();
+				}
+			},
+		});
+		const disposeExternal = ctx.webServer.register({
+			kind: "exact",
+			path: "/as-one/chime/external",
+			handler: (req, res) => {
+				try {
+					const qs = String(req.url ?? "").split("?")[1] ?? "";
+					const m = qs.match(/(?:^|&)path=([^&]*)/);
+					const raw = m ? decodeURIComponent(m[1]!) : "";
+					const abs = expandHome(raw);
+					if (!isAbsolutePath(abs)) {
+						res.statusCode = 400;
+						res.end();
+						return;
+					}
+					const buf = readFileSync(abs);
+					res.writeHead(200, { "Content-Type": AUDIO_CONTENT_TYPES[extname(abs).toLowerCase()] ?? "application/octet-stream" });
+					res.end(buf);
+				} catch {
+					res.statusCode = 404;
+					res.end();
+				}
+			},
+		});
+		return () => {
+			disposeExternal();
+			disposeAssets();
+			disposePoll();
+		};
+	}, "@bvbhu/as-one/bot-notify: chime routes");
 
 	/** 把主人输入转进会话：steer 优先，followup 兜底；Agent 不接受输入就回话告知。 */
 	const deliverToSession = (sessionId: string, text: string): void => {

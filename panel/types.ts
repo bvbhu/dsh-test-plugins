@@ -1100,6 +1100,12 @@ export interface SettingSpec {
    * 纯字符串列表没法同时表达两者,前端就得自己维护一份映射表。
    */
   options?: Array<{ value: string; label: string }>;
+  /**
+   * `kind: "str"` 的候选提示（值 + 中文标签）：页面渲染成 datalist ——
+   * 输入框可选内置名、也可直接粘贴自定义值（提示音音源：内置名或文件路径，
+   * 用户 m07165 定案）。
+   */
+  suggestions?: Array<{ value: string; label: string }>;
   min?: number;
   max?: number;
   help?: string;
