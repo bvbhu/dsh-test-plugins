@@ -343,6 +343,53 @@ describe("qoder-wire 目录解析", () => {
     expect(parseModelCatalog({ data: { models: [{ key: "x" }] } }).map((m) => m.key)).toEqual(["x"]);
     expect(parseModelCatalog({})).toEqual([]);
   });
+
+  // 用户 m08547 指向的 GitHub issue #3 / 2026-11-29 审计：上游 12 个场景桶，
+  // 免费模型 hmodel(HungerG) 只在 assistant/app，旧实现只取 chat 会丢它。
+  it("合并 chat ∪ assistant ∪ app：hmodel 不丢、按 key 去重且 chat 优先", () => {
+    const chat: Array<{ key: string; display_name: string; is_free?: boolean }> = Array.from(
+      { length: 14 },
+      (_, i) => ({
+        key: `chat-${i}`,
+        display_name: `Chat ${i}`,
+      }),
+    );
+    chat.push({ key: "qmodel_latest", display_name: "Chat 版 qmodel", is_free: true });
+    const payload = {
+      data: {
+        chat,
+        assistant: [
+          { key: "hmodel", display_name: "HungerG", is_free: true },
+          { key: "qmodel_latest", display_name: "Assistant 版 qmodel", is_free: false },
+        ],
+        app: [
+          { key: "hmodel", display_name: "HungerG app 版", is_free: true },
+          { key: "app-only", display_name: "App only" },
+        ],
+      },
+    };
+    const models = parseModelCatalog(payload);
+    const keys = models.map((m) => m.key);
+    expect(keys).toContain("hmodel");
+    expect(keys).toContain("app-only");
+    expect(new Set(keys).size).toBe(keys.length); // 无重复 key
+    const qmodel = models.find((m) => m.key === "qmodel_latest");
+    expect(qmodel?.displayName).toBe("Chat 版 qmodel"); // 同 key 保留 chat 版本
+    expect(qmodel?.isFree).toBe(true);
+    const hmodel = models.find((m) => m.key === "hmodel");
+    expect(hmodel?.displayName).toBe("HungerG"); // assistant 先于 app，顺序稳定
+  });
+
+  it("兼容顶层与 data 下多个 key 的并集，缺桶/异常结构不崩", () => {
+    expect(
+      parseModelCatalog({
+        chat: [{ key: "top" }],
+        data: { assistant: [{ key: "nested" }], app: [] },
+      }).map((m) => m.key),
+    ).toEqual(["top", "nested"]);
+    expect(parseModelCatalog({ data: { chat: "not-array", assistant: null } })).toEqual([]);
+    expect(parseModelCatalog({ data: "not-object" })).toEqual([]);
+  });
 });
 
 describe("qoder-wire 用量与活动", () => {

@@ -94,6 +94,16 @@ export interface PanelContext {
    */
   syncRegistry: () => void;
   /**
+   * 模型清单变更通知（用户 m08547 指向的 issue #3 原因 C；2026-11-29）。
+   *
+   * DSH 客户端的模型选择器缓存只在收到 `llm/models-updated` / `llm/adapters-updated`
+   * 宿主事件时重拉。面板写库只做 `scheduler.invalidate()` + `syncRegistry()` 的话，
+   * 新勾选的模型要等无关刷新才会出现在 DSH 全局选择器里 —— 所以由宿主注入一个
+   * 窄回调，面板写完模型清单后通知一次。回调只负责发事件，不改路由拓扑；
+   * 旧宿主/纯面板测试没有它时静默跳过（可选）。
+   */
+  notifyModelsUpdated?: (provider: string) => void;
+  /**
    * Bot 绑定表能力（用户 2026-11-27/29 定案：`~/.as-one/bot-bindings.json` 为唯一真源）。
    *
    * 面板数据层不直接碰 fs，绑定读写/会话搜索由宿主注入 —— 本包可以被 Electron

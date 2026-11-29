@@ -165,6 +165,19 @@ export function apply(ctx: Context): void {
       // 门本身幂等 + 脏了才刷，多挂几处不会多打上游。
       runtime.attachQuotaGate(warmup);
 
+      // 用户 m08547 指向的 issue #3 原因 C：DSH 客户端模型选择器只在收到
+      // `llm/models-updated` / `llm/adapters-updated` 时重拉缓存。面板 Qoder 勾选
+      // 写库后要发一次事件，否则新端点要等无关刷新才出现在全局选择器里。
+      // 挂在 runtime 上而不是让 panel-host 直接 import 宿主 ctx：核心行才有宿主
+      // ctx，面板宿主只依赖 runtime。provider 用 AS_ONE_PROVIDER 的字面量同值
+      // `"as-one"`（见 src/llm-adapter.ts:62 的注册名），避免跨行 import。
+      runtime.notifyModelsUpdated = (provider) => {
+        const emitter = ctx as unknown as {
+          emit(event: string, payload: unknown): void;
+        };
+        emitter.emit("llm/models-updated", provider);
+      };
+
       // 已创建的子代理会话（用于**请求期**并发兜底；创建期拦截不走这里）。
       // 宿主 `agent/created` 的 `agent.session.header.origin === 'subagent'` 是
       // DSH 0.2.2 的会话来源判定（与 as-one 既有 selector 判定同源）。

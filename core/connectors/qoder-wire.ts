@@ -473,14 +473,27 @@ export interface QoderCatalogModel {
   raw: Record<string, unknown>;
 }
 
-function pickList(payload: Record<string, unknown>, keys: string[]): unknown[] {
-  for (const key of keys) {
-    const v = payload[key];
-    if (Array.isArray(v)) return v;
-  }
+/**
+ * 收集 payload 顶层与 `payload.data` 下所有指定 key 的数组，按 keys 顺序拼接。
+ *
+ * 为什么改为并集：用户 m08547 指向的 GitHub issue #3 / 2026-11-29 审计实测
+ * `/algo/api/v2/model/list?Encode=1` 返回 12 个场景桶，免费模型 `hmodel`
+ * (HungerG) 只在 `assistant` 和 `app` 桶、不在 `chat` 桶。旧实现只取第一个
+ * 匹配数组会静默丢弃 hmodel；新实现取多个桶的并集，由调用方按 key 去重。
+ * 顶层与 data 只看一层，缺字段/非对象/空数组都宽容返回空，不抛错。
+ */
+function pickLists(payload: Record<string, unknown>, keys: string[]): unknown[] {
+  const sources: Record<string, unknown>[] = [payload];
   const data = payload["data"];
-  if (typeof data === "object" && data !== null) return pickList(data as Record<string, unknown>, keys);
-  return [];
+  if (typeof data === "object" && data !== null) sources.push(data as Record<string, unknown>);
+  const out: unknown[] = [];
+  for (const source of sources) {
+    for (const key of keys) {
+      const value = source[key];
+      if (Array.isArray(value)) out.push(...value);
+    }
+  }
+  return out;
 }
 
 /**
@@ -506,15 +519,25 @@ function maxContextOf(rec: Record<string, unknown>): number | undefined {
   return max;
 }
 
-/** 解析 `/algo/api/v2/model/list` 响应（宽容：缺字段就少渲染，不编造）。 */
+/**
+ * 解析 `/algo/api/v2/model/list` 响应（宽容：缺字段就少渲染，不编造）。
+ *
+ * 依据：用户 m08547 指向的 GitHub issue #3 / 2026-11-29 审计实测上游有
+ * 12 个场景桶，`hmodel`(HungerG) 只在 `assistant` / `app` 桶，`chat` 桶没有；
+ * 同 key（如 `qmodel_latest`）在不同桶内容可能不同，故合并 chat ∪ assistant
+ * ∪ app 并按 key 去重、chat 优先。顶层 `models` / `model_list` 仍兼容。
+ */
 export function parseModelCatalog(payload: Record<string, unknown>): QoderCatalogModel[] {
-  const rows = pickList(payload, ["models", "chat", "model_list"]);
+  // 顺序即优先级：chat → assistant → app（兼容 models/model_list 排最后，不抢 chat）
+  const rows = pickLists(payload, ["chat", "assistant", "app", "models", "model_list"]);
   const out: QoderCatalogModel[] = [];
+  const seen = new Set<string>();
   for (const row of rows) {
     if (typeof row !== "object" || row === null) continue;
     const rec = row as Record<string, unknown>;
     const key = typeof rec["key"] === "string" ? rec["key"] : "";
-    if (key === "") continue;
+    if (key === "" || seen.has(key)) continue;
+    seen.add(key);
     const displayName =
       typeof rec["display_name"] === "string" && rec["display_name"] !== ""
         ? rec["display_name"]

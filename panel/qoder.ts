@@ -368,6 +368,16 @@ export function createQoderDomain(ctx: PanelContext): QoderDomain {
       /* 缓存失效失败不影响保存结果 */
     }
     ctx.syncRegistry();
+    // 用户 m08547 指向的 issue #3 原因 C：DSH 客户端模型选择器缓存只在收到
+    // `llm/models-updated` / `llm/adapters-updated` 时重拉；面板写完 real_model
+    // 若不通知，新勾选的模型要等无关刷新才会出现在 DSH 全局选择器里。
+    // 回调由宿主注入（见 panel/context.ts）；只通知模型清单变化，不改路由拓扑。
+    // 可选 + try/catch：旧宿主没有它、或通知失败都不该影响落库结果。
+    try {
+      ctx.notifyModelsUpdated?.("as-one");
+    } catch {
+      /* 通知失败不影响保存结果 */
+    }
     return applied;
   }
 

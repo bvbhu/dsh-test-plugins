@@ -6,6 +6,7 @@ import { QODER_REGION_CONFIGS } from "@as-one/core/src/connectors/qoder-wire.js"
 
 import {
   checkinEach,
+  createQoderDomain,
   ensureQoderProviderRow,
   estimatedAddOnExpirySec,
   healQoderWindows,
@@ -13,6 +14,7 @@ import {
   syncSelectedRealModels,
   viewExpiresAt,
 } from "./qoder.js";
+import type { PanelContext } from "./context.js";
 
 let db: AsOneDatabase;
 
@@ -174,6 +176,75 @@ describe("qoder 勾选写库(real_model)", () => {
     expect(JSON.parse(db.logicalModel.get("any")!.members ?? "[]")).toEqual([
       { provider: "trae", model: "b" },
     ]);
+  });
+});
+
+/**
+ * 模型清单变更通知（用户 m08547 指向的 issue #3 原因 C；2026-11-29）。
+ *
+ * DSH 客户端模型选择器缓存只在收到 `llm/models-updated` / `llm/adapters-updated`
+ * 时重拉。这里用最小 mock ctx 走 domain 的 qoderSetModelEnabled 全路径，断言
+ * 写库成功后会经 notifyModelsUpdated 通知 'as-one'；通知抛错也不能影响保存。
+ * 用「取消勾选」路径：预置 real_model 行 + 勾选偏好，不接上游目录/网络。
+ */
+describe("qoder 勾选写库后通知 DSH 模型选择器刷新(issue #3 原因 C)", () => {
+  function seedSelectedRow(): void {
+    ensureQoderProviderRow(db, "qoder");
+    db.realModel.set({
+      provider: "qoder",
+      model: "m1",
+      name: null,
+      supports_vision: 0,
+      max_input_tokens: null,
+      max_output_tokens: null,
+      hidden: 0,
+      concurrency: 3,
+    });
+    db.setting.set("qoder.models", JSON.stringify({ version: 1, selected: { qoder: ["m1"] } }));
+  }
+
+  function mockCtx(notify?: (provider: string) => void): {
+    ctx: PanelContext;
+    notifies: string[];
+    synced: () => number;
+  } {
+    const notifies: string[] = [];
+    let syncCount = 0;
+    const ctx = {
+      db,
+      accountOverlay: new Map<string, boolean>(),
+      vault: { list: async () => [] },
+      scheduler: { invalidate: () => undefined },
+      syncRegistry: () => { syncCount += 1; },
+      notifyModelsUpdated: notify ?? ((provider: string) => { notifies.push(provider); }),
+    } as unknown as PanelContext;
+    return { ctx, notifies, synced: () => syncCount };
+  }
+
+  it("applySelectionToDb 落库成功后通知 notifyModelsUpdated('as-one')", async () => {
+    seedSelectedRow();
+    const { ctx, notifies, synced } = mockCtx();
+
+    const result = await createQoderDomain(ctx).methods.qoderSetModelEnabled("qoder", "m1", false);
+
+    expect(result.ok).toBe(true);
+    expect(db.realModel.get("qoder", "m1")).toBeUndefined(); // 取消勾选确实落库了
+    expect(synced()).toBe(1); // syncRegistry 之后才通知
+    expect(notifies).toEqual(["as-one"]);
+    // 通知只发模型清单刷新事件，不改勾选偏好之外的路由拓扑：偏好按取消结果写回。
+    expect(JSON.parse(db.setting.get("qoder.models")?.v ?? "{}").selected.qoder).toEqual([]);
+  });
+
+  it("通知回调抛错不影响保存结果(try/catch 兜底)", async () => {
+    seedSelectedRow();
+    const { ctx, synced } = mockCtx(() => { throw new Error("emit failed"); });
+
+    const result = await createQoderDomain(ctx).methods.qoderSetModelEnabled("qoder", "m1", false);
+
+    expect(result.ok).toBe(true);
+    expect(db.realModel.get("qoder", "m1")).toBeUndefined();
+    expect(synced()).toBe(1);
+    expect(JSON.parse(db.setting.get("qoder.models")?.v ?? "{}").selected.qoder).toEqual([]);
   });
 });
 

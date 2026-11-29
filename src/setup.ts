@@ -151,6 +151,15 @@ export interface AsOneRuntime {
   subagentCapOf: (provider: string | undefined, model: string | undefined) => number | null;
   /** 把库里的最新状态重新投影进注册表(面板写库之后调用,索引即时对齐)。 */
   syncRegistry(): void;
+  /**
+   * 宿主事件 `llm/models-updated` 的发射口（用户 m08547 指向的 issue #3 原因 C）。
+   *
+   * 由核心行 apply 注入（宿主 ctx.emit），再经 createPanelHost 接到 PanelContext；
+   * 面板勾选模型写库后发一次事件，让 DSH 客户端的模型选择器缓存及时重拉。
+   * 不想引入从 panel-host 到 llm-adapter 的跨行 import：provider 名用 AS_ONE_PROVIDER
+   * 的字面量同值 `"as-one"`（见 src/llm-adapter.ts:62 的注册名）。
+   */
+  notifyModelsUpdated?: (provider: string) => void;
   startedAtMs: number;
   /**
    * sensenova key 自愈的**注册口** —— 面板构造完之后由 `panel-host.ts` 挂上来。
@@ -890,6 +899,7 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
      * 又依赖本函数返回的 runtime —— 有循环，只能后挂。
      */
     awaitQuota: undefined as (() => Promise<void>) | undefined,
+    notifyModelsUpdated: undefined as ((provider: string) => void) | undefined,
     attachQuotaGate(gate) {
       if (gate === null) {
         runtime.awaitQuota = undefined;

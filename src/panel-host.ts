@@ -164,6 +164,9 @@ export function createPanelHost(rt: AsOneRuntime, options: PanelHostOptions = {}
     dbPath: rt.dbPath,
     secretPresence: rt.secretPresence,
     syncRegistry: rt.syncRegistry,
+    // 模型勾选写库后通知 DSH 客户端重拉模型选择器缓存（用户 m08547 / issue #3 原因 C）。
+    // 核心行把宿主 ctx.emit 挂在 runtime 上，这里窄转发；旧宿主/测试没注入时静默跳过。
+    notifyModelsUpdated: rt.notifyModelsUpdated,
     botBindings,
   };
 
