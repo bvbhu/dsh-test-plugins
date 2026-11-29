@@ -28,7 +28,7 @@
  * 退出码：0 成功；1 失败（各步骤已输出原因）。
  */
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -143,6 +143,22 @@ function pushAndVerify() {
  * 步骤 3：安装态备份
  * ------------------------------------------------------------------ */
 
+/* robocopy 成功码是 0~7（1=已复制文件），execFileSync 会把非零当异常，需容忍 */
+function robocopyMirror(src, dest) {
+  const r = spawnSync("robocopy", [src, dest, "/MIR", "/NFL", "/NDL", "/NJH", "/NJS", "/NC", "/NS", "/NP"], {
+    stdio: ["ignore", "ignore", "ignore"],
+    windowsHide: true,
+  });
+  if (r.status === null) {
+    say(`✗ robocopy 启动失败：${r.error?.message ?? "unknown"}`);
+    process.exit(1);
+  }
+  if (r.status >= 8) {
+    say(`✗ robocopy 失败（exit ${r.status}）：${src} → ${dest}`);
+    process.exit(1);
+  }
+}
+
 function backupInstalled() {
   if (!fs.existsSync(INSTALLED)) {
     say(`✗ 安装态目录不存在：${INSTALLED}`);
@@ -152,10 +168,7 @@ function backupInstalled() {
   const dest = path.join(BACKUP_ROOT, stamp);
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   say(`备份安装态 → ${dest}`);
-  execFileSync("robocopy", [INSTALLED, dest, "/MIR", "/NFL", "/NDL", "/NJH", "/NJS", "/NC", "/NS", "/NP"], {
-    stdio: ["ignore", "ignore", "ignore"],
-    windowsHide: true,
-  });
+  robocopyMirror(INSTALLED, dest);
 }
 
 /* ------------------------------------------------------------------ *
@@ -202,10 +215,7 @@ function replaceInstalled() {
     fs.copyFileSync(path.join(REPO, name), path.join(INSTALLED, name));
   }
   // lib/ 目录整体镜像（产物 + map + css）
-  execFileSync("robocopy", [path.join(REPO, "lib"), path.join(INSTALLED, "lib"), "/MIR", "/NFL", "/NDL", "/NJH", "/NJS", "/NC", "/NS", "/NP"], {
-    stdio: ["ignore", "ignore", "ignore"],
-    windowsHide: true,
-  });
+  robocopyMirror(path.join(REPO, "lib"), path.join(INSTALLED, "lib"));
 }
 
 /* ------------------------------------------------------------------ *
