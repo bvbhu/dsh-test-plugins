@@ -1948,6 +1948,21 @@ body {
 .settings-page .kv-grid .k {
   white-space: nowrap;
 }
+/* 提示音卡片专属：标签带「（内置名或音频文件路径）」这类长说明，实测约 260px，
+ * 远超常规 172px 标签列，而 `.settings-page .kv-grid .k` 又是 `white-space:
+ * nowrap` —— 长标签不折行，会**横向溢出、压到右侧输入框**（用户 m07563 报
+ * 「提示音部分有元素重叠」，0b51713 引入「内置名或音频文件路径」长标签后出现）。
+ *
+ * 修法:只给这张卡片加 `chime-grid`,标签列放宽成 `minmax(172px, max-content)`
+ * —— 能装下最长标签时按内容撑开,其余卡片仍维持 172px 不变;窄屏下 max 被
+ * 内容区卡住时标签允许换行(overflow-wrap: anywhere),不再溢出压控件。 */
+.settings-page .kv-grid.chime-grid {
+  grid-template-columns: minmax(172px, max-content) 1fr;
+}
+.settings-page .kv-grid.chime-grid .k {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .setting-card {
   /* .card 已是 8px 圆角/1px border/surface 底;这里只收紧间距求"紧凑整齐"。 */
   padding: 12px 16px;

@@ -2051,10 +2051,14 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                       {botSpecsOf("bot.owner").map((s) => botField("bot.owner", s))}
                     </div>
                   </section>
-                  {/* 提示音：总开关 + 事件→音效映射（用户 m04768 定案，bot_setting 键 bot.chime.*） */}
+                  {/* 提示音：总开关 + 事件→音效映射（用户 m04768 定案，bot_setting 键 bot.chime.*）
+                      ⚠️ 本卡片标签带「（内置名或音频文件路径）」长说明，比常规标签长
+                      得多；全局标签列 172px + nowrap 会让长标签横向溢出压到右侧
+                      输入框（用户 m07563 报「提示音部分有元素重叠」）。因此单独给
+                      kv-grid 加 chime-grid，标签列放宽为 minmax(172px, max-content)。 */}
                   <section id="bot-chime" className="card setting-card">
                     <div className="card-head"><h2>提示音</h2></div>
-                    <div className="kv-grid">
+                    <div className="kv-grid chime-grid">
                       {botSpecsOf("bot.chime").map((s) => botField("bot.chime", s))}
                     </div>
                   </section>
