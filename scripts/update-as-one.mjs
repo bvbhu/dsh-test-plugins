@@ -17,6 +17,12 @@
  *   - host 半（行 bundle、core、panel 数据层）跑在 DSH 进程内存里 ——
  *     改动必须重启 DSH 桌面版。判定：除 lib/client.js(+map) 外还有别的 lib/ 变更。
  *
+ * lockfile 同步（2026-11-29 补）：直接替换绕过了 pnpm，profile 的
+ * pnpm-lock.yaml 停留在旧 commit —— 之后任何 pnpm install/update 会按
+ * lockfile 把安装态装回旧版。推送成功后把 lockfile 里 @bvbhu/as-one 的
+ * git 条目 commit 换成新头（与 pnpm 自己写 lockfile 的结果同形：只改
+ * hash，YAML 结构不动），消除「装回旧 commit」这个坑。
+ *
  * 用法：
  *   node scripts/update-as-one.mjs                  # 全流程（构建+推送+替换+自检）
  *   node scripts/update-as-one.mjs --no-build      # 跳过构建（确信 lib/ 已最新时）
@@ -141,6 +147,44 @@ function pushAndVerify() {
     process.exit(1);
   }
   say(`远程头核对一致：${remote}`);
+  return remote;
+}
+
+/* ------------------------------------------------------------------ *
+ * 步骤 2.5：lockfile 同步（推送后立刻做，别等替换安装态）
+ * ------------------------------------------------------------------ */
+
+/**
+ * 把 profile pnpm-lock.yaml 里 @bvbhu/as-one 的 git 条目 commit 换成新头。
+ * 只替换 hash 字符串（该 hash 全文只出现在 as-one 的两处条目里），YAML
+ * 结构不动 —— 与 pnpm 自己重解析后写出的 lockfile 同形。pnpm 之后任何
+ * install/update 读到的就是新 commit，不会把安装态装回旧版。
+ */
+function updateLockfile(commit) {
+  const lock = path.join(PROFILE, "pnpm-lock.yaml");
+  if (!fs.existsSync(lock)) {
+    say("提示：profile 无 pnpm-lock.yaml，跳过 lockfile 同步");
+    return;
+  }
+  const text = fs.readFileSync(lock, "utf8");
+  const m = text.match(/'@bvbhu\/as-one@git\+[^']*#([0-9a-f]{40})/);
+  if (!m) {
+    say("提示：lockfile 里未找到 @bvbhu/as-one 的 git 条目，跳过 lockfile 同步");
+    return;
+  }
+  const old = m[1];
+  if (old === commit) {
+    say(`lockfile 已是 ${commit.slice(0, 7)}，无需同步`);
+    return;
+  }
+  fs.writeFileSync(lock, text.split(old).join(commit));
+  const verify = fs.readFileSync(lock, "utf8");
+  const left = verify.split(old).length - 1;
+  if (left > 0) {
+    say(`✗ lockfile 替换不完整（旧 hash 仍出现 ${left} 次），中止`);
+    process.exit(1);
+  }
+  say(`lockfile 同步：${old.slice(0, 7)} → ${commit.slice(0, 7)}`);
 }
 
 /* ------------------------------------------------------------------ *
@@ -298,9 +342,11 @@ async function main() {
   say("== as-one 手工更新 ==");
   ensureRepoReady();
   build();
-  pushAndVerify();
-  backupInstalled();
+  const remote = pushAndVerify();
+  // lockfile 同步前先读安装态 commit（判定 lib 变更范围要用旧值）。
   const from = installedCommit();
+  updateLockfile(remote);
+  backupInstalled();
   const libChanges = changedLibFiles(from);
   const scope = scopeOf(libChanges);
   debug(`安装态 lockfile commit：${from ?? "未解析"}`);
@@ -318,7 +364,7 @@ async function main() {
   } else {
     say("✓ 更新完成：无法比对安装态 commit（lockfile 未解析），建议照常重启 DSH 桌面版。");
   }
-  say("注意：直接替换绕过了 pnpm，之后 profile 里任何 pnpm install/update 会把安装态按 lockfile 装回旧 commit，届时再跑一次本脚本即可。");
+  say("注意：lockfile 已同步到新 commit，profile 里 pnpm install/update 不会再把安装态装回旧版。");
 }
 
 main().catch((err) => {
