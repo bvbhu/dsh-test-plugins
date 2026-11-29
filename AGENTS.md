@@ -233,6 +233,7 @@ export function apply(ctx: Context): void { /* 只做 effect 注册 */ }
 
 | 任务 | 入口 |
 |---|---|
+| 签到 + 免费模型扫描 | `scripts/checkin-free-scan.mjs`（签到 → 6 渠道目录刷新 → 筛免费模型 → OpenRouter/models.dev 聚合站对照；需 DSH 在运行） |
 | 新增/调整逻辑模型与调度 | `core/scheduler/`、`core/config/providers.ts`、`core/router/` |
 | 新增上游连接器 | `core/connectors/`（沿用 `openai-compat.ts` 或对应协议实现）+ 行/面板接线 |
 | 新增渠道子组件 | `src/channel-*-row.ts` + `cordis.patch.yml` + 面板开关（`channel.enabled.<provider>`） |
