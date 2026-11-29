@@ -650,13 +650,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   const [bindings, setBindings] = React.useState<BotBindingsRead | null>(null);
   const [bindingsDraft, setBindingsDraft] = React.useState<BotBindingsRead["bindings"]>([]);
   const [bindingsMsg, setBindingsMsg] = React.useState("");
-  // 人设文件内容（bot-persona 行的 /as-one/persona 路由；只读展示，不入草稿）。
-  const [persona, setPersona] = React.useState<{
-    enabled: boolean;
-    path: string;
-    text: string;
-    error?: string;
-  } | null>(null);
   /** 定时间隔的输入草稿：按行存人读文案（30m / 2h / 1d），保存时再解析成秒。 */
   const [scheduleEveryDraft, setScheduleEveryDraft] = React.useState<Record<number, string>>({});
 
@@ -707,17 +700,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
       );
     } catch (e) {
       setBindingsMsg(`读取绑定表失败:${errText(e)}`);
-    }
-  }
-
-  /** 人设文件内容读取（bot-persona 行注册的 /as-one/persona 路由；只读展示）。 */
-  async function loadPersona(): Promise<void> {
-    try {
-      const r = await fetch("/as-one/persona");
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      setPersona(await r.json());
-    } catch (e) {
-      setPersona({ enabled: false, path: "", text: "", error: errText(e) });
     }
   }
 
@@ -816,7 +798,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
       if (!tabLoadedRef.current.bot) {
         tabLoadedRef.current.bot = true;
         void loadBindings();
-        void loadPersona();
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2045,8 +2026,10 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                       <div className="hint">绑定表读取中…</div>
                     )}
                   </section>
-                  {/* 人设注入（用户 m05438 定案，m07761 简化为只留路径）：内容存文件，
-                      路径空 = 不注入；chat 档投递前由 bot-persona 行拼人设段落。
+                  {/* 人设注入（用户 m05438 定案，m07761 简化为只留路径，
+                      m08677 明确不提供内容预览框）：内容存文件，路径空 = 不注入；
+                      chat 档投递前由 bot-persona 行拼人设段落。不在面板拉文件内容，
+                      避免多一份旁路真源（AGENTS.md:76「所有状态从 as-one.db 读写」）。
                       ⚠️ 标签「人设 · 文件路径（空 = 不注入；相对路径按 ~/.as-one/ 解析）」
                       很长，固定标签列 + nowrap 会横向溢出压右侧输入框（用户 m07743、
                       m08298 报重叠），因此单独加 persona-grid 分数列布局（标签折行不叠字）。 */}
@@ -2055,20 +2038,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                     <div className="kv-grid persona-grid">
                       {botSpecsOf("bot.persona").map((s) => botField("bot.persona", s))}
                     </div>
-                    {persona ? (
-                      <div className="binding-editor">
-                        <div className="binding-file">{persona.path || "（未配置路径）"}</div>
-                        {persona.error ? (
-                          <div className="ui-err">读取人设失败:{persona.error}</div>
-                        ) : persona.text ? (
-                          <pre className="persona-preview">{persona.text}</pre>
-                        ) : (
-                          <div className="hint">填写文件路径后，chat 档每条消息投递前会拼上该文件内容；留空 = 不注入。</div>
-                        )}
-                      </div>
-                    ) : (
-                      <div className="hint">人设内容读取中…</div>
-                    )}
                   </section>
                 </div>
               ) : null

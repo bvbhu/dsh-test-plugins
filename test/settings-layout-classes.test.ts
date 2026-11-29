@@ -41,4 +41,14 @@ describe("设置页长标签卡片布局类", () => {
   it("不再残留已被证伪的 max-content 修法（注释里提及历史可以，规则里不能有）", () => {
     expect(css).not.toMatch(/grid-template-columns:\s*minmax\(172px,\s*max-content\)/);
   });
+
+  it("人设卡不提供内容预览框（用户 m08677 / AGENTS.md:76）", () => {
+    expect(panelTs).not.toContain("persona-preview");
+    expect(panelTs).not.toContain("/as-one/persona");
+    expect(panelTs).not.toContain("人设内容读取中");
+    expect(css).not.toMatch(/\.persona-preview\s*\{/);
+    // 路径输入框仍保留（用户 m08320 确认）。
+    expect(panelTs).toContain(`id="bot-persona"`);
+    expect(panelTs).toContain(`botSpecsOf("bot.persona").map((s) => botField("bot.persona", s))`);
+  });
 });
