@@ -449,20 +449,40 @@ describe("modelInfoOf", () => {
   });
 
   /**
-   * 输入模态**一律**声明 `["text","image"]` —— 声明的是「这个路由接受图片附件」,
-   * 不是「上游看得见图」。
+   * 输入模态的声明口径(用户 2026-11-29 定案)。
    *
-   * ⚠️ 2026-11-02「模型读不了图」:以前按 `supports_vision` 声明,文本模型就不声明
-   * image,于是宿主把图整块替换成 `[image omitted because this model accepts text
-   * only; …]`(`projectImagesForTextModel`),`read_image` 工具更是直接拒绝执行 ——
-   * 网关的图像桥(把图逐张转成文字证据)**永远收不到图**。上游是文本模型没错,
-   * 但桥接正是为这种模型准备的:声明 image 之后图能到网关,再由网关决定透传
-   * (链上有视觉端点)还是桥接(没有)。
+   * **桥开启**(配了 `route.vision`)→ 一律声明 `["text","image"]`。这里声明的是
+   * 「这个路由**接受**图片附件」,不是「上游模型自己看得见图」—— 宿主不声明
+   * image 时会把整块图替换成 `[image omitted …]`(`projectImagesForTextModel`),
+   * 图像桥(把图逐张转成文字证据)就**永远收不到图**。桥接正是为看不见图的模型
+   * 准备的,图必须先到网关。
+   *
+   * **桥关闭**(没配 `route.vision`)→ 只有 `supports_vision === true` 的模型声明
+   * image。此时图不会被网关转换,文本模型声明 image 只会收到一张它看不见的图,
+   * 报「模型读不了图」;声明 text 让宿主把图替换成占位文本,模型至少知道这里原
+   * 本有一张图。`supports_vision` 基本准确,所以桥关着时按它声明。
    */
-  it("任何模型都声明 image —— 图先送到网关,由图像桥决定透传还是转文字", () => {
-    expect(modelInfoOf(entry({ supports_vision: true })).inputModalities).toEqual(["text", "image"]);
-    expect(modelInfoOf(entry({ supports_vision: false })).inputModalities).toEqual(["text", "image"]);
-    expect(modelInfoOf(entry({})).inputModalities).toEqual(["text", "image"]);
+  it("桥开启:任何模型都声明 image —— 图先送到网关,由图像桥决定透传还是转文字", () => {
+    expect(modelInfoOf(entry({ supports_vision: true }), "as-one", true).inputModalities).toEqual([
+      "text",
+      "image",
+    ]);
+    expect(modelInfoOf(entry({ supports_vision: false }), "as-one", true).inputModalities).toEqual([
+      "text",
+      "image",
+    ]);
+    expect(modelInfoOf(entry({}), "as-one", true).inputModalities).toEqual(["text", "image"]);
+  });
+
+  it("桥关闭:只有 supports_vision=true 的模型声明 image,文本模型声明 text", () => {
+    expect(modelInfoOf(entry({ supports_vision: true }), "as-one", false).inputModalities).toEqual([
+      "text",
+      "image",
+    ]);
+    expect(modelInfoOf(entry({ supports_vision: false }), "as-one", false).inputModalities).toEqual([
+      "text",
+    ]);
+    expect(modelInfoOf(entry({}), "as-one", false).inputModalities).toEqual(["text"]);
   });
 });
 
@@ -1005,7 +1025,9 @@ describe("AsOneLlmAdapter", () => {
     for (const m of models) {
       expect(m.provider).toBe("as-one");
       expect(m.name.length).toBeGreaterThan(0);
-      expect(m.inputModalities).toEqual(["text", "image"]);
+      // 本 fixture 不给 reroutes(桥关)且条目没声明 supports_vision ⇒ 只声明 text
+      // (2026-11-29 口径:桥关时按 supports_vision 声明,见 modelInfoOf 的两条用例)。
+      expect(m.inputModalities).toEqual(["text"]);
     }
   });
 

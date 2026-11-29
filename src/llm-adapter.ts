@@ -238,7 +238,12 @@ function fallbackContextWindow(maxOutputTokens: number | undefined): number {
  * 不等同于「可以关」)。档位 id 原样透传给网关(它按规范阶梯认值),显示名固定
  * 英文(Off/Low/Medium/High/Max)—— 用户定案「思考强度都只显示英文」。
  */
-export function modelInfoOf(entry: ModelEntry, provider = AS_ONE_PROVIDER): DshResolvedModelInfo {
+export function modelInfoOf(
+  entry: ModelEntry,
+  provider = AS_ONE_PROVIDER,
+  /** 图像桥是否开启:`route.vision` 配了非空模型即开启。见下方声明口径。 */
+  bridgeEnabled = false,
+): DshResolvedModelInfo {
   const info: DshResolvedModelInfo = {
     provider,
     id: entry.id,
@@ -250,22 +255,25 @@ export function modelInfoOf(entry: ModelEntry, provider = AS_ONE_PROVIDER): DshR
       entry.litenexus_kind === "logical"
         ? `逻辑模型 · 由 ${entry.owned_by} 调度`
         : `真实模型 · ${entry.owned_by}`,
-    // **所有** as-one 路由都声明 `image`:这里声明的是「这个路由**接受**图片附件」,
-    // 不是「上游模型自己看得见图」。
+    // 输入模态的声明口径(用户 2026-11-29 定案):
     //
-    // ⚠️ 为什么不能按 `supports_vision` 声明(2026-11-02「模型读不了图」):
-    //  宿主按 `inputModalities` 决定要不要把图片交给模型 —— 不声明 image 时它会
-    //  把整块图**替换成** `[image omitted because this model accepts text only;
-    //  attachment sha256:…]`(`projectImagesForTextModel`),`read_image` 工具
-    //  更是直接拒绝执行。于是 as-one 的图像桥**永远收不到图**:上游是文本模型
-    //  没错,但网关本来会把图转成文字证据(见 core/gateway/image-bridge.ts),
-    //  这条能力被客户端那一行声明直接掐死,用户看到的就是「模型不能读图」。
+    // **图像桥开启时**(配了 `route.vision`)→ 一律声明 `["text","image"]`。
+    //   这里声明的是「这个路由**接受**图片附件」,不是「上游模型自己看得见图」。
+    //   宿主按 `inputModalities` 决定要不要把图片交给模型:不声明 image 时它会
+    //   把整块图**替换成** `[image omitted because this model accepts text only;
+    //   …]`(`projectImagesForTextModel`),`read_image` 工具更是直接拒绝 ——
+    //   于是图像桥**永远收不到图**,这条能力被客户端那一行声明直接掐死。
+    //   桥接正是为「看不见图的模型」准备的:图要先到网关,再由网关逐张转文字证据。
     //
-    //  分工是清楚的:
-    //  · 上游自己有视觉(链上有 `supportsVision` 端点)→ 网关**透传**图片,原生读;
-    //  · 上游看不见图 → 网关**桥接**:逐张转成文字证据塞回原位,再发给文本模型。
-    //  两条路都不需要客户端先替网关做决定。
-    inputModalities: ["text", "image"],
+    // **图像桥关闭时** → 只有 `supports_vision === true` 的模型声明 image。
+    //   此时图不会被网关转换,文本模型声明 image 只会收到一张它看不见的图,
+    //   报「模型读不了图」。出问题的正是少数非视觉模型(大部分模型都支持图像,
+    //   所以之前没暴露)—— 与其让它们空收图,不如声明 text,让宿主把图替换成
+    //   占位文本,模型至少知道「这里原本有一张图」。
+    //
+    // 两条路的分工不变:链上有 `supportsVision` 端点 → 透传原生读;没有 → 桥接。
+    // `supports_vision` 基本准确,所以桥关着时按它声明。
+    inputModalities: bridgeEnabled || entry.supports_vision === true ? ["text", "image"] : ["text"],
     systemPromptUpdate: "in-history",
     toolUpdate: "in-history",
   };
@@ -1104,6 +1112,20 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
     }
   }
 
+  /**
+   * 图像桥是否开启 —— 只读**重路由设置的 `vision`**,不额外存一份开关。
+   *
+   * `modelInfoOf` 的输入模态声明要据此分叉(用户 2026-11-29 定案):
+   * 桥开着时一律声明 image(图要先进网关再桥接);桥关着时只对
+   * `supports_vision` 为真的模型声明 image。
+   *
+   * 为什么现读而不是构造时固定:面板保存 `route.vision` 后要**下一个请求**就生效,
+   * 与 `reroute.ts` 的「现读」口径一致。
+   */
+  private bridgeEnabled(): boolean {
+    return this.reroutes().vision !== undefined;
+  }
+
   /** `id` 必须**逐字**等于注册时的 provider,否则宿主判 `INVALID_ADAPTER`。 */
   providerInfo(provider: string): { id: string; name: string } {
     return { id: provider, name: this.providerName };
@@ -1153,8 +1175,9 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
 
   async listModels(): Promise<DshCatalogModelInfo[]> {
     const entries = await this.rt.listModels();
+    const bridge = this.bridgeEnabled();
     return entries.map((entry) => {
-      const info = modelInfoOf(entry, this.provider);
+      const info = modelInfoOf(entry, this.provider, bridge);
       return {
         provider: this.provider,
         id: info.id,
@@ -1174,7 +1197,7 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
     if (!entry) {
       throw new AsOneLlmError(`As One 没有这个模型:${model}`, "INVALID_REQUEST", { status: 404 });
     }
-    return modelInfoOf(entry, provider || this.provider);
+    return modelInfoOf(entry, provider || this.provider, this.bridgeEnabled());
   }
 
   async prepareCall(provider: string, model: string, signal?: AbortSignal): Promise<DshPreparedCall> {
