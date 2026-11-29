@@ -20,6 +20,16 @@ export interface CompactTriggerAgent {
 }
 
 export interface CompactTriggerCompaction {
+  /**
+   * 宿主自动压缩总开关（宿主 BasicCompaction 的 `config.auto`）。
+   *
+   * 为什么需要它：宿主的 `compactIfNeeded()` 本身**不检查** `auto` ——
+   * `auto=false` 只让宿主构造函数跳过 `_registerAutomaticCompaction()`
+   * （不注册 pre-step / request / request-error 监听），方法仍可被外部
+   * 直接调用。网关若照调就等于把用户关闭的自动压缩重新打开，所以调用方
+   * 必须自己检查这个开关。
+   */
+  readonly autoEnabled: boolean;
   compactIfNeeded(
     agent: CompactTriggerAgent,
     trigger: "pressure" | "context-overflow",
@@ -30,6 +40,19 @@ export interface CompactTriggerCompaction {
 export interface CompactTriggerHost {
   compaction?: CompactTriggerCompaction;
   warn?: (message: string, error?: unknown) => void;
+  /** 静默跳过类事件留痕用（宿主 logger 的 debug 档），与 warn 分开。 */
+  debug?: (message: string) => void;
+}
+
+/**
+ * 从宿主 compaction 服务上读 `config.auto`（宿主 BasicCompaction 的
+ * ResolvedConfig 形状不在本插件类型边界内，走 unknown 收窄）。
+ * 读不到（字段缺失 / 形状不符）返回 undefined，由调用方保守兜底为 true。
+ */
+export function readHostAutoEnabled(service: CompactTriggerCompaction): boolean | undefined {
+  const config = (service as unknown as { config?: { auto?: unknown } }).config;
+  const auto = config?.auto;
+  return typeof auto === "boolean" ? auto : undefined;
 }
 
 export interface CompactTrigger {
@@ -65,6 +88,15 @@ export function createCompactTrigger(
       try {
         const host = resolve();
         if (host.compaction && !payload.signal?.aborted) {
+          if (!host.compaction.autoEnabled) {
+            // 用户定案：自带压缩开着才做。auto=false 时宿主不注册自动压缩
+            // 监听，而它的 compactIfNeeded 又不检查 auto —— 网关此时照调
+            // 等于绕过用户关闭自动压缩的意图，静默跳过并留痕。
+            host.debug?.(
+              "[as-one] host compaction disabled (auto=false), skipping internal-switch compaction",
+            );
+            return config;
+          }
           await host.compaction.compactIfNeeded(payload.agent, "pressure", payload.signal);
         }
       } catch (error) {

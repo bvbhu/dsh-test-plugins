@@ -25,7 +25,12 @@ import { AS_ONE_PROVIDER, AsOneLlmAdapter } from "./llm-adapter.js";
 import type { DshAttachmentService } from "./llm-types.js";
 import type { Context } from "./context-types.js";
 import type { AsOneCoreService } from "./core-service.js";
-import { internalSwitch, setCompactHost, type CompactTriggerCompaction } from "./compact-trigger.js";
+import {
+  internalSwitch,
+  setCompactHost,
+  readHostAutoEnabled,
+  type CompactTriggerCompaction,
+} from "./compact-trigger.js";
 import { rerouteSettingsFrom } from "./reroute.js";
 import { applyCompaction } from "./components/compaction/index.js";
 import { createCapacityView } from "./components/capacity.js";
@@ -124,12 +129,23 @@ export function apply(ctx: Context): void {
       setCompactHost({
         compaction: (() => {
           try {
-            return (ctx.get("compaction") as CompactTriggerCompaction | undefined) ?? undefined;
+            const service = (ctx.get("compaction") as CompactTriggerCompaction | undefined) ?? undefined;
+            if (!service) return undefined;
+            // 宿主 BasicCompaction 的 auto=false 时不注册自动压缩监听（其
+            // compactIfNeeded 不检查 auto），网关此时也不应替它触发（用户
+            // 定案：自带压缩开着才做）。读不到 config.auto 时保守按 true
+            // 兜底 —— 拿不到就保持现有行为，避免静默跳过导致功能倒退。
+            const auto = readHostAutoEnabled(service);
+            return {
+              compactIfNeeded: service.compactIfNeeded.bind(service),
+              autoEnabled: auto ?? true,
+            };
           } catch {
             return undefined;
           }
         })(),
         warn: (message, error) => ctx.logger?.warn?.(message, error),
+        debug: (message) => ctx.logger?.debug?.(message),
       });
       try {
         const host = ctx as unknown as {
