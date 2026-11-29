@@ -110,6 +110,21 @@ export function createPanelHost(rt: AsOneRuntime, options: PanelHostOptions = {}
         } catch {
           // 旧文件损坏：退回模板骨架重建，不把损坏内容带进新文件。
         }
+        // 防误清空（用户 m07743 截图暴露的 2026-11-29 绑定被清空回归）：
+        // 面板 UI 在 draft 为空时保存按钮已 disabled，正常操作不会提交空数组；
+        // 若仍收到空数组且现有文件 bindings 是非空数组，说明是误写/异常路径，
+        // 拒绝覆盖真源，要求逐条删除或手动编辑。文件损坏/不存在/读失败时 doc
+        // 仍是模板骨架（空 bindings），此保护不触发，维持原重建行为。
+        if (
+          normalized.length === 0 &&
+          Array.isArray(doc.bindings) &&
+          doc.bindings.length > 0
+        ) {
+          return {
+            ok: false,
+            message: "拒绝保存空绑定表：现有绑定非空，请先逐条删除或手动编辑 bot-bindings.json",
+          };
+        }
         doc.bindings = normalized;
         mkdirSync(dirname(file), { recursive: true });
         writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, "utf8");

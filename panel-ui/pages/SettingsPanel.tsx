@@ -1182,7 +1182,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
       // 这样它与下拉框同为 180px、右端严格对齐。
       control = (
         <input
-          className={"input" + (wide ? " wideInput" : "")}
+          className="input"
           type={kind === "int" || kind === "float" ? "number" : "text"}
           min={spec.min}
           max={spec.max}
@@ -1992,8 +1992,9 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                   {/* 提示音：总开关 + 事件→音效映射（用户 m04768 定案，bot_setting 键 bot.chime.*）
                       ⚠️ 本卡片标签带「（内置名或音频文件路径）」长说明，比常规标签长
                       得多；全局标签列 172px + nowrap 会让长标签横向溢出压到右侧
-                      输入框（用户 m07563 报「提示音部分有元素重叠」）。因此单独给
-                      kv-grid 加 chime-grid，标签列放宽为 minmax(172px, max-content)。 */}
+                      输入框（用户 m07563 报「提示音部分有元素重叠」，m08298 二次
+                      报同型重叠：minmax(172px, max-content) 在 963px 页面仍压字）。
+                      因此单独给 kv-grid 加 chime-grid 分数列布局：标签折行不叠字。 */}
                   <section id="bot-chime" className="card setting-card">
                     <div className="card-head"><h2>提示音</h2></div>
                     <div className="kv-grid chime-grid">
@@ -2045,10 +2046,13 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                     )}
                   </section>
                   {/* 人设注入（用户 m05438 定案，m07761 简化为只留路径）：内容存文件，
-                      路径空 = 不注入；chat 档投递前由 bot-persona 行拼人设段落。 */}
+                      路径空 = 不注入；chat 档投递前由 bot-persona 行拼人设段落。
+                      ⚠️ 标签「人设 · 文件路径（空 = 不注入；相对路径按 ~/.as-one/ 解析）」
+                      很长，固定标签列 + nowrap 会横向溢出压右侧输入框（用户 m07743、
+                      m08298 报重叠），因此单独加 persona-grid 分数列布局（标签折行不叠字）。 */}
                   <section id="bot-persona" className="card setting-card">
                     <div className="card-head"><h2>人设</h2></div>
-                    <div className="kv-grid">
+                    <div className="kv-grid persona-grid">
                       {botSpecsOf("bot.persona").map((s) => botField("bot.persona", s))}
                     </div>
                     {persona ? (
