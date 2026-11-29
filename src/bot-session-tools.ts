@@ -1,5 +1,5 @@
 /**
- * bot-session-tools 行 —— chat / assistant 两档会话共用的五个工具：
+ * bot-session-tools 行 —— bot 三档（聊天 / 群助理 / 个人助理）共用的五个工具：
  *   search_sessions：按标题/ID 子串搜宿主会话；
  *   deliver_message：把本会话的回复直接发回绑定的 QQ 路由
  *                    （2026-11-27 用户定案：私聊与群聊的回复都是调用工具输出，
@@ -15,7 +15,9 @@
  *                    （2026-11-27 移植自旧桥；唤醒只带触发那条消息，
  *                    需要上下文时用它回顾之前聊过什么）。
  *
- * 挂载位置：preset-chat 与 preset-assistant 的 plugins 列表（其余预设不受影响）。
+ * 挂载位置：用户 profile 的单一 preset-bot 预设 plugins 列表（m04768 定案：
+ * 三模式合并为这一个预设，档位差异由 bot-mode-policy 行按 bot-bindings.json
+ * 运行时裁剪工具权限；其余预设不受影响）。
  *
  * 跨行契约：bot-channel 行 provide `asOneBotChannel`；次数状态与 bot-reply
  * 共享（同模块单例）；事件订阅与 bot-chat / bot-assistant 行同签名。

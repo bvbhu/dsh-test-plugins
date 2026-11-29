@@ -120,7 +120,7 @@ export interface OverviewDomain {
     saveBotSettings(payload: Record<string, unknown>): Promise<ApiResult>;
     getBotBindings(): Promise<BotBindingsRead>;
     saveBotBindings(bindings: unknown[]): Promise<ApiResult>;
-    searchBotSessions(query: string, limit?: number): Promise<Array<{ id: string; title: string }>>;
+    searchBotSessions(query: string, limit?: number): Promise<Array<{ id: string; title: string; workspace: string }>>;
     getRequestLog(): Promise<RequestLogStatus>;
     setRequestLog(patch: { enabled?: boolean; content_mode?: RequestLogContentMode }): Promise<ApiResult>;
     getDataDir(): Promise<DataDirInfo>;
@@ -1456,7 +1456,7 @@ function validateSettingWrites(
     },
 
     /** 会话搜索（标题/ID 子串）—— 绑定编辑时的会话选择器。 */
-    async searchBotSessions(query: string, limit?: number): Promise<Array<{ id: string; title: string }>> {
+    async searchBotSessions(query: string, limit?: number): Promise<Array<{ id: string; title: string; workspace: string }>> {
       if (!ctx.botBindings) return [];
       return ctx.botBindings.searchSessions(query, limit);
     },

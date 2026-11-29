@@ -16,7 +16,9 @@
  * 字段：
  *   route    必填，`private:<QQ号>` 或 `group:<群号>`
  *   session  必填，会话 ID（可只写前 8 位以上的唯一前缀）或会话标题
- *   mode     'chat'（缺省）| 'assistant'
+ *   mode     'chat'（聊天档，缺省）| 'group-assistant'（群助理档）| 'personal-assistant'（个人助理档；
+ *            旧值 'assistant' 按个人助理档迁移）
+ *   workspace 可选，绑定会话的工作区（projcache cwd 或 slug）；面板显示「工作区短名/标题」用
  *   wakeWords 可选，聊天档群聊唤醒词；缺省用默认词表
  *   schedule 可选，定时唤醒：字符串间隔（如 "30m"）或 { every: "30m", prompt: "..." }
  *
@@ -26,8 +28,8 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
-/** 绑定档位。 */
-export type BotBindMode = "chat" | "assistant";
+/** 绑定档位（用户 m04768 定案：聊天 / 群助理 / 个人助理三档；旧 'assistant' 迁移为 personal-assistant）。 */
+export type BotBindMode = "chat" | "group-assistant" | "personal-assistant";
 
 /** 默认唤醒词（与旧版角色卡一致；群聊命中任一即唤醒）。 */
 export const DEFAULT_WAKE_WORDS = ["爱莉", "爱莉希雅", "昔涟", "elysia", "cyrene"];
@@ -41,6 +43,11 @@ export interface BotBinding {
 	/** 文件里写的原值（ID / 前缀 / 标题）。 */
 	session: string;
 	mode: BotBindMode;
+	/**
+	 * 绑定会话的工作区（projcache record.identity.cwd，回退 slug 目录名）。
+	 * 面板显示「工作区短名/标题」用；旧绑定缺省时由 workspaceOfSession 兜底解析。
+	 */
+	workspace?: string;
 	wakeWords: string[];
 	schedule: { everySeconds: number; prompt: string } | null;
 }
@@ -78,7 +85,7 @@ export const BINDINGS_TEMPLATE = {
 		"改完保存即生效（按文件修改时间热读，无需重启）。",
 		"route: private:<QQ号> 或 group:<群号>；未列出的聊天不会唤醒任何会话（消息直接丢弃）。",
 		"session: DSH 会话 ID（可写前 8 位以上的唯一前缀）或会话标题。",
-		"mode: chat（聊天档：私聊视为 @ 全部唤醒；群聊需 @ 或命中唤醒词）| assistant（助理档：私聊唤醒、群聊仅 @）。",
+		"mode: chat（聊天档：私聊视为 @ 全部唤醒；群聊需 @ 或命中唤醒词）| group-assistant（群助理档：群聊需 @ 或命中唤醒词）| personal-assistant（个人助理档：私聊唤醒、群聊仅 @；旧值 assistant 按此档迁移）。",
 		"wakeWords / schedule 可选；schedule 支持 \"30m\" 或 { \"every\": \"30m\", \"prompt\": \"...\" }。",
 	],
 	_示例: {
@@ -157,7 +164,7 @@ export function normalizeBinding(raw: unknown, index: number): { binding: BotBin
 	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
 		return { binding: null, error: `bindings[${index}] 不是对象` };
 	}
-	const entry = raw as { route?: unknown; session?: unknown; mode?: unknown; wakeWords?: unknown; schedule?: unknown };
+	const entry = raw as { route?: unknown; session?: unknown; mode?: unknown; workspace?: unknown; wakeWords?: unknown; schedule?: unknown };
 	const route = String(entry.route ?? "").trim();
 	const session = String(entry.session ?? "").trim();
 	if (!/^(private|group):.+$/.test(route)) {
@@ -166,7 +173,13 @@ export function normalizeBinding(raw: unknown, index: number): { binding: BotBin
 	if (session === "") {
 		return { binding: null, error: `bindings[${index}] 缺少 session` };
 	}
-	const mode: BotBindMode = entry.mode === "assistant" ? "assistant" : "chat";
+	// 三档解析：旧 'assistant' 迁移为 personal-assistant；其余未知值落回 chat（聊天档）。
+	const modeRaw = String(entry.mode ?? "").trim();
+	const mode: BotBindMode =
+		modeRaw === "group-assistant" || modeRaw === "personal-assistant" || modeRaw === "assistant"
+			? modeRaw === "assistant" ? "personal-assistant" : modeRaw as BotBindMode
+			: "chat";
+	const workspace = typeof entry.workspace === "string" ? entry.workspace.trim() : "";
 	const wakeWords = parseWakeWords(entry.wakeWords);
 	let schedule: BotBinding["schedule"] = null;
 	const rawSchedule = entry.schedule;
@@ -181,7 +194,17 @@ export function normalizeBinding(raw: unknown, index: number): { binding: BotBin
 			schedule = { everySeconds: every, prompt };
 		}
 	}
-	return { binding: { route, session, mode, wakeWords, schedule }, error: "" };
+	return {
+		binding: {
+			route,
+			session,
+			mode,
+			...(workspace !== "" ? { workspace } : {}),
+			wakeWords,
+			schedule,
+		},
+		error: "",
+	};
 }
 
 /** 解析整份文档（不做文件 IO，便于单测）。 */
@@ -248,10 +271,38 @@ export function bindingFor(bindings: BotBinding[], route: string): BotBinding | 
 	return bindings.find((binding) => binding.route === route);
 }
 
-/** 会话 id / 前缀 / 标题解析缓存（按 DSH_HOME 分键，30 秒）。 */
-const resolveCache = { home: "", at: 0, ids: [] as string[], titles: new Map<string, string>() };
+/**
+ * 聊天档唤醒语义：chat 与 group-assistant 共用 bot-chat 行的群唤醒规则
+ * （群聊 @ 或命中唤醒词 + 定时唤醒）；personal-assistant 走 bot-assistant 行。
+ */
+export function isChatWakeMode(mode: BotBindMode): boolean {
+	return mode === "chat" || mode === "group-assistant";
+}
 
-/** 扫 DSH 会话目录 + 投影缓存，得到 id 与标题索引。 */
+/** 会话 id / 前缀 / 标题解析缓存（按 DSH_HOME 分键，30 秒）。 */
+const resolveCache = {
+	home: "",
+	at: 0,
+	ids: [] as string[],
+	titles: new Map<string, string>(),
+	/** 会话 → 工作区（projcache cwd 优先，回退 slug 解码；面板「工作区短名」用）。 */
+	workspaces: new Map<string, string>(),
+};
+
+/**
+ * slug 目录名 → 工作区名（best-effort 解码）。
+ * DSH 把会话按工作区 slug 分目录，形如 `--D-projects-as-one--`：
+ * 外层 `--` 是包裹标记，内部 `\` → `-`、空格 → `~0020`（真实路径里的连字符无法与
+ * 路径分隔区分开，因此只做展示级解码，不还原完整路径——精确 cwd 一律以 projcache 为准）。
+ */
+function decodeWorkspaceSlug(slug: string): string {
+	let text = slug;
+	if (text.startsWith("--")) text = text.slice(2);
+	if (text.endsWith("--")) text = text.slice(0, -2);
+	return text.replace(/~0020/g, " ");
+}
+
+/** 扫 DSH 会话目录 + 投影缓存，得到 id、标题与工作区索引。 */
 function refreshSessionIndex(env: NodeJS.ProcessEnv): void {
 	const now = Date.now();
 	const home = String(env.DSH_HOME ?? "").trim() || join(homedir(), ".dsh");
@@ -260,6 +311,8 @@ function refreshSessionIndex(env: NodeJS.ProcessEnv): void {
 	resolveCache.at = now;
 	const ids = new Set<string>();
 	const titles = new Map<string, string>();
+	/** slug → 该 slug 下扫到的会话 id（projcache 缺 cwd 时回退用）。 */
+	const slugOf = new Map<string, string>();
 	try {
 		const sessionsDir = join(home, "sessions");
 		for (const slug of readdirSync(sessionsDir)) {
@@ -271,12 +324,16 @@ function refreshSessionIndex(env: NodeJS.ProcessEnv): void {
 				continue;
 			}
 			for (const name of entries) {
-				if (name.startsWith("session-")) ids.add(name);
+				if (name.startsWith("session-")) {
+					ids.add(name);
+					if (!slugOf.has(name)) slugOf.set(name, slug);
+				}
 			}
 		}
 	} catch {
 		// 没有 sessions 目录：只靠投影缓存。
 	}
+	const workspaces = new Map<string, string>();
 	try {
 		const projDir = join(home, "storages", "session_projcache", "sessions");
 		for (const name of readdirSync(projDir)) {
@@ -288,6 +345,8 @@ function refreshSessionIndex(env: NodeJS.ProcessEnv): void {
 				const raw = record?.record?.rows?.title;
 				const title = typeof raw === "string" ? raw : typeof raw?.val === "string" ? raw.val : "";
 				if (title.trim() !== "") titles.set(id, title.trim());
+				const cwd = record?.record?.identity?.cwd;
+				if (typeof cwd === "string" && cwd.trim() !== "") workspaces.set(id, cwd.trim());
 			} catch {
 				// 单个投影文件坏掉跳过。
 			}
@@ -295,14 +354,22 @@ function refreshSessionIndex(env: NodeJS.ProcessEnv): void {
 	} catch {
 		// 没有投影缓存。
 	}
+	// projcache 没记 cwd 的会话回退 slug 解码（目录 slug 是工作区的展示级名）。
+	for (const [id, slug] of slugOf) {
+		if (workspaces.has(id)) continue;
+		workspaces.set(id, decodeWorkspaceSlug(slug));
+	}
 	resolveCache.ids = [...ids];
 	resolveCache.titles = titles;
+	resolveCache.workspaces = workspaces;
 }
 
 /** 搜索结果里的一条会话。 */
 export interface SessionSummary {
 	id: string;
 	title: string;
+	/** 工作区（projcache cwd 或 slug 解码名）；找不到为空串。 */
+	workspace: string;
 }
 
 /** 标题/ID 子串搜索：全等 → 前缀 → 子串，按命中质量排序。 */
@@ -326,10 +393,21 @@ export function searchSessions(
 		else if (lowerTitle.startsWith(want) || lowerId.startsWith(want)) rank = 1;
 		else if (lowerTitle.includes(want) || lowerId.includes(want)) rank = 2;
 		else continue;
-		out.push({ id, title, rank });
+		out.push({ id, title, workspace: resolveCache.workspaces.get(id) ?? "", rank });
 	}
 	out.sort((a, b) => a.rank - b.rank);
-	return out.slice(0, Math.max(1, Math.min(100, limit))).map(({ id, title }) => ({ id, title }));
+	return out.slice(0, Math.max(1, Math.min(100, limit))).map(({ id, title, workspace }) => ({ id, title, workspace }));
+}
+
+/**
+ * 取会话的工作区（projcache cwd 优先，回退 slug 解码）。
+ * 绑定里没存 workspace、又要显示「工作区短名」时的兜底（30 秒索引缓存）。
+ */
+export function workspaceOfSession(id: string, env: NodeJS.ProcessEnv = process.env): string {
+	const want = String(id ?? "").trim();
+	if (want === "") return "";
+	refreshSessionIndex(env);
+	return resolveCache.workspaces.get(want) ?? "";
 }
 
 /** 会话引用解析：全 ID → 唯一前缀 → 标题（全等优先，其次唯一子串）。 */

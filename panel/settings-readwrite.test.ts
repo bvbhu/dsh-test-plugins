@@ -146,7 +146,7 @@ describe("bot_setting 读写", () => {
     expect([...setting.rows.keys()].some((k) => k.startsWith("bot."))).toBe(false);
   });
 
-  it("getBotSettings 按两段段名分组（bot.channel / bot.mhy / bot.tier / bot.wakeup / bot.persona）", async () => {
+  it("getBotSettings 按两段段名分组（bot.channel / bot.mhy / bot.tier / bot.wakeup / bot.persona / bot.chime）", async () => {
     // 回归：段名曾按第一个点截断，全部落进 "bot"，而设置页按 bot.channel 读值
     // → 所有 Bot 字段显示为空（用户 m01738 截图的空表单）。
     const botSetting = makeRepo({ "bot.channel.snowLuma.port": "63717" });
@@ -156,6 +156,7 @@ describe("bot_setting 读写", () => {
 
     expect(Object.keys(read.sections).sort()).toEqual([
       "bot.channel",
+      "bot.chime",
       "bot.mhy",
       "bot.owner",
       "bot.persona",
@@ -171,6 +172,10 @@ describe("bot_setting 读写", () => {
     // 人设键（用户 m05438）：默认关闭、路径为空 = 不注入。
     expect(read.sections["bot.persona"]?.["bot.persona.enabled"]).toBe("0");
     expect(read.sections["bot.persona"]?.["bot.persona.path"]).toBe("");
+    // 提示音键（用户 m04768）：总开关默认开、事件音效缺省 = 事件同名。
+    expect(read.sections["bot.chime"]?.["bot.chime.enabled"]).toBe("1");
+    expect(read.sections["bot.chime"]?.["bot.chime.sound.done"]).toBe("done");
+    expect(read.sections["bot.chime"]?.["bot.chime.sound.question"]).toBe("question");
   });
 
   it("saveBotSettings 校验后写 bot_setting,与 setting 解耦", async () => {

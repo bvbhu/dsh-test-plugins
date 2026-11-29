@@ -524,4 +524,36 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
     kind: "str",
     label: "人设 · 文件路径（空 = 不注入；相对路径按 ~/.as-one/ 解析）",
   },
+  // 提示音（用户 m04768 定案：总开关 + 事件→音效映射可配置）。bot-notify 行
+  // 入队前读这三个键；音效资产固定三段（done/question/error），映射可改。
+  {
+    key: "bot.chime.enabled",
+    def: "1",
+    kind: "bool",
+    label: "提示音 · 总开关",
+  },
+  {
+    key: "bot.chime.sound.done",
+    def: "done",
+    kind: "enum",
+    label: "提示音 · 会话完成",
+    options: [
+      { value: "none", label: "静音" },
+      { value: "done", label: "完成音" },
+      { value: "question", label: "注意音" },
+      { value: "error", label: "错误音" },
+    ],
+  },
+  {
+    key: "bot.chime.sound.question",
+    def: "question",
+    kind: "enum",
+    label: "提示音 · 提问/授权",
+    options: [
+      { value: "none", label: "静音" },
+      { value: "done", label: "完成音" },
+      { value: "question", label: "注意音" },
+      { value: "error", label: "错误音" },
+    ],
+  },
 ];

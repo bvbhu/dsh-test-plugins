@@ -30,7 +30,7 @@ function ctxWith(botBindings?: PanelContext["botBindings"]): PanelContext {
 const loaded = {
   file: "/home/.as-one/bot-bindings.json",
   bindings: [
-    { route: "private:123", session: "session-a", mode: "assistant", wakeWords: ["爱莉"], schedule: null },
+    { route: "private:123", session: "session-a", mode: "personal-assistant", wakeWords: ["爱莉"], schedule: null },
   ],
   errors: [],
 } satisfies {
@@ -38,7 +38,7 @@ const loaded = {
   bindings: Array<{
     route: string;
     session: string;
-    mode: "chat" | "assistant";
+    mode: "chat" | "group-assistant" | "personal-assistant";
     wakeWords: string[];
     schedule: { everySeconds: number; prompt: string } | null;
   }>;
@@ -72,9 +72,9 @@ describe("getBotBindings / saveBotBindings / searchBotSessions", () => {
   });
 
   it("搜索：透传宿主 searchSessions", async () => {
-    const dom = createOverviewDomain(ctxWith({ load: () => loaded, save: () => ({ ok: true, message: "" }), searchSessions: (q, l) => [{ id: "session-a", title: "标题" }] }), deps);
+    const dom = createOverviewDomain(ctxWith({ load: () => loaded, save: () => ({ ok: true, message: "" }), searchSessions: (q, l) => [{ id: "session-a", title: "标题", workspace: "slug-a" }] }), deps);
     const hits = await dom.methods.searchBotSessions("标题", 10);
-    expect(hits).toEqual([{ id: "session-a", title: "标题" }]);
+    expect(hits).toEqual([{ id: "session-a", title: "标题", workspace: "slug-a" }]);
   });
 
   it("宿主未注入能力：读明确报错、写 ok:false、搜索返回空", async () => {

@@ -238,6 +238,8 @@ export function apply(ctx: Context): void {
 		| undefined;
 	/** core 只有 subagentSessions(id 集合)，parent→children 映射本行自己维护。 */
 	const subagentSessions = core?.subagentSessions ?? new Set<string>();
+	/** bot 组配置统一真源 = bot_setting 表（用户 m02265/m02331 定案）：提示音配置读它。 */
+	const botSetting = core?.runtime?.db?.botSetting;
 	const childrenByParent = new Map<string, Set<string>>();
 
 	const bot = (ctx as unknown as { get(name: string): unknown }).get(
@@ -331,21 +333,49 @@ export function apply(ctx: Context): void {
 
 	/**
 	 * 提示音队列（dsh-chime 合并）：通知真正发出时入队，client 半每 250ms
-	 * 经 `/as-one/chime/poll` 取走播放。音效映射：会话完成 → done；
-	 * 提问/授权 → question（都需要主人回来看，同一支「注意」音）。
-	 * 只在 sendOwner 的通知点位传 chime，主人后续回话/失败提示不鸣音。
+	 * 经 `/as-one/chime/poll` 取走播放。事件 → 音效映射（用户 m04768 定案：
+	 * 总开关 bot.chime.enabled + 每事件音效 bot.chime.sound.<event> 可配置，
+	 * 值 done/question/error/none；缺省 = 事件同名（历史行为），none = 静音）。
+	 * 只在 sendOwner 的通知点位传 chimeEvent，主人后续回话/失败提示不鸣音。
 	 */
+	/** 可选音效名 = 三段资产（done/question/error）；none = 静音。 */
+	const SOUND_NAMES = new Set(["done", "question", "error"]);
 	const chimePending: { sound: string; at: number }[] = [];
-	const pushChime = (sound: string): void => {
+	const readChimeKey = (key: string): string | null => {
+		try {
+			const v = botSetting?.get(key)?.v;
+			return typeof v === "string" ? v : null;
+		} catch {
+			return null;
+		}
+	};
+	/** 总开关：bot.chime.enabled='0'/'false' 关闭；缺键 = 开（历史行为）。 */
+	const chimeEnabled = (): boolean => {
+		const v = readChimeKey("bot.chime.enabled");
+		if (v === null || v.trim() === "") return true;
+		return !["0", "false", "off", "no"].includes(v.trim().toLowerCase());
+	};
+	/** 事件 → 音效名（none/未知值兜底：none 静音，未知回落事件同名不吞音）。 */
+	const chimeSoundOf = (event: string): string | null => {
+		const raw = readChimeKey(`bot.chime.sound.${event}`);
+		if (raw === null || raw.trim() === "") return event;
+		const v = raw.trim().toLowerCase();
+		if (v === "none") return null;
+		return SOUND_NAMES.has(v) ? v : event;
+	};
+	const pushChimeEvent = (event: string): void => {
+		if (!chimeEnabled()) return;
+		const sound = chimeSoundOf(event);
+		if (sound === null) return;
 		chimePending.push({ sound, at: Date.now() });
 		if (chimePending.length > 30) chimePending.splice(0, chimePending.length - 30);
 	};
 
-	const sendOwner = (text: string, chime?: string): void => {
+	const sendOwner = (text: string, chimeEvent?: string): void => {
 		// 总开关关闭时连通知也不发（严格静默）—— 音效同样不发。
 		const owner = ownerQQ();
 		if (config?.isWakeupEnabled && !config.isWakeupEnabled(owner, "private")) return;
-		if (chime !== undefined) pushChime(chime);
+		if (chimeEvent !== undefined) pushChimeEvent(chimeEvent);
 		void Promise.resolve(bot.send({ kind: "private", id: owner }, text)).catch((err: unknown) => {
 			ctx.logger?.warn?.("[as-one] bot-notify send failed:", err);
 		});

@@ -4682,6 +4682,75 @@ body {
   flex-wrap: wrap;
   gap: 10px;
 }
+/* 会话选择器（用户 m04768 定案）：输入框 + 浏览按钮 + 绝对定位下拉。 */
+.session-field {
+  position: relative;
+  flex: 1 1 240px;
+}
+.session-field > .input {
+  padding-right: 64px;
+}
+.session-field > .rowBtn {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 2px 8px;
+  font-size: 12px;
+}
+.session-field.invalid > .input {
+  border-color: var(--danger, #d33);
+}
+.session-pop {
+  position: absolute;
+  z-index: 20;
+  left: 0;
+  right: 0;
+  top: 100%;
+  margin: 4px 0 0;
+  padding: 4px;
+  list-style: none;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface, #fff);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.18);
+  max-height: 240px;
+  overflow: auto;
+}
+.session-pop-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+}
+.session-pop-item:hover {
+  background: var(--surface-deep, #f2f4f7);
+}
+.session-pop-title {
+  font-size: 12px;
+}
+.session-pop-id {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-soft);
+  word-break: break-all;
+}
+/* 「更多」折叠行：唤醒词 / 定时唤醒。 */
+.binding-extra {
+  flex: 1 1 100%;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px 14px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border);
+}
 
 /* ── 分级/唤醒名单编辑器（JSON 数组 → 可增删列表；2026-11-29 定案） ── */
 .route-list-editor {

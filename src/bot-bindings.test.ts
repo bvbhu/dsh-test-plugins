@@ -18,7 +18,9 @@ import {
 	parseInterval,
 	parseWakeWords,
 	resolveSessionRef,
+	searchSessions,
 	targetOfRoute,
+	workspaceOfSession,
 } from "./bot-bindings.js";
 
 const temps: string[] = [];
@@ -75,8 +77,31 @@ describe("绑定条目归一化", () => {
 			{ route: "private:2", session: "session-b", mode: "assistant", schedule: { every: "2h", prompt: "说一句" } },
 			1,
 		);
-		expect(binding!.mode).toBe("assistant");
+		expect(binding!.mode).toBe("personal-assistant");
 		expect(binding!.schedule).toEqual({ everySeconds: 7200, prompt: "说一句" });
+	});
+
+	it("三档：chat / group-assistant / personal-assistant；旧 assistant 迁移；未知值落 chat", () => {
+		expect(normalizeBinding({ route: "private:1", session: "s", mode: "chat" }, 0).binding!.mode).toBe("chat");
+		expect(normalizeBinding({ route: "private:1", session: "s", mode: "group-assistant" }, 0).binding!.mode).toBe(
+			"group-assistant",
+		);
+		expect(normalizeBinding({ route: "private:1", session: "s", mode: "personal-assistant" }, 0).binding!.mode).toBe(
+			"personal-assistant",
+		);
+		expect(normalizeBinding({ route: "private:1", session: "s", mode: "assistant" }, 0).binding!.mode).toBe(
+			"personal-assistant",
+		);
+		expect(normalizeBinding({ route: "private:1", session: "s", mode: "乱写" }, 0).binding!.mode).toBe("chat");
+		expect(normalizeBinding({ route: "private:1", session: "s" }, 0).binding!.mode).toBe("chat");
+	});
+
+	it("workspace：非空保留，空/缺失省略", () => {
+		expect(normalizeBinding({ route: "private:1", session: "s", workspace: "D:\\projects\\as-one" }, 0).binding).toMatchObject({
+			workspace: "D:\\projects\\as-one",
+		});
+		expect(normalizeBinding({ route: "private:1", session: "s", workspace: "  " }, 0).binding).not.toHaveProperty("workspace");
+		expect(normalizeBinding({ route: "private:1", session: "s" }, 0).binding).not.toHaveProperty("workspace");
 	});
 
 	it("非法 route / 缺 session 报错", () => {
@@ -137,15 +162,20 @@ describe("绑定表文件加载", () => {
 });
 
 describe("会话引用解析", () => {
-	function homeWithSession(id: string, title = ""): string {
+	function homeWithSession(id: string, title = "", cwd = ""): string {
 		const home = mkTmp();
 		mkdirSync(join(home, "sessions", "slug-a", id), { recursive: true });
-		if (title !== "") {
+		if (title !== "" || cwd !== "") {
 			const proj = join(home, "storages", "session_projcache", "sessions");
 			mkdirSync(proj, { recursive: true });
 			writeFileSync(
 				join(proj, `${id}.json`),
-				JSON.stringify({ record: { rows: { title: { ver: 1, seq: 1, val: title } } } }),
+				JSON.stringify({
+					record: {
+						rows: { title: { ver: 1, seq: 1, val: title } },
+						identity: cwd !== "" ? { cwd } : {},
+					},
+				}),
 				"utf8",
 			);
 		}
@@ -159,5 +189,31 @@ describe("会话引用解析", () => {
 		expect(resolveSessionRef("session-abc", env)).toBe("session-abc12345");
 		expect(resolveSessionRef("键盘调试", env)).toBe("session-abc12345");
 		expect(resolveSessionRef("不存在", env)).toBe("");
+	});
+
+	it("工作区：projcache cwd 优先；缺 cwd 回退 slug 解码", () => {
+		const home = mkTmp();
+		mkdirSync(join(home, "sessions", "slug-a", "session-cwd0001"), { recursive: true });
+		mkdirSync(join(home, "sessions", "--D-projects-as-one--", "session-slugonly"), { recursive: true });
+		const proj = join(home, "storages", "session_projcache", "sessions");
+		mkdirSync(proj, { recursive: true });
+		writeFileSync(
+			join(proj, "session-cwd0001.json"),
+			JSON.stringify({ record: { identity: { cwd: "D:\\projects\\as-one" } } }),
+			"utf8",
+		);
+		const env = { DSH_HOME: home } as NodeJS.ProcessEnv;
+		expect(workspaceOfSession("session-cwd0001", env)).toBe("D:\\projects\\as-one");
+		expect(workspaceOfSession("session-slugonly", env)).toBe("D-projects-as-one");
+		expect(workspaceOfSession("session-不存在", env)).toBe("");
+		expect(workspaceOfSession("", env)).toBe("");
+	});
+
+	it("searchSessions 结果带工作区", () => {
+		const home = homeWithSession("session-sr00001", "标题甲", "D:\\projects\\bot");
+		const env = { DSH_HOME: home } as NodeJS.ProcessEnv;
+		const hits = searchSessions("标题甲", env);
+		expect(hits).toHaveLength(1);
+		expect(hits[0]).toMatchObject({ id: "session-sr00001", title: "标题甲", workspace: "D:\\projects\\bot" });
 	});
 });

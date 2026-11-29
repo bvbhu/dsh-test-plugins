@@ -73,6 +73,7 @@ const entries = [
   { entry: "src/bot-chat-row.ts", out: "bot-chat.js" },
   { entry: "src/bot-assistant-row.ts", out: "bot-assistant.js" },
   { entry: "src/bot-session-tools.ts", out: "bot-session-tools.js" },
+  { entry: "src/bot-mode-policy-row.ts", out: "bot-mode-policy.js" },
   { entry: "src/bot-notify-row.ts", out: "bot-notify.js" },
   { entry: "src/bot-persona-row.ts", out: "bot-persona.js" },
   { entry: "src/channel-trae-row.ts", out: "channel-trae.js" },

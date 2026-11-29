@@ -101,8 +101,8 @@ export interface PanelContext {
    * 可选：纯面板测试 / 老装配点没有它，相关方法返回明确的「能力不可用」。
    */
   botBindings?: {
-    load(): { file: string; bindings: Array<{ route: string; session: string; mode: "chat" | "assistant"; wakeWords: string[]; schedule: { everySeconds: number; prompt: string } | null }>; errors: string[] };
+    load(): { file: string; bindings: Array<{ route: string; session: string; mode: "chat" | "group-assistant" | "personal-assistant"; workspace?: string; wakeWords: string[]; schedule: { everySeconds: number; prompt: string } | null }>; errors: string[] };
     save(rawBindings: unknown[]): { ok: boolean; message: string; errors?: string[] };
-    searchSessions(query: string, limit?: number): Array<{ id: string; title: string }>;
+    searchSessions(query: string, limit?: number): Array<{ id: string; title: string; workspace: string }>;
   };
 }

@@ -352,7 +352,7 @@ export function createPanelApi(): RendererApi {
       return call<ApiResult>("saveBotBindings", bindings);
     },
     async searchBotSessions(query: string, limit?: number) {
-      return call<Array<{ id: string; title: string }>>("searchBotSessions", query, limit);
+      return call<Array<{ id: string; title: string; workspace: string }>>("searchBotSessions", query, limit);
     },
     // 请求日志
     async getRequestLog() {

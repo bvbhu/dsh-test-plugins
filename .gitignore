@@ -45,5 +45,8 @@ README.legacy.md
 commit-msg.txt
 
 
-# ╣Вйт╫ьм╪(╠╬╣ьяИйусц,╡╩хК©Б)
+# О©╫О©╫О©╫т╫О©╫м╪(О©╫О©╫О©╫О©╫О©╫О©╫О©╫О©╫О©╫О©╫,О©╫О©╫О©╫О©╫О©╫)
 .screens/
+
+# update-as-one.mjs backup output (local rollback only, not committed)
+.update-backup/

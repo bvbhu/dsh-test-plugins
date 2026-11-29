@@ -363,6 +363,257 @@ function ProfileCard(props: {
   );
 }
 
+/** seconds → 人读文案（与后端 formatInterval 的口径一致）。 */
+function formatScheduleEvery(seconds: number): string {
+  if (seconds % 86400 === 0) return `${seconds / 86400}d`;
+  if (seconds % 3600 === 0) return `${seconds / 3600}h`;
+  if (seconds % 60 === 0) return `${seconds / 60}m`;
+  return `${seconds}s`;
+}
+
+/** 工作区路径 → 短名（末段；Windows 反斜杠与正斜杠都吃）。 */
+function shortWorkspace(cwd: string): string {
+  const seg = cwd.split(/[\\/]/).filter(Boolean).pop();
+  return seg && seg.trim() !== "" ? seg : cwd;
+}
+
+/** 会话选择器：输入即搜（复用 searchBotSessions），下拉可浏览；解析失败标红但不阻止保存（用户 m04768 定案）。 */
+function SessionPicker(props: { value: string; onChange: (session: string) => void; busy: boolean }): React.JSX.Element {
+  const [results, setResults] = React.useState<Array<{ id: string; title: string; workspace: string }>>([]);
+  const [open, setOpen] = React.useState(false);
+  const [searched, setSearched] = React.useState(false);
+  const timer = React.useRef<number | undefined>(undefined);
+
+  // value 命中搜索结果（全等或前缀）→ 视为已解析；空值不标红。
+  const resolved = React.useMemo(() => {
+    const v = props.value.trim();
+    if (v === "") return null;
+    const hits = results.filter((r) => r.id === v || r.id.startsWith(v));
+    return hits.length > 0 ? hits : null;
+  }, [props.value, results]);
+
+  // 输入防抖 300ms 触发服务端搜索；搜索失败按「未解析」处理（不阻塞保存）。
+  React.useEffect(() => {
+    if (timer.current !== undefined) clearTimeout(timer.current);
+    if (props.value.trim() === "") {
+      setResults([]);
+      setSearched(false);
+      return;
+    }
+    timer.current = window.setTimeout(() => {
+      void rendererApi
+        .searchBotSessions(props.value, 50)
+        .then((hits) => {
+          setResults(hits);
+          setSearched(true);
+        })
+        .catch(() => {
+          setResults([]);
+          setSearched(true);
+        });
+    }, 300);
+    return () => {
+      if (timer.current !== undefined) clearTimeout(timer.current);
+    };
+  }, [props.value]);
+
+  const display = resolved ? `${shortWorkspace(resolved[0]!.workspace)} / ${resolved[0]!.title}` : props.value;
+  return (
+    <label className={`binding-field session-field${resolved === null && searched && props.value.trim() !== "" ? " invalid" : ""}`}>
+      <span>会话</span>
+      <input
+        className="input"
+        placeholder="会话 ID / 前缀 / 标题，或点右侧浏览"
+        value={display}
+        disabled={props.busy}
+        onFocus={() => setOpen(true)}
+        onChange={(ev) => props.onChange(ev.target.value)}
+      />
+      <button
+        type="button"
+        className="rowBtn"
+        disabled={props.busy}
+        onClick={() => {
+          setOpen((v) => !v);
+          if (!open && props.value.trim() !== "") {
+            void rendererApi.searchBotSessions(props.value, 50).then((hits) => setResults(hits)).catch(() => setResults([]));
+          }
+        }}
+      >
+        浏览
+      </button>
+      {open ? (
+        <ul className="session-pop">
+          {results.length === 0 ? (
+            <li className="hint">无匹配会话（仍可按原样保存）</li>
+          ) : (
+            results.map((hit) => (
+              <li key={hit.id}>
+                <button
+                  type="button"
+                  className="session-pop-item"
+                  disabled={props.busy}
+                  onClick={() => {
+                    props.onChange(hit.id);
+                    setOpen(false);
+                  }}
+                >
+                  <span className="session-pop-title">{shortWorkspace(hit.workspace)} / {hit.title}</span>
+                  <span className="session-pop-id">{hit.id}</span>
+                </button>
+              </li>
+            ))
+          )}
+        </ul>
+      ) : null}
+      {resolved === null && searched && props.value.trim() !== "" ? <span className="hint">未在会话索引中匹配到，仍可按原样保存</span> : null}
+    </label>
+  );
+}
+
+/** 一条绑定的单行表单：路由（私聊/群 + 号码）/ 档位 / 绑定会话 / 删除（用户 m04768 定案）。
+ *  唤醒词与定时唤醒收进「更多」折叠行：聊天档的定时 tick 只在 chat 档生效。 */
+function BindingRow(props: {
+  row: BotBindingsRead["bindings"][number];
+  index: number;
+  busy: boolean;
+  onPatch: (patch: Partial<BotBindingsRead["bindings"][number]>) => void;
+  onRemove: () => void;
+  setScheduleEvery: (fn: (prev: Record<number, string>) => Record<number, string>) => void;
+}): React.JSX.Element {
+  const [more, setMore] = React.useState(false);
+  const kind = props.row.route.startsWith("group:") ? "group" : "private";
+  const number = kind === "group" ? props.row.route.slice(6) : props.row.route.slice(8);
+  const scheduleOn = props.row.schedule !== null;
+  const everyText = props.row.schedule ? formatScheduleEvery(props.row.schedule.everySeconds) : "30m";
+  return (
+    <li className="binding-row" key={props.index}>
+      <div className="binding-grid">
+        <label className="binding-field">
+          <span>路由</span>
+          <select
+            className="input selectInput"
+            value={kind}
+            disabled={props.busy}
+            onChange={(ev) => props.onPatch({ route: `${ev.target.value}:${number}` })}
+          >
+            <option value="private">私聊</option>
+            <option value="group">群</option>
+          </select>
+        </label>
+        <label className="binding-field">
+          <span>号码</span>
+          <input
+            className="input"
+            placeholder="QQ号 / 群号"
+            value={number}
+            disabled={props.busy}
+            onChange={(ev) => props.onPatch({ route: `${kind}:${ev.target.value}` })}
+          />
+        </label>
+        <label className="binding-field">
+          <span>模式</span>
+          <select
+            className="input selectInput"
+            value={props.row.mode}
+            disabled={props.busy}
+            onChange={(ev) =>
+              props.onPatch({ mode: ev.target.value as "chat" | "group-assistant" | "personal-assistant" })
+            }
+          >
+            <option value="chat">聊天</option>
+            <option value="group-assistant">群助理</option>
+            <option value="personal-assistant">个人助理</option>
+          </select>
+        </label>
+        <SessionPicker value={props.row.session} busy={props.busy} onChange={(session) => props.onPatch({ session })} />
+        <button type="button" className="rowBtn danger" disabled={props.busy} onClick={props.onRemove}>
+          删除
+        </button>
+        <button type="button" className="rowBtn" disabled={props.busy} onClick={() => setMore((v) => !v)}>
+          {more ? "收起" : "更多（唤醒词 / 定时）"}
+        </button>
+      </div>
+      {more ? (
+        <div className="binding-extra">
+          {props.row.mode !== "personal-assistant" ? (
+            <label className="binding-field">
+              <span>唤醒词（逗号分隔）</span>
+              <input
+                className="input"
+                placeholder="爱莉, 爱莉希雅"
+                value={props.row.wakeWords.join(", ")}
+                disabled={props.busy}
+                onChange={(ev) =>
+                  props.onPatch({
+                    wakeWords: ev.target.value.split(/[,，、]/).map((w) => w.trim()).filter(Boolean),
+                  })
+                }
+              />
+            </label>
+          ) : null}
+          {props.row.mode === "chat" ? (
+            <>
+              <label className="binding-field">
+                <span>定时唤醒</span>
+                <label className="setting-check">
+                  <input
+                    type="checkbox"
+                    className="checkInput"
+                    checked={scheduleOn}
+                    disabled={props.busy}
+                    onChange={(ev) =>
+                      props.onPatch({
+                        schedule: ev.target.checked
+                          ? {
+                              everySeconds: 1800,
+                              prompt: "（定时唤醒）现在主动说一句话，像平常一样自然。",
+                            }
+                          : null,
+                      })
+                    }
+                  />
+                  {scheduleOn ? "已开启" : "关闭"}
+                </label>
+              </label>
+              {scheduleOn ? (
+                <>
+                  <label className="binding-field">
+                    <span>间隔</span>
+                    <input
+                      className="input"
+                      placeholder="30m"
+                      value={everyText}
+                      disabled={props.busy}
+                      onChange={(ev) => props.setScheduleEvery((d) => ({ ...d, [props.index]: ev.target.value }))}
+                    />
+                  </label>
+                  <label className="binding-field">
+                    <span>提示词</span>
+                    <input
+                      className="input"
+                      value={props.row.schedule?.prompt ?? ""}
+                      disabled={props.busy}
+                      onChange={(ev) =>
+                        props.onPatch({
+                          schedule: {
+                            everySeconds: props.row.schedule?.everySeconds ?? 1800,
+                            prompt: ev.target.value,
+                          },
+                        })
+                      }
+                    />
+                  </label>
+                </>
+              ) : null}
+            </>
+          ) : null}
+        </div>
+      ) : null}
+    </li>
+  );
+}
+
 export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.Element {
   const [data, setData] = React.useState<SettingsRead | null>(null);
   const [draft, setDraft] = React.useState<Record<string, Record<string, string>>>({});
@@ -460,14 +711,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     } catch (e) {
       setPersona({ enabled: false, path: "", text: "", error: errText(e) });
     }
-  }
-
-  /** seconds → 人读文案（与后端 formatInterval 的口径一致）。 */
-  function formatScheduleEvery(seconds: number): string {
-    if (seconds % 86400 === 0) return `${seconds / 86400}d`;
-    if (seconds % 3600 === 0) return `${seconds / 3600}h`;
-    if (seconds % 60 === 0) return `${seconds / 60}m`;
-    return `${seconds}s`;
   }
 
   /** 定时间隔文案 → 秒（90s / 30m / 2h / 1d，最小 30s，非法回退 1800）。 */
@@ -926,113 +1169,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
           <div className="hint">空（名单外目标用默认行为）</div>
         )}
       </div>
-    );
-  }
-
-  /** 一条绑定的编辑行：route / session / mode / 唤醒词 / 定时。 */
-  function bindingRow(row: BotBindingsRead["bindings"][number], index: number): React.JSX.Element {
-    const scheduleOn = row.schedule !== null;
-    const everyText = row.schedule ? formatScheduleEvery(row.schedule.everySeconds) : "30m";
-    return (
-      <li className="binding-row" key={index}>
-        <div className="binding-grid">
-          <label className="binding-field">
-            <span>路由</span>
-            <input
-              className="input"
-              placeholder="private:QQ号 / group:群号"
-              value={row.route}
-              disabled={busy}
-              onChange={(ev) => patchBinding(index, { route: ev.target.value })}
-            />
-          </label>
-          <label className="binding-field">
-            <span>会话</span>
-            <input
-              className="input"
-              placeholder="会话 ID / 前缀 / 标题"
-              value={row.session}
-              disabled={busy}
-              onChange={(ev) => patchBinding(index, { session: ev.target.value })}
-            />
-          </label>
-          <label className="binding-field">
-            <span>档位</span>
-            <select
-              className="input selectInput"
-              value={row.mode}
-              disabled={busy}
-              onChange={(ev) => patchBinding(index, { mode: ev.target.value as "chat" | "assistant" })}
-            >
-              <option value="chat">chat</option>
-              <option value="assistant">assistant</option>
-            </select>
-          </label>
-          <label className="binding-field">
-            <span>唤醒词（逗号分隔）</span>
-            <input
-              className="input"
-              placeholder="爱莉, 爱莉希雅"
-              value={row.wakeWords.join(", ")}
-              disabled={busy}
-              onChange={(ev) =>
-                patchBinding(index, {
-                  wakeWords: ev.target.value.split(/[,，、]/).map((w) => w.trim()).filter(Boolean),
-                })
-              }
-            />
-          </label>
-          <label className="binding-field">
-            <span>定时唤醒</span>
-            <label className="setting-check">
-              <input
-                type="checkbox"
-                className="checkInput"
-                checked={scheduleOn}
-                disabled={busy}
-                onChange={(ev) =>
-                  patchBinding(index, {
-                    schedule: ev.target.checked
-                      ? { everySeconds: 1800, prompt: "（定时唤醒）现在主动说一句话，像平常一样自然。" }
-                      : null,
-                  })
-                }
-              />
-              {scheduleOn ? "已开启" : "关闭"}
-            </label>
-          </label>
-          {scheduleOn ? (
-            <>
-              <label className="binding-field">
-                <span>间隔</span>
-                <input
-                  className="input"
-                  placeholder="30m"
-                  value={everyText}
-                  disabled={busy}
-                  onChange={(ev) => setScheduleEveryDraft((d) => ({ ...d, [index]: ev.target.value }))}
-                />
-              </label>
-              <label className="binding-field">
-                <span>提示词</span>
-                <input
-                  className="input"
-                  value={row.schedule?.prompt ?? ""}
-                  disabled={busy}
-                  onChange={(ev) =>
-                    patchBinding(index, {
-                      schedule: { everySeconds: row.schedule?.everySeconds ?? 1800, prompt: ev.target.value },
-                    })
-                  }
-                />
-              </label>
-            </>
-          ) : null}
-        </div>
-        <button type="button" className="rowBtn danger" disabled={busy} onClick={() => removeBinding(index)}>
-          删除
-        </button>
-      </li>
     );
   }
 
@@ -1895,6 +2031,13 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                       {botSpecsOf("bot.owner").map((s) => botField("bot.owner", s))}
                     </div>
                   </section>
+                  {/* 提示音：总开关 + 事件→音效映射（用户 m04768 定案，bot_setting 键 bot.chime.*） */}
+                  <section id="bot-chime" className="card setting-card">
+                    <div className="card-head"><h2>提示音</h2></div>
+                    <div className="kv-grid">
+                      {botSpecsOf("bot.chime").map((s) => botField("bot.chime", s))}
+                    </div>
+                  </section>
                   {/* 调度分级 / 唤醒开关(compact-fix 已迁到 bot_setting 表,用户 m02265/m02331 定案) */}
                   <section id="bot-tier-wakeup" className="card setting-card">
                     <div className="card-head"><h2>分级与唤醒</h2></div>
@@ -1923,7 +2066,19 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                           <div className="ui-err">{bindings.errors.join("；")}</div>
                         ) : null}
                         {bindingsDraft.length > 0 ? (
-                          <ul className="binding-list">{bindingsDraft.map((row, i) => bindingRow(row, i))}</ul>
+                          <ul className="binding-list">
+                            {bindingsDraft.map((row, i) => (
+                              <BindingRow
+                                key={i}
+                                row={row}
+                                index={i}
+                                busy={busy}
+                                onPatch={(patch) => patchBinding(i, patch)}
+                                onRemove={() => removeBinding(i)}
+                                setScheduleEvery={setScheduleEveryDraft}
+                              />
+                            ))}
+                          </ul>
                         ) : (
                           <div className="hint">暂无绑定。添加后私聊 / 群聊才会路由到 DSH 会话。</div>
                         )}

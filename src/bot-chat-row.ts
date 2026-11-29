@@ -28,8 +28,9 @@ import {
 	matchWakeWord,
 	resolveSessionRef,
 	targetOfRoute,
+	isChatWakeMode,
 } from "./bot-bindings.js";
-import type { BotBinding, BotBindMode } from "./bot-bindings.js";
+import type { BotBinding } from "./bot-bindings.js";
 import { createRelay } from "./bot-relay.js";
 import type { RelayAgents, RelayRoute } from "./bot-relay.js";
 
@@ -38,9 +39,6 @@ export const inject = ["asOneBotChannel", "asOneBotConfig", "asOneBotPersona", "
 
 /** 定时唤醒巡检间隔。 */
 const SCHEDULE_TICK_MS = 30_000;
-
-/** 本行负责的档位。 */
-const MODE: BotBindMode = "chat";
 
 /** 引用上下文前缀（QQ「回复」一条消息时，让会话知道在回复什么）。 */
 function quotedPrefix(f: AsOneBotFrame): string {
@@ -123,7 +121,7 @@ export function apply(ctx: Context): void {
 				logOnce(`unbound:${route}`, `[as-one] bot-chat: route ${route} 未绑定（~/.as-one/bot-bindings.json），消息丢弃`);
 				return;
 			}
-			if (binding.mode !== MODE) return; // 助理档 → bot-assistant 行
+			if (!isChatWakeMode(binding.mode)) return; // 个人助理档 → bot-assistant 行
 			if (config?.isWakeupEnabled && !config.isWakeupEnabled(f.targetId, f.messageType)) return;
 
 			// 私聊视为 @：全部唤醒；群聊看 @ 与唤醒词。
@@ -163,7 +161,7 @@ export function apply(ctx: Context): void {
 				const { bindings } = loadBindings();
 				const now = Date.now();
 				for (const binding of bindings) {
-					if (binding.mode !== MODE || binding.schedule === null) continue;
+					if (!isChatWakeMode(binding.mode) || binding.schedule === null) continue;
 					const target = targetOfRoute(binding.route);
 					if (!target) continue;
 					const last = lastFired.get(binding.route);

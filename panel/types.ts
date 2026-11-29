@@ -1140,7 +1140,9 @@ export interface BotSettingsRead {
 export interface BotBindingView {
   route: string;
   session: string;
-  mode: "chat" | "assistant";
+  mode: "chat" | "group-assistant" | "personal-assistant";
+  /** 绑定会话的工作区（projcache cwd 或 slug 解码名）；缺省时由 workspaceOfSession 兜底。 */
+  workspace?: string;
   wakeWords: string[];
   schedule: { everySeconds: number; prompt: string } | null;
 }
@@ -1151,7 +1153,7 @@ export interface BotBindingsRead {
   bindings: BotBindingView[];
   errors: string[];
   /** 可选会话索引（服务端搜索用；前端也可直接调 searchBotSessions）。 */
-  sessions?: Array<{ id: string; title: string }>;
+  sessions?: Array<{ id: string; title: string; workspace: string }>;
 }
 
 // ─────────────────────────── 数据目录 ───────────────────────────
@@ -1381,7 +1383,7 @@ export interface RendererApi {
   // Bot 绑定表（~/.as-one/bot-bindings.json 为唯一真源，面板只做编辑入口）
   getBotBindings(): Promise<BotBindingsRead>;
   saveBotBindings(bindings: unknown[]): Promise<ApiResult>;
-  searchBotSessions(query: string, limit?: number): Promise<Array<{ id: string; title: string }>>;
+  searchBotSessions(query: string, limit?: number): Promise<Array<{ id: string; title: string; workspace: string }>>;
   // 请求日志
   getRequestLog(): Promise<RequestLogStatus>;
   setRequestLog(patch: {

@@ -20,8 +20,8 @@ import type { RelayAgents, RelayRoute } from "./bot-relay.js";
 export const name = "@bvbhu/as-one/bot-assistant";
 export const inject = ["asOneBotChannel", "asOneBotConfig", "agents"];
 
-/** 本行负责的档位。 */
-const MODE: BotBindMode = "assistant";
+/** 本行负责的档位（个人助理；旧 'assistant' 值已在 normalizeBinding 迁移到此档）。 */
+const MODE: BotBindMode = "personal-assistant";
 
 /** 引用上下文前缀（QQ「回复」一条消息时，让会话知道在回复什么）。 */
 function quotedPrefix(f: AsOneBotFrame): string {

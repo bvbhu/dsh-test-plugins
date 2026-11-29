@@ -55,7 +55,11 @@ describe("bot-notify 完成通知的子代理跳过判定", () => {
 });
 
 /** 集成夹具：只实现 bot-notify apply 用到的 ctx 面（get/on/effect/webServer/logger）。 */
-function fixture(subagentSessions: Set<string> = new Set(), inbox?: { nextTurn?: unknown[]; nextStep?: unknown[] }) {
+function fixture(
+  subagentSessions: Set<string> = new Set(),
+  inbox?: { nextTurn?: unknown[]; nextStep?: unknown[] },
+  botSetting?: Record<string, string>,
+) {
   const listeners = new Map<string, ((...args: unknown[]) => void)[]>();
   const sent: string[] = [];
   // 行内 queuedInputCountOf 拿不到 inbox 会返回 undefined（保守跳过），
@@ -69,9 +73,19 @@ function fixture(subagentSessions: Set<string> = new Set(), inbox?: { nextTurn?:
       },
     },
     asOneBotConfig: { isWakeupEnabled: () => true, isWakeupGloballyEnabled: () => true },
-    asOneCore: { subagentSessions },
+    asOneCore: {
+      subagentSessions,
+      runtime: {
+        db: {
+          botSetting: {
+            get: (key: string) => ({ v: botSetting?.[key] ?? null }),
+          },
+        },
+      },
+    },
     agents: { get: () => (agent ? { agent } : undefined) },
   };
+  const routes = new Map<string, (req: unknown, res: unknown) => void>();
   const ctx = {
     agents: services.agents,
     get: (name: string): unknown => services[name],
@@ -83,7 +97,12 @@ function fixture(subagentSessions: Set<string> = new Set(), inbox?: { nextTurn?:
       const dispose = fn();
       if (typeof dispose === "function") disposers.push(dispose);
     },
-    webServer: { register: () => () => {} },
+    webServer: {
+      register: (route: { path: string; handler: (req: unknown, res: unknown) => void }): (() => void) => {
+        routes.set(route.path, route.handler);
+        return () => {};
+      },
+    },
     logger: { warn: (): void => {}, info: (): void => {} },
   };
   const disposers: (() => void)[] = [];
@@ -93,7 +112,20 @@ function fixture(subagentSessions: Set<string> = new Set(), inbox?: { nextTurn?:
   function emitAgent(event: string, payload: unknown): void {
     for (const fn of listeners.get(event) ?? []) fn(payload);
   }
-  return { ctx, sent, emitSession, emitAgent, dispose: () => disposers.forEach((fn) => fn()) };
+  /** 打 /as-one/chime/poll，回本轮队列里的音效名数组。 */
+  function chimePoll(): string[] {
+    let body = "";
+    const res = {
+      writeHead: (): void => {},
+      end: (text: string): void => {
+        body = text;
+      },
+    };
+    routes.get("/as-one/chime/poll")?.(undefined, res);
+    const parsed = JSON.parse(body) as { sounds?: unknown };
+    return Array.isArray(parsed.sounds) ? (parsed.sounds as string[]) : [];
+  }
+  return { ctx, sent, emitSession, emitAgent, chimePoll, dispose: () => disposers.forEach((fn) => fn()) };
 }
 
 describe("bot-notify 完成通知的发送门控（集成）", () => {
@@ -214,5 +246,58 @@ describe("bot-notify 主人 QQ 可配置（bot.owner.qq）", () => {
 		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
 		expect(f.sent).toHaveLength(1);
 		expect(f.sent[0]!.target).toEqual({ kind: "private", id: "3187192488" });
+	});
+});
+
+describe("bot-notify 提示音可配置（bot.chime.*，用户 m04768 定案）", () => {
+	it("默认映射：完成 → done、提问 → question（与历史行为一致）", async () => {
+		const f = fixture(new Set(), undefined, {});
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		f.emitSession({ header: { id: "session-a" } }, {
+			type: "tool/call",
+			data: { name: "ask_user_question" },
+		});
+		expect(f.chimePoll()).toEqual(["done", "question"]);
+	});
+
+	it("总开关 bot.chime.enabled=0 → 连音效也不发", async () => {
+		const f = fixture(new Set(), undefined, { "bot.chime.enabled": "0" });
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		f.emitSession({ header: { id: "session-a" } }, {
+			type: "tool/call",
+			data: { name: "ask_user_question" },
+		});
+		expect(f.chimePoll()).toEqual([]);
+	});
+
+	it("事件→音效映射可改：完成→question、提问→error", async () => {
+		const f = fixture(new Set(), undefined, {
+			"bot.chime.sound.done": "question",
+			"bot.chime.sound.question": "error",
+		});
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		f.emitSession({ header: { id: "session-a" } }, {
+			type: "tool/call",
+			data: { name: "ask_user_question" },
+		});
+		expect(f.chimePoll()).toEqual(["question", "error"]);
+	});
+
+	it("映射 none → 该事件静音，其余事件不受影响", async () => {
+		const f = fixture(new Set(), undefined, { "bot.chime.sound.done": "none" });
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		f.emitSession({ header: { id: "session-a" } }, {
+			type: "tool/call",
+			data: { name: "ask_user_question" },
+		});
+		expect(f.chimePoll()).toEqual(["question"]);
 	});
 });

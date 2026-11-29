@@ -95,7 +95,7 @@ function fixture(bindings: unknown[], sessionIds: string[]) {
 }
 
 /** 跑两行之一：返回 ctx / agents / live / sent。 */
-function run(row: "chat" | "assistant") {
+function run(row: "chat" | "group-assistant" | "personal-assistant") {
 	const sent: { t: unknown; text: string }[] = [];
 	const live = new Map<string, { steers: unknown[]; followups: unknown[] }>();
 	const agents = fakeAgents(live as never);
@@ -123,7 +123,7 @@ describe("bot-chat 行：配置文件绑定 + 唤醒 + 投递 + 回传", () => {
 
 	it("私聊一律唤醒（视为 @），只 steer 一次；助理档没调用工具时兜底回传", async () => {
 		fixture([{ route: "private:3187192488", session: "session-a", mode: "assistant" }], ["session-a"]);
-		const { ctx, agents, live, sent } = run("assistant");
+		const { ctx, agents, live, sent } = run("personal-assistant");
 		ctx.emit("asOne:bot-message", frame({ text: "今天天气不错" }));
 		await FLUSH();
 		expect(agents.resumed).toEqual(["session-a"]);
@@ -194,7 +194,7 @@ describe("bot-chat 行：配置文件绑定 + 唤醒 + 投递 + 回传", () => {
 describe("回复回传认领（消息级 rpcId 优先）", () => {
 	function chatSetup() {
 		fixture([{ route: "private:3187192488", session: "session-a", mode: "assistant" }], ["session-a"]);
-		return run("assistant");
+		return run("personal-assistant");
 	}
 
 	it("插话（回合中途，无新 turn/start）也能认领并回传", async () => {
@@ -254,7 +254,7 @@ describe("bot-assistant 行：私聊直唤 / 群聊仅 @", () => {
 			],
 			["session-a", "session-b"],
 		);
-		return run("assistant");
+		return run("personal-assistant");
 	}
 
 	it("私聊任意消息直接唤醒", async () => {
@@ -278,7 +278,7 @@ describe("bot-assistant 行：私聊直唤 / 群聊仅 @", () => {
 
 	it("mode=chat → assistant 行跳过", async () => {
 		fixture([{ route: "private:3187192488", session: "session-a", mode: "chat" }], ["session-a"]);
-		const { ctx, agents } = run("assistant");
+		const { ctx, agents } = run("personal-assistant");
 		ctx.emit("asOne:bot-message", frame());
 		await FLUSH();
 		expect(agents.resumed).toEqual([]);
