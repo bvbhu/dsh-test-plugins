@@ -11,6 +11,12 @@
 
 `dsh plugin --profile <name> add github:bvbhu/dsh-test-plugins#dsh-as-one`，或在插件管理器中启用。
 
+> **硬约束（用户 2026-11-29 定案）**：as-one **只从远程（GitHub）安装和更新**，
+> 不链接到开发目录。DSH 的 enable 会把符号链接物化成真实目录，连带复制开发目录
+> `node_modules/.pnpm` 里的坏符号链接，DSH 启动扫描依赖闭包时 `realpath` 崩溃；
+> 远程源拉到的是不含开发依赖的干净包。任何本地开发目录路径都不应成为 DSH profile
+> 中 as-one 的加载源，避免在 DSH 界面里触发会「物化本地开发目录」的 enable/重装。
+
 路径固定，没有配置文件、没有 YAML config：数据目录 `<homedir>/.as-one`，
 库 `<homedir>/.as-one/as-one.db`，请求日志 `<homedir>/.as-one/logs`。
 

@@ -55,7 +55,8 @@
     "build": "node scripts/bundle-host.mjs && node scripts/bundle-client.mjs",
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run",
-    "verify": "npm run typecheck && npm run test"
+    "check:install-source": "node scripts/check-install-source.mjs --self",
+    "verify": "npm run typecheck && npm run test && npm run check:install-source"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.1",

@@ -3,6 +3,13 @@
 本文件是给在本仓库工作的 AI 编码代理（Claude Code、GitHub Copilot、Codex 等）的持久化操作手册。
 仓库即插件包本身，根目录的 `package.json` / `cordis.patch.yml` / `lib/` 就是 DSH 的安装入口。
 
+> **安装硬约束（用户 2026-11-29 定案）**：as-one **只从远程（GitHub）安装和更新**，
+> 远程源是 `github:bvbhu/dsh-test-plugins#dsh-as-one`，**不链接到开发目录**。
+> 任何本地开发目录路径都不应成为 DSH profile 中 as-one 的加载源；不要在 DSH 界面里对
+> as-one 点会导致「物化本地开发目录」的 enable/重装操作。根因：DSH enable 把符号链接
+> 物化成真实目录，复制 `D:\projects\as-one\node_modules\.pnpm` 的坏符号链接，
+> DSH 启动扫描依赖闭包逐个 `realpath` 时崩溃；远程源拉到的是不含开发依赖的干净包。
+
 ## 这个项目是什么
 
 `@bvbhu/as-one` 是一个**自用的 DSH 插件**（多合一网关）：把多账号、多上游的模型路由整合进
