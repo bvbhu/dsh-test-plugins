@@ -1943,33 +1943,6 @@ body {
   flex-direction: column;
   gap: 14px;
 }
-/* 会话「不绑定」从整行可点 checkbox 改为只读状态条 + 明确的解除按钮。
-   避免空会话输入行被大热区吞掉，也避免误点后立即清掉已绑定会话（用户 2026-11-30 定案）。 */
-.binding-session-status {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-height: 32px;
-  padding: 5px 8px;
-  border: 1px solid var(--border-soft);
-  border-radius: 6px;
-  color: var(--text);
-  background: var(--surface-input);
-  font-size: 12px;
-}
-.binding-session-status .status-dot {
-  width: 7px;
-  height: 7px;
-  flex: 0 0 auto;
-  border-radius: 50%;
-  background: var(--ok);
-}
-.binding-session-status .status-dot.is-silent {
-  background: var(--dim);
-}
-.binding-session-status .rowBtn {
-  margin-left: auto;
-}
 /* 会话弹层：工作区筛选条横向滚动，筛选不改变 session 存储值，只缩小候选视图。 */
 .settings-session-popover {
   min-width: min(420px, calc(100vw - 24px));
@@ -4922,12 +4895,11 @@ body {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
 }
-/* 宽栅格里会话选择器占两列（输入 + 浏览按钮），避免被压到 170px 内；
-   目标/会话选择器与“不绑定”开关都参与同一栅格，窄屏回退单列。 */
+/* 宽栅格里目标/会话选择器各占两列（输入 + 浏览按钮），避免被压到 170px 内；
+   只保留目标、模式、会话三个字段，窄屏回退单列。 */
 @container binding-grid (min-width: 540px) {
   .binding-field-grid > .session-field,
-  .binding-field-grid > .target-field,
-  .binding-field-grid > .session-unbound {
+  .binding-field-grid > .target-field {
     grid-column: span 2;
   }
 }
@@ -5031,11 +5003,8 @@ body {
   width: 100%;
   background: var(--surface-input);
 }
-.session-empty-action {
-  border-bottom: 1px solid var(--border);
-  margin-bottom: 4px;
-}
-/* Notification Targets：每条目标也是卡中卡；类型/目标/备注三列，删除按钮独立一列。 */
+/* Notification Targets：目标选择已自动携带好友/群聊类型，不再单列 Type；
+   只保留目标与备注两列，删除按钮独立一列，窄屏自动折为两列/单列。 */
 .notify-target-list {
   list-style: none;
   margin: 0;
@@ -5046,7 +5015,7 @@ body {
 }
 .notify-target-row {
   display: grid;
-  grid-template-columns: 140px minmax(180px, 1fr) minmax(150px, 0.7fr) auto;
+  grid-template-columns: minmax(180px, 1fr) minmax(150px, 0.7fr) auto;
   align-items: end;
   gap: 10px 12px;
   padding: 10px 12px;
@@ -5057,10 +5026,10 @@ body {
 .notify-target-row > .rowBtn {
   height: 32px;
 }
-/* 类型 / TargetPicker / 备注列都可能含 rowBtn；删除按钮必须落在最后一列，
-   不能与 TargetPicker 内部绝对定位的浏览按钮共用 grid-column:2。 */
+/* 目标 / 备注列都可能含 rowBtn；删除按钮必须落在最后一列，
+   不能与 TargetPicker 内部绝对定位的浏览按钮共用 grid-column:3。 */
 .notify-target-row > .rowBtn.danger {
-  grid-column: 4;
+  grid-column: 3;
 }
 @media (max-width: 900px) {
   .notify-target-row {

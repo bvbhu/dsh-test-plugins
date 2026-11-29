@@ -27,6 +27,7 @@ export function SettingsSelect(props: {
   const [open, setOpen] = React.useState(false);
   const [activeIndex, setActiveIndex] = React.useState(-1);
   const anchorRef = React.useRef<HTMLButtonElement>(null);
+  const anchorContainerRef = React.useRef<HTMLSpanElement>(null);
   const id = React.useId();
   const optionsId = `${id}-options`;
   const disabled = props.disabled === true || props.busy === true;
@@ -59,7 +60,7 @@ export function SettingsSelect(props: {
   };
 
   return (
-    <span className={`settings-select${props.className ? ` ${props.className}` : ""}`}>
+    <span ref={anchorContainerRef} className={`settings-select${props.className ? ` ${props.className}` : ""}`}>
       <select
         className="input selectInput settings-select-native"
         aria-label={props.label}
@@ -121,6 +122,7 @@ export function SettingsSelect(props: {
       <PopoverField
         open={open}
         anchorRef={anchorRef}
+        anchorContainerRef={anchorContainerRef}
         labelId={optionsId}
         ariaLabel={props.label}
         onClose={close}
@@ -179,6 +181,7 @@ export function SuggestionInput(props: {
   const [query, setQuery] = React.useState("");
   const [activeIndex, setActiveIndex] = React.useState(0);
   const anchorRef = React.useRef<HTMLInputElement>(null);
+  const anchorContainerRef = React.useRef<HTMLSpanElement>(null);
   const searchRef = React.useRef<HTMLInputElement>(null);
   const optionsRef = React.useRef<HTMLDivElement>(null);
   const popoverId = React.useId();
@@ -242,7 +245,7 @@ export function SuggestionInput(props: {
   };
 
   return (
-    <span className={`settings-suggestion${open ? " is-open" : ""}${editing ? " is-editing" : ""}${disabled ? " is-disabled" : ""}`}>
+    <span ref={anchorContainerRef} className={`settings-suggestion${open ? " is-open" : ""}${editing ? " is-editing" : ""}${disabled ? " is-disabled" : ""}`}>
       <input
         ref={anchorRef}
         className="input"
@@ -309,12 +312,12 @@ export function SuggestionInput(props: {
       <PopoverField
         open={open}
         anchorRef={anchorRef}
+        anchorContainerRef={anchorContainerRef}
         labelId={optionsId}
         ariaLabel={props.label}
         onClose={close}
         className="settings-suggestion-popover"
-        minWidth={340}
-        maxHeight={360}
+        minWidth={340}        maxHeight={360}
         presentation
       >
         <div className="target-popover-search">

@@ -21,6 +21,8 @@ import { describe, expect, it } from "vitest";
 const here = dirname(fileURLToPath(import.meta.url));
 const panelTs = readFileSync(join(here, "..", "panel-ui", "pages", "SettingsPanel.tsx"), "utf8");
 const css = readFileSync(join(here, "..", "panel-ui", "styles.css"), "utf8");
+const popoverTs = readFileSync(join(here, "..", "panel-ui", "components", "PopoverField.tsx"), "utf8");
+const selectTs = readFileSync(join(here, "..", "panel-ui", "components", "SettingsSelect.tsx"), "utf8");
 
 describe("设置页长标签卡片布局类", () => {
   it("提示音卡与人设卡的 kv-grid 带专用类", () => {
@@ -75,22 +77,67 @@ describe("设置页长标签卡片布局类", () => {
     expect(css).toMatch(/\.binding-field > \.input,[\s\S]*?background: var\(--surface-input\)/);
   });
 
-  it("会话绑定接入合并 SL 目标列表且允许不绑定（用户 2026-11-30 交互重设计）", () => {
+  it("会话绑定接入合并目标列表，静默只在会话候选中选择（用户 2026-11-30 定案）", () => {
     // 好友与群聊同列搜索/选择，选中项自动同步 route/kind；备注优先、ID 可见。
     expect(panelTs).toContain("rendererApi.listBotTargets()");
     expect(panelTs).toContain("function targetChoices");
     expect(panelTs).toContain("...targets.friends.map");
     expect(panelTs).toContain("...targets.groups.map");
     expect(panelTs).toContain("choice.remark.trim() || choice.name.trim()");
-    expect(panelTs).toContain("不绑定（静默）");
-    expect(panelTs).toContain("props.onChange(hit?.id ?? \"\")");
-    expect(panelTs).toContain("不绑定（静默）");
+    expect(panelTs).toContain('props.onChange(hit?.id ?? "")');
+    expect(panelTs).toContain("不选择（静默）");
+    expect(panelTs).toContain('value={props.value.trim() === "" ? "不选择（静默）" : display}');
+    expect(panelTs).toContain("不路由任何消息 · 保存时写入空会话");
     expect(panelTs).toContain('session-workspace-filter');
-    expect(panelTs).toContain('label: "好友"');
-    expect(panelTs).toContain('label: "群聊"');
+    expect(panelTs).toContain('item.kind === "private" ? "好友" : "群聊"');
     expect(panelTs).toContain("全部 <span>{results.length}</span>");
-    expect(panelTs).toMatch(/session-unbound[\s\S]{0,700}binding-session-status/);
-    expect(panelTs).not.toMatch(/session-unbound[\s\S]{0,700}type="checkbox"/);
+    expect(panelTs).not.toContain("不绑定（静默）");
+    expect(panelTs).not.toContain("session-unbound");
+    expect(panelTs).not.toContain("binding-session-status");
+    expect(panelTs).not.toContain("解除绑定");
+    expect(css).not.toContain(".session-unbound");
+    expect(css).not.toContain(".binding-session-status");
+  });
+
+  it("绑定与通知目标移除独立 Type，模式仅显示中文（用户 2026-11-30 定案）", () => {
+    expect(panelTs).not.toContain("类型 / Type");
+    expect(panelTs).toContain('"chat" ? "聊天"');
+    expect(panelTs).toContain('"group-assistant" ? "助理"');
+    expect(panelTs).toContain('const modeLabel = props.row.mode === "chat" ? "聊天" : props.row.mode === "group-assistant" ? "助理" : "超级助理"');
+    expect(panelTs).toContain('label: "聊天"');
+    expect(panelTs).toContain('label: "助理"');
+    expect(panelTs).toContain('label: "超级助理"');
+    expect(panelTs).not.toContain('label: "Chat"');
+    expect(panelTs).not.toContain('label: "Assistant"');
+    expect(panelTs).not.toContain('label: "Super Assistant"');
+    expect(panelTs).not.toContain('? "Chat"');
+    expect(panelTs).not.toContain('? "Assistant"');
+    expect(panelTs).not.toContain('? "Super Assistant"');
+    // 顶部徽标与候选图标仍在，TargetPicker 选择时继续写 private/group route。
+    expect(panelTs).toContain('kind === "group" ? "群聊" : "好友"');
+    expect(panelTs).toContain("setKind(item.kind)");
+    expect(panelTs).toContain('route: `${nextKind}:${id}`');
+    expect(css).toContain("grid-template-columns: minmax(180px, 1fr) minmax(150px, 0.7fr) auto;");
+    expect(css).toMatch(/\.notify-target-row > \.rowBtn\.danger \{\s*grid-column: 3;/);
+  });
+
+  it("弹层用 document capture 关闭外点，并把完整锚点热区视为内部", () => {
+    // 浏览按钮曾不在 anchorRef 内：pointerdown 先关、click 再开，造成外点/自身热区关闭失效。
+    expect(popoverTs).toContain('document.addEventListener("pointerdown", onPointerDown, true)');
+    expect(popoverTs).toContain('document.removeEventListener("pointerdown", onPointerDown, true)');
+    expect(popoverTs).toContain("anchorContainerRef");
+    expect(popoverTs).toContain("anchorContainerRef?.current?.contains(target) === true");
+    expect(popoverTs).toContain("onPointerDown");
+    expect(popoverTs).toContain("onClose()");
+    // 三类控件都把整个 input/button 容器交给弹层，点自身浏览按钮只走 toggle。
+    expect(panelTs.match(/anchorContainerRef=\{anchorContainerRef\}/g)).toHaveLength(2);
+    expect(selectTs.match(/anchorContainerRef=\{anchorContainerRef\}/g)).toHaveLength(2);
+    expect(selectTs).toContain("ref={anchorContainerRef}");
+    expect(panelTs).toContain("ref={anchorContainerRef}");
+    expect(panelTs.match(/if \(open\) return;\s*searchFocusRef\.current = true;/g)).toHaveLength(2);
+    // 外点关闭不依赖宿主是否阻止冒泡；键盘关闭仍保留 Escape/Tab。
+    expect(popoverTs).toContain('if (event.key === "Escape")');
+    expect(popoverTs).toContain('event.key === "Tab"');
   });
 
   it("目标与会话搜索保持 DOM 焦点，用 activedescendant 导航（2026-11-30 复核修复）", () => {
@@ -114,10 +161,9 @@ describe("设置页长标签卡片布局类", () => {
   });
 
   it("模式与通知目标统一新语义，旧主人/owner 文案不再出现（m08493）", () => {
-    expect(panelTs).toContain('"chat" ? "Chat"');
-    expect(panelTs).toContain('"group-assistant" ? "Assistant"');
-    expect(panelTs).toContain('"personal-assistant"');
-    expect(panelTs).toContain('"Super Assistant"');
+    expect(panelTs).toContain('value: "chat"');
+    expect(panelTs).toContain('value: "group-assistant"');
+    expect(panelTs).toContain('value: "personal-assistant"');
     expect(panelTs).toContain('id="bot-notify"');
     expect(panelTs).toContain("Notification Targets");
     expect(panelTs).not.toContain("主人");

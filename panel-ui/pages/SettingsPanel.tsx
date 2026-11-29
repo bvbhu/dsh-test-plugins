@@ -479,6 +479,7 @@ function TargetPicker(props: {
   const [activeIndex, setActiveIndex] = React.useState(0);
   const requestId = React.useRef(0);
   const anchorRef = React.useRef<HTMLInputElement>(null);
+  const anchorContainerRef = React.useRef<HTMLDivElement>(null);
   const searchRef = React.useRef<HTMLInputElement>(null);
   const searchFocusRef = React.useRef(false);
   const popoverId = React.useId();
@@ -543,7 +544,7 @@ function TargetPicker(props: {
   return (
     <div className="binding-field target-field">
       <span>目标 / Target</span>
-      <div className="picker-input-shell">
+      <div ref={anchorContainerRef} className="picker-input-shell">
         <input
           ref={anchorRef}
           className="input"
@@ -559,6 +560,8 @@ function TargetPicker(props: {
           disabled={props.busy}
           title={selected === undefined ? props.value : `${targetLabel(selected)} · ${selected.kind === "private" ? "好友" : "群聊"} · ${selected.id}`}
           onFocus={() => {
+            // Escape/选择后会程序化把焦点还给输入框；本次渲染 open 仍为 true，不能因此重开。
+            if (open) return;
             searchFocusRef.current = true;
             setOpen(true);
           }}
@@ -606,7 +609,7 @@ function TargetPicker(props: {
           }}
         />
       </div>
-      <PopoverField open={open} anchorRef={anchorRef} labelId={optionsId} ariaLabel="QQ 好友与群聊目标" onClose={close} className="settings-picker-popover" minWidth={340} maxHeight={360} presentation>
+      <PopoverField open={open} anchorRef={anchorRef} anchorContainerRef={anchorContainerRef} labelId={optionsId} ariaLabel="QQ 好友与群聊目标" onClose={close} className="settings-picker-popover" minWidth={340} maxHeight={360} presentation>
         <div className="target-popover-search">
           <input
             ref={searchRef}
@@ -702,6 +705,7 @@ function SessionPicker(props: { value: string; onChange: (session: string) => vo
   const timer = React.useRef<number | undefined>(undefined);
   const requestId = React.useRef(0);
   const anchorRef = React.useRef<HTMLInputElement>(null);
+  const anchorContainerRef = React.useRef<HTMLDivElement>(null);
   const searchRef = React.useRef<HTMLInputElement>(null);
   const searchFocusRef = React.useRef(false);
   const popoverId = React.useId();
@@ -805,7 +809,7 @@ function SessionPicker(props: { value: string; onChange: (session: string) => vo
   return (
     <div className={`binding-field session-field${resolved === null && searched && props.value.trim() !== "" ? " invalid" : ""}`}>
       <span>会话 / Session</span>
-      <div className="picker-input-shell">
+      <div ref={anchorContainerRef} className="picker-input-shell">
         <input
           ref={anchorRef}
           className="input"
@@ -817,10 +821,12 @@ function SessionPicker(props: { value: string; onChange: (session: string) => vo
           aria-activedescendant={open ? activeIndex === 0 ? `${optionsId}-silent` : optionId(activeIndex) : undefined}
           aria-autocomplete="list"
           placeholder="会话 ID / 前缀 / 标题，或点右侧浏览"
-          value={props.value.trim() === "" ? "" : display}
+          value={props.value.trim() === "" ? "不选择（静默）" : display}
           disabled={props.busy}
           title={resolved?.[0]?.id ?? props.value}
           onFocus={() => {
+            // Escape/选择后会程序化把焦点还给输入框；本次渲染 open 仍为 true，不能因此重开。
+            if (open) return;
             searchFocusRef.current = true;
             setOpen(true);
           }}
@@ -845,7 +851,7 @@ function SessionPicker(props: { value: string; onChange: (session: string) => vo
         />
         <PickerButton open={open} loading={loading} disabled={props.busy} onClick={browse} />
       </div>
-      <PopoverField open={open} anchorRef={anchorRef} labelId={optionsId} ariaLabel="会话绑定候选" onClose={close} className="settings-session-popover" minWidth={420} maxHeight={360} presentation>
+      <PopoverField open={open} anchorRef={anchorRef} anchorContainerRef={anchorContainerRef} labelId={optionsId} ariaLabel="会话候选" onClose={close} className="settings-session-popover" minWidth={420} maxHeight={360} presentation>
         <div className="session-picker-toolbar">
           <input
             ref={searchRef}
@@ -898,7 +904,7 @@ function SessionPicker(props: { value: string; onChange: (session: string) => vo
           ))}
         </div>
         {loading && results.length === 0 ? <div className="picker-status"><span className="settings-picker-spinner" aria-hidden="true" />正在读取会话…</div> : null}
-        <div id={optionsId} className="settings-picker-options" role="listbox" aria-label="会话绑定候选">
+        <div id={optionsId} className="settings-picker-options" role="listbox" aria-label="会话候选">
           <div
             id={`${optionsId}-silent`}
             role="option"
@@ -909,8 +915,8 @@ function SessionPicker(props: { value: string; onChange: (session: string) => vo
             onClick={() => choose(null)}
           >
             <span className="settings-select-option-main">
-              <span className="settings-select-option-label">不绑定（静默）</span>
-              <span className="settings-select-option-desc">session="" · 此绑定不路由任何消息</span>
+              <span className="settings-select-option-label">不选择（静默）</span>
+              <span className="settings-select-option-desc">不路由任何消息 · 保存时写入空会话</span>
             </span>
             {props.value.trim() === "" ? (
               <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8 3 3 6-6" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>
@@ -951,9 +957,9 @@ function SessionPicker(props: { value: string; onChange: (session: string) => vo
 }
 
 /** 一条绑定卡片（用户 m08493 截图反馈「页面也重做/优化」「优化样式」，2026-11-30 重排）：
- *  顶部摘要条（私聊/群徽标 + 号码 + 模式徽标 + 删除/更多操作），下方主编辑区
- *  （路由 / 号码 / 模式 / 绑定会话），「更多」折叠区独立浅背景面板。
- *  字段、默认值与保存语义不变（m04768 定案）；本轮只重排视觉层级，不接 SL 列表。 */
+ *  顶部摘要条（私聊/群徽标 + 号码 + 中文模式徽标 + 删除/更多操作），下方主编辑区
+ *  （合并目标 / 模式 / 会话）；类型由合并目标自动决定，静默也只在会话候选中选择。
+ *  字段、默认值与保存语义不变（m04768 定案）；「更多」折叠区独立浅背景面板。 */
 function BindingRow(props: {
   row: BotBindingsRead["bindings"][number];
   index: number;
@@ -967,7 +973,7 @@ function BindingRow(props: {
   const number = kind === "group" ? props.row.route.slice(6) : props.row.route.slice(8);
   const scheduleOn = props.row.schedule !== null;
   const everyText = props.row.schedule ? formatScheduleEvery(props.row.schedule.everySeconds) : "30m";
-  const modeLabel = props.row.mode === "chat" ? "Chat" : props.row.mode === "group-assistant" ? "Assistant" : "Super Assistant";
+  const modeLabel = props.row.mode === "chat" ? "聊天" : props.row.mode === "group-assistant" ? "助理" : "超级助理";
   return (
     <li className="binding-row" key={props.index}>
       {/* 顶部摘要条：摘要与操作固定一行，操作区不再与字段流式争位（m08493 优化样式）。 */}
@@ -990,20 +996,8 @@ function BindingRow(props: {
           </button>
         </div>
       </div>
+      {/* 类型由目标选择决定：顶部徽标与候选类型标识已足够，不再保留独立 Type 字段。 */}
       <div className="binding-field-grid">
-        <div className="binding-field">
-          <span>类型 / Type</span>
-          <SettingsSelect
-            label="类型 / Type"
-            value={kind}
-            busy={props.busy}
-            options={[
-              { value: "private", label: "好友", shortLabel: "好友" },
-              { value: "group", label: "群聊", shortLabel: "群聊" },
-            ]}
-            onChange={(next) => props.onPatch({ route: `${next}:${number}` })}
-          />
-        </div>
         <TargetPicker
           initialKind={kind}
           value={number}
@@ -1017,29 +1011,12 @@ function BindingRow(props: {
             value={props.row.mode}
             busy={props.busy}
             options={[
-              { value: "chat", label: "Chat", shortLabel: "Chat", description: "普通对话，按唤醒词或定时触发" },
-              { value: "group-assistant", label: "Assistant", shortLabel: "Assistant", description: "群聊助手，不开放跨会话权限" },
-              { value: "personal-assistant", label: "Super Assistant", shortLabel: "Super Assistant", description: "私聊超级助手，开放跨会话权限" },
+              { value: "chat", label: "聊天", shortLabel: "聊天", description: "普通对话，按唤醒词或定时触发" },
+              { value: "group-assistant", label: "助理", shortLabel: "助理", description: "群聊助理，不开放跨会话权限" },
+              { value: "personal-assistant", label: "超级助理", shortLabel: "超级助理", description: "私聊超级助理，开放跨会话权限" },
             ]}
             onChange={(mode) => props.onPatch({ mode: mode as "chat" | "group-assistant" | "personal-assistant" })}
           />
-        </div>
-        <div className="binding-field session-unbound">
-          <span>会话绑定 / Session binding</span>
-          <div className="binding-session-status">
-            <span className={`status-dot${props.row.session.trim() === "" ? " is-silent" : ""}`} aria-hidden="true" />
-            <span>{props.row.session.trim() === "" ? "静默 · 不路由消息" : "已绑定会话"}</span>
-            {props.row.session.trim() !== "" ? (
-              <button
-                type="button"
-                className="rowBtn"
-                disabled={props.busy}
-                onClick={() => props.onPatch({ session: "" })}
-              >
-                解除绑定
-              </button>
-            ) : null}
-          </div>
         </div>
         <SessionPicker value={props.row.session} busy={props.busy} onChange={(session) => props.onPatch({ session })} />
       </div>
@@ -2506,23 +2483,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                       <ul className="notify-target-list">
                         {notifyTargets.map((target, index) => (
                           <li key={index} className="notify-target-row">
-                            <div className="binding-field">
-                              <span>类型 / Type</span>
-                              <SettingsSelect
-                                label="类型 / Type"
-                                value={target.kind}
-                                busy={busy}
-                                options={[
-                                  { value: "private", label: "好友", shortLabel: "好友" },
-                                  { value: "group", label: "群聊", shortLabel: "群聊" },
-                                ]}
-                                onChange={(kind) =>
-                                  setNotifyTargets((rows) =>
-                                    rows.map((row, i) => (i === index ? { ...row, kind: kind as "private" | "group", id: "", remark: "" } : row)),
-                                  )
-                                }
-                              />
-                            </div>
                             <TargetPicker
                               initialKind={target.kind}
                               value={target.id}

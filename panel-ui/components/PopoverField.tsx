@@ -42,6 +42,8 @@ function reposition(
 export function PopoverField(props: {
   open: boolean;
   anchorRef: React.RefObject<HTMLElement>;
+  /** 输入框与浏览按钮组成的完整热区；否则点自己的箭头会先被当作外点关闭，再被 click 重开。 */
+  anchorContainerRef?: React.RefObject<HTMLElement>;
   labelId: string;
   labelledBy?: string;
   ariaLabel?: string;
@@ -54,7 +56,7 @@ export function PopoverField(props: {
 }): React.JSX.Element | null {
   const panelRef = React.useRef<HTMLDivElement>(null);
   const [position, setPosition] = React.useState<PopoverPosition | null>(null);
-  const { anchorRef, className, labelId, labelledBy, ariaLabel, minWidth = 260, maxHeight = 320, onClose, open } = props;
+  const { anchorRef, anchorContainerRef, className, labelId, labelledBy, ariaLabel, minWidth = 260, maxHeight = 320, onClose, open } = props;
 
   React.useLayoutEffect(() => {
     if (!open) {
@@ -105,7 +107,7 @@ export function PopoverField(props: {
     const onPointerDown = (event: PointerEvent): void => {
       const target = event.target;
       if (!(target instanceof Node)) return;
-      if (panelRef.current?.contains(target) === true || anchorRef.current?.contains(target) === true) return;
+      if (panelRef.current?.contains(target) === true || anchorRef.current?.contains(target) === true || anchorContainerRef?.current?.contains(target) === true) return;
       onClose();
     };
     document.addEventListener("keydown", onKeyDown, true);
@@ -114,7 +116,7 @@ export function PopoverField(props: {
       document.removeEventListener("keydown", onKeyDown, true);
       document.removeEventListener("pointerdown", onPointerDown, true);
     };
-  }, [anchorRef, onClose, open]);
+  }, [anchorContainerRef, anchorRef, onClose, open]);
 
   if (!open || typeof document === "undefined") return null;
   return createPortal(
