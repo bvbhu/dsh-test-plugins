@@ -480,10 +480,9 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
     kind: "str",
     label: "签到 · 主人 QQ",
   },
-  // 分级名单 / 唤醒开关(compact-fix 已把 bot 行的读取从 setting 迁到 bot_setting,
-  // 键生成函数见 src/bot-channel-service.ts 的 botTierSettingKey / botWakeupEnabledSettingKey)。
-  // 这些键是按 QQ / 群号动态拼接的,这里登记「总开关 + 种子目标」作为面板可编辑入口;
-  // 任意 ID 的显式值仍由 bot 行的 setTier / setWakeupEnabled 写入,不在此枚举。
+  // 分级 / 唤醒：用户 2026-11-29 定案——具体 QQ / 群号全部可配置，
+  // 不再写死种子键 / 标签。名单存 JSON 数组字符串（格式 ["private:123","group:456"]），
+  // 消费侧 src/bot-channel-service.ts / src/bot-channel-row.ts 保持旧逐键兼容。
   {
     key: "bot.wakeup.enabled",
     def: "1",
@@ -491,39 +490,23 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
     label: "唤醒 · 总开关",
   },
   {
-    key: "bot.tier.private.3187192488",
-    def: "assistant",
-    kind: "enum",
-    label: "分级 · 主人私聊 (3187192488)",
-    options: [
-      { value: "chat", label: "chat" },
-      { value: "assistant", label: "assistant" },
-    ],
+    key: "bot.tier.assistantRoutes",
+    def: "[]",
+    kind: "json",
+    label: "助理名单（private:QQ / group:群号）",
   },
   {
-    key: "bot.tier.group.873745856",
-    def: "assistant",
-    kind: "enum",
-    label: "分级 · 群 873745856",
-    options: [
-      { value: "chat", label: "chat" },
-      { value: "assistant", label: "assistant" },
-    ],
+    key: "bot.wakeup.disabledRoutes",
+    def: "[]",
+    kind: "json",
+    label: "静默名单（private:QQ / group:群号）",
   },
+  // 主人 QQ：bot-notify 的通知目标 + bot-session-tools 的跨会话工具准入门槛
+  // 都读它（用户 2026-11-29 定案：具体 QQ 号可配置，不再各处写死）。
   {
-    key: "bot.tier.group.664364260",
-    def: "assistant",
-    kind: "enum",
-    label: "分级 · 群 664364260",
-    options: [
-      { value: "chat", label: "chat" },
-      { value: "assistant", label: "assistant" },
-    ],
-  },
-  {
-    key: "bot.wakeup.enabled.group.180568043",
-    def: "0",
-    kind: "bool",
-    label: "唤醒 · 静默群 180568043",
+    key: "bot.owner.qq",
+    def: "3187192488",
+    kind: "str",
+    label: "主人 QQ（通知与跨会话工具准入）",
   },
 ];

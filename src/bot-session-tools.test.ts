@@ -69,7 +69,7 @@ function fakeAgents(
 }
 
 /** 构造一次 apply 并返回工具表与观测数据；sessionQuery 为可选服务替身。 */
-function run(sessionQuery?: unknown, recentHistory?: unknown) {
+function run(sessionQuery?: unknown, recentHistory?: unknown, botConfig?: { ownerQQ(): string }) {
 	const sent: { t: unknown; text: string }[] = [];
 	const live = new Map<
 		string,
@@ -88,6 +88,7 @@ function run(sessionQuery?: unknown, recentHistory?: unknown) {
 					: {}),
 			},
 			...(sessionQuery ? { sessionQuery } : {}),
+			...(botConfig ? { asOneBotConfig: botConfig } : {}),
 		},
 		agents,
 	);
@@ -304,6 +305,31 @@ describe("read_session（3187192488 专属）", () => {
 		const { tools } = run(fakeEngine({}));
 		const out = await call(tools, "read_session", { session: "不存在" }, execOf("session-a"));
 		expect(out).toContain("解析不到会话");
+	});
+});
+
+describe("主人 QQ 可配置（bot.owner.qq）", () => {
+	it("ownerQQ=10001 时绑定 private:10001 可用 send_to_session", async () => {
+		fixture([{ route: "private:10001", session: "session-a", mode: "assistant" }], ["session-a", "session-b"]);
+		const { tools, agents, live } = run(undefined, undefined, { ownerQQ: () => "10001" });
+		const out = await call(tools, "send_to_session", { session: "session-b", text: "你好" }, execOf("session-a"));
+		expect(out).toContain("已向会话 session-b 投递消息");
+		expect(agents.resumed).toEqual(["session-b"]);
+		expect(live.get("session-b")!.steers).toHaveLength(1);
+	});
+
+	it("ownerQQ=10001 时旧绑定 private:3187192488 被拒绝", async () => {
+		fixture([{ route: "private:3187192488", session: "session-a", mode: "assistant" }], ["session-a", "session-b"]);
+		const { tools } = run(undefined, undefined, { ownerQQ: () => "10001" });
+		const out = await call(tools, "send_to_session", { session: "session-b", text: "hi" }, execOf("session-a"));
+		expect(out).toContain("仅绑定 private:10001");
+	});
+
+	it("未注入 asOneBotConfig 时回落缺省号 3187192488", async () => {
+		fixture([{ route: "private:3187192488", session: "session-a", mode: "assistant" }], ["session-a", "session-b"]);
+		const { tools } = run();
+		const out = await call(tools, "send_to_session", { session: "session-b", text: "hi" }, execOf("session-a"));
+		expect(out).toContain("已向会话 session-b 投递消息");
 	});
 });
 

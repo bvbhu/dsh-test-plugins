@@ -4611,3 +4611,97 @@ body {
 .rule-panel.ui-card {
   padding: 10px 14px;
 }
+
+/* ── 会话绑定编辑器（bot-bindings.json 唯一真源，面板只做编辑；2026-11-29 定案） ── */
+.binding-editor {
+  padding: 4px 2px;
+}
+.binding-file {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text-soft);
+  word-break: break-all;
+  margin-bottom: 10px;
+}
+.binding-list {
+  list-style: none;
+  margin: 0 0 12px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.binding-row {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+}
+.binding-grid {
+  flex: 1 1 540px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px 14px;
+}
+.binding-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-soft);
+}
+.binding-field > .input,
+.binding-field > .selectInput {
+  width: 100%;
+  box-sizing: border-box;
+}
+.binding-row > .rowBtn {
+  flex: 0 0 auto;
+}
+.binding-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+/* ── 分级/唤醒名单编辑器（JSON 数组 → 可增删列表；2026-11-29 定案） ── */
+.route-list-editor {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--border);
+}
+.route-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+.route-list-head .k {
+  font-size: 13px;
+  color: var(--text);
+}
+.route-list {
+  list-style: none;
+  margin: 0 0 10px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.route-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.route-list li > .input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.route-list li > .rowBtn {
+  flex: 0 0 auto;
+}

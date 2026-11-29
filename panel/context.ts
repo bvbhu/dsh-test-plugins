@@ -93,4 +93,16 @@ export interface PanelContext {
    * 一并调用本函数。
    */
   syncRegistry: () => void;
+  /**
+   * Bot 绑定表能力（用户 2026-11-27/29 定案：`~/.as-one/bot-bindings.json` 为唯一真源）。
+   *
+   * 面板数据层不直接碰 fs，绑定读写/会话搜索由宿主注入 —— 本包可以被 Electron
+   * 与 DSH 插件两边装配，宿主才知道绑定表与会话索引的实际路径（环境变量覆盖等）。
+   * 可选：纯面板测试 / 老装配点没有它，相关方法返回明确的「能力不可用」。
+   */
+  botBindings?: {
+    load(): { file: string; bindings: Array<{ route: string; session: string; mode: "chat" | "assistant"; wakeWords: string[]; schedule: { everySeconds: number; prompt: string } | null }>; errors: string[] };
+    save(rawBindings: unknown[]): { ok: boolean; message: string; errors?: string[] };
+    searchSessions(query: string, limit?: number): Array<{ id: string; title: string }>;
+  };
 }

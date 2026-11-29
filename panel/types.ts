@@ -1136,6 +1136,24 @@ export interface BotSettingsRead {
   specs: SettingSpec[];
 }
 
+/** 一条绑定（与 src/bot-bindings.ts 的 BotBinding 同形状，跨包不 import patch 行）。 */
+export interface BotBindingView {
+  route: string;
+  session: string;
+  mode: "chat" | "assistant";
+  wakeWords: string[];
+  schedule: { everySeconds: number; prompt: string } | null;
+}
+
+/** 绑定表读取结果。 */
+export interface BotBindingsRead {
+  file: string;
+  bindings: BotBindingView[];
+  errors: string[];
+  /** 可选会话索引（服务端搜索用；前端也可直接调 searchBotSessions）。 */
+  sessions?: Array<{ id: string; title: string }>;
+}
+
 // ─────────────────────────── 数据目录 ───────────────────────────
 
 export interface DataDirInfo {
@@ -1360,6 +1378,10 @@ export interface RendererApi {
   // Bot 配置（独立 bot_setting 表，与网关 setting 解耦）
   getBotSettings(): Promise<BotSettingsRead>;
   saveBotSettings(payload: Record<string, unknown>): Promise<ApiResult>;
+  // Bot 绑定表（~/.as-one/bot-bindings.json 为唯一真源，面板只做编辑入口）
+  getBotBindings(): Promise<BotBindingsRead>;
+  saveBotBindings(bindings: unknown[]): Promise<ApiResult>;
+  searchBotSessions(query: string, limit?: number): Promise<Array<{ id: string; title: string }>>;
   // 请求日志
   getRequestLog(): Promise<RequestLogStatus>;
   setRequestLog(patch: {

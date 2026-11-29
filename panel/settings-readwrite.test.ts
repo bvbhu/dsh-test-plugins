@@ -137,12 +137,36 @@ describe("bot_setting 读写", () => {
     expect(botSetting.entriesCalls).toEqual([""]);
     // 显式值优先,不被默认覆盖。
     expect(read.values["bot.channel.snowLuma.port"]).toBe("9999");
-    // 其余键播种默认,含 tier/wakeup。
+    // 其余键播种默认,含 tier/wakeup（2026-11-29:具体号不再写死,名单走 JSON 数组）。
     expect(read.values["bot.wakeup.enabled"]).toBe("1");
-    expect(read.values["bot.tier.private.3187192488"]).toBe("assistant");
+    expect(read.values["bot.tier.assistantRoutes"]).toBe("[]");
+    expect(read.values["bot.wakeup.disabledRoutes"]).toBe("[]");
     expect(botSetting.rows.get("bot.wakeup.enabled")).toBe("1");
     // setting 表完全没被写过 bot 键。
     expect([...setting.rows.keys()].some((k) => k.startsWith("bot."))).toBe(false);
+  });
+
+  it("getBotSettings 按两段段名分组（bot.channel / bot.mhy / bot.tier / bot.wakeup）", async () => {
+    // 回归：段名曾按第一个点截断，全部落进 "bot"，而设置页按 bot.channel 读值
+    // → 所有 Bot 字段显示为空（用户 m01738 截图的空表单）。
+    const botSetting = makeRepo({ "bot.channel.snowLuma.port": "63717" });
+    const dom = createOverviewDomain(ctxWith(makeRepo(), botSetting), deps);
+
+    const read = await dom.methods.getBotSettings();
+
+    expect(Object.keys(read.sections).sort()).toEqual([
+      "bot.channel",
+      "bot.mhy",
+      "bot.owner",
+      "bot.tier",
+      "bot.wakeup",
+    ]);
+    // 每个值都能在「它所属的两段段名」下取回——这是 UI 的实际读取路径。
+    expect(read.sections["bot.channel"]?.["bot.channel.snowLuma.port"]).toBe("63717");
+    expect(read.sections["bot.mhy"]?.["bot.mhy.yunzai.port"]).toBe("2536");
+    expect(read.sections["bot.owner"]?.["bot.owner.qq"]).toBe("3187192488");
+    expect(read.sections["bot.tier"]?.["bot.tier.assistantRoutes"]).toBe("[]");
+    expect(read.sections["bot.wakeup"]?.["bot.wakeup.disabledRoutes"]).toBe("[]");
   });
 
   it("saveBotSettings 校验后写 bot_setting,与 setting 解耦", async () => {

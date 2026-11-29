@@ -51,6 +51,7 @@ import type { ModelView } from "./modelview.js";
 import type {
   AccountInfo,
   ApiResult,
+  BotBindingsRead,
   BotSettingsRead,
   DataDirInfo,
   GatewayStatus,
@@ -117,6 +118,9 @@ export interface OverviewDomain {
     saveSettings(payload: Record<string, unknown>): Promise<ApiResult>;
     getBotSettings(): Promise<BotSettingsRead>;
     saveBotSettings(payload: Record<string, unknown>): Promise<ApiResult>;
+    getBotBindings(): Promise<BotBindingsRead>;
+    saveBotBindings(bindings: unknown[]): Promise<ApiResult>;
+    searchBotSessions(query: string, limit?: number): Promise<Array<{ id: string; title: string }>>;
     getRequestLog(): Promise<RequestLogStatus>;
     setRequestLog(patch: { enabled?: boolean; content_mode?: RequestLogContentMode }): Promise<ApiResult>;
     getDataDir(): Promise<DataDirInfo>;
@@ -1392,8 +1396,11 @@ function validateSettingWrites(
           ctx.db.botSetting.set(spec.key, spec.def);
           value = spec.def;
         }
-        const dot = spec.key.indexOf(".");
-        const section = spec.section ?? (dot > 0 ? spec.key.slice(0, dot) : spec.key);
+        // 段名取**前两段**（bot.channel / bot.mhy / bot.tier / bot.wakeup）。
+        // 历史 bug：这里曾按第一个点截断，全部落进单一段 "bot"，而设置页按
+        // bot.channel 等段名读值 → 所有 Bot 字段显示为空（用户 m01738 截图）。
+        const parts = spec.key.split(".");
+        const section = spec.section ?? (parts.length > 1 ? `${parts[0]}.${parts[1]}` : spec.key);
         const group = sections[section] ?? (sections[section] = {});
         group[spec.key] = value;
         values[spec.key] = value;
@@ -1422,6 +1429,36 @@ function validateSettingWrites(
         message: changed.length > 0 ? `已保存 ${changed.length} 项 Bot 配置` : "没有需要保存的 Bot 配置",
         changed,
       };
+    },
+
+    /**
+     * 绑定表读取（用户 2026-11-27/29 定案：bot-bindings.json 为唯一真源）。
+     * 解析/校验全走宿主注入的 botBindings（即 src/bot-bindings.ts 的 loadBindings），
+     * 面板数据层不碰 fs，也不写 bot_setting —— 避免第二真源。
+     */
+    async getBotBindings(): Promise<BotBindingsRead> {
+      if (!ctx.botBindings) {
+        return { file: "", bindings: [], errors: ["绑定表能力不可用：宿主未注入 botBindings"] };
+      }
+      const loaded = ctx.botBindings.load();
+      return { file: loaded.file, bindings: loaded.bindings, errors: loaded.errors };
+    },
+
+    /** 整份写回绑定表 —— 服务端复用 src/bot-bindings.ts 的 normalizeBinding 校验。 */
+    async saveBotBindings(bindings: unknown[]): Promise<ApiResult> {
+      if (!ctx.botBindings) {
+        return { ok: false, message: "绑定表能力不可用：宿主未注入 botBindings" };
+      }
+      const result = ctx.botBindings.save(Array.isArray(bindings) ? bindings : []);
+      return result.errors?.length
+        ? { ok: false, message: result.message, errors: result.errors }
+        : { ok: result.ok, message: result.message };
+    },
+
+    /** 会话搜索（标题/ID 子串）—— 绑定编辑时的会话选择器。 */
+    async searchBotSessions(query: string, limit?: number): Promise<Array<{ id: string; title: string }>> {
+      if (!ctx.botBindings) return [];
+      return ctx.botBindings.searchSessions(query, limit);
     },
 
     async getRequestLog(): Promise<RequestLogStatus> {

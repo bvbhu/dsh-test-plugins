@@ -8,7 +8,7 @@
  * 格式：
  * {
  *   "bindings": [
- *     { "route": "private:3187192488", "session": "session-4ead55ce", "mode": "chat",
+ *     { "route": "private:10001", "session": "session-4ead55ce", "mode": "chat",
  *       "wakeWords": ["爱莉", "爱莉希雅"], "schedule": { "every": "30m", "prompt": "主动说一句" } }
  *   ]
  * }
@@ -82,7 +82,7 @@ export const BINDINGS_TEMPLATE = {
 		"wakeWords / schedule 可选；schedule 支持 \"30m\" 或 { \"every\": \"30m\", \"prompt\": \"...\" }。",
 	],
 	_示例: {
-		route: "private:3187192488",
+		route: "private:<QQ号>" /* 如 private:10001 */,
 		session: "session-xxxxxxxx（会话 ID 前缀或标题）",
 		mode: "chat",
 		wakeWords: ["爱莉", "爱莉希雅"],
@@ -201,6 +201,15 @@ export function parseBindings(raw: unknown): { bindings: BotBinding[]; errors: s
 
 /** 加载缓存：同一路径 + 相同 mtime/size 不重复解析。 */
 const loadCache = new Map<string, { mtimeMs: number; size: number; result: BindingsLoad }>();
+
+/**
+ * 清空加载缓存（面板写回后的主动失效）。
+ * 写文件通常靠 mtime/size 变化自动失效，但同一毫秒内等长重写可能不被察觉；
+ * 面板保存后显式调一次，保证下一次读取立刻拿到新内容（2026-11-29 定案）。
+ */
+export function invalidateBindingsCache(): void {
+  loadCache.clear();
+}
 
 /** 读绑定表；文件缺失自动写模板；损坏返回空表 + 错误（不抛异常）。 */
 export function loadBindings(env: NodeJS.ProcessEnv = process.env): BindingsLoad {

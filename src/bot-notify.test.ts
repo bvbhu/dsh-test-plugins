@@ -148,3 +148,71 @@ describe("bot-notify 完成通知的发送门控（集成）", () => {
     expect(f.sent).toHaveLength(1);
   });
 });
+
+describe("bot-notify 主人 QQ 可配置（bot.owner.qq）", () => {
+	/** 记录通知目标的夹具（send 捕获 target 与正文；ownerQQ 可选覆盖配置）。 */
+	function notifyFixture(ownerQQ?: string) {
+		const listeners = new Map<string, ((...args: unknown[]) => void)[]>();
+		const sent: { target: unknown; text: string }[] = [];
+		const agent = { inbox: { nextTurn: [], nextStep: [] } };
+		const services: Record<string, unknown> = {
+			asOneBotChannel: {
+				send: (target: unknown, text: string) => {
+					sent.push({ target, text });
+					return Promise.resolve();
+				},
+			},
+			asOneBotConfig: {
+				isWakeupEnabled: () => true,
+				isWakeupGloballyEnabled: () => true,
+				...(ownerQQ ? { ownerQQ: () => ownerQQ } : {}),
+			},
+			asOneCore: { subagentSessions: new Set<string>() },
+			agents: { get: () => ({ agent }) },
+		};
+		const disposers: (() => void)[] = [];
+		const ctx = {
+			agents: services.agents,
+			get: (name: string): unknown => services[name],
+			on: (event: string, listener: (...args: unknown[]) => void): (() => void) => {
+				listeners.set(event, [...(listeners.get(event) ?? []), listener]);
+				return () =>
+					listeners.set(event, (listeners.get(event) ?? []).filter((fn) => fn !== listener));
+			},
+			effect: (fn: () => (() => void) | void): void => {
+				const dispose = fn();
+				if (typeof dispose === "function") disposers.push(dispose);
+			},
+			webServer: { register: () => () => {} },
+			logger: { warn: (): void => {}, info: (): void => {} },
+		};
+		return {
+			ctx,
+			sent,
+			emitSession(s: unknown, ev: unknown): void {
+				for (const fn of listeners.get("session/event") ?? []) fn(s, ev);
+			},
+			dispose(): void {
+				disposers.forEach((fn) => fn());
+			},
+		};
+	}
+
+	it("ownerQQ=10001 → 完成通知私聊 10001（不再写死 3187192488）", async () => {
+		const f = notifyFixture("10001");
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		expect(f.sent).toHaveLength(1);
+		expect(f.sent[0]!.target).toEqual({ kind: "private", id: "10001" });
+	});
+
+	it("未配置 ownerQQ → 回落缺省号 3187192488（历史行为不变）", async () => {
+		const f = notifyFixture();
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		expect(f.sent).toHaveLength(1);
+		expect(f.sent[0]!.target).toEqual({ kind: "private", id: "3187192488" });
+	});
+});

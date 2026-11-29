@@ -26,8 +26,8 @@ import type { AsOneCoreService } from "./core-service.js";
 import type { AsOneBotChannelService, AsOneBotConfigService } from "./bot-channel-service.js";
 import { handoffOnce } from "./bot-channel-service.js";
 
-/** 主人 QQ 号（字符串 ID，全行唯一的私聊目标）。 */
-const OWNER_QQ = "3187192488";
+/** 主人 QQ 号缺省值（bot.owner.qq 未配置时使用；用户 2026-11-29 定案：改为可配置）。 */
+const OWNER_QQ_FALLBACK = "3187192488";
 
 /** 完成通知后的等待窗口：主人在这个窗口内回复才算「回那条通知」。 */
 const REPLY_WINDOW_MS = 10 * 60_000;
@@ -253,6 +253,19 @@ export function apply(ctx: Context): void {
 	) as AsOneBotConfigService | undefined;
 	const agents = (ctx as unknown as { agents?: AsOneAgents }).agents;
 
+	/**
+	 * 主人 QQ（通知目标）—— 每次取用时读配置（bot.owner.qq），用户在设置页改完
+	 * 下一条通知即生效；缺服务/缺键回落历史缺省值（用户 2026-11-29 定案）。
+	 */
+	const ownerQQ = (): string => {
+		try {
+			const value = config?.ownerQQ?.();
+			return typeof value === "string" && value.trim() !== "" ? value.trim() : OWNER_QQ_FALLBACK;
+		} catch {
+			return OWNER_QQ_FALLBACK;
+		}
+	};
+
 	/** 每个会话最近一条 assistant/message 文本（完成通知被回「总结」时用）。 */
 	const recentTurnText = new Map<string, string>();
 	/** 每个会话在通知里的直观标签（工作区名 + 会话标题；只在拿到 session 对象时记）。 */
@@ -330,9 +343,10 @@ export function apply(ctx: Context): void {
 
 	const sendOwner = (text: string, chime?: string): void => {
 		// 总开关关闭时连通知也不发（严格静默）—— 音效同样不发。
-		if (config?.isWakeupEnabled && !config.isWakeupEnabled(OWNER_QQ, "private")) return;
+		const owner = ownerQQ();
+		if (config?.isWakeupEnabled && !config.isWakeupEnabled(owner, "private")) return;
 		if (chime !== undefined) pushChime(chime);
-		void Promise.resolve(bot.send({ kind: "private", id: OWNER_QQ }, text)).catch((err: unknown) => {
+		void Promise.resolve(bot.send({ kind: "private", id: owner }, text)).catch((err: unknown) => {
 			ctx.logger?.warn?.("[as-one] bot-notify send failed:", err);
 		});
 	};
@@ -438,7 +452,8 @@ export function apply(ctx: Context): void {
 			}).on("asOne:bot-message", (frame: unknown) => {
 				const f = frame as BotMessageFrame | null | undefined;
 				// 只认主人私聊帧；且必须正处在「刚发完成通知」的等待窗口里。
-				if (f?.targetId !== OWNER_QQ) return;
+				// 主人 QQ 走配置（bot.owner.qq），改完下一条消息即按新号判定。
+				if (f?.targetId !== ownerQQ()) return;
 				const notice = pendingNotice;
 				if (!notice || Date.now() >= notice.until) return;
 				const text = String(f.text ?? "").trim();

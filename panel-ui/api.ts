@@ -19,6 +19,7 @@ export * from "./types";
 import type { RendererApi } from "./types";
 import type {
   ApiResult,
+  BotBindingsRead,
   BotSettingsRead,
   ChannelAccount,
   ChannelCheckin,
@@ -63,6 +64,7 @@ import type {
 
 export type {
   ApiResult,
+  BotBindingsRead,
   BotSettingsRead,
   ChannelAccount,
   ChannelCheckin,
@@ -341,6 +343,16 @@ export function createPanelApi(): RendererApi {
     },
     async saveBotSettings(payload: Record<string, unknown>) {
       return call<ApiResult>("saveBotSettings", payload);
+    },
+    // Bot 绑定表（~/.as-one/bot-bindings.json 唯一真源，面板只做编辑）
+    async getBotBindings() {
+      return call<BotBindingsRead>("getBotBindings");
+    },
+    async saveBotBindings(bindings: unknown[]) {
+      return call<ApiResult>("saveBotBindings", bindings);
+    },
+    async searchBotSessions(query: string, limit?: number) {
+      return call<Array<{ id: string; title: string }>>("searchBotSessions", query, limit);
     },
     // 请求日志
     async getRequestLog() {

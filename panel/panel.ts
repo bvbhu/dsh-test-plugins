@@ -1091,6 +1091,12 @@ export function dispatchPanel(panel: Panel, method: string, args: unknown[]): Pr
     case "getBotSettings": return panel.getBotSettings();
     case "saveBotSettings":
       return panel.saveBotSettings((a[0] ?? {}) as Record<string, unknown>);
+    // Bot 绑定表(bot-bindings.json 唯一真源,面板只做编辑)
+    case "getBotBindings": return panel.getBotBindings();
+    case "saveBotBindings":
+      return panel.saveBotBindings((Array.isArray(a[0]) ? a[0] : []) as unknown[]);
+    case "searchBotSessions":
+      return panel.searchBotSessions(String(a[0] ?? ""), a[1] === undefined ? undefined : Number(a[1]));
     // 请求日志
     case "getRequestLog": return panel.getRequestLog();
     case "setRequestLog": return panel.setRequestLog((a[0] ?? {}) as { enabled?: boolean; content_mode?: "off" | "structure" | "full" | "edges" });

@@ -23,6 +23,17 @@ import type { Panel, PanelBundle } from "@as-one/panel/src/panel.js";
 
 import { syncSensenovaPool } from "./setup.js";
 import type { AsOneRuntime } from "./setup.js";
+import {
+  BINDINGS_TEMPLATE,
+  bindingsFilePath,
+  formatInterval,
+  invalidateBindingsCache,
+  loadBindings,
+  normalizeBinding,
+  searchSessions,
+} from "./bot-bindings.js";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 
 export interface PanelHostOptions {
   /** 面板展示用的网关端口(缺省 4000;与 Electron 版 DEFAULT_GATEWAY_PORT 对齐)。 */
@@ -56,6 +67,63 @@ export function createPanelHost(rt: AsOneRuntime, options: PanelHostOptions = {}
     error: null as string | null,
   };
 
+  /**
+   * Bot 绑定表能力：面板经 ctx 注入调用，真源仍是 bot-bindings.json（2026-11-29 定案）。
+   * 写回复用 src/bot-bindings.ts 的 normalizeBinding 校验，保留文件里的 _说明/_示例
+   * 提示字段，并主动失效读取缓存 —— 不写 bot_setting，不新造第二真源。
+   */
+  const botBindings: NonNullable<PanelContext["botBindings"]> = {
+    load: () => loadBindings(),
+    save(rawBindings) {
+      if (!Array.isArray(rawBindings)) return { ok: false, message: "bindings 必须是数组" };
+      const normalized: Array<Record<string, unknown>> = [];
+      const errors: string[] = [];
+      rawBindings.forEach((raw, index) => {
+        const result = normalizeBinding(raw, index);
+        if (result.binding) {
+          const b = result.binding;
+          normalized.push({
+            route: b.route,
+            session: b.session,
+            mode: b.mode,
+            ...(b.wakeWords.length > 0 ? { wakeWords: b.wakeWords } : {}),
+            ...(b.schedule
+              ? { schedule: { every: formatInterval(b.schedule.everySeconds), prompt: b.schedule.prompt } }
+              : {}),
+          });
+        } else errors.push(result.error);
+      });
+      if (errors.length > 0) {
+        return { ok: false, message: "绑定表校验失败，未写回", errors };
+      }
+      const file = bindingsFilePath();
+      try {
+        // 保留既有 _说明/_示例 提示字段：读旧文件 → 覆盖 bindings → 写回。
+        let doc: Record<string, unknown> = { ...BINDINGS_TEMPLATE };
+        try {
+          if (existsSync(file)) {
+            const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              doc = { ...(parsed as Record<string, unknown>) };
+            }
+          }
+        } catch {
+          // 旧文件损坏：退回模板骨架重建，不把损坏内容带进新文件。
+        }
+        doc.bindings = normalized;
+        mkdirSync(dirname(file), { recursive: true });
+        writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, "utf8");
+        invalidateBindingsCache();
+        return { ok: true, message: `已保存 ${normalized.length} 条绑定` };
+      } catch (err) {
+        return { ok: false, message: `写入绑定表失败：${(err as Error).message}` };
+      }
+    },
+    searchSessions(query, limit) {
+      return searchSessions(query, undefined, limit);
+    },
+  };
+
   const ctx: PanelContext = {
     db: rt.db,
     registry: rt.registry,
@@ -81,6 +149,7 @@ export function createPanelHost(rt: AsOneRuntime, options: PanelHostOptions = {}
     dbPath: rt.dbPath,
     secretPresence: rt.secretPresence,
     syncRegistry: rt.syncRegistry,
+    botBindings,
   };
 
   const bundle = createPanel(ctx, { syncSensenovaPool });

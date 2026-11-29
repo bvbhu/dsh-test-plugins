@@ -1,5 +1,5 @@
 /**
- * bot-channel 跨行服务类型模块（**只 import type**，无运行时代码）。
+ * bot-channel 跨行服务类型模块。
  *
  * 事实来源：docs/bot-integration-design.md（确认版，2026-11-26）§二；
  * lead 契约修正（m00121/m00185）：BotTarget 用字符串 ID、status 返回
@@ -8,8 +8,13 @@
  * 行文件（bot-channel-row.ts）import 本模块仅取类型；bot-chat /
  * bot-assistant / bot-notify 同样只 import type —— arch.test R1
  * （行间零互 import）不禁止类型模块。
+ *
+ * 本模块唯一的价值依赖是 `./bot-routing-config.js`（2026-11-29 定案：
+ * 分级/唤醒名单改 JSON 配置），用于 `isWakeupEnabledFor` 复用同一份名单
+ * 解析。bot-routing-config 只 `import type` 本模块，运行时无环。
  */
 import type { AsOneRuntime } from "./setup.js";
+import { DISABLED_WAKEUP_ROUTES_SETTING_KEY, readConfiguredRoutes } from "./bot-routing-config.js";
 
 /** 发送目标（字符串 ID，lead 契约修正 1：不是 number）。 */
 export type BotTarget = { kind: "private"; id: string } | { kind: "group"; id: string };
@@ -102,6 +107,8 @@ export interface AsOneBotConfigService {
   setWakeupEnabled(id: string, scope: BotScope, enabled: boolean): void;
   /** 列出当前禁用目标（种子 + 显式关闭），便于排查。 */
   listDisabledWakeups(): Array<{ scope: BotScope; id: string }>;
+  /** 主人 QQ（bot.owner.qq，缺省 DEFAULT_OWNER_QQ）；未注入配置时回落缺省。 */
+  ownerQQ(): string;
 }
 
 /** setting 键：bot.tier.private.<qq> / bot.tier.group.<gid>。 */
@@ -117,18 +124,30 @@ export function parseBotTier(value: string | null | undefined): BotTier {
 /** 唤醒总开关 setting 键。 */
 export const GLOBAL_WAKEUP_SETTING_KEY = "bot.wakeup.enabled";
 
+/**
+ * 主人 QQ 的配置键（用户 2026-11-29 定案：具体 QQ / 群号一律可配置）。
+ * bot-notify 通知目标、bot-session-tools 的跨会话工具准入门槛都读它，
+ * 不再各自写死一个常量。缺省值与历史行为一致。
+ */
+export const OWNER_QQ_SETTING_KEY = "bot.owner.qq";
+
+/** 主人 QQ 缺省值（历史常量，仅作缺省，不是唯一真源）。 */
+export const DEFAULT_OWNER_QQ = "3187192488";
+
 /** 目标唤醒开关 setting 键：bot.wakeup.enabled.private.<qq> / .group.<gid>。 */
 export function botWakeupEnabledSettingKey(scope: BotScope, id: string): string {
   return `bot.wakeup.enabled.${scope}.${id}`;
 }
 
 /**
- * 种子禁用名单：用户明确要求完全静默群 180568043（2026-11-27）。
- * 显式写 '1' 可以覆盖种子（setWakeupEnabled(id, "group", true)）。
+ * 历史种子禁用名单（用户 2026-11-27 定案静默群 180568043）。
+ * 用户 2026-11-29 定案：具体 QQ / 群号不再写死在代码里，改由
+ * `bot.wakeup.disabledRoutes` JSON 数组配置（见 src/bot-routing-config.ts）；
+ * 这里保留空数组只为维持 API 形状，不参与运行时判定。
  */
 export const SEED_DISABLED_WAKEUPS: Record<BotScope, string[]> = {
   private: [],
-  group: ["180568043"],
+  group: [],
 };
 
 /** 显式关闭值：'0' / 'false' / 'off' / 'no'（大小写不敏感）；空值走 fallback。 */
@@ -137,7 +156,14 @@ export function parseEnabledFlag(value: string | null | undefined, fallback = tr
   return !["0", "false", "off", "no"].includes(String(value).trim().toLowerCase());
 }
 
-/** 纯函数：读取 setting 判定目标是否允许唤醒（总开关 → 显式目标 → 种子名单）。 */
+/**
+ * 纯函数：读取 setting 判定目标是否允许唤醒（总开关 → 显式目标 → 配置名单）。
+ *
+ * 优先级：总开关 → 旧逐键显式值（兼容）→ `bot.wakeup.disabledRoutes` 名单。
+ * 名单解析复用 `bot-routing-config.ts` 的同一份实现——它只 `import type`
+ * 本模块，运行时无环，所以这里用静态 import 即可，不再内联第二份解析
+ * （内联版本对裸数字的 scope 口径与共享版本不同，正是要避免的漂移）。
+ */
 export function isWakeupEnabledFor(
   scope: BotScope,
   id: string,
@@ -148,6 +174,8 @@ export function isWakeupEnabledFor(
   if (explicit !== null && explicit !== undefined && String(explicit).trim() !== "") {
     return parseEnabledFlag(explicit);
   }
+  const disabled = readConfiguredRoutes(read, DISABLED_WAKEUP_ROUTES_SETTING_KEY);
+  if (disabled.some((entry) => entry.scope === scope && entry.id === id)) return false;
   return !SEED_DISABLED_WAKEUPS[scope].includes(id);
 }
 

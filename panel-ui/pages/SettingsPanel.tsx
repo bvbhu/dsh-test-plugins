@@ -43,6 +43,7 @@ import {
 import type { CooldownRule, RuleGroups, TierRule, WindowProfileRow } from "./settings-rules";
 import { moveItemTo, insertIndexAt, outsideRect } from "../components/logical-model-dnd.js";
 import type {
+  BotBindingsRead,
   BotSettingsRead,
   DeploymentItem,
   LogicalModelGroup,
@@ -386,6 +387,13 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   const [reqLog, setReqLog] = React.useState<RequestLogStatus | null>(null);
   const [logMsg, setLogMsg] = React.useState("");
 
+  // 会话绑定表（bot-bindings.json 唯一真源,面板只做编辑入口；2026-11-29 定案）
+  const [bindings, setBindings] = React.useState<BotBindingsRead | null>(null);
+  const [bindingsDraft, setBindingsDraft] = React.useState<BotBindingsRead["bindings"]>([]);
+  const [bindingsMsg, setBindingsMsg] = React.useState("");
+  /** 定时间隔的输入草稿：按行存人读文案（30m / 2h / 1d），保存时再解析成秒。 */
+  const [scheduleEveryDraft, setScheduleEveryDraft] = React.useState<Record<number, string>>({});
+
   const [keyCopied, setKeyCopied] = React.useState(false);
 
   /* ── 数据加载 ── */
@@ -418,6 +426,71 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     }
   }
 
+  /** 会话绑定表读取（真源是 bot-bindings.json,失败只在本卡提示,不阻塞 Bot 配置保存）。 */
+  async function loadBindings(): Promise<void> {
+    try {
+      const r = await rendererApi.getBotBindings();
+      setBindings(r);
+      setBindingsDraft(r.bindings.map((b) => ({ ...b, wakeWords: [...b.wakeWords] })));
+      setScheduleEveryDraft(
+        Object.fromEntries(
+          r.bindings.flatMap((b, i) =>
+            b.schedule ? [[i, formatScheduleEvery(b.schedule.everySeconds)]] : [],
+          ),
+        ),
+      );
+    } catch (e) {
+      setBindingsMsg(`读取绑定表失败:${errText(e)}`);
+    }
+  }
+
+  /** seconds → 人读文案（与后端 formatInterval 的口径一致）。 */
+  function formatScheduleEvery(seconds: number): string {
+    if (seconds % 86400 === 0) return `${seconds / 86400}d`;
+    if (seconds % 3600 === 0) return `${seconds / 3600}h`;
+    if (seconds % 60 === 0) return `${seconds / 60}m`;
+    return `${seconds}s`;
+  }
+
+  /** 定时间隔文案 → 秒（90s / 30m / 2h / 1d，最小 30s，非法回退 1800）。 */
+  function parseScheduleEvery(text: string): number {
+    const m = /^(\d+(?:\.\d+)?)\s*(s|m|h|d)?$/i.exec(String(text ?? "").trim());
+    if (!m) return 1800;
+    const unit = (m[2] ?? "s").toLowerCase();
+    const factor = unit === "m" ? 60 : unit === "h" ? 3600 : unit === "d" ? 86400 : 1;
+    return Math.max(30, Math.round(Number(m[1]) * factor));
+  }
+
+  /** 整份写回绑定表（走服务端 normalizeBinding 校验，成功后重新载入）。 */
+  async function saveBindings(): Promise<void> {
+    setBusy(true);
+    setBindingsMsg("");
+    try {
+      // 定时间隔输入按人读文案存草稿；写回前统一转成服务端 {every,prompt} 形状。
+      const payload = bindingsDraft.map((row, index) => ({
+        route: row.route,
+        session: row.session,
+        mode: row.mode,
+        wakeWords: row.wakeWords,
+        ...(row.schedule
+          ? {
+              schedule: {
+                every: scheduleEveryDraft[index] ?? formatScheduleEvery(row.schedule.everySeconds),
+                prompt: row.schedule.prompt,
+              },
+            }
+          : {}),
+      }));
+      const r = await rendererApi.saveBotBindings(payload);
+      setBindingsMsg(r.message || (r.ok ? "已保存" : "保存失败"));
+      if (r.ok) await loadBindings();
+    } catch (e) {
+      setBindingsMsg(`保存绑定表失败:${errText(e)}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function loadReqLog(): Promise<void> {
     try {
       const r = await rendererApi.getRequestLog();
@@ -447,6 +520,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   React.useEffect(() => {
     void load();
     void loadBot();
+    void loadBindings();
     void loadReqLog();
     void loadDeployments();
     void loadLogicalModels();
@@ -656,6 +730,17 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     return spec.key.includes(".") ? spec.key.slice(0, spec.key.indexOf(".")) : spec.key;
   }
 
+  /**
+   * Bot 字段的段名取**前两段**（bot.channel / bot.mhy / bot.tier / bot.wakeup）。
+   * 与 `getBotSettings` 的 sections 键、以及「Bot」页各卡的 `botSpecsOf(prefix)`
+   * 前缀严格一致——三者错位就是「页面全空」那类 bug 的来源（用户 m01738）。
+   */
+  function botSectionOf(spec: SettingSpec): string {
+    if (spec.section) return spec.section;
+    const parts = spec.key.split(".");
+    return parts.length > 1 ? `${parts[0]}.${parts[1]}` : spec.key;
+  }
+
   function specsOf(section: string): SettingSpec[] {
     if (!data) return [];
     return data.specs.filter((s) => !s.hidden && sectionOf(s) === section);
@@ -721,6 +806,189 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
         <span className="k">{spec.label}</span>
         <span className="v">{control}</span>
       </React.Fragment>
+    );
+  }
+
+  /* ── 会话绑定编辑辅助（bot-bindings.json 唯一真源；2026-11-29 定案） ── */
+
+  function patchBinding(index: number, patch: Partial<BotBindingsRead["bindings"][number]>): void {
+    setBindingsDraft((rows) => rows.map((row, i) => (i === index ? { ...row, ...patch } : row)));
+  }
+
+  function addBinding(): void {
+    setBindingsDraft((rows) => [
+      ...rows,
+      { route: "private:", session: "", mode: "chat", wakeWords: [], schedule: null },
+    ]);
+  }
+
+  function removeBinding(index: number): void {
+    setBindingsDraft((rows) => rows.filter((_, i) => i !== index));
+  }
+
+  /* ── 分级/唤醒名单编辑（bot.tier.*Routes / bot.wakeup.*Routes；2026-11-29 定案） ── */
+
+  /** 名单字段是 JSON 数组字符串：读出草稿里的人读数组。 */
+  function routesOf(spec: SettingSpec): string[] {
+    // Bot 字段的段名是**两段**（bot.tier / bot.wakeup），与 botData.sections 的键
+    // 保持一致；用 sectionOf（只取第一段）会读到 undefined，名单永远显示为空。
+    const raw = botDraft[botSectionOf(spec)]?.[spec.key] ?? "[]";
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function setRoutes(spec: SettingSpec, routes: string[]): void {
+    setBotValue(botSectionOf(spec), spec, JSON.stringify(routes.filter((r) => r.trim() !== "")));
+  }
+
+  /** 可增删的路由名单编辑器（替代原始 JSON 输入框）。 */
+  function routeListEditor(spec: SettingSpec): React.JSX.Element {
+    const routes = routesOf(spec);
+    return (
+      <div className="route-list-editor" key={spec.key}>
+        <div className="route-list-head">
+          <span className="k">{spec.label}</span>
+          <button type="button" className="rowBtn" disabled={busy} onClick={() => setRoutes(spec, [...routes, ""])}>
+            + 添加
+          </button>
+        </div>
+        {routes.length > 0 ? (
+          <ul className="route-list">
+            {routes.map((route, i) => (
+              <li key={i}>
+                <input
+                  className="input"
+                  placeholder="private:QQ号 / group:群号"
+                  value={route}
+                  disabled={busy}
+                  onChange={(ev) => setRoutes(spec, routes.map((r, j) => (j === i ? ev.target.value : r)))}
+                />
+                <button
+                  type="button"
+                  className="rowBtn danger"
+                  disabled={busy}
+                  onClick={() => setRoutes(spec, routes.filter((_, j) => j !== i))}
+                >
+                  删除
+                </button>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <div className="hint">空（名单外目标用默认行为）</div>
+        )}
+      </div>
+    );
+  }
+
+  /** 一条绑定的编辑行：route / session / mode / 唤醒词 / 定时。 */
+  function bindingRow(row: BotBindingsRead["bindings"][number], index: number): React.JSX.Element {
+    const scheduleOn = row.schedule !== null;
+    const everyText = row.schedule ? formatScheduleEvery(row.schedule.everySeconds) : "30m";
+    return (
+      <li className="binding-row" key={index}>
+        <div className="binding-grid">
+          <label className="binding-field">
+            <span>路由</span>
+            <input
+              className="input"
+              placeholder="private:QQ号 / group:群号"
+              value={row.route}
+              disabled={busy}
+              onChange={(ev) => patchBinding(index, { route: ev.target.value })}
+            />
+          </label>
+          <label className="binding-field">
+            <span>会话</span>
+            <input
+              className="input"
+              placeholder="会话 ID / 前缀 / 标题"
+              value={row.session}
+              disabled={busy}
+              onChange={(ev) => patchBinding(index, { session: ev.target.value })}
+            />
+          </label>
+          <label className="binding-field">
+            <span>档位</span>
+            <select
+              className="input selectInput"
+              value={row.mode}
+              disabled={busy}
+              onChange={(ev) => patchBinding(index, { mode: ev.target.value as "chat" | "assistant" })}
+            >
+              <option value="chat">chat</option>
+              <option value="assistant">assistant</option>
+            </select>
+          </label>
+          <label className="binding-field">
+            <span>唤醒词（逗号分隔）</span>
+            <input
+              className="input"
+              placeholder="爱莉, 爱莉希雅"
+              value={row.wakeWords.join(", ")}
+              disabled={busy}
+              onChange={(ev) =>
+                patchBinding(index, {
+                  wakeWords: ev.target.value.split(/[,，、]/).map((w) => w.trim()).filter(Boolean),
+                })
+              }
+            />
+          </label>
+          <label className="binding-field">
+            <span>定时唤醒</span>
+            <label className="setting-check">
+              <input
+                type="checkbox"
+                className="checkInput"
+                checked={scheduleOn}
+                disabled={busy}
+                onChange={(ev) =>
+                  patchBinding(index, {
+                    schedule: ev.target.checked
+                      ? { everySeconds: 1800, prompt: "（定时唤醒）现在主动说一句话，像平常一样自然。" }
+                      : null,
+                  })
+                }
+              />
+              {scheduleOn ? "已开启" : "关闭"}
+            </label>
+          </label>
+          {scheduleOn ? (
+            <>
+              <label className="binding-field">
+                <span>间隔</span>
+                <input
+                  className="input"
+                  placeholder="30m"
+                  value={everyText}
+                  disabled={busy}
+                  onChange={(ev) => setScheduleEveryDraft((d) => ({ ...d, [index]: ev.target.value }))}
+                />
+              </label>
+              <label className="binding-field">
+                <span>提示词</span>
+                <input
+                  className="input"
+                  value={row.schedule?.prompt ?? ""}
+                  disabled={busy}
+                  onChange={(ev) =>
+                    patchBinding(index, {
+                      schedule: { everySeconds: row.schedule?.everySeconds ?? 1800, prompt: ev.target.value },
+                    })
+                  }
+                />
+              </label>
+            </>
+          ) : null}
+        </div>
+        <button type="button" className="rowBtn danger" disabled={busy} onClick={() => removeBinding(index)}>
+          删除
+        </button>
+      </li>
     );
   }
 
@@ -1576,13 +1844,63 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                       {botSpecsOf("bot.mhy").map((s) => botField("bot.mhy", s))}
                     </div>
                   </section>
+                  {/* 主人身份：通知目标 + 跨会话工具准入（2026-11-29 改为可配置） */}
+                  <section id="bot-owner" className="card setting-card">
+                    <div className="card-head"><h2>主人</h2></div>
+                    <div className="kv-grid">
+                      {botSpecsOf("bot.owner").map((s) => botField("bot.owner", s))}
+                    </div>
+                  </section>
                   {/* 调度分级 / 唤醒开关(compact-fix 已迁到 bot_setting 表,用户 m02265/m02331 定案) */}
                   <section id="bot-tier-wakeup" className="card setting-card">
                     <div className="card-head"><h2>分级与唤醒</h2></div>
                     <div className="kv-grid">
-                      {botSpecsOf("bot.tier").map((s) => botField("bot.tier", s))}
-                      {botSpecsOf("bot.wakeup").map((s) => botField("bot.wakeup", s))}
+                      {botSpecsOf("bot.tier")
+                        .filter((s) => s.key !== "bot.tier.assistantRoutes")
+                        .map((s) => botField("bot.tier", s))}
+                      {botSpecsOf("bot.wakeup")
+                        .filter((s) => s.key !== "bot.wakeup.disabledRoutes")
+                        .map((s) => botField("bot.wakeup", s))}
                     </div>
+                    {botSpecsOf("bot.tier").some((s) => s.key === "bot.tier.assistantRoutes")
+                      ? routeListEditor(botSpecsOf("bot.tier").find((s) => s.key === "bot.tier.assistantRoutes")!)
+                      : null}
+                    {botSpecsOf("bot.wakeup").some((s) => s.key === "bot.wakeup.disabledRoutes")
+                      ? routeListEditor(botSpecsOf("bot.wakeup").find((s) => s.key === "bot.wakeup.disabledRoutes")!)
+                      : null}
+                  </section>
+                  {/* 会话绑定：bot-bindings.json 为唯一真源，面板编辑后整份写回。 */}
+                  <section id="bot-bindings" className="card setting-card">
+                    <div className="card-head"><h2>会话绑定</h2></div>
+                    {bindings ? (
+                      <div className="binding-editor">
+                        <div className="binding-file">{bindings.file}</div>
+                        {bindings.errors.length > 0 ? (
+                          <div className="ui-err">{bindings.errors.join("；")}</div>
+                        ) : null}
+                        {bindingsDraft.length > 0 ? (
+                          <ul className="binding-list">{bindingsDraft.map((row, i) => bindingRow(row, i))}</ul>
+                        ) : (
+                          <div className="hint">暂无绑定。添加后私聊 / 群聊才会路由到 DSH 会话。</div>
+                        )}
+                        <div className="binding-actions">
+                          <button type="button" className="secondaryButton" disabled={busy} onClick={addBinding}>
+                            添加绑定
+                          </button>
+                          <button
+                            type="button"
+                            className="primaryButton"
+                            disabled={busy || bindingsDraft.length === 0}
+                            onClick={() => void saveBindings()}
+                          >
+                            保存绑定表
+                          </button>
+                          {bindingsMsg ? <span className="setting-savebar-msg">{bindingsMsg}</span> : null}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="hint">绑定表读取中…</div>
+                    )}
                   </section>
                 </div>
               ) : null

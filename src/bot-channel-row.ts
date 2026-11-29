@@ -49,7 +49,14 @@ import {
   parseEnabledFlag,
   isWakeupEnabledFor,
   SEED_DISABLED_WAKEUPS,
+  DEFAULT_OWNER_QQ,
+  OWNER_QQ_SETTING_KEY,
 } from "./bot-channel-service.js";
+import {
+  ASSISTANT_ROUTES_SETTING_KEY,
+  DISABLED_WAKEUP_ROUTES_SETTING_KEY,
+  readConfiguredRoutes,
+} from "./bot-routing-config.js";
 
 export const name = "as-one-bot-channel";
 export const inject = ["webServer", "asOneCore"];
@@ -87,10 +94,15 @@ const SOCKET_OPEN = 1; // ws.OPEN
 /** 发 API 调用超时（ms）。 */
 const SEND_TIMEOUT_MS = 10_000;
 
-/** 分级名单种子：主人私聊 3187192488、群 873745856 / 664364260 → assistant；名单外 → chat。 */
+/**
+ * 历史分级名单种子（主人私聊 3187192488、群 873745856 / 664364260 → assistant）。
+ * 用户 2026-11-29 定案：具体 QQ / 群号不再写死在代码里，改由
+ * `bot_setting` 表 `bot.tier.assistantRoutes` JSON 数组配置，旧逐键兼容。
+ * 此常量保留为空对象仅为历史注释锚点，不参与运行时判定。
+ */
 const SEED_ASSISTANTS: Record<BotScope, string[]> = {
-  private: ["3187192488"],
-  group: ["873745856", "664364260"],
+  private: [],
+  group: [],
 };
 
 function makeConfigService(core: AsOneCoreService): AsOneBotConfigService {
@@ -99,7 +111,24 @@ function makeConfigService(core: AsOneCoreService): AsOneBotConfigService {
   const botSetting = core.runtime.db.botSetting;
   const written = new Set<string>();
 
-  const isSeed = (scope: BotScope, id: string) => SEED_ASSISTANTS[scope].includes(id);
+  /** 配置名单（bot_setting 表 JSON 数组）+ 旧种子（空）并集 —— 用户 2026-11-29 定案。 */
+  const configuredAssistantRoutes = (): Array<{ scope: BotScope; id: string }> => {
+    let raw: string | null = null;
+    try {
+      raw = botSetting.get(ASSISTANT_ROUTES_SETTING_KEY)?.v ?? null;
+    } catch {}
+    return readConfiguredRoutes((key) => (key === ASSISTANT_ROUTES_SETTING_KEY ? raw : null), ASSISTANT_ROUTES_SETTING_KEY);
+  };
+  const configuredDisabledRoutes = (): Array<{ scope: BotScope; id: string }> => {
+    let raw: string | null = null;
+    try {
+      raw = botSetting.get(DISABLED_WAKEUP_ROUTES_SETTING_KEY)?.v ?? null;
+    } catch {}
+    return readConfiguredRoutes((key) => (key === DISABLED_WAKEUP_ROUTES_SETTING_KEY ? raw : null), DISABLED_WAKEUP_ROUTES_SETTING_KEY);
+  };
+  const isSeed = (scope: BotScope, id: string) =>
+    configuredAssistantRoutes().some((e) => e.scope === scope && e.id === id) ||
+    SEED_ASSISTANTS[scope].includes(id);
 
   const rawTier = (scope: BotScope, id: string): string | null => {
     try {
@@ -123,7 +152,11 @@ function makeConfigService(core: AsOneCoreService): AsOneBotConfigService {
       const assistants = new Set<string>();
       const chats = new Set<string>();
       for (const scope of ["private", "group"] as const) {
-        for (const id of SEED_ASSISTANTS[scope]) {
+        const seeds = [
+          ...SEED_ASSISTANTS[scope],
+          ...configuredAssistantRoutes().filter((e) => e.scope === scope).map((e) => e.id),
+        ];
+        for (const id of seeds) {
           if (rawTier(scope, id) === null && !written.has(botTierSettingKey(scope, id))) {
             assistants.add(id);
           }
@@ -169,8 +202,13 @@ function makeConfigService(core: AsOneCoreService): AsOneBotConfigService {
     },
     listDisabledWakeups(): Array<{ scope: BotScope; id: string }> {
       const out: Array<{ scope: BotScope; id: string }> = [];
+      const configuredDisabled = configuredDisabledRoutes();
       for (const scope of ["private", "group"] as const) {
-        for (const id of SEED_DISABLED_WAKEUPS[scope]) {
+        const seeds = [
+          ...SEED_DISABLED_WAKEUPS[scope],
+          ...configuredDisabled.filter((e) => e.scope === scope).map((e) => e.id),
+        ];
+        for (const id of seeds) {
           if (!this.isWakeupEnabled(id, scope)) out.push({ scope, id });
         }
       }
@@ -184,6 +222,15 @@ function makeConfigService(core: AsOneCoreService): AsOneBotConfigService {
         }
       }
       return out;
+    },
+    ownerQQ(): string {
+      try {
+        const raw = botSetting.get(OWNER_QQ_SETTING_KEY)?.v;
+        const text = raw === null || raw === undefined ? "" : String(raw).trim();
+        return text !== "" ? text : DEFAULT_OWNER_QQ;
+      } catch {
+        return DEFAULT_OWNER_QQ;
+      }
     },
   };
 }
