@@ -520,12 +520,37 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   React.useEffect(() => {
     void load();
     void loadBot();
-    void loadBindings();
-    void loadReqLog();
-    void loadDeployments();
-    void loadLogicalModels();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  /* ── 按 tab 懒加载（用户 m03743 反馈设置页加载慢）──
+   * 挂载只取两个轻读（getSettings / getBotSettings，DB 查询，供底部保存栏即时算改动数）。
+   * 重读取推迟到各自 tab 首次激活再取：getRequestLog 是同步文件 I/O（30 个 jsonl
+   * 逐行计数）、getDeployments / getLogicalModels 是 DB 查询、getBotBindings 读
+   * bot-bindings.json——都不该在打开页面时就并发发出。每个数据集只取一次，
+   * 重新切回该 tab 不重取（设置页数据在会话内不会自己变，保存后各自会重读）。 */
+  const tabLoadedRef = React.useRef<Record<string, boolean>>({});
+  React.useEffect(() => {
+    if (activeTab === "scheduler") {
+      if (!tabLoadedRef.current.scheduler) {
+        tabLoadedRef.current.scheduler = true;
+        void loadDeployments();
+        void loadLogicalModels();
+      }
+    } else if (activeTab === "misc") {
+      if (!tabLoadedRef.current.misc) {
+        tabLoadedRef.current.misc = true;
+        void loadReqLog();
+        void loadLogicalModels();
+      }
+    } else if (activeTab === "bot") {
+      if (!tabLoadedRef.current.bot) {
+        tabLoadedRef.current.bot = true;
+        void loadBindings();
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab]);
 
   /* ── 草稿 / 保存 ── */
 
