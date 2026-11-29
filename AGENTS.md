@@ -233,6 +233,7 @@ export function apply(ctx: Context): void { /* 只做 effect 注册 */ }
 
 | 任务 | 入口 |
 |---|---|
+| 更新安装态（手工） | `scripts/update-as-one.mjs`（构建 → 推送核对 → 备份 → 直接替换安装态 → 自检；仅 client 半变更时刷新浏览器即可，host 半变更需重启 DSH） |
 | 签到 + 免费模型扫描 | `scripts/checkin-free-scan.mjs`（签到 → 6 渠道目录刷新 → 筛免费模型；需 DSH 在运行） |
 | 新增/调整逻辑模型与调度 | `core/scheduler/`、`core/config/providers.ts`、`core/router/` |
 | 新增上游连接器 | `core/connectors/`（沿用 `openai-compat.ts` 或对应协议实现）+ 行/面板接线 |
@@ -259,7 +260,7 @@ export function apply(ctx: Context): void { /* 只做 effect 注册 */ }
 | `build-verify` | `pnpm verify` + `pnpm build` + `lib/` 产物自检 | 源码改动后需确认构建产物 |
 | `arch-scan` | `test/arch.test.ts` 行隔离静态扫描 | 改 `src/` 行结构后 |
 | `doc-update` | 更新 README/DETAILS/AGENTS.md 对应章节 | 架构或约定变化后 |
-| `plugin-update` | 读取 `docs/plugin-update-task.md`，执行 as-one 安装态更新全流程（推送核对 → remove → install → pnpm update → 产物校验），使用用户直连模型 | as-one 需更新安装态时 |
+| `plugin-update` | 首选手工脚本 `node scripts/update-as-one.mjs`（构建 → 推送核对 → 备份 → 直接替换安装态 → 自检）；脚本不可用时按 `docs/plugin-update-task.md` 备选流程（remove → install → pnpm update → 产物校验），使用用户直连模型 | as-one 需更新安装态时 |
 
 ### 调用规则
 
