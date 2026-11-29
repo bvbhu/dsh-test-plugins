@@ -1054,6 +1054,16 @@ describe("思考档位:从上游目录里读(2026-11-08)", () => {
     expect(e.rate).toBe(0);
   });
 
+  // 2026-11-29 用户 m04241:「限时免费」活动期上游 price_factor 可能仍报原价,
+  // is_free=true 才是 0 倍真信号 —— 否则免费模型不显示(issue 提到的症状)。
+  it("qoder 行:is_free=true 优先于 price_factor,按免费展示", () => {
+    const e = qoder_entry_of({
+      key: "dfmodel", displayName: "DeepSeek-Flash", enable: true, isVl: false,
+      isFree: true, priceFactor: 0.1, raw: { price_factor: 0.1 },
+    });
+    expect(e.rate).toBe(0);
+  });
+
   it("qoder 行:只给 raw 时从 price_factor 兜底(字符串数值也认)", () => {
     const e = qoder_entry_of({
       key: "m", displayName: "M", enable: true, isVl: false, raw: { price_factor: "2" },

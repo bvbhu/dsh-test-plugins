@@ -970,6 +970,8 @@ export function qoder_entry_of(m: {
   maxOutputTokens?: number | undefined;
   /** QoderClient 已从上游 `price_factor` 解析好的积分倍率(0 = 免费,是真值)。 */
   priceFactor?: number | undefined;
+  /** 上游 `is_free` 标记(「限时免费」等活动):true 即 0 倍,优先于 price_factor。 */
+  isFree?: boolean | undefined;
   raw?: Record<string, unknown> | undefined;
 }): CatalogEntry {
   const tc = record(m.raw?.["thinking_config"]);
@@ -991,7 +993,9 @@ export function qoder_entry_of(m: {
     // 硬编码 null,于是 qoder 全表显示「—」。上游字段 `price_factor` 的 0 表示
     // **免费**(不是缺失),所以 allowZero=true;优先连接器已解析的值,只给 raw 的
     // 调用方(老测试 / 直接构造)从 raw 兜底。
-    rate: rate_of(m.priceFactor ?? m.raw?.["price_factor"], true),
+    // 2026-11-29 用户 m04241:上游 `is_free`(「限时免费」活动标记)优先 —— 活动期
+    // price_factor 可能仍报原价,is_free=true 才是 0 倍真信号,否则免费模型不显示。
+    rate: m.isFree === true ? 0 : rate_of(m.priceFactor ?? m.raw?.["price_factor"], true),
     origin: "remote",
     callable: m.enable,
     reasoning_efforts: efforts,
