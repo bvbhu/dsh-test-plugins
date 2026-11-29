@@ -480,21 +480,13 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
     kind: "str",
     label: "签到 · 时刻（HH:MM）",
   },
+  // 通知目标改由 bot.notify.targets（私聊 / 群聊多目标，JSON 字符串）提供；
+  // 旧 bot.owner.qq 与 bot.mhy.signin.ownerQQ 只做后端兼容，不在设置页再暴露（m08493）。
   {
-    key: "bot.mhy.signin.ownerQQ",
-    def: "3187192488",
-    kind: "str",
-    label: "签到 · 主人 QQ",
-  },
-  // 分级 / 唤醒 / 静默名单：用户 m07761 定案——设置页不再提供这些独立入口。
-  // 消费侧仍读旧键（src/bot-channel-service.ts / src/bot-channel-row.ts 保持兼容）。
-  // 主人 QQ：bot-notify 的通知目标 + bot-session-tools 的跨会话工具准入门槛
-  // 都读它（用户 2026-11-29 定案：具体 QQ 号可配置，不再各处写死）。
-  {
-    key: "bot.owner.qq",
-    def: "3187192488",
-    kind: "str",
-    label: "主人 QQ（通知与跨会话工具准入）",
+    key: "bot.notify.targets",
+    def: "[]",
+    kind: "json",
+    label: "Notification Targets",
   },
   // 人设注入（用户 m05438 定案，m07761 简化）：只留文件路径，空 = 不注入
   // （路径判定见 src/bot-persona-row.ts:104）。内容存文件，bot-persona 行读文件

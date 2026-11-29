@@ -69,7 +69,7 @@ function fakeAgents(
 }
 
 /** 构造一次 apply 并返回工具表与观测数据；sessionQuery 为可选服务替身。 */
-function run(sessionQuery?: unknown, recentHistory?: unknown, botConfig?: { ownerQQ(): string }) {
+function run(sessionQuery?: unknown, recentHistory?: unknown) {
 	const sent: { t: unknown; text: string }[] = [];
 	const live = new Map<
 		string,
@@ -88,13 +88,24 @@ function run(sessionQuery?: unknown, recentHistory?: unknown, botConfig?: { owne
 					: {}),
 			},
 			...(sessionQuery ? { sessionQuery } : {}),
-			...(botConfig ? { asOneBotConfig: botConfig } : {}),
 		},
 		agents,
 	);
 	apply(ctx as unknown as Context);
 	return { ctx, tools, agents, live, sent };
 }
+
+/** sessionQuery 服务替身：readSession 返回该会话的事件数组。 */
+function fakeEngine(eventsBySession: Record<string, unknown[]>): unknown {
+	return { readSession: (id: string) => Promise.resolve({ events: eventsBySession[id] ?? [] }) };
+}
+
+/** session-b 的会话日志：3 条用户/助手消息（limit=1 时只回最近 1 条）。 */
+const sessionBEvents = [
+	{ type: "user/message", data: { content: [{ type: "text", text: "第一条" }] } },
+	{ type: "assistant/message", data: { message: { content: [{ type: "text", text: "第二条" }] } } },
+	{ type: "user/message", data: { content: [{ type: "text", text: "第三条" }] } },
+];
 
 const temps: string[] = [];
 
@@ -158,7 +169,7 @@ describe("deliver_message", () => {
 	});
 });
 
-describe("send_to_session（3187192488 专属）", () => {
+describe("send_to_session（超级助理 personal-assistant 专属）", () => {
 	it("绑定会话：resume 对方并 steer 一次，消息正文正确", async () => {
 		fixture([{ route: "private:3187192488", session: "session-a", mode: "assistant" }], ["session-a", "session-b"]);
 		const { tools, agents, live } = run();
@@ -193,11 +204,12 @@ describe("send_to_session（3187192488 专属）", () => {
 		expect(bad).toContain("解析不到会话");
 	});
 
-	it("非绑定会话调用被拒绝", async () => {
+	it("非绑定会话调用被拒绝（按模式准入：session-other 无绑定）", async () => {
 		fixture([{ route: "private:3187192488", session: "session-a", mode: "assistant" }], ["session-a", "session-b"]);
 		const { tools, agents } = run();
 		const out = await call(tools, "send_to_session", { session: "session-b", text: "hi" }, execOf("session-other"));
-		expect(out).toContain("仅绑定 private:3187192488");
+		expect(out).toContain("超级助理");
+		expect(out).toContain("不可跨会话投递");
 		expect(agents.resumed).toEqual([]);
 	});
 
@@ -219,7 +231,7 @@ describe("send_to_session（3187192488 专属）", () => {
 	});
 });
 
-describe("read_session（3187192488 专属）", () => {
+describe("read_session（超级助理 personal-assistant 专属）", () => {
 	/** sessionQuery 替身：按会话 id 返回事件数组。 */
 	function fakeEngine(eventsBySession: Record<string, unknown[]>, failOn?: string) {
 		return {
@@ -271,11 +283,12 @@ describe("read_session（3187192488 专属）", () => {
 		expect(one).not.toContain("[用户] 你好");
 	});
 
-	it("非绑定会话调用被拒绝", async () => {
+	it("非绑定会话调用被拒绝（按模式准入，无绑定即拒绝）", async () => {
 		fixture([{ route: "private:3187192488", session: "session-a", mode: "assistant" }], ["session-a", "session-b"]);
 		const { tools } = run(fakeEngine({ "session-b": sessionBEvents }));
 		const out = await call(tools, "read_session", { session: "session-b" }, execOf("session-other"));
-		expect(out).toContain("仅绑定 private:3187192488");
+		expect(out).toContain("超级助理");
+		expect(out).toContain("不可跨会话读取");
 	});
 
 	it("readSession 抛错时优雅降级为错误提示", async () => {
@@ -308,28 +321,52 @@ describe("read_session（3187192488 专属）", () => {
 	});
 });
 
-describe("主人 QQ 可配置（bot.owner.qq）", () => {
-	it("ownerQQ=10001 时绑定 private:10001 可用 send_to_session", async () => {
-		fixture([{ route: "private:10001", session: "session-a", mode: "assistant" }], ["session-a", "session-b"]);
-		const { tools, agents, live } = run(undefined, undefined, { ownerQQ: () => "10001" });
+describe("跨会话工具按绑定模式准入（用户 m08547 定案：仅超级助理）", () => {
+	it("personal-assistant 绑定 → send_to_session 可用", async () => {
+		fixture([{ route: "private:3187192488", session: "session-a", mode: "personal-assistant" }], ["session-a", "session-b"]);
+		const { tools, agents, live } = run();
 		const out = await call(tools, "send_to_session", { session: "session-b", text: "你好" }, execOf("session-a"));
 		expect(out).toContain("已向会话 session-b 投递消息");
 		expect(agents.resumed).toEqual(["session-b"]);
 		expect(live.get("session-b")!.steers).toHaveLength(1);
 	});
 
-	it("ownerQQ=10001 时旧绑定 private:3187192488 被拒绝", async () => {
-		fixture([{ route: "private:3187192488", session: "session-a", mode: "assistant" }], ["session-a", "session-b"]);
-		const { tools } = run(undefined, undefined, { ownerQQ: () => "10001" });
-		const out = await call(tools, "send_to_session", { session: "session-b", text: "hi" }, execOf("session-a"));
-		expect(out).toContain("仅绑定 private:10001");
-	});
-
-	it("未注入 asOneBotConfig 时回落缺省号 3187192488", async () => {
-		fixture([{ route: "private:3187192488", session: "session-a", mode: "assistant" }], ["session-a", "session-b"]);
+	it("chat 绑定 → send_to_session 被拒绝（文案带当前模式名）", async () => {
+		fixture([{ route: "private:3187192488", session: "session-a", mode: "chat" }], ["session-a", "session-b"]);
 		const { tools } = run();
 		const out = await call(tools, "send_to_session", { session: "session-b", text: "hi" }, execOf("session-a"));
-		expect(out).toContain("已向会话 session-b 投递消息");
+		expect(out).toContain("超级助理");
+		expect(out).toContain("聊天 / Chat");
+		expect(out).toContain("不可跨会话投递");
+	});
+
+	it("group-assistant 绑定 → send_to_session 被拒绝（文案带当前模式名）", async () => {
+		fixture([{ route: "group:20002", session: "session-a", mode: "group-assistant" }], ["session-a", "session-b"]);
+		const { tools } = run();
+		const out = await call(tools, "send_to_session", { session: "session-b", text: "hi" }, execOf("session-a"));
+		expect(out).toContain("超级助理");
+		expect(out).toContain("助理 / Assistant");
+		expect(out).toContain("不可跨会话投递");
+	});
+
+	it("当前会话未绑定 → send_to_session 被拒绝（无模式名可查）", async () => {
+		fixture([], ["session-a", "session-b"]);
+		const { tools } = run();
+		const out = await call(tools, "send_to_session", { session: "session-b", text: "hi" }, execOf("session-a"));
+		expect(out).toContain("超级助理");
+		expect(out).toContain("不可跨会话投递");
+	});
+
+	it("personal-assistant 绑定 → read_session 可用；chat 绑定被拒绝", async () => {
+		fixture([{ route: "private:3187192488", session: "session-a", mode: "personal-assistant" }], ["session-a", "session-b"]);
+		const { tools } = run(fakeEngine({ "session-b": sessionBEvents }));
+		const out = await call(tools, "read_session", { session: "session-b", limit: 1 }, execOf("session-a"));
+		expect(out).toContain("1 条消息（该会话共 3 条）");
+
+		fixture([{ route: "private:3187192488", session: "session-a", mode: "chat" }], ["session-a", "session-b"]);
+		const chatTools = run(fakeEngine({ "session-b": sessionBEvents }));
+		const denied = await call(chatTools.tools, "read_session", { session: "session-b" }, execOf("session-a"));
+		expect(denied).toContain("不可跨会话读取");
 	});
 });
 

@@ -29,7 +29,9 @@
  *   bot.mhy.yunzai.heartbeatMs  心跳间隔（缺省 60000，钳制 5s..1h）
  *   bot.mhy.signin.enabled      签到开关（缺省 true）
  *   bot.mhy.signin.time         每天签到时刻 HH:MM（缺省 "00:02"）
- *   bot.mhy.signin.ownerQQ      直推主人 QQ（缺省 3187192488）
+ *   bot.mhy.signin.ownerQQ      签到直推目标（历史键，仅作兼容回退；用户 m08493
+ *                               定案后以 bot.notify.targets / bot.notify.qq 为准，
+ *                               UI 标签「签到 · 通知账号 QQ」）
  *
  * 运行期语义：配置在本行 apply 时解析一次（快照）。改 dir/port 需重启 DSH 生效。
  */
@@ -41,6 +43,7 @@ import { join } from "node:path";
 import type { ChildProcess } from "node:child_process";
 
 import type { AsOneBotChannelService } from "./bot-channel-service.js";
+import { parseNotifyTargets, type NotifyTarget } from "./bot-channel-service.js";
 import type { AsOneCoreService } from "./core-service.js";
 import type { Context } from "./context-types.js";
 
@@ -87,7 +90,8 @@ interface MhyConfig {
   signinEnabled: boolean;
   signinTime: string;
   signinScript: string;
-  ownerQQ: string;
+  /** 签到直推目标（读序 targets → notify.qq → 历史 signin.ownerQQ → 缺省；用户 m08493 定案）。 */
+  notifyTargets: NotifyTarget[];
 }
 
 /**
@@ -199,7 +203,13 @@ export async function resolveConfig(
     signinEnabled: str("bot.mhy.signin.enabled", "1") !== "0",
     signinTime: /^([01]\d|2[0-3]):[0-5]\d$/.test(signinTime) ? signinTime : DEFAULT_SIGNIN_TIME,
     signinScript: join(yunzaiDir, SIGN_ALL_REL),
-    ownerQQ: str("bot.mhy.signin.ownerQQ", DEFAULT_OWNER_QQ).trim() || DEFAULT_OWNER_QQ,
+    // 签到直推目标与 bot-notify 同链（用户 m08493 定案）：targets → notify.qq →
+    // 历史 signin.ownerQQ → 缺省单私聊；旧键只作兼容回退。
+    notifyTargets: parseNotifyTargets(
+      readBotSetting(db, "bot.notify.targets"),
+      readBotSetting(db, "bot.notify.qq"),
+      str("bot.mhy.signin.ownerQQ", DEFAULT_OWNER_QQ),
+    ),
   };
 }
 
@@ -515,12 +525,13 @@ export function apply(ctx: Context): void {
           // 自定义事件给 bot-notify 行消费（不参与认领）。
           ctx.emit("as-one:bot:mhy-signin", { ok: res.ok, summary: res.summary } satisfies BotMhySigninPayload);
           // 只有脚本明确报告成功时才发"签到完成"；失败如实报告（含通行证/原因）。
+          // 推到全部通知目标（私聊/群聊，用户 m08493 定案）。
           if (channel) {
-            void Promise.resolve(
-              channel.send({ kind: "private", id: cfg.ownerQQ }, res.summary),
-            ).catch((err) => {
-              ctx.logger?.warn?.("[as-one] bot-mhy: signin push failed:", err);
-            });
+            for (const target of cfg.notifyTargets) {
+              void Promise.resolve(channel.send(target, res.summary)).catch((err) => {
+                ctx.logger?.warn?.("[as-one] bot-mhy: signin push failed:", err);
+              });
+            }
           }
           ctx.logger?.info?.(`[as-one] bot-mhy: signin ${res.ok ? "ok" : "failed"} → ${res.summary}`);
         };

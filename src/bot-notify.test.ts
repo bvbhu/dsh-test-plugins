@@ -205,10 +205,31 @@ describe("bot-notify 完成通知的发送门控（集成）", () => {
   });
 });
 
-describe("bot-notify 主人 QQ 可配置（bot.owner.qq）", () => {
-	/** 记录通知目标的夹具（send 捕获 target 与正文；ownerQQ 可选覆盖配置）。 */
-	function notifyFixture(ownerQQ?: string) {
-		pointBindingsAtOwner(ownerQQ ?? "3187192488"); // sendOwner 的 bindings 门控放行当前 owner
+/** 用户 m08493 定案：通知目标可配置多项（含群聊）。给一组路由写绑定表。 */
+function pointBindingsAtRoutes(routes: { kind: "private" | "group"; id: string }[]): void {
+	const home = mkdtempSync(join(tmpdir(), "as-one-notify-"));
+	notifyTemps.push(home);
+	const file = join(home, "bot-bindings.json");
+	writeFileSync(
+		file,
+		JSON.stringify({
+			bindings: routes.map((r) => ({ route: `${r.kind}:${r.id}`, session: "session-notify", mode: "chat" })),
+		}),
+		"utf8",
+	);
+	process.env.AS_ONE_BOT_BINDINGS = file;
+	invalidateBindingsCache();
+}
+
+describe("bot-notify 通知目标可配置（bot.notify.targets，用户 m08493：多项 + 群聊）", () => {
+	/** 记录通知目标的夹具（send 捕获 target 与正文；targets 可选覆盖配置）。 */
+	function notifyFixture(
+		targets?: { kind: "private" | "group"; id: string }[],
+		/** 绑定表指向的路由（默认与 targets 一致；传别的路由可造「无绑定」场景）。 */
+		bindAt?: { kind: "private" | "group"; id: string }[],
+	) {
+		const routes = targets ?? [{ kind: "private", id: "3187192488" }];
+		pointBindingsAtRoutes(bindAt ?? routes); // sendOwner 的 bindings 门控放行这些路由
 		const listeners = new Map<string, ((...args: unknown[]) => void)[]>();
 		const sent: { target: unknown; text: string }[] = [];
 		const agent = { inbox: { nextTurn: [], nextStep: [] } };
@@ -221,7 +242,7 @@ describe("bot-notify 主人 QQ 可配置（bot.owner.qq）", () => {
 			},
 			asOneBotConfig: {
 				isWakeupGloballyEnabled: () => true,
-				...(ownerQQ ? { ownerQQ: () => ownerQQ } : {}),
+				...(targets ? { notifyTargets: () => targets } : {}),
 			},
 			asOneCore: { subagentSessions: new Set<string>() },
 			agents: { get: () => ({ agent }) },
@@ -248,14 +269,29 @@ describe("bot-notify 主人 QQ 可配置（bot.owner.qq）", () => {
 			emitSession(s: unknown, ev: unknown): void {
 				for (const fn of listeners.get("session/event") ?? []) fn(s, ev);
 			},
+			/** 模拟 SL 入站帧（asOne:bot-message）：messageType/targetId/text。 */
+			emitFrame(messageType: "private" | "group", targetId: string, text: string): void {
+				for (const fn of listeners.get("asOne:bot-message") ?? []) {
+					fn({ messageType, targetId, text });
+				}
+			},
 			dispose(): void {
 				disposers.forEach((fn) => fn());
 			},
 		};
 	}
 
-	it("ownerQQ=10001 → 完成通知私聊 10001（不再写死 3187192488）", async () => {
-		const f = notifyFixture("10001");
+	it("未配置 bot.notify.targets → 回落缺省号 3187192488（历史行为不变）", async () => {
+		const f = notifyFixture();
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		expect(f.sent).toHaveLength(1);
+		expect(f.sent[0]!.target).toEqual({ kind: "private", id: "3187192488" });
+	});
+
+	it("配置 bot.notify.targets=10001 → 完成通知私聊 10001（不再写死 3187192488）", async () => {
+		const f = notifyFixture([{ kind: "private", id: "10001" }]);
 		const { apply } = await import("./bot-notify-row.js");
 		apply(f.ctx as never);
 		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
@@ -263,13 +299,45 @@ describe("bot-notify 主人 QQ 可配置（bot.owner.qq）", () => {
 		expect(f.sent[0]!.target).toEqual({ kind: "private", id: "10001" });
 	});
 
-	it("未配置 ownerQQ → 回落缺省号 3187192488（历史行为不变）", async () => {
-		const f = notifyFixture();
+	it("多目标（私聊 + 群聊）→ 逐个路由各发一条", async () => {
+		const f = notifyFixture([
+			{ kind: "private", id: "10001" },
+			{ kind: "group", id: "20002" },
+		]);
 		const { apply } = await import("./bot-notify-row.js");
 		apply(f.ctx as never);
 		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
-		expect(f.sent).toHaveLength(1);
-		expect(f.sent[0]!.target).toEqual({ kind: "private", id: "3187192488" });
+		expect(f.sent).toHaveLength(2);
+		expect(f.sent.map((s) => s.target)).toEqual([
+			{ kind: "private", id: "10001" },
+			{ kind: "group", id: "20002" },
+		]);
+	});
+
+	it("通知目标无绑定 → 静默不发（用户 2026-11-29 定案「没绑定就是静默」）", async () => {
+		const f = notifyFixture([{ kind: "private", id: "99999" }], [{ kind: "private", id: "3187192488" }]);
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		expect(f.sent).toHaveLength(0);
+	});
+
+	it("等待窗口：回复须来自通知发出的路由，其他路由的回复被忽略", async () => {
+		const f = notifyFixture([
+			{ kind: "private", id: "10001" },
+			{ kind: "group", id: "20002" },
+		]);
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		expect(f.sent).toHaveLength(2);
+		// 来自无关私聊 88888 的回复：窗口仍在，但不消费、不回总结。
+		f.emitFrame("private", "88888", "总结一下");
+		expect(f.sent).toHaveLength(2);
+		// 来自通知路由（群 20002）的单字回复：消费窗口并回总结。
+		f.emitFrame("group", "20002", "好");
+		expect(f.sent).toHaveLength(3);
+		expect(f.sent[2]!.text).toContain("会话");
 	});
 });
 

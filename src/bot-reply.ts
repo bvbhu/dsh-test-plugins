@@ -69,13 +69,19 @@ export function setReplyChannel(next: ReplyChannel | undefined, log?: ReplyLogge
 	logger = log ?? logger;
 }
 
-/** 当前会话 → 绑定（先按文件原值全等匹配，再走解析器兜底）。 */
+/**
+ * 当前会话 → 绑定（先按文件原值全等匹配，再走解析器兜底）。
+ * lead m01991 定案：空 session 绑定（用户 m08493：语义 = 未配置/静默）一律
+ * 视为未绑定，避免 resolveSessionRef("") 的边界行为把空行当成命中。
+ */
 export function bindingForSession(sessionId: string): BotBinding | undefined {
 	const { bindings } = loadBindings();
 	for (const binding of bindings) {
+		if (binding.session.trim() === "") continue;
 		if (binding.session === sessionId) return binding;
 	}
 	for (const binding of bindings) {
+		if (binding.session.trim() === "") continue;
 		if (resolveSessionRef(binding.session) === sessionId) return binding;
 	}
 	return undefined;

@@ -15,6 +15,7 @@
 
 import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
+import type { BotTargetsResult } from "./bot-channel-service.js";
 
 import { openDatabase, type AsOneDatabase } from "@as-one/core/src/db/database.js";
 import { ProviderRegistry } from "@as-one/core/src/config/providers.js";
@@ -160,6 +161,15 @@ export interface AsOneRuntime {
    * 的字面量同值 `"as-one"`（见 src/llm-adapter.ts:62 的注册名）。
    */
   notifyModelsUpdated?: (provider: string) => void;
+  /**
+   * Bot 通道服务的**进程级窄投影**（用户 m08493 定案：面板要 SL 好友/群列表）。
+   *
+   * bot-channel 行 provide `asOneBotChannel`（含 listBotTargets），核心行从宿主
+   * ctx 取到后挂到 runtime 上 —— 与 notifyModelsUpdated 同款搭桥手法，避免
+   * panel-host 直接 import 宿主 ctx。未挂载（bot-channel 行没加载/通道未就绪）
+   * 时 undefined，panel 的 listBotTargets 返回 connected=false。
+   */
+  botChannel?: { listBotTargets(): Promise<BotTargetsResult> };
   startedAtMs: number;
   /**
    * sensenova key 自愈的**注册口** —— 面板构造完之后由 `panel-host.ts` 挂上来。
@@ -900,6 +910,7 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
      */
     awaitQuota: undefined as (() => Promise<void>) | undefined,
     notifyModelsUpdated: undefined as ((provider: string) => void) | undefined,
+    botChannel: undefined as { listBotTargets(): Promise<BotTargetsResult> } | undefined,
     attachQuotaGate(gate) {
       if (gate === null) {
         runtime.awaitQuota = undefined;

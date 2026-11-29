@@ -1,19 +1,20 @@
 /**
- * bot-notify —— 通知行（只私聊主人 3187192488，单向）。
+ * bot-notify —— 通知行（单向，推到配置的通知目标；用户 m08493 定案：可多项、含群聊）。
  *
  * ## 事件源（全部走宿主 `session/event`，只观察不认领）
  * - 提问：`tool/call` 且 name 为 ask_user_question（工具卡片照常在 DSH 界面答）；
  * - 授权：`approval/asked`（ApprovalService 派发前 append 的审计事件，policy=never
  *   时无事件属设计如此）；
  * - mhy 签到完成：**不在本行处理**——设计文档第六节规定由 bot-mhy 行经
- *   asOneBotChannel 直推主人；本行不再转发 as-one:bot:mhy-signin，避免重复通知。
+ *   asOneBotChannel 直推通知目标；本行不再转发 as-one:bot:mhy-signin，避免重复通知。
  * - 会话完成：`turn/end` 且 reason.kind 缺失或为 completed；跳过 qq-* 会话、
  *   子代理会话自身、父会话还有在跑子代理的父会话；排队消息非空时跳过——
  *   依据 agent.ts 先 append turn/end 再判 inbox，队列此刻仍在。
  *
  * ## 完成通知的交互分流（不做状态机，纯按长度）
- * 主人回复「✅ 会话完成」通知后的等待窗口（10 分钟）内：
- * - ≤1 字符 → 把该会话最近回合的助手文本私聊发回；
+ * 通知目标回复「✅ 会话完成」通知后的等待窗口（10 分钟）内，且回复必须回到
+ * **通知发出的同一路由**（私聊或群聊，m08493 定案）：
+ * - ≤1 字符 → 把该会话最近回合的助手文本发回同一路由；
  * - >1 字符 → 当作追加输入转进那个会话（steer 优先，followup 兜底）。
  *
  * 防误解：不做故障降级、不做状态机、不做双向通讯；行间零互 import（只 import type）。
@@ -28,7 +29,7 @@ import type { AsOneBotChannelService, AsOneBotConfigService } from "./bot-channe
 import { handoffOnce } from "./bot-channel-service.js";
 import { bindingFor, chatKeyOf, loadBindings } from "./bot-bindings.js";
 
-/** 主人 QQ 号缺省值（bot.owner.qq 未配置时使用；用户 2026-11-29 定案：改为可配置）。 */
+/** 通知接收账号缺省值（bot.notify.qq 未配置时使用；用户 m08493 定案：多目标 + 群聊）。 */
 const OWNER_QQ_FALLBACK = "3187192488";
 
 /**
@@ -126,9 +127,14 @@ interface AsOneAgents {
 	get(sessionId: string): AsOneAgentHandle | undefined;
 }
 
+/** 通知目标路由（与 BotTarget 同构：private:<QQ> 或 group:<群号>）。 */
+type NotifyRoute = { kind: "private" | "group"; id: string };
+
 /** 一条待交互的完成通知（等待窗口内的目标会话）。 */
 interface PendingNotice {
 	sessionId: string;
+	/** 通知实际发出的路由（有绑定的那些）；回复必须来自其中之一才算「回那条通知」（用户 m08493 定案）。 */
+	routes: NotifyRoute[];
 	/** 窗口截止时间戳；过期即作废。 */
 	until: number;
 }
@@ -300,16 +306,22 @@ export function apply(ctx: Context): void {
 	const agents = (ctx as unknown as { agents?: AsOneAgents }).agents;
 
 	/**
-	 * 主人 QQ（通知目标）—— 每次取用时读配置（bot.owner.qq），用户在设置页改完
-	 * 下一条通知即生效；缺服务/缺键回落历史缺省值（用户 2026-11-29 定案）。
+	 * 通知目标列表 —— 每次取用时读配置（用户 m08493 定案：可配置多项、含群聊）。
+	 * 读序 bot.notify.targets → bot.notify.qq → bot.owner.qq → 缺省单私聊
+	 * （兼容迁移见 bot-channel-service.parseNotifyTargets）；缺服务/解析失败回落
+	 * 历史缺省值（用户 2026-11-29 定案）。旧 bot.owner.qq 仅作一次性兼容回退，
+	 * 不再用于跨会话工具权限判断（用户 m08547 定案：通知账号与权限彻底拆分）。
 	 */
-	const ownerQQ = (): string => {
+	const notifyTargets = (): NotifyRoute[] => {
 		try {
-			const value = config?.ownerQQ?.();
-			return typeof value === "string" && value.trim() !== "" ? value.trim() : OWNER_QQ_FALLBACK;
-		} catch {
-			return OWNER_QQ_FALLBACK;
-		}
+			const targets = config?.notifyTargets?.();
+			if (Array.isArray(targets) && targets.length > 0) {
+				return targets
+					.map((t) => ({ kind: t.kind, id: String(t.id ?? "") }))
+					.filter((t) => t.id !== "");
+			}
+		} catch { /* 回落缺省 */ }
+		return [{ kind: "private", id: OWNER_QQ_FALLBACK }];
 	};
 
 	/** 每个会话最近一条 assistant/message 文本（完成通知被回「总结」时用）。 */
@@ -424,16 +436,32 @@ export function apply(ctx: Context): void {
 		if (chimePending.length > 30) chimePending.splice(0, chimePending.length - 30);
 	};
 
-	const sendOwner = (text: string, chimeEvent?: string): void => {
-		// 用户 2026-11-29 定案「没绑定就是静默」：owner 通知不再走独立唤醒名单，
-		// 改为「owner 的 private:<qq> 在 bot-bindings.json 里有绑定才发」，否则静默。
-		// owner QQ 来自 config.ownerQQ()（bot_setting 键 bot.owner.qq，缺省 3187192488）。
-		const owner = ownerQQ();
-		if (!bindingFor(loadBindings().bindings, chatKeyOf("private", owner))) return;
-		if (chimeEvent !== undefined) pushChimeEvent(chimeEvent);
-		void Promise.resolve(bot.send({ kind: "private", id: owner }, text)).catch((err: unknown) => {
-			ctx.logger?.warn?.("[as-one] bot-notify send failed:", err);
-		});
+	/**
+	 * 路由是否有「生效」绑定：绑定存在且 session 非空。
+	 * lead m01991 定案：空 session = 未配置/静默（用户 m08493），bindingFor 仍
+	 * 返回该行，但通知不得据此发送 —— 必须再过滤 session.trim()===""。
+	 */
+	const hasActiveBinding = (route: NotifyRoute): boolean => {
+		const binding = bindingFor(loadBindings().bindings, chatKeyOf(route.kind, route.id));
+		return binding !== undefined && binding.session.trim() !== "";
+	};
+
+	/** 通知目标里「有绑定」的路由（没绑定/空 session 的目标静默不发）。 */
+	const boundNotifyRoutes = (): NotifyRoute[] => notifyTargets().filter(hasActiveBinding);
+
+	const sendOwner = (text: string, chimeEvent?: string, onlyRoute?: NotifyRoute): void => {
+		// 用户 m08493 定案：通知目标可配置多项（含群聊），逐个路由发。
+		// 用户 2026-11-29 定案「没绑定就是静默」+ lead m01991 定案（空 session 同静默）：
+		// 某路由在 bot-bindings.json 里没有绑定（或 session 为空）就不往那个路由发。
+		// onlyRoute（回复回执场景）：只回「回那条通知」的路由，不打扰其他通知目标。
+		const routes = onlyRoute !== undefined ? [onlyRoute] : notifyTargets();
+		for (const route of routes) {
+			if (!hasActiveBinding(route)) continue;
+			if (chimeEvent !== undefined) pushChimeEvent(chimeEvent);
+			void Promise.resolve(bot.send(route, text)).catch((err: unknown) => {
+				ctx.logger?.warn?.("[as-one] bot-notify send failed:", err);
+			});
+		}
 	};
 
 	/** 最近回合摘要：assistant/message 收集的文本；没收集到就明说。 */
@@ -564,7 +592,13 @@ export function apply(ctx: Context): void {
 					const queued = queuedInputCountOf(rawAgentOf(agents, sessionId));
 					if (queued === undefined || queued > 0) return;
 
-					pendingNotice = { sessionId, until: Date.now() + REPLY_WINDOW_MS };
+					// 记录通知实际发出的路由：只有「通知目标里有绑定」的路由才收得到通知，
+				// 回复也必须来自这些路由（用户 m08493 定案）。
+				pendingNotice = {
+					sessionId,
+					routes: boundNotifyRoutes(),
+					until: Date.now() + REPLY_WINDOW_MS,
+				};
 					rememberLabel(session, sessionId);
 				sendOwner(`✅ 会话完成：${labelOf(sessionId)}`, "done");
 					return;
@@ -591,15 +625,19 @@ export function apply(ctx: Context): void {
 				on(event: string, listener: (payload: unknown) => void): () => void;
 			}).on("asOne:bot-message", (frame: unknown) => {
 				const f = frame as BotMessageFrame | null | undefined;
-				// 只认主人私聊帧；且必须正处在「刚发完成通知」的等待窗口里。
-				// 主人 QQ 走配置（bot.owner.qq），改完下一条消息即按新号判定。
-				if (f?.targetId !== ownerQQ()) return;
 				const notice = pendingNotice;
 				if (!notice || Date.now() >= notice.until) return;
+				// 用户 m08493 定案：回复必须回到通知发出的同一路由（私聊或群聊）才算
+				// 「回那条通知」；其他路由的回复与本窗口无关。
+				const kind = f?.messageType === "group" ? "group" : "private";
+				const fromRoute = chatKeyOf(kind, String(f?.targetId ?? ""));
+				// 命中「通知实际发出」的路由才消费；命中路由即回执目标（总结只回这条路由）。
+				const matched = notice.routes.find((r) => chatKeyOf(r.kind, r.id) === fromRoute);
+				if (!f || !matched) return;
 				const text = String(f.text ?? "").trim();
 				pendingNotice = null; // 一次交互即消费，避免窗口内多条消息串会话。
 				if (text.length <= 1) {
-					sendOwner(summaryOf(notice.sessionId));
+					sendOwner(summaryOf(notice.sessionId), undefined, matched);
 					return;
 				}
 				deliverToSession(notice.sessionId, text);

@@ -38,12 +38,19 @@ import type {
   AsOneBotFrame,
   AsOneHistoryMessage,
   BotTarget,
+  BotTargetFriend,
+  BotTargetGroup,
+  BotTargetsResult,
+  NotifyTarget,
 } from "./bot-channel-service.js";
 import {
-  GLOBAL_WAKEUP_SETTING_KEY,
-  parseEnabledFlag,
   DEFAULT_OWNER_QQ,
+  GLOBAL_WAKEUP_SETTING_KEY,
   OWNER_QQ_SETTING_KEY,
+  parseEnabledFlag,
+  NOTIFY_QQ_SETTING_KEY,
+  NOTIFY_TARGETS_SETTING_KEY,
+  parseNotifyTargets,
 } from "./bot-channel-service.js";
 
 export const name = "as-one-bot-channel";
@@ -101,13 +108,15 @@ function makeConfigService(core: AsOneCoreService): AsOneBotConfigService {
     setWakeupGloballyEnabled(enabled: boolean): void {
       botSetting.set(GLOBAL_WAKEUP_SETTING_KEY, enabled ? "1" : "0");
     },
-    ownerQQ(): string {
+    notifyTargets(): NotifyTarget[] {
       try {
-        const raw = botSetting.get(OWNER_QQ_SETTING_KEY)?.v;
-        const text = raw === null || raw === undefined ? "" : String(raw).trim();
-        return text !== "" ? text : DEFAULT_OWNER_QQ;
+        return parseNotifyTargets(
+          botSetting.get(NOTIFY_TARGETS_SETTING_KEY)?.v,
+          botSetting.get(NOTIFY_QQ_SETTING_KEY)?.v,
+          botSetting.get(OWNER_QQ_SETTING_KEY)?.v,
+        );
       } catch {
-        return DEFAULT_OWNER_QQ;
+        return [{ kind: "private", id: DEFAULT_OWNER_QQ }];
       }
     },
   };
@@ -411,6 +420,40 @@ function toBotFrame(frame: unknown, selfIdRef: { current: string | null }): AsOn
   };
 }
 
+/** 好友列表规范化：{id,name,remark,nickname}（name = remark || nickname；兼容 uid/user_id）。 */
+export function normalizeFriendList(raw: unknown): BotTargetFriend[] {
+  const list = Array.isArray(raw) ? raw : [];
+  const out: BotTargetFriend[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const rawId = rec["uid"] ?? rec["user_id"];
+    const id = typeof rawId === "string" ? rawId : typeof rawId === "number" ? String(rawId) : "";
+    if (id === "") continue;
+    const remark = typeof rec["remark"] === "string" ? rec["remark"] : "";
+    const nickname = typeof rec["nickname"] === "string" ? rec["nickname"] : typeof rec["nick"] === "string" ? rec["nick"] : "";
+    out.push({ id, name: remark !== "" ? remark : nickname, remark, nickname });
+  }
+  return out;
+}
+
+/** 群列表规范化：{id,name,remark,groupName}（name = group_remark || group_name；lead 契约修正：不用重复 name）。 */
+export function normalizeGroupList(raw: unknown): BotTargetGroup[] {
+  const list = Array.isArray(raw) ? raw : [];
+  const out: BotTargetGroup[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const rawId = rec["group_id"];
+    const id = typeof rawId === "string" ? rawId : typeof rawId === "number" ? String(rawId) : "";
+    if (id === "") continue;
+    const groupName = typeof rec["group_name"] === "string" ? rec["group_name"] : "";
+    const remark = typeof rec["group_remark"] === "string" ? rec["group_remark"] : "";
+    out.push({ id, name: remark !== "" ? remark : groupName, remark, groupName });
+  }
+  return out;
+}
+
 /**
  * 插件 apply：不再接收 schemastery Volatile config（用户 m02265/m02331 定案：
  * volatile Config 的 autoStart 报错根因已通过删除 schema 消除），全部配置从
@@ -664,11 +707,37 @@ export function apply(ctx: Context): void {
               : [];
           return normalizeHistoryMessages(list, { limit });
         },
+
+        /**
+         * SL 好友/群列表（用户 m08493 定案：为前端面板提供数据）。
+         * 并发调 OneBot get_friend_list / get_group_list；连接不可用 reject（与 recentHistory 同语义）。
+         */
+        async listBotTargets(): Promise<BotTargetsResult> {
+          if (!socket || socket.readyState !== SOCKET_OPEN) {
+            warnOfflineOnce();
+            throw new Error("OneBot connection closed");
+          }
+          const [friendResp, groupResp] = await Promise.all([
+            callApi("get_friend_list", {}),
+            callApi("get_group_list", {}),
+          ]);
+          return {
+            friends: normalizeFriendList((friendResp as { data?: unknown } | null | undefined)?.data),
+            groups: normalizeGroupList((groupResp as { data?: unknown } | null | undefined)?.data),
+            connected: socket.readyState === SOCKET_OPEN,
+            qq: selfIdRef.current,
+          };
+        },
       };
 
       // setup 完成（WS 监听已装）：provide 两个服务（lead 契约修正 3）。
       ctx.provide("asOneBotChannel", channel);
       ctx.provide("asOneBotConfig", botConfig);
+      // 用户 m08493 定案：面板要 SL 好友/群列表。通道服务的窄投影挂到 runtime，
+      // panel-host 经 runtime 调 listBotTargets（不直接 import 宿主 ctx，与
+      // notifyModelsUpdated 同款搭桥手法；core 半只有 AsOneCoreService.runtime）。
+      const runtime = (core as unknown as { runtime?: { botChannel?: unknown } }).runtime;
+      if (runtime) runtime.botChannel = channel;
       connect();
 
       return () => {

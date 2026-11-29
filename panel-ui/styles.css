@@ -75,6 +75,13 @@
   --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
   --accent-softer: color-mix(in srgb, var(--accent) 8%, transparent);
   --accent-strong: color-mix(in srgb, var(--accent) 20%, transparent);
+  /* 卡中卡：外层 .card 已是一层 surface，内层 binding-row 再叠一层 surface-layer。
+     用主题 surface 与 fill token 混色，**不再叠 transparent alpha**，避免宿主
+     surfaceAlpha <1 时实际不透明度再降一截、背景图穿过表单控件
+     （用户 m08493「框内叠框，颜色也叠加」；玻璃感由主题令牌保留）。 */
+  --surface-layer: color-mix(in srgb, var(--surface) 86%, var(--dsw-alias-fill-l1, #1c2430) 14%);
+  /* 表单控件实底：不用 transparent 混色，背景图不能透过 input/select（m08493）。 */
+  --surface-input: var(--dsw-alias-bg-layer-1, #141b26);
   /* 池(通用/特殊)配色:取主题令牌,渐变尾色融进面板色 */
   --pool-general: var(--dsw-alias-brand-primary, #4d6bfe);
   --pool-general-soft: color-mix(in srgb, var(--pool-general) 62%, var(--dsw-alias-bg-layer-1, #141b26));
@@ -1971,6 +1978,44 @@ body {
 .settings-page .kv-grid.chime-grid .v,
 .settings-page .kv-grid.persona-grid .v {
   min-width: 0;
+}
+.settings-page .card.setting-card {
+  /* 外层卡：surface 一层 + 极淡 accent 色相，玻璃感由主题令牌保留（m08493）。 */
+  background: color-mix(in srgb, var(--surface) 96%, var(--accent-soft));
+  border-color: var(--border);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--text) 5%, transparent);
+}
+/* 卡中卡：binding-row 在外层 surface 上再叠一层实色（m08493「框内叠框，颜色也叠加」）。 */
+.settings-page .card.setting-card .binding-row {
+  background: var(--surface-layer);
+  border-color: var(--border);
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--shadow) 18%, transparent);
+}
+/* 更多展开区是第三层：在 binding-row 色面上再叠 surface-deep，与主编辑区分组。 */
+.settings-page .card.setting-card .binding-extra {
+  background: color-mix(in srgb, var(--surface-deep) 92%, var(--surface));
+}
+/* 重试卡的两个内层分组也叠一层，避免只有框线（m08493 时段配置卡参考）。 */
+.settings-page .card.setting-card .setting-group {
+  padding: 10px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: var(--surface-layer);
+}
+/* 嵌套表单容器的统一色层：时段配置等“卡中卡”在边框之外再叠一层实色。 */
+.settings-page .card.setting-card .panel,
+.settings-page .card.setting-card .ui-panel,
+.settings-page .card.setting-card .time-slot-group,
+.settings-page .card.setting-card .schedule-group {
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: var(--surface-layer);
+  padding: 10px 12px;
+}
+/* 表单控件实底：背景图不透过 input/select；focus 由下方 binding 规则给强调。 */
+.settings-page .card.setting-card .input,
+.settings-page .card.setting-card .selectInput {
+  background: var(--surface-input);
 }
 .setting-card {
   /* .card 已是 8px 圆角/1px border/surface 底;这里只收紧间距求"紧凑整齐"。 */
@@ -4657,35 +4702,81 @@ body {
   flex-direction: column;
   gap: 10px;
 }
-/* 一条绑定 = 主字段区 + 固定行尾操作区（用户反馈窄宽时字段/按钮流式换行错位；
-   2026-11-29 重排）。字段栅格与按钮分离，窄宽各自成块、不再互相挤压。
-   .binding-file 归人设卡使用，不在此清理范围。 */
+/* 一条绑定 = 独立卡片（用户 m08493 截图反馈「页面也重做/优化」「优化样式」，
+   2026-11-30 重排）：顶部摘要条（私聊/群徽标 + 号码 + 模式徽标 + 删除/更多操作），
+   主编辑区字段顶对齐自适应栅格，「更多」折叠区独立浅背景面板。字段/语义不变。 */
 .binding-row {
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: 8px;
   padding: 10px 12px;
+  /* 卡中卡的第二层色面（m08493）：不只用框线，叠在 setting-card 的 surface 上。 */
+  background: var(--surface-layer);
 }
-.binding-main {
-  container-type: inline-size;
-  container-name: binding-main;
+/* 顶部摘要条：左摘要（徽标 + 号码），右操作（模式徽标 + 删除/更多）。
+   操作区固定在本行，不与下方字段流式争位（用户反馈窄宽错位）。 */
+.binding-head {
   display: flex;
+  align-items: center;
+  justify-content: space-between;
   flex-wrap: wrap;
-  align-items: flex-end;
-  gap: 12px;
-}
-.binding-field-grid {
-  flex: 1 1 240px;
-  min-width: 0;
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: 10px 14px;
-}
-.binding-row-actions {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: flex-end;
   gap: 8px;
-  padding-bottom: 1px;
+  margin-bottom: 10px;
+}
+.binding-head-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.kind-badge {
+  flex: 0 0 auto;
+  font-size: 11px;
+  line-height: 18px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--text-soft);
+  background: var(--surface-deep, #f2f4f7);
+}
+.kind-badge.is-group {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+/* 长号码/长路由不溢出：省略号 + title 悬浮全路由（JSX 已给 title）。 */
+.binding-number {
+  font-family: var(--mono);
+  font-size: 13px;
+  color: var(--text);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.binding-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+.mode-badge {
+  font-size: 11px;
+  line-height: 18px;
+  padding: 0 8px;
+  border-radius: 999px;
+  color: var(--text-soft);
+  background: var(--surface-deep, #f2f4f7);
+}
+/* 卡片内按钮与输入/select 统一 32px 高（基础 .rowBtn 28px、.input 32px）。 */
+.binding-row .rowBtn {
+  height: 32px;
+}
+/* 主编辑区：字段顶对齐、自适应列数；容器查询让宽屏下会话字段跨两列占主宽度。 */
+.binding-field-grid {
+  container-type: inline-size;
+  container-name: binding-grid;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px 14px;
 }
 .binding-field {
   display: flex;
@@ -4693,16 +4784,27 @@ body {
   gap: 4px;
   font-size: 12px;
   color: var(--text-soft);
+  min-width: 0;
 }
 .binding-field > .input,
 .binding-field > .selectInput {
   width: 100%;
   box-sizing: border-box;
+  /* 实底背景：页面装饰背景不再透进输入/select（m08493 低对比度反馈）。 */
+  background: var(--surface-input);
 }
-/* 宽栅格里会话选择器占两列（输入 + 浏览按钮），避免被压到 180px 内；
-   容器不足两列时回退到单列，防止生成隐式第二列把主字段挤出容器。 */
-@container binding-main (min-width: 540px) {
-  .binding-field-grid > .session-field {
+.binding-field > .input:focus,
+.binding-field > .selectInput:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+/* 宽栅格里会话选择器占两列（输入 + 浏览按钮），避免被压到 170px 内；
+   目标/会话选择器与“不绑定”开关都参与同一栅格，窄屏回退单列。 */
+@container binding-grid (min-width: 540px) {
+  .binding-field-grid > .session-field,
+  .binding-field-grid > .target-field,
+  .binding-field-grid > .session-unbound {
     grid-column: span 2;
   }
 }
@@ -4719,6 +4821,10 @@ body {
 }
 .session-field > .input {
   padding-right: 64px;
+  /* 长会话标题不溢出：省略号截断（完整标题在浏览下拉里可见）。 */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .session-field > .rowBtn {
   position: absolute;
@@ -4771,14 +4877,95 @@ body {
   color: var(--text-soft);
   word-break: break-all;
 }
-/* 「更多」折叠区：唤醒词 / 定时唤醒，独立栅格、与主字段视觉分组。 */
+/* SL 目标选择器与 SessionPicker 共用「输入 + 浏览 + 绝对定位下拉」骨架。
+   备注优先由后端 name 保证；前端始终显示 ID，未连接时保留手填（m08493）。 */
+.target-field {
+  position: relative;
+}
+.target-field > .input {
+  padding-right: 64px;
+}
+.target-field > .rowBtn {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 2px 8px;
+  font-size: 12px;
+}
+.target-pop {
+  width: 100%;
+  max-width: min(420px, calc(100vw - 48px));
+}
+.target-search {
+  padding: 4px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 4px;
+}
+.target-search > .input {
+  width: 100%;
+  background: var(--surface-input);
+}
+.session-empty-action {
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 4px;
+}
+/* Notification Targets：每条目标也是卡中卡；类型/目标/备注三列，删除按钮独立一列。 */
+.notify-target-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.notify-target-row {
+  display: grid;
+  grid-template-columns: 140px minmax(180px, 1fr) minmax(150px, 0.7fr) auto;
+  align-items: end;
+  gap: 10px 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: var(--surface-layer);
+}
+.notify-target-row > .rowBtn {
+  height: 32px;
+}
+/* 类型 / TargetPicker / 备注列都可能含 rowBtn；删除按钮必须落在最后一列，
+   不能与 TargetPicker 内部绝对定位的浏览按钮共用 grid-column:2。 */
+.notify-target-row > .rowBtn.danger {
+  grid-column: 4;
+}
+@media (max-width: 900px) {
+  .notify-target-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .notify-target-row > .rowBtn.danger {
+    grid-column: 2;
+    justify-self: end;
+  }
+}
+@media (max-width: 560px) {
+  .notify-target-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .notify-target-row > .rowBtn.danger {
+    grid-column: auto;
+    justify-self: stretch;
+  }
+}
+/* 「更多」折叠区：唤醒词 / 定时唤醒，独立浅背景面板 + 虚线边框，仅展开时出现，
+   收起时卡片保持紧凑（m08493 优化样式）。 */
 .binding-extra {
-  margin-top: 10px;
-  padding-top: 10px;
-  border-top: 1px dashed var(--border);
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px dashed var(--border);
+  border-radius: 6px;
+  background: var(--surface-deep, #f2f4f7);
 }
 .binding-extra-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
   gap: 10px 14px;
 }

@@ -104,9 +104,16 @@ describe("绑定条目归一化", () => {
 		expect(normalizeBinding({ route: "private:1", session: "s" }, 0).binding).not.toHaveProperty("workspace");
 	});
 
-	it("非法 route / 缺 session 报错", () => {
+	it("非法 route 报错", () => {
 		expect(normalizeBinding({ route: "x", session: "s" }, 0).error).toContain("route");
-		expect(normalizeBinding({ route: "group:1" }, 1).error).toContain("session");
+	});
+
+	it("空 session 放行（用户 m08493 定案：语义 = 未配置/静默，消费方按未绑定处理）", () => {
+		const result = normalizeBinding({ route: "group:1", session: "" }, 1);
+		expect(result.error).toBe("");
+		expect(result.binding).toMatchObject({ route: "group:1", session: "", mode: "chat" });
+		// 消费方侧：resolveSessionRef("") === "" → 各唤醒/定时路径跳过该行。
+		expect(resolveSessionRef("")).toBe("");
 	});
 
 	it("parseBindings 汇总错误", () => {

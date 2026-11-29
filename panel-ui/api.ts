@@ -21,6 +21,7 @@ import type {
   ApiResult,
   BotBindingsRead,
   BotSettingsRead,
+  BotTargetList,
   ChannelAccount,
   ChannelCheckin,
   ChannelModelPatch,
@@ -66,6 +67,7 @@ export type {
   ApiResult,
   BotBindingsRead,
   BotSettingsRead,
+  BotTargetList,
   ChannelAccount,
   ChannelCheckin,
   ChannelModelSpec,
@@ -353,6 +355,9 @@ export function createPanelApi(): RendererApi {
     },
     async searchBotSessions(query: string, limit?: number) {
       return call<Array<{ id: string; title: string; workspace: string }>>("searchBotSessions", query, limit);
+    },
+    async listBotTargets() {
+      return call<BotTargetList>("listBotTargets");
     },
     // 请求日志
     async getRequestLog() {

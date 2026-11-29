@@ -115,4 +115,20 @@ export interface PanelContext {
     save(rawBindings: unknown[]): { ok: boolean; message: string; errors?: string[] };
     searchSessions(query: string, limit?: number): Array<{ id: string; title: string; workspace: string }>;
   };
+  /**
+   * Bot 通道能力（用户 m08493 定案：面板要 SL 好友/群列表）。
+   *
+   * 面板数据层不直接碰 OneBot WS，列表读取由宿主注入 —— 与 botBindings 同款
+   * 窄槽设计（面板包可被 Electron 与 DSH 插件两边装配）。可选：纯面板测试 /
+   * 老装配点没有它时，listBotTargets 返回 connected=false + 明确错误。
+   */
+  botTargets?: {
+    list(): Promise<{
+      friends: Array<{ id: string; name: string; remark: string; nickname: string }>;
+      groups: Array<{ id: string; name: string; remark: string; groupName: string }>;
+      connected: boolean;
+      qq: string | null;
+      error?: string;
+    }>;
+  };
 }

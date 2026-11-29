@@ -1097,6 +1097,8 @@ export function dispatchPanel(panel: Panel, method: string, args: unknown[]): Pr
       return panel.saveBotBindings((Array.isArray(a[0]) ? a[0] : []) as unknown[]);
     case "searchBotSessions":
       return panel.searchBotSessions(String(a[0] ?? ""), a[1] === undefined ? undefined : Number(a[1]));
+    // SL 好友/群列表(会话绑定与通知目标共用;连接不可用时 connected=false+error)
+    case "listBotTargets": return panel.listBotTargets();
     // 请求日志
     case "getRequestLog": return panel.getRequestLog();
     case "setRequestLog": return panel.setRequestLog((a[0] ?? {}) as { enabled?: boolean; content_mode?: "off" | "structure" | "full" | "edges" });

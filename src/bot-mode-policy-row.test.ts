@@ -41,26 +41,36 @@ describe("bot-mode-policy 行：档位工具裁剪", () => {
 		expect(() => apply(ctx)).not.toThrow();
 	});
 
-	it("聊天档：禁用跨会话工具，其他工具放行", () => {
+	it("聊天档：禁用五个跨会话工具，其他工具放行", () => {
 		const file = fixture([{ route: "group:1", session: "session-chat", mode: "chat" }]);
 		const { ctx, guards } = fakeCtx();
 		apply(ctx);
 		expect(guards).toHaveLength(1);
 		process.env.AS_ONE_BOT_BINDINGS = file;
-		expect(guards[0]!(execOf("session-chat", "search_sessions"))).toContain("聊天档");
+		expect(guards[0]!(execOf("session-chat", "search_sessions"))).toContain("不开放跨会话工具");
+		expect(guards[0]!(execOf("session-chat", "send_to_session"))).toContain("不开放跨会话工具");
 		expect(guards[0]!(execOf("session-chat", "web_search"))).toBeUndefined();
 		delete process.env.AS_ONE_BOT_BINDINGS;
 	});
 
-	it("群助理 / 个人助理档：跨会话工具全放行", () => {
-		const file = fixture([
-			{ route: "group:2", session: "session-group", mode: "group-assistant" },
-			{ route: "private:3", session: "session-personal", mode: "personal-assistant" },
-		]);
+	it("群助理档：仅禁用 send_to_session / read_session，其余放行", () => {
+		const file = fixture([{ route: "group:2", session: "session-group", mode: "group-assistant" }]);
 		const { ctx, guards } = fakeCtx();
 		apply(ctx);
 		process.env.AS_ONE_BOT_BINDINGS = file;
-		expect(guards[0]!(execOf("session-group", "send_to_session"))).toBeUndefined();
+		expect(guards[0]!(execOf("session-group", "send_to_session"))).toContain("不开放跨会话工具");
+		expect(guards[0]!(execOf("session-group", "read_session"))).toContain("不开放跨会话工具");
+		expect(guards[0]!(execOf("session-group", "search_sessions"))).toBeUndefined();
+		expect(guards[0]!(execOf("session-group", "web_search"))).toBeUndefined();
+		delete process.env.AS_ONE_BOT_BINDINGS;
+	});
+
+	it("个人助理档（超级助理）：跨会话工具全放行", () => {
+		const file = fixture([{ route: "private:3", session: "session-personal", mode: "personal-assistant" }]);
+		const { ctx, guards } = fakeCtx();
+		apply(ctx);
+		process.env.AS_ONE_BOT_BINDINGS = file;
+		expect(guards[0]!(execOf("session-personal", "send_to_session"))).toBeUndefined();
 		expect(guards[0]!(execOf("session-personal", "read_session"))).toBeUndefined();
 		delete process.env.AS_ONE_BOT_BINDINGS;
 	});
@@ -84,7 +94,7 @@ describe("bot-mode-policy 行：档位工具裁剪", () => {
 		apply(ctx);
 		process.env.DSH_HOME = home;
 		process.env.AS_ONE_BOT_BINDINGS = file;
-		expect(guards[0]!(execOf("session-pre", "search_sessions"))).toContain("聊天档");
+		expect(guards[0]!(execOf("session-pre", "search_sessions"))).toContain("不开放跨会话工具");
 		delete process.env.AS_ONE_BOT_BINDINGS;
 		delete process.env.DSH_HOME;
 	});

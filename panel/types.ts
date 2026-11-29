@@ -1161,6 +1161,36 @@ export interface BotBindingsRead {
   sessions?: Array<{ id: string; title: string; workspace: string }>;
 }
 
+/** SL 好友（OneBot get_friend_list 规范化；与 src BotTargetFriend 同契约）。 */
+export interface BotTargetFriendView {
+  id: string;
+  /** remark || nickname（备注优先）。 */
+  name: string;
+  remark: string;
+  nickname: string;
+}
+
+/** SL 群（OneBot get_group_list 规范化；lead 契约修正：不用重复 name 字段）。 */
+export interface BotTargetGroupView {
+  id: string;
+  /** group_remark || group_name（显示名）。 */
+  name: string;
+  /** group_remark（群备注，可能为空串）。 */
+  remark: string;
+  /** group_name（原始群名）。 */
+  groupName: string;
+}
+
+/** listBotTargets 结果（用户 m08493 定案：为前端面板提供 SL 列表数据）。 */
+export interface BotTargetList {
+  friends: BotTargetFriendView[];
+  groups: BotTargetGroupView[];
+  connected: boolean;
+  qq: string | null;
+  /** 读取失败时的错误信息（connected=false 时前端可展示）。 */
+  error?: string;
+}
+
 // ─────────────────────────── 数据目录 ───────────────────────────
 
 export interface DataDirInfo {
@@ -1389,6 +1419,11 @@ export interface RendererApi {
   getBotBindings(): Promise<BotBindingsRead>;
   saveBotBindings(bindings: unknown[]): Promise<ApiResult>;
   searchBotSessions(query: string, limit?: number): Promise<Array<{ id: string; title: string; workspace: string }>>;
+  /**
+   * SL 好友/群列表（用户 m08493 定案：前端面板选择通知目标/绑定路由用）。
+   * 连接不可用时 connected=false + error；调用有超时。
+   */
+  listBotTargets(): Promise<BotTargetList>;
   // 请求日志
   getRequestLog(): Promise<RequestLogStatus>;
   setRequestLog(patch: {

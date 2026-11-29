@@ -144,7 +144,7 @@ describe("bot_setting 读写", () => {
     expect([...setting.rows.keys()].some((k) => k.startsWith("bot."))).toBe(false);
   });
 
-  it("getBotSettings 按两段段名分组（bot.channel / bot.mhy / bot.owner / bot.persona / bot.chime）", async () => {
+  it("getBotSettings 按两段段名分组（bot.channel / bot.mhy / bot.notify / bot.persona / bot.chime）", async () => {
     // 回归：段名曾按第一个点截断，全部落进 "bot"，而设置页按 bot.channel 读值
     // → 所有 Bot 字段显示为空（用户 m01738 截图的空表单）。
     const botSetting = makeRepo({ "bot.channel.snowLuma.port": "63717" });
@@ -156,13 +156,16 @@ describe("bot_setting 读写", () => {
       "bot.channel",
       "bot.chime",
       "bot.mhy",
-      "bot.owner",
+      "bot.notify",
       "bot.persona",
     ]);
     // 每个值都能在「它所属的两段段名」下取回——这是 UI 的实际读取路径。
     expect(read.sections["bot.channel"]?.["bot.channel.snowLuma.port"]).toBe("63717");
     expect(read.sections["bot.mhy"]?.["bot.mhy.yunzai.port"]).toBe("2536");
-    expect(read.sections["bot.owner"]?.["bot.owner.qq"]).toBe("3187192488");
+    // 通知多目标替代旧单 QQ 设置（m08493）；默认 JSON 数组，不再显示 owner 语义。
+    expect(read.sections["bot.notify"]?.["bot.notify.targets"]).toBe("[]");
+    expect(read.specs.some((s) => s.key === "bot.owner.qq")).toBe(false);
+    expect(read.specs.some((s) => s.key === "bot.mhy.signin.ownerQQ")).toBe(false);
     // 人设键（用户 m05438，m07761 简化为只留路径）：路径为空 = 不注入。
     expect(read.sections["bot.persona"]?.["bot.persona.path"]).toBe("");
     expect(read.specs.some((s) => s.key === "bot.persona.enabled")).toBe(false);

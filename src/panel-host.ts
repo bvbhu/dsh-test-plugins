@@ -168,6 +168,13 @@ export function createPanelHost(rt: AsOneRuntime, options: PanelHostOptions = {}
     // 核心行把宿主 ctx.emit 挂在 runtime 上，这里窄转发；旧宿主/测试没注入时静默跳过。
     notifyModelsUpdated: rt.notifyModelsUpdated,
     botBindings,
+    // SL 好友/群列表（用户 m08493 定案）：bot-channel 行把通道服务窄投影挂到
+    // runtime.botChannel，这里转发；未挂载（通道行没加载）时 undefined → 面板
+    // listBotTargets 返回 connected=false。
+    ...(() => {
+      const botChannel = rt.botChannel;
+      return botChannel ? { botTargets: { list: () => botChannel.listBotTargets() } } : {};
+    })(),
   };
 
   const bundle = createPanel(ctx, { syncSensenovaPool });

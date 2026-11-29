@@ -53,6 +53,7 @@ import type {
   ApiResult,
   BotBindingsRead,
   BotSettingsRead,
+  BotTargetList,
   DataDirInfo,
   GatewayStatus,
   InflightLogicalGroup,
@@ -121,6 +122,8 @@ export interface OverviewDomain {
     getBotBindings(): Promise<BotBindingsRead>;
     saveBotBindings(bindings: unknown[]): Promise<ApiResult>;
     searchBotSessions(query: string, limit?: number): Promise<Array<{ id: string; title: string; workspace: string }>>;
+    /** SL 好友/群列表（用户 m08493 定案：面板选择通知目标/绑定路由用）。 */
+    listBotTargets(): Promise<BotTargetList>;
     getRequestLog(): Promise<RequestLogStatus>;
     setRequestLog(patch: { enabled?: boolean; content_mode?: RequestLogContentMode }): Promise<ApiResult>;
     getDataDir(): Promise<DataDirInfo>;
@@ -1462,6 +1465,22 @@ function validateSettingWrites(
     async searchBotSessions(query: string, limit?: number): Promise<Array<{ id: string; title: string; workspace: string }>> {
       if (!ctx.botBindings) return [];
       return ctx.botBindings.searchSessions(query, limit);
+    },
+
+    /**
+     * SL 好友/群列表（用户 m08493 定案：前端面板选择通知目标/绑定路由用）。
+     * 宿主注入 botTargets 调 OneBot get_friend_list / get_group_list；
+     * 连接不可用/调用失败返回 connected=false + error，不抛给 IPC 层。
+     */
+    async listBotTargets(): Promise<BotTargetList> {
+      if (!ctx.botTargets) {
+        return { friends: [], groups: [], connected: false, qq: null, error: "SL 列表能力不可用：宿主未注入 botTargets" };
+      }
+      try {
+        return await ctx.botTargets.list();
+      } catch (err) {
+        return { friends: [], groups: [], connected: false, qq: null, error: String(err) };
+      }
     },
 
     async getRequestLog(): Promise<RequestLogStatus> {

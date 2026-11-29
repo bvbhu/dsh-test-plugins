@@ -80,6 +80,42 @@ export interface AsOneBotChannelService {
    * limit 1–100，默认 20；返回按时间升序的规范化消息。
    */
   recentHistory(target: BotTarget, limit?: number): Promise<AsOneHistoryMessage[]>;
+
+  /**
+   * SL 好友/群列表（用户 m08493 定案：为前端面板提供数据）。
+   * 调 OneBot get_friend_list / get_group_list；连接不可用时 reject（与 recentHistory 同语义）。
+   * 字段名前后端契约：好友 {id,name,remark,nickname}；群 {id,name,remark,groupName}
+   * （name = group_remark || group_name 显示名；remark = group_remark；groupName = group_name）。
+   */
+  listBotTargets(): Promise<BotTargetsResult>;
+}
+
+/** SL 好友（OneBot get_friend_list 规范化）。 */
+export interface BotTargetFriend {
+  id: string;
+  /** remark || nickname（备注优先）。 */
+  name: string;
+  remark: string;
+  nickname: string;
+}
+
+/** SL 群（OneBot get_group_list 规范化；lead 契约修正：不用重复 name 字段）。 */
+export interface BotTargetGroup {
+  id: string;
+  /** group_remark || group_name（显示名）。 */
+  name: string;
+  /** group_remark（群备注，可能为空串）。 */
+  remark: string;
+  /** group_name（原始群名）。 */
+  groupName: string;
+}
+
+/** listBotTargets 结果。 */
+export interface BotTargetsResult {
+  friends: BotTargetFriend[];
+  groups: BotTargetGroup[];
+  connected: boolean;
+  qq: string | null;
 }
 
 /**
@@ -92,8 +128,12 @@ export interface AsOneBotConfigService {
   isWakeupGloballyEnabled(): boolean;
   /** 写总开关（setting 键 bot.wakeup.enabled，值 '1'|'0'）。 */
   setWakeupGloballyEnabled(enabled: boolean): void;
-  /** 主人 QQ（bot.owner.qq，缺省 DEFAULT_OWNER_QQ）；未注入配置时回落缺省。 */
-  ownerQQ(): string;
+  /**
+   * 通知目标列表（用户 m08493 定案：多目标，含群聊）。
+   * 读序 bot.notify.targets → bot.notify.qq → bot.owner.qq → 缺省单私聊；
+   * 旧 bot.owner.qq 仅作一次性兼容回退，不再用于跨会话工具准入。
+   */
+  notifyTargets(): NotifyTarget[];
 }
 
 /**
@@ -120,14 +160,77 @@ export interface AsOneBotPersonaService {
 export const GLOBAL_WAKEUP_SETTING_KEY = "bot.wakeup.enabled";
 
 /**
- * 主人 QQ 的配置键（用户 2026-11-29 定案：具体 QQ / 群号一律可配置）。
- * bot-notify 通知目标、bot-session-tools 的跨会话工具准入门槛都读它，
- * 不再各自写死一个常量。缺省值与历史行为一致。
+ * 主人 QQ 的配置键（历史键）。用户 m08493 定案后它降为**一次性兼容回退**：
+ * 新键 bot.notify.targets / bot.notify.qq 不存在或为空时才读它；
+ * 不再用于跨会话工具准入（准入改为绑定模式决定）。
  */
 export const OWNER_QQ_SETTING_KEY = "bot.owner.qq";
 
 /** 主人 QQ 缺省值（历史常量，仅作缺省，不是唯一真源）。 */
 export const DEFAULT_OWNER_QQ = "3187192488";
+
+/** 通知接收账号（新键，UI 显示「通知接收账号 / Notification Account」）。 */
+export const NOTIFY_QQ_SETTING_KEY = "bot.notify.qq";
+
+/** 通知多目标列表（用户 m08493 定案：多项，含群聊）。JSON 数组字符串。 */
+export const NOTIFY_TARGETS_SETTING_KEY = "bot.notify.targets";
+
+/** 一个通知目标（kind 决定私聊/群聊；remark 仅展示）。 */
+export interface NotifyTarget {
+  kind: "private" | "group";
+  id: string;
+  remark?: string;
+}
+
+/**
+ * 解析通知多目标列表（纯函数，便于单测）。
+ * 读序：targets（JSON 数组）→ 空则回退 notifyQQ → 再空回退 legacyOwnerQQ
+ * → 仍空回落缺省单私聊。非法元素（kind 非法 / id 空）丢弃，不抛错。
+ *
+ * lead m01991 定案：**合法显式 [] = 真的空列表**（用户删光全部通知目标时不发
+ * 任何通知），只有键缺失 / 非 JSON / 非数组才算「未配置」才走回退。避免 UI 删光
+ * 后旧通知账号又冒出来。
+ */
+export function parseNotifyTargets(
+  rawTargets: string | null | undefined,
+  rawSingle: string | null | undefined,
+  rawLegacy: string | null | undefined,
+  fallbackQQ = DEFAULT_OWNER_QQ,
+): NotifyTarget[] {
+  /** 解析 JSON 数组；键缺失/非 JSON/非数组 → null（走回退）；合法数组（含空）→ 原样。 */
+  const parseList = (raw: string | null | undefined): NotifyTarget[] | null => {
+    if (raw === null || raw === undefined) return null;
+    const text = String(raw).trim();
+    if (text === "") return null;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return null;
+    }
+    if (!Array.isArray(parsed)) return null;
+    const out: NotifyTarget[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const rec = item as { kind?: unknown; id?: unknown; remark?: unknown };
+      const kind = rec.kind;
+      const id = typeof rec.id === "string" ? rec.id.trim() : "";
+      if (kind !== "private" && kind !== "group") continue;
+      if (id === "") continue;
+      const target: NotifyTarget = { kind, id };
+      if (typeof rec.remark === "string" && rec.remark.trim() !== "") target.remark = rec.remark.trim();
+      out.push(target);
+    }
+    return out;
+  };
+  const fromList = parseList(rawTargets);
+  if (fromList !== null) return fromList;
+  const single = String(rawSingle ?? "").trim();
+  if (single !== "") return [{ kind: "private", id: single }];
+  const legacy = String(rawLegacy ?? "").trim();
+  if (legacy !== "") return [{ kind: "private", id: legacy }];
+  return [{ kind: "private", id: fallbackQQ }];
+}
 
 /** 显式关闭值：'0' / 'false' / 'off' / 'no'（大小写不敏感）；空值走 fallback。 */
 export function parseEnabledFlag(value: string | null | undefined, fallback = true): boolean {

@@ -45,6 +45,9 @@ import { moveItemTo, insertIndexAt, outsideRect } from "../components/logical-mo
 import type {
   BotBindingsRead,
   BotSettingsRead,
+  BotTargetFriendView,
+  BotTargetGroupView,
+  BotTargetList,
   DeploymentItem,
   LogicalModelGroup,
   RequestLogContentMode,
@@ -377,7 +380,157 @@ function shortWorkspace(cwd: string): string {
   return seg && seg.trim() !== "" ? seg : cwd;
 }
 
-/** 会话选择器：输入即搜（复用 searchBotSessions），下拉可浏览；解析失败标红但不阻止保存（用户 m04768 定案）。 */
+/** 与 loadBot 同款的容错解析：只保留 private/group 目标，供保存时比较。 */
+function parseNotifyTargetDraft(raw: string): Array<{ kind: "private" | "group"; id: string; remark: string }> | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return null;
+    return parsed.flatMap((item): Array<{ kind: "private" | "group"; id: string; remark: string }> => {
+      if (item === null || typeof item !== "object") return [];
+      const row = item as Record<string, unknown>;
+      const kind = row.kind === "group" ? "group" : row.kind === "private" ? "private" : null;
+      if (kind === null) return [];
+      return [{ kind, id: String(row.id ?? "").trim(), remark: String(row.remark ?? "") }];
+    });
+  } catch {
+    return null;
+  }
+}
+
+/** SL 列表短缓存：同一页多个绑定/通知目标共用一次读取，避免打开 Bot 页时并发刷 SL。 */
+let botTargetsCache: { at: number; value: BotTargetList } | null = null;
+let botTargetsInflight: Promise<BotTargetList> | null = null;
+async function readBotTargets(force = false): Promise<BotTargetList> {
+  if (!force && botTargetsCache && Date.now() - botTargetsCache.at < 5000) return botTargetsCache.value;
+  if (botTargetsInflight) return botTargetsInflight;
+  botTargetsInflight = rendererApi.listBotTargets()
+    .then((value) => {
+      botTargetsCache = { at: Date.now(), value };
+      return value;
+    })
+    .finally(() => {
+      botTargetsInflight = null;
+    });
+  return botTargetsInflight;
+}
+
+/** SL 目标选择器（用户 m08493）：备注优先、名称其次，始终显示 ID；列表不可用时允许手填。
+ *  kind=private/group 与通知目标存储同形，绑定路由的 private/group 前缀也共用此控件。 */
+function TargetPicker(props: {
+  kind: "private" | "group";
+  value: string;
+  remark?: string;
+  onChange: (target: { id: string; remark?: string }) => void;
+  busy: boolean;
+  label?: string;
+}): React.JSX.Element {
+  const [targets, setTargets] = React.useState<BotTargetList | null>(null);
+  const [loading, setLoading] = React.useState(false);
+  const [open, setOpen] = React.useState(false);
+  const [query, setQuery] = React.useState("");
+  const [loadError, setLoadError] = React.useState("");
+  const requestId = React.useRef(0);
+
+  const load = React.useCallback(async (force = false): Promise<void> => {
+    const id = ++requestId.current;
+    setLoading(true);
+    setLoadError("");
+    try {
+      const value = await readBotTargets(force);
+      if (id === requestId.current) setTargets(value);
+    } catch (e) {
+      if (id === requestId.current) {
+        setLoadError(errText(e));
+        setTargets(null);
+      }
+    } finally {
+      if (id === requestId.current) setLoading(false);
+    }
+  }, []);
+
+  // Bot 页只加载一次；开关/刷新由浏览按钮按需触发（SL 未连接时仍保留手填）。
+  React.useEffect(() => {
+    void load();
+  }, [load]);
+
+  const items = React.useMemo(() => {
+    const source: Array<BotTargetFriendView | BotTargetGroupView> =
+      props.kind === "private" ? (targets?.friends ?? []) : (targets?.groups ?? []);
+    const q = query.trim().toLowerCase();
+    if (q === "") return source;
+    return source.filter((item) =>
+      [item.id, item.name, item.remark, "nickname" in item ? item.nickname : "groupName" in item ? item.groupName : ""]
+        .some((text) => String(text).toLowerCase().includes(q)),
+    );
+  }, [props.kind, query, targets]);
+
+  return (
+    <label className={`binding-field target-field${props.kind === "group" ? " is-group" : ""}`}>
+      <span>{props.label ?? (props.kind === "private" ? "好友 / Private message" : "群聊 / Group")}</span>
+      <input
+        className="input"
+        placeholder={props.kind === "private" ? "QQ号，或搜索备注 / 昵称" : "群号，或搜索群备注 / 群名"}
+        value={props.value}
+        disabled={props.busy}
+        onFocus={() => setOpen(true)}
+        onChange={(ev) => props.onChange({ id: ev.target.value, remark: props.remark })}
+      />
+      <button
+        type="button"
+        className="rowBtn"
+        disabled={props.busy}
+        onClick={() => {
+          setOpen((v) => !v);
+          if (!open) void load(true);        }}
+      >
+        {loading ? "读取中…" : "浏览"}
+      </button>
+      {open ? (
+        <ul className="session-pop target-pop">
+          <li className="target-search">
+            <input
+              className="input"
+              placeholder="搜索备注 / 名称 / ID"
+              value={query}
+              onChange={(ev) => setQuery(ev.target.value)}
+            />
+          </li>
+          {loadError ? <li className="hint">SL 列表读取失败：{loadError}；可继续手填 ID。</li> : null}
+          {!loadError && !targets?.connected ? (
+            <li className="hint">SL 未连接{targets?.error ? `：${targets.error}` : ""}；可继续手填 ID。</li>
+          ) : null}
+          {items.length === 0 && targets?.connected && !loading ? (
+            <li className="hint">{props.kind === "private" ? "暂无好友" : "暂无群聊"}（仍可手填 ID）</li>
+          ) : null}
+          {items.map((item) => (
+            <li key={item.id}>
+              <button
+                type="button"
+                className="session-pop-item"
+                disabled={props.busy}
+                onClick={() => {
+                  props.onChange({ id: item.id, remark: item.remark || item.name });
+                  setOpen(false);
+                }}
+              >
+                <span className="session-pop-title">{item.name}</span>
+                <span className="session-pop-id">
+                  {item.id}
+                  {item.remark ? ` · Remark: ${item.remark}` : ""}
+                  {!item.remark && "nickname" in item && item.nickname ? ` · Name: ${item.nickname}` : ""}
+                  {!item.remark && "groupName" in item && item.groupName ? ` · Name: ${item.groupName}` : ""}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </label>
+  );
+}
+
+/** 会话选择器：输入即搜（复用 searchBotSessions），下拉可浏览；解析失败标红但不阻止保存（用户 m04768 定案）。
+ *  m08493 允许空 session：空值 = 未配置 / 静默，不标红；清空按钮显式提交 session=""。 */
 function SessionPicker(props: { value: string; onChange: (session: string) => void; busy: boolean }): React.JSX.Element {
   const [results, setResults] = React.useState<Array<{ id: string; title: string; workspace: string }>>([]);
   const [open, setOpen] = React.useState(false);
@@ -402,7 +555,7 @@ function SessionPicker(props: { value: string; onChange: (session: string) => vo
     }
     timer.current = window.setTimeout(() => {
       void rendererApi
-        .searchBotSessions(props.value, 50)
+        .searchBotSessions(props.value.trim() === "" ? "" : props.value, 50)
         .then((hits) => {
           setResults(hits);
           setSearched(true);
@@ -420,11 +573,11 @@ function SessionPicker(props: { value: string; onChange: (session: string) => vo
   const display = resolved ? `${shortWorkspace(resolved[0]!.workspace)} / ${resolved[0]!.title}` : props.value;
   return (
     <label className={`binding-field session-field${resolved === null && searched && props.value.trim() !== "" ? " invalid" : ""}`}>
-      <span>会话</span>
+      <span>会话 / Session</span>
       <input
         className="input"
         placeholder="会话 ID / 前缀 / 标题，或点右侧浏览"
-        value={display}
+        value={props.value.trim() === "" ? "" : display}
         disabled={props.busy}
         onFocus={() => setOpen(true)}
         onChange={(ev) => props.onChange(ev.target.value)}
@@ -435,8 +588,9 @@ function SessionPicker(props: { value: string; onChange: (session: string) => vo
         disabled={props.busy}
         onClick={() => {
           setOpen((v) => !v);
-          if (!open && props.value.trim() !== "") {
-            void rendererApi.searchBotSessions(props.value, 50).then((hits) => setResults(hits)).catch(() => setResults([]));
+          if (!open) {
+            // 空值时浏览展示全部候选，便于从未绑定切换到具体会话。
+            void rendererApi.searchBotSessions(props.value.trim() === "" ? "" : props.value, 50).then((hits) => setResults(hits)).catch(() => setResults([]));
           }
         }}
       >
@@ -444,6 +598,20 @@ function SessionPicker(props: { value: string; onChange: (session: string) => vo
       </button>
       {open ? (
         <ul className="session-pop">
+          <li className="session-empty-action">
+            <button
+              type="button"
+              className="session-pop-item"
+              disabled={props.busy}
+              onClick={() => {
+                props.onChange("");
+                setOpen(false);
+              }}
+            >
+              <span className="session-pop-title">不绑定（静默）</span>
+              <span className="session-pop-id">session="" · 此绑定不路由任何消息</span>
+            </button>
+          </li>
           {results.length === 0 ? (
             <li className="hint">无匹配会话（仍可按原样保存）</li>
           ) : (
@@ -466,13 +634,16 @@ function SessionPicker(props: { value: string; onChange: (session: string) => vo
           )}
         </ul>
       ) : null}
+      {props.value.trim() === "" ? <span className="hint">不绑定（静默）：此绑定不路由任何消息</span> : null}
       {resolved === null && searched && props.value.trim() !== "" ? <span className="hint">未在会话索引中匹配到，仍可按原样保存</span> : null}
     </label>
   );
 }
 
-/** 一条绑定的单行表单：路由（私聊/群 + 号码）/ 档位 / 绑定会话 / 删除（用户 m04768 定案）。
- *  唤醒词与定时唤醒收进「更多」折叠行：聊天档的定时 tick 只在 chat 档生效。 */
+/** 一条绑定卡片（用户 m08493 截图反馈「页面也重做/优化」「优化样式」，2026-11-30 重排）：
+ *  顶部摘要条（私聊/群徽标 + 号码 + 模式徽标 + 删除/更多操作），下方主编辑区
+ *  （路由 / 号码 / 模式 / 绑定会话），「更多」折叠区独立浅背景面板。
+ *  字段、默认值与保存语义不变（m04768 定案）；本轮只重排视觉层级，不接 SL 列表。 */
 function BindingRow(props: {
   row: BotBindingsRead["bindings"][number];
   index: number;
@@ -486,52 +657,21 @@ function BindingRow(props: {
   const number = kind === "group" ? props.row.route.slice(6) : props.row.route.slice(8);
   const scheduleOn = props.row.schedule !== null;
   const everyText = props.row.schedule ? formatScheduleEvery(props.row.schedule.everySeconds) : "30m";
+  const modeLabel = props.row.mode === "chat" ? "Chat" : props.row.mode === "group-assistant" ? "Assistant" : "Super Assistant";
   return (
     <li className="binding-row" key={props.index}>
-      {/* 主字段与操作区拆开（用户反馈窄宽换行错位；2026-11-29 重排）：
-          字段自身按容器宽度自动适配列数，按钮固定在行尾，不与字段一起流式换行。 */}
-      <div className="binding-main">
-        <div className="binding-field-grid">
-          <label className="binding-field">
-            <span>路由</span>
-            <select
-              className="input selectInput"
-              value={kind}
-              disabled={props.busy}
-              onChange={(ev) => props.onPatch({ route: `${ev.target.value}:${number}` })}
-            >
-              <option value="private">私聊</option>
-              <option value="group">群</option>
-            </select>
-          </label>
-          <label className="binding-field">
-            <span>号码</span>
-            <input
-              className="input"
-              placeholder="QQ号 / 群号"
-              value={number}
-              disabled={props.busy}
-              onChange={(ev) => props.onPatch({ route: `${kind}:${ev.target.value}` })}
-            />
-          </label>
-          <label className="binding-field">
-            <span>模式</span>
-            <select
-              className="input selectInput"
-              value={props.row.mode}
-              disabled={props.busy}
-              onChange={(ev) =>
-                props.onPatch({ mode: ev.target.value as "chat" | "group-assistant" | "personal-assistant" })
-              }
-            >
-              <option value="chat">聊天</option>
-              <option value="group-assistant">群助理</option>
-              <option value="personal-assistant">个人助理</option>
-            </select>
-          </label>
-          <SessionPicker value={props.row.session} busy={props.busy} onChange={(session) => props.onPatch({ session })} />
+      {/* 顶部摘要条：摘要与操作固定一行，操作区不再与字段流式争位（m08493 优化样式）。 */}
+      <div className="binding-head">
+        <div className="binding-head-title">
+          <span className={`kind-badge${kind === "group" ? " is-group" : ""}`}>
+            {kind === "group" ? "Group" : "Private message"}
+          </span>
+          <span className="binding-number" title={props.row.route}>
+            {number}
+          </span>
         </div>
-        <div className="binding-row-actions">
+        <div className="binding-head-actions">
+          <span className="mode-badge">{modeLabel}</span>
           <button type="button" className="rowBtn danger" disabled={props.busy} onClick={props.onRemove}>
             删除
           </button>
@@ -539,6 +679,58 @@ function BindingRow(props: {
             {more ? "收起" : "更多（唤醒词 / 定时）"}
           </button>
         </div>
+      </div>
+      <div className="binding-field-grid">
+        <label className="binding-field">
+          <span>路由 / Route</span>
+          <select
+            className="input selectInput"
+            value={kind}
+            disabled={props.busy}
+            onChange={(ev) => props.onPatch({ route: `${ev.target.value}:${number}` })}
+          >
+            <option value="private">Private message</option>
+            <option value="group">Group</option>
+          </select>
+        </label>
+        <TargetPicker
+          kind={kind}
+          value={number}
+          onChange={({ id }) => props.onPatch({ route: `${kind}:${id}` })}
+          busy={props.busy}
+          label="目标 / Target"
+        />
+        <label className="binding-field">
+          <span>模式 / Mode</span>
+          <select
+            className="input selectInput"
+            value={props.row.mode}
+            disabled={props.busy}
+            onChange={(ev) =>
+              props.onPatch({ mode: ev.target.value as "chat" | "group-assistant" | "personal-assistant" })
+            }
+          >
+            <option value="chat">Chat</option>
+            <option value="group-assistant">Assistant</option>
+            <option value="personal-assistant">Super Assistant</option>
+          </select>
+        </label>
+        <label className="binding-field session-unbound">
+          <span>会话绑定 / Session binding</span>
+          <label className="setting-check">
+            <input
+              type="checkbox"
+              className="checkInput"
+              checked={props.row.session.trim() === ""}
+              disabled={props.busy}
+              onChange={(ev) => {
+                if (ev.target.checked) props.onPatch({ session: "" });
+              }}
+            />
+            不绑定（静默）
+          </label>
+        </label>
+        <SessionPicker value={props.row.session} busy={props.busy} onChange={(session) => props.onPatch({ session })} />
       </div>
       {more ? (
         <div className="binding-extra">
@@ -652,6 +844,9 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   const [bindingsMsg, setBindingsMsg] = React.useState("");
   /** 定时间隔的输入草稿：按行存人读文案（30m / 2h / 1d），保存时再解析成秒。 */
   const [scheduleEveryDraft, setScheduleEveryDraft] = React.useState<Record<number, string>>({});
+  /** Notification Targets 草稿：仅编辑 specs 暴露的 bot.notify.targets，旧单 QQ 键不在 UI 显示。 */
+  const [notifyTargets, setNotifyTargets] = React.useState<Array<{ kind: "private" | "group"; id: string; remark: string }>>([]);
+  const [notifyTargetsMsg, setNotifyTargetsMsg] = React.useState("");
 
   const [keyCopied, setKeyCopied] = React.useState(false);
 
@@ -679,7 +874,15 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     try {
       const r = await rendererApi.getBotSettings();
       setBotData(r);
-      setBotDraft(cloneSections(r.sections));
+      const next = cloneSections(r.sections);
+      setBotDraft(next);
+      // 只展示用户配置的通知目标；旧键仅由后端兼容读取，不在 UI 迁移/显示（m08493）。
+      const raw = next["bot.notify"]?.["bot.notify.targets"] ?? "[]";
+      const parsedTargets = parseNotifyTargetDraft(raw);
+      setNotifyTargets(parsedTargets ?? []);
+      setNotifyTargetsMsg(
+        parsedTargets === null ? "现有 Notification Targets 不是合法目标数组；添加目标并保存后将重建。" : "",
+      );
     } catch (e) {
       setErr(`读取 Bot 配置失败:${errText(e)}`);
     }
@@ -840,12 +1043,29 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
         if (JSON.stringify(botDraft[section][key]) !== JSON.stringify(orig[key])) n++;
       }
     }
+    const originalTargets = botData.sections["bot.notify"]?.["bot.notify.targets"] ?? "[]";
+    const parsedOriginalTargets = parseNotifyTargetDraft(originalTargets);
+    if (parsedOriginalTargets === null || JSON.stringify(notifyTargets) !== JSON.stringify(parsedOriginalTargets)) n++;
     return n;
   }
 
   /** 保存 Bot 配置(独立端点,不碰 setting 表)。 */
   async function saveBot(): Promise<void> {
+    const invalidNotifyIndex = notifyTargets.findIndex((target) => target.id.trim() === "");
+    if (invalidNotifyIndex >= 0) {
+      setMsg(`通知目标第 ${invalidNotifyIndex + 1} 条未填写 ID`);
+      return;
+    }
     const payload = botChangedPayload();
+    // Notification Targets 用专用编辑器写同一 bot_setting 键，仍走原保存端点（m08493）。
+    const originalTargets = botData?.sections["bot.notify"]?.["bot.notify.targets"] ?? "[]";
+    const parsedOriginalTargets = parseNotifyTargetDraft(originalTargets);
+    if (parsedOriginalTargets === null || JSON.stringify(notifyTargets) !== JSON.stringify(parsedOriginalTargets)) {
+      payload["bot.notify"] = {
+        ...(payload["bot.notify"] ?? {}),
+        "bot.notify.targets": JSON.stringify(notifyTargets),
+      };
+    }
     if (Object.keys(payload).length === 0) {
       setMsg("没有 Bot 配置改动");
       return;
@@ -1956,19 +2176,88 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                       {botSpecsOf("bot.channel").map((s) => botField("bot.channel", s))}
                     </div>
                   </section>
-                  {/* Yunzai 托管 + 签到 */}
+                  {/* Notification Targets：私聊 / 群聊多目标，bot.notify.targets 是唯一设置入口（m08493）。
+                      旧单 QQ 键仅由后端兼容读取，不在这里显示或迁移。 */}
+                  <section id="bot-notify" className="card setting-card">
+                    <div className="card-head">
+                      <h2>通知接收目标 / Notification Targets</h2>
+                      <button
+                        type="button"
+                        className="rowBtn"
+                        disabled={busy}
+                        onClick={() => setNotifyTargets((rows) => [...rows, { kind: "private", id: "", remark: "" }])}
+                      >
+                        添加目标 / Add target
+                      </button>
+                    </div>
+                    {notifyTargets.length === 0 ? (
+                      <div className="hint">未配置目标；缺省私聊 3187192488。</div>
+                    ) : (
+                      <ul className="notify-target-list">
+                        {notifyTargets.map((target, index) => (
+                          <li key={index} className="notify-target-row">
+                            <label className="binding-field">
+                              <span>类型 / Type</span>
+                              <select
+                                className="input selectInput"
+                                value={target.kind}
+                                disabled={busy}
+                                onChange={(ev) =>
+                                  setNotifyTargets((rows) =>
+                                    rows.map((row, i) => (i === index ? { ...row, kind: ev.target.value as "private" | "group" } : row)),
+                                  )
+                                }
+                              >
+                                <option value="private">Private message</option>
+                                <option value="group">Group</option>
+                              </select>
+                            </label>
+                            <TargetPicker
+                              kind={target.kind}
+                              value={target.id}
+                              remark={target.remark}
+                              busy={busy}
+                              onChange={({ id, remark }) =>
+                                setNotifyTargets((rows) =>
+                                  rows.map((row, i) => (i === index ? { ...row, id, remark: id.trim() === "" ? row.remark : (remark ?? row.remark) } : row)),
+                                )
+                              }
+                            />
+                            <label className="binding-field">
+                              <span>备注 / Remark</span>
+                              <input
+                                className="input"
+                                placeholder="可选，仅用于显示"
+                                value={target.remark}
+                                disabled={busy}
+                                onChange={(ev) =>
+                                  setNotifyTargets((rows) =>
+                                    rows.map((row, i) => (i === index ? { ...row, remark: ev.target.value } : row)),
+                                  )
+                                }
+                              />
+                            </label>
+                            <button
+                              type="button"
+                              className="rowBtn danger"
+                              disabled={busy}
+                              onClick={() => setNotifyTargets((rows) => rows.filter((_, i) => i !== index))}
+                            >
+                              删除
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    {notifyTargetsMsg ? <p className="hint">{notifyTargetsMsg}</p> : null}
+                  </section>
+                  {/* Yunzai 托管 + 签到：不再有第二份通知目标配置，签到复用上方多目标。 */}
                   <section id="bot-yunzai" className="card setting-card">
                     <div className="card-head"><h2>Yunzai</h2></div>
                     <div className="kv-grid">
                       {botSpecsOf("bot.mhy").map((s) => botField("bot.mhy", s))}
                     </div>
-                  </section>
-                  {/* 主人身份：通知目标 + 跨会话工具准入（2026-11-29 改为可配置） */}
-                  <section id="bot-owner" className="card setting-card">
-                    <div className="card-head"><h2>主人</h2></div>
-                    <div className="kv-grid">
-                      {botSpecsOf("bot.owner").map((s) => botField("bot.owner", s))}
-                    </div>
+                    <p className="hint">签到通知使用上方「通知接收目标 / Notification Targets」。</p>
                   </section>
                   {/* 提示音：总开关 + 事件→音效映射（用户 m04768 定案，bot_setting 键 bot.chime.*）
                       ⚠️ 本卡片标签带「（内置名或音频文件路径）」长说明，比常规标签长

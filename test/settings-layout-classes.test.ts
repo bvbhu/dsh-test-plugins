@@ -51,4 +51,60 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).toContain(`id="bot-persona"`);
     expect(panelTs).toContain(`botSpecsOf("bot.persona").map((s) => botField("bot.persona", s))`);
   });
+
+  it("会话绑定卡为卡片式布局（用户 m08493 优化样式，2026-11-30 重排）", () => {
+    // 顶部摘要条（私聊/群徽标 + 号码 + 模式徽标 + 删除/更多）+ 主编辑区栅格 +
+    // 「更多」浅背景面板；旧的 binding-main / binding-row-actions 流式结构已移除。
+    expect(panelTs).toContain('className="binding-head"');
+    expect(panelTs).toContain("kind-badge");
+    expect(panelTs).toContain("mode-badge");
+    expect(css).toContain(".binding-field-grid {");
+    expect(css).toContain("grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));");
+    expect(css).toContain(".binding-extra {");
+    expect(css).not.toMatch(/\.binding-main\s*\{/);
+    expect(css).not.toMatch(/\.binding-row-actions\s*\{/);
+  });
+
+  it("嵌套卡片叠加色层，表单控件使用实底（用户 m08493 视觉诉求）", () => {
+    // 外层 setting-card 与内层 binding-row 都用 surface 系 token，不再只有框线；
+    // input/select 使用 surface-input，避免背景图透过控件。
+    expect(css).toContain("--surface-layer: color-mix(in srgb, var(--surface)");
+    expect(css).toContain("--surface-input: var(--dsw-alias-bg-layer-1");
+    expect(css).toMatch(/\.settings-page \.card\.setting-card \{[\s\S]*?background: color-mix\(in srgb, var\(--surface\)/);
+    expect(css).toMatch(/\.settings-page \.card\.setting-card \.binding-row \{[\s\S]*?background: var\(--surface-layer\)/);
+    expect(css).toMatch(/\.binding-field > \.input,[\s\S]*?background: var\(--surface-input\)/);
+  });
+
+  it("会话绑定接入 SL 目标列表且允许不绑定（用户 m08493）", () => {
+    // 列表不可用时保留手填；TargetPicker 显示 name/remark + ID；SessionPicker 可清空。
+    expect(panelTs).toContain("rendererApi.listBotTargets()");
+    expect(panelTs).toContain("function TargetPicker");
+    expect(panelTs).toContain("item.remark ? ` · Remark: ${item.remark}`");
+    expect(panelTs).toContain('item.groupName ? ` · Name: ${item.groupName}`');
+    expect(panelTs).toContain("不绑定（静默）");
+    expect(panelTs).toContain('props.onChange("")');
+  });
+
+  it("模式与通知目标统一新语义，旧主人/owner 文案不再出现（m08493）", () => {
+    expect(panelTs).toContain('"chat" ? "Chat"');
+    expect(panelTs).toContain('"group-assistant" ? "Assistant"');
+    expect(panelTs).toContain('"personal-assistant"');
+    expect(panelTs).toContain('"Super Assistant"');
+    expect(panelTs).toContain('id="bot-notify"');
+    expect(panelTs).toContain("Notification Targets");
+    expect(panelTs).not.toContain("主人");
+    expect(panelTs).not.toContain("群助理");
+    expect(panelTs).not.toContain("个人助理");
+    expect(panelTs).not.toContain('botSpecsOf("bot.owner")');
+    const constants = readFileSync(join(here, "..", "panel", "constants.ts"), "utf8");
+    expect(constants).toContain('key: "bot.notify.targets"');
+    expect(constants).not.toContain('key: "bot.owner.qq"');
+    expect(constants).not.toContain('key: "bot.mhy.signin.ownerQQ"');
+  });
+
+  it("通知目标列表与绑定共用 SL 选择器，窄屏不溢出（m08493）", () => {
+    expect(css).toContain(".notify-target-row {");
+    expect(css).toContain(".target-pop {");
+    expect(css).toMatch(/@media \(max-width: 560px\)[\s\S]*?\.notify-target-row/);
+  });
 });

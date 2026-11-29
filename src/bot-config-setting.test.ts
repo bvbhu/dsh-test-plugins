@@ -60,8 +60,8 @@ describe("bot-channel resolveSnowLumaConfig：只读 bot_setting", () => {
   });
 });
 
-describe("bot-mhy resolveConfig：只读 bot_setting", () => {
-  it("显式值生效（yunzai/signin 全键）", async () => {
+describe("bot-mhy resolveConfig：只读 bot_setting（签到直推目标走 notify 多目标契约）", () => {
+  it("显式值生效（yunzai/signin 全键；直推目标读 bot.notify.targets）", async () => {
     const cfg = await resolveMhyConfig(
       fakeBotSetting({
         "bot.mhy.yunzai.dir": "D:\\custom\\yunzai",
@@ -70,7 +70,7 @@ describe("bot-mhy resolveConfig：只读 bot_setting", () => {
         "bot.mhy.yunzai.heartbeatMs": "999999999",
         "bot.mhy.signin.enabled": "0",
         "bot.mhy.signin.time": "12:34",
-        "bot.mhy.signin.ownerQQ": "123456",
+        "bot.notify.targets": JSON.stringify([{ kind: "private", id: "123456" }]),
       }),
     );
     expect(cfg.yunzaiDir).toBe("D:\\custom\\yunzai");
@@ -79,10 +79,10 @@ describe("bot-mhy resolveConfig：只读 bot_setting", () => {
     expect(cfg.heartbeatMs).toBe(3_600_000);
     expect(cfg.signinEnabled).toBe(false);
     expect(cfg.signinTime).toBe("12:34");
-    expect(cfg.ownerQQ).toBe("123456");
+    expect(cfg.notifyTargets).toEqual([{ kind: "private", id: "123456" }]);
   });
 
-  it("缺省/非法钳制：端口默认、心跳下限、签到时刻回落、主人 QQ 默认", async () => {
+  it("缺省/非法钳制：端口默认、心跳下限、签到时刻回落、直推目标缺省", async () => {
     const cfg = await resolveMhyConfig(
       fakeBotSetting({
         "bot.mhy.yunzai.port": "bad",
@@ -94,8 +94,18 @@ describe("bot-mhy resolveConfig：只读 bot_setting", () => {
     expect(cfg.yunzaiPort).toBe(2536);
     expect(cfg.heartbeatMs).toBe(5_000);
     expect(cfg.signinTime).toBe("00:02");
-    expect(cfg.ownerQQ).toBe("3187192488");
+    expect(cfg.notifyTargets).toEqual([{ kind: "private", id: "3187192488" }]);
     expect(cfg.yunzaiAutoStart).toBe(true);
     expect(cfg.signinEnabled).toBe(true);
+  });
+
+  it("读序：bot.notify.targets 优先于历史 bot.mhy.signin.ownerQQ（兼容回退）", async () => {
+    const cfg = await resolveMhyConfig(
+      fakeBotSetting({
+        "bot.notify.targets": JSON.stringify([{ kind: "group", id: "20002" }]),
+        "bot.mhy.signin.ownerQQ": "111111",
+      }),
+    );
+    expect(cfg.notifyTargets).toEqual([{ kind: "group", id: "20002" }]);
   });
 });

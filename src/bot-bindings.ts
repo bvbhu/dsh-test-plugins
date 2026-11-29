@@ -15,7 +15,9 @@
  *
  * 字段：
  *   route    必填，`private:<QQ号>` 或 `group:<群号>`
- *   session  必填，会话 ID（可只写前 8 位以上的唯一前缀）或会话标题
+ *   session  可选，会话 ID（可只写前 8 位以上的唯一前缀）或会话标题；**允许为空**
+ *            （用户 m08493 定案：空 = 该路由未配置/静默，等效于没有这一行，
+ *            不能唤醒、不能定时、不能跨会话；运行期消费方一律按未绑定处理）
  *   mode     'chat'（聊天档，缺省）| 'group-assistant'（群助理档）| 'personal-assistant'（个人助理档；
  *            旧值 'assistant' 按个人助理档迁移）
  *   workspace 可选，绑定会话的工作区（projcache cwd 或 slug）；面板显示「工作区短名/标题」用
@@ -30,6 +32,23 @@ import { dirname, join } from "node:path";
 
 /** 绑定档位（用户 m04768 定案：聊天 / 群助理 / 个人助理三档；旧 'assistant' 迁移为 personal-assistant）。 */
 export type BotBindMode = "chat" | "group-assistant" | "personal-assistant";
+
+/**
+ * 档位用户可见显示名（用户 m08547 定案统一文案；机器 mode 值保持稳定不迁移，
+ * 避免破坏既有绑定）：chat→聊天 / Chat，group-assistant→助理 / Assistant，
+ * personal-assistant→超级助理 / Super Assistant。旧称「群助理 / 个人助理」
+ * 仅存在于历史注释，新文案一律用新称。
+ */
+export function modeDisplayName(mode: BotBindMode): string {
+	switch (mode) {
+		case "chat":
+			return "聊天 / Chat";
+		case "group-assistant":
+			return "助理 / Assistant";
+		case "personal-assistant":
+			return "超级助理 / Super Assistant";
+	}
+}
 
 /** 默认唤醒词（与旧版角色卡一致；群聊命中任一即唤醒）。 */
 export const DEFAULT_WAKE_WORDS = ["爱莉", "爱莉希雅", "昔涟", "elysia", "cyrene"];
@@ -84,8 +103,8 @@ export const BINDINGS_TEMPLATE = {
 		"as-one 的 QQ 路由 → DSH 会话绑定表（与 as-one.db / logs 同在 ~/.as-one）。",
 		"改完保存即生效（按文件修改时间热读，无需重启）。",
 		"route: private:<QQ号> 或 group:<群号>；未列出的聊天不会唤醒任何会话（消息直接丢弃）。",
-		"session: DSH 会话 ID（可写前 8 位以上的唯一前缀）或会话标题。",
-		"mode: chat（聊天档：私聊视为 @ 全部唤醒；群聊需 @ 或命中唤醒词）| group-assistant（群助理档：群聊需 @ 或命中唤醒词）| personal-assistant（个人助理档：私聊唤醒、群聊仅 @；旧值 assistant 按此档迁移）。",
+		"session: DSH 会话 ID（可写前 8 位以上的唯一前缀）或会话标题；留空 = 该路由静默（未配置，不能唤醒/定时/跨会话，用户 m08493 定案）。",
+		"mode: chat（聊天 / Chat：私聊视为 @ 全部唤醒；群聊需 @ 或命中唤醒词）| group-assistant（助理 / Assistant：群聊需 @ 或命中唤醒词）| personal-assistant（超级助理 / Super Assistant：私聊唤醒、群聊仅 @；旧值 assistant 按此档迁移）。",
 		"wakeWords / schedule 可选；schedule 支持 \"30m\" 或 { \"every\": \"30m\", \"prompt\": \"...\" }。",
 	],
 	_示例: {
@@ -170,9 +189,9 @@ export function normalizeBinding(raw: unknown, index: number): { binding: BotBin
 	if (!/^(private|group):.+$/.test(route)) {
 		return { binding: null, error: `bindings[${index}] route 必须是 private:<QQ号> 或 group:<群号>` };
 	}
-	if (session === "") {
-		return { binding: null, error: `bindings[${index}] 缺少 session` };
-	}
+	// 用户 m08493 定案：session 允许为空 —— 语义 = 该路由未配置/静默（等效于
+	// 没有这一行）：不能唤醒、不能定时、不能跨会话。运行期所有消费方按
+	// resolveSessionRef("") === "" 判未绑定，无需特判。
 	// 三档解析：旧 'assistant' 迁移为 personal-assistant；其余未知值落回 chat（聊天档）。
 	const modeRaw = String(entry.mode ?? "").trim();
 	const mode: BotBindMode =

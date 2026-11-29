@@ -62,10 +62,14 @@ export function apply(ctx: Context): void {
 			ctx.logger?.info?.(message);
 		};
 
-		/** 绑定 → 解析出真正的 sessionId；解析不到返回空串（并记一次日志）。 */
+		/**
+		 * 绑定 → 解析出真正的 sessionId；解析不到返回空串（并记一次日志）。
+		 * lead m01991 定案：空 session（用户 m08493：未配置/静默）不记「解析不到」
+		 * 错误日志 —— 它不是解析失败，是用户有意留空。
+		 */
 		const sessionOf = (binding: BotBinding): string => {
 			const resolved = resolveSessionRef(binding.session);
-			if (resolved === "") {
+			if (resolved === "" && binding.session.trim() !== "") {
 				logOnce(
 					`unresolved:${binding.route}`,
 					`[as-one] bot-assistant: binding ${binding.route} 的 session「${binding.session}」解析不到（检查 ~/.as-one/bot-bindings.json）`,

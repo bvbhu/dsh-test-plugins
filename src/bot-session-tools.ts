@@ -5,11 +5,12 @@
  *                    （2026-11-27 用户定案：私聊与群聊的回复都是调用工具输出，
  *                     而不是中继回读会话输出；每条新消息只能成功发送一次，
  *                     上限 3000 字；未绑定会话一律拒绝）；
- *   send_to_session：向任意 DSH 会话投递一条用户消息（2026-11-27 新增，
- *                    仅绑定主人私聊路由（bot.owner.qq 可配置）的会话可用：
- *                    回复留在对方会话里，不经 QQ 中继）；
- *   read_session：读取任意 DSH 会话最近的消息内容（同上，仅主人私聊路由
- *                  绑定会话可用；经 sessionQuery 服务的 readSession
+ *   send_to_session：向任意 DSH 会话投递一条用户消息（2026-11-27 新增；
+ *                    用户 m08547 定案：准入改由绑定模式决定——只有
+ *                    personal-assistant（超级助理）绑定的会话可用，
+ *                    chat / group-assistant 拒绝；不再查主人私聊路由）；
+ *   read_session：读取任意 DSH 会话最近的消息内容（同上，仅超级助理模式
+ *                  会话可用；经 sessionQuery 服务的 readSession
  *                  读取完整会话日志，不再直接解压日志文件）；
  *   qq_recent_history：读取本会话绑定的 QQ 聊天（群/私聊）最近的消息
  *                    （2026-11-27 移植自旧桥；唤醒只带触发那条消息，
@@ -23,21 +24,13 @@
  * 共享（同模块单例）；事件订阅与 bot-chat / bot-assistant 行同签名。
  */
 import type { Context } from "./context-types.js";
-import type { AsOneBotConfigService } from "./bot-channel-service.js";
-import { bindingFor, loadBindings, resolveSessionRef, searchSessions, targetOfRoute } from "./bot-bindings.js";
+import { modeDisplayName, resolveSessionRef, searchSessions, targetOfRoute, type BotBindMode } from "./bot-bindings.js";
 import { buildUserMessage, type RelayAgents, type RelayHandle } from "./bot-relay.js";
 import { bindingForSession, setReplyChannel, tryDeliver, onUserMessage } from "./bot-reply.js";
 import { formatHistoryLines, normalizeHistoryMessages } from "./bot-history.js";
 
 export const name = "@bvbhu/as-one/bot-session-tools";
-export const inject = ["tools", "asOneBotChannel", "asOneBotConfig", "agents", "sessionQuery"];
-
-/**
- * 跨会话工具的专属路由：只有绑定到**主人私聊**的会话才能调用
- * send_to_session / read_session。主人 QQ 走配置 `bot.owner.qq`
- * （用户 2026-11-29 定案：具体 QQ 号可配置，不再写死 3187192488）。
- */
-const OWNER_QQ_FALLBACK = "3187192488";
+export const inject = ["tools", "asOneBotChannel", "agents", "sessionQuery"];
 
 /** send_to_session 单条消息长度上限（内部投递，比 QQ 的 3000 字宽松）。 */
 const SEND_MAX_CHARS = 8000;
@@ -83,24 +76,16 @@ function rawAgentOf(entry: unknown): SessionToolsAgent | undefined {
 	return (handle.agent ?? entry) as SessionToolsAgent;
 }
 
-/** 主人私聊路由（读配置 bot.owner.qq；缺配置回落历史缺省号）。 */
-function ownerRoute(config: AsOneBotConfigService | undefined): string {
-	let qq = OWNER_QQ_FALLBACK;
-	try {
-		const value = config?.ownerQQ?.();
-		if (typeof value === "string" && value.trim() !== "") qq = value.trim();
-	} catch {
-		// 配置服务异常时用缺省号，不阻断工具。
-	}
-	return `private:${qq}`;
-}
-
-/** 当前会话是否就是主人私聊绑定的会话（跨会话工具的准入门槛）。 */
-function isOwnerSession(sessionId: string, config: AsOneBotConfigService | undefined): boolean {
-	if (sessionId === "") return false;
-	const binding = bindingFor(loadBindings().bindings, ownerRoute(config));
-	if (!binding) return false;
-	return resolveSessionRef(binding.session) === sessionId;
+/**
+ * 跨会话工具准入（用户 m08547 定案）：由当前会话的绑定模式决定。
+ * personal-assistant（超级助理）允许；chat（聊天）与 group-assistant（助理）
+ * 拒绝；未绑定会话同样拒绝。不再查主人私聊路由（通知账号与权限彻底拆分）。
+ */
+function isCrossSessionAllowed(sessionId: string): { ok: boolean; mode?: BotBindMode } {
+	if (sessionId === "") return { ok: false };
+	const binding = bindingForSession(sessionId);
+	if (!binding) return { ok: false };
+	return binding.mode === "personal-assistant" ? { ok: true, mode: binding.mode } : { ok: false, mode: binding.mode };
 }
 
 /** 文本截断渲染（超长加省略标记）。 */
@@ -154,10 +139,6 @@ export function apply(ctx: Context): void {
 			| SessionToolsChannel
 			| undefined;
 	const agents = (ctx as unknown as { agents?: RelayAgents }).agents;
-	/** 主人 QQ 配置（bot.owner.qq）；缺服务时 ownerRoute 回落缺省号。 */
-	const botConfig = (ctx as unknown as { get(name: string): unknown }).get("asOneBotConfig") as
-		| AsOneBotConfigService
-		| undefined;
 	// sessionQuery 由 inject 保证存在；此处仍做防御，缺失时 read_session 优雅降级。
 	const sessionQuery = (ctx as unknown as { get(name: string): unknown }).get("sessionQuery") as
 		| SessionQueryEngine
@@ -280,7 +261,7 @@ export function apply(ctx: Context): void {
 		const disposeSend = tools.register({
 			name: "send_to_session",
 			description:
-				`向任意 DSH 会话投递一条用户消息（仅绑定 ${ownerRoute(botConfig)} 的会话可用）。`
+				"向任意 DSH 会话投递一条用户消息（仅「超级助理 / Super Assistant」personal-assistant 模式绑定的会话可用；聊天与助理模式均不可用）。"
 				+ "session 支持会话 ID、唯一前缀或标题（可用 search_sessions 先查）。"
 				+ "投递后对方会话自行处理并回复，回复留在对方会话里，不会发回 QQ。",
 			parameters: {
@@ -299,8 +280,10 @@ export function apply(ctx: Context): void {
 			async execute(args: { session?: unknown; text?: unknown }, exec: unknown) {
 				const sessionId = sessionIdOf(exec);
 				if (sessionId === "") return "无法确定当前会话（工具未在会话内调用）";
-				if (!isOwnerSession(sessionId, botConfig)) {
-					return `本工具仅绑定 ${ownerRoute(botConfig)} 的会话可用，当前会话不是该路由绑定的会话`;
+				const allowed = isCrossSessionAllowed(sessionId);
+				if (!allowed.ok) {
+					const mode = allowed.mode ? `，当前绑定模式：${modeDisplayName(allowed.mode)}` : "";
+					return `本工具仅「超级助理 / Super Assistant」personal-assistant 模式会话可用${mode}，当前会话不可跨会话投递`;
 				}
 				const ref = String(args?.session ?? "").trim();
 				if (ref === "") return "session 不能为空";
@@ -329,7 +312,7 @@ export function apply(ctx: Context): void {
 		const disposeRead = tools.register({
 			name: "read_session",
 			description:
-				`读取任意 DSH 会话最近的消息内容（仅绑定 ${ownerRoute(botConfig)} 的会话可用）。`
+				"读取任意 DSH 会话最近的消息内容（仅「超级助理 / Super Assistant」personal-assistant 模式绑定的会话可用；聊天与助理模式均不可用）。"
 				+ "session 支持会话 ID、唯一前缀或标题（可用 search_sessions 先查）；"
 				+ "返回用户与助手的文本消息（助手只取正文，不含推理与工具调用）。",
 			parameters: {
@@ -347,8 +330,10 @@ export function apply(ctx: Context): void {
 			async execute(args: { session?: unknown; limit?: unknown }, exec: unknown) {
 				const sessionId = sessionIdOf(exec);
 				if (sessionId === "") return "无法确定当前会话（工具未在会话内调用）";
-				if (!isOwnerSession(sessionId, botConfig)) {
-					return `本工具仅绑定 ${ownerRoute(botConfig)} 的会话可用，当前会话不是该路由绑定的会话`;
+				const allowed = isCrossSessionAllowed(sessionId);
+				if (!allowed.ok) {
+					const mode = allowed.mode ? `，当前绑定模式：${modeDisplayName(allowed.mode)}` : "";
+					return `本工具仅「超级助理 / Super Assistant」personal-assistant 模式会话可用${mode}，当前会话不可跨会话读取`;
 				}
 				const ref = String(args?.session ?? "").trim();
 				if (ref === "") return "session 不能为空";
