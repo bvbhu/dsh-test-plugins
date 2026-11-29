@@ -28,6 +28,10 @@
     # mhy 不依赖通道可独立加载。
     - id: as-one-bot-channel
       name: '@bvbhu/as-one/bot-channel'
+    # 人设注入（用户 m05438）：读 bot_setting 的 bot.persona.*，provide
+    # asOneBotPersona 供 bot-chat 投递前拼人设文本（chat 档专用）。
+    - id: as-one-bot-persona
+      name: '@bvbhu/as-one/bot-persona'
     - id: as-one-bot-mhy
       name: '@bvbhu/as-one/bot-mhy'
     - id: as-one-bot-chat

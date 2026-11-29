@@ -509,4 +509,19 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
     kind: "str",
     label: "主人 QQ（通知与跨会话工具准入）",
   },
+  // 人设注入（用户 m05438 定案）：内容存文件，路径与启停存 bot_setting 表；
+  // bot-persona 行读文件内容作为 chat 档投递前缀，DSH 自带 dsh-persona 与
+  // 注册表相撞故由本插件自己注入。
+  {
+    key: "bot.persona.enabled",
+    def: "0",
+    kind: "bool",
+    label: "人设 · 启用（chat 档投递前注入）",
+  },
+  {
+    key: "bot.persona.path",
+    def: "",
+    kind: "str",
+    label: "人设 · 文件路径（空 = 不注入；相对路径按 ~/.as-one/ 解析）",
+  },
 ];

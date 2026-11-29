@@ -4623,6 +4623,21 @@ body {
   word-break: break-all;
   margin-bottom: 10px;
 }
+/* 人设内容只读展示（bot-persona 卡；pre-wrap 保换行，高限内滚动）。 */
+.persona-preview {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-deep);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 320px;
+  overflow: auto;
+}
 .binding-list {
   list-style: none;
   margin: 0 0 12px;

@@ -9,10 +9,16 @@
  *
  * 跨行契约（只 import type / 共享模块，零运行时依赖其他行）：
  *   - bot-channel 行 provide `asOneBotChannel` 与 `asOneBotConfig`；
+ *   - bot-persona 行 provide `asOneBotPersona`（人设段落，chat 档投递前拼接）；
  *   - 入站帧事件 `asOne:bot-message`（本行订阅）；出站经 bot-relay → channel.send。
  */
 
-import type { AsOneBotChannelService, AsOneBotConfigService, AsOneBotFrame } from "./bot-channel-service.js";
+import type {
+	AsOneBotChannelService,
+	AsOneBotConfigService,
+	AsOneBotFrame,
+	AsOneBotPersonaService,
+} from "./bot-channel-service.js";
 import type { Context } from "./context-types.js";
 import {
 	DEFAULT_WAKE_WORDS,
@@ -28,7 +34,7 @@ import { createRelay } from "./bot-relay.js";
 import type { RelayAgents, RelayRoute } from "./bot-relay.js";
 
 export const name = "@bvbhu/as-one/bot-chat";
-export const inject = ["asOneBotChannel", "asOneBotConfig", "agents"];
+export const inject = ["asOneBotChannel", "asOneBotConfig", "asOneBotPersona", "agents"];
 
 /** 定时唤醒巡检间隔。 */
 const SCHEDULE_TICK_MS = 30_000;
@@ -66,10 +72,18 @@ export function apply(ctx: Context): void {
 		(ctx as unknown as { get(name: string): unknown }).get("asOneBotConfig") as
 			| AsOneBotConfigService
 			| undefined;
+	/** 人设段落（bot-persona 行 provide；未注入/未启用时为空串，chat 档投递前拼接）。 */
+	const persona =
+		(ctx as unknown as { get(name: string): unknown }).get("asOneBotPersona") as
+			| AsOneBotPersonaService
+			| undefined;
 
 	ctx.effect(() => {
 		const agents = (ctx as unknown as { agents?: RelayAgents }).agents;
 		const relay = createRelay({ agents, channel, logger: ctx.logger });
+
+		/** 人设段落（启用且文件可读时非空；每条投递前拼上，assistant 档不消费本行）。 */
+		const personaPrefixOf = (): string => (persona?.personaPrefix() ?? "");
 
 		/** 未绑定 / 未解析 / 被跳过只记一次日志（避免每条消息刷屏）。 */
 		const logged = new Map<string, number>();
@@ -122,9 +136,11 @@ export function apply(ctx: Context): void {
 			const sessionId = sessionOf(binding);
 			if (sessionId === "") return;
 			const target: RelayRoute = { kind: f.messageType, id: f.targetId };
-			void relay.deliver(sessionId, target, incomingText(f)).catch((err: unknown) => {
-				ctx.logger?.warn?.(`[as-one] bot-chat deliver failed (${sessionId}):`, err);
-			});
+			void relay
+				.deliver(sessionId, target, personaPrefixOf() + incomingText(f))
+				.catch((err: unknown) => {
+					ctx.logger?.warn?.(`[as-one] bot-chat deliver failed (${sessionId}):`, err);
+				});
 		});
 
 		/** 会话事件 → 中继记账（回答只发回由 QQ 投递触发的回合）。 */
@@ -160,9 +176,11 @@ export function apply(ctx: Context): void {
 					const sessionId = sessionOf(binding);
 					if (sessionId === "") continue;
 					lastFired.set(binding.route, now);
-					void relay.deliver(sessionId, target, binding.schedule.prompt).catch((err: unknown) => {
-						ctx.logger?.warn?.(`[as-one] bot-chat scheduled wake failed (${binding.route}):`, err);
-					});
+					void relay
+						.deliver(sessionId, target, personaPrefixOf() + binding.schedule.prompt)
+						.catch((err: unknown) => {
+							ctx.logger?.warn?.(`[as-one] bot-chat scheduled wake failed (${binding.route}):`, err);
+						});
 				}
 			} catch (err) {
 				ctx.logger?.warn?.("[as-one] bot-chat schedule tick failed:", err);

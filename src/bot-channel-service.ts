@@ -111,6 +111,25 @@ export interface AsOneBotConfigService {
   ownerQQ(): string;
 }
 
+/**
+ * bot-persona 行 provide 的服务：人设文件读取 + 投递前缀（用户 m05438 定案）。
+ *
+ * 人设内容存文件（缺省 ~/.as-one/persona.md，路径由 bot.persona.path 配置），
+ * 设置页可配置路径与启停；运行时读文件内容作为提示词注入 chat 档投递文本。
+ * DSH 自带 dsh-persona 走全局挂载会与注册表相撞，bot 会话是已存在会话，
+ * 投递时拼文本即可，故由本插件自己做注入。
+ */
+export interface AsOneBotPersonaService {
+  /** 人设是否启用（bot_setting 键 bot.persona.enabled）。 */
+  personaEnabled(): boolean;
+  /** 人设文件路径（bot_setting 键 bot.persona.path；空 = 不注入）。 */
+  personaPath(): string;
+  /** 当前生效的人设文本（启用且文件可读时返回内容，否则空串；mtime 变化自动重读）。 */
+  personaText(): string;
+  /** 投递前拼好的完整人设段落（未启用 / 读不到 = 空串；bot-chat 直接前置拼接）。 */
+  personaPrefix(): string;
+}
+
 /** setting 键：bot.tier.private.<qq> / bot.tier.group.<gid>。 */
 export function botTierSettingKey(scope: BotScope, id: string): string {
   return `bot.tier.${scope}.${id}`;

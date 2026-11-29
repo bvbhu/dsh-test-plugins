@@ -74,6 +74,7 @@ const entries = [
   { entry: "src/bot-assistant-row.ts", out: "bot-assistant.js" },
   { entry: "src/bot-session-tools.ts", out: "bot-session-tools.js" },
   { entry: "src/bot-notify-row.ts", out: "bot-notify.js" },
+  { entry: "src/bot-persona-row.ts", out: "bot-persona.js" },
   { entry: "src/channel-trae-row.ts", out: "channel-trae.js" },
   { entry: "src/channel-workbuddy-row.ts", out: "channel-workbuddy.js" },
   { entry: "src/channel-sensenova-row.ts", out: "channel-sensenova.js" },

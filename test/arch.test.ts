@@ -30,6 +30,7 @@ const ROWS = [
   "bot-chat-row.ts",
   "bot-assistant-row.ts",
   "bot-notify-row.ts",
+  "bot-persona-row.ts",
   "channel-trae-row.ts",
   "channel-workbuddy-row.ts",
   "channel-sensenova-row.ts",
