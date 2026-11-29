@@ -1943,6 +1943,121 @@ body {
   flex-direction: column;
   gap: 14px;
 }
+/* 会话「不绑定」从整行可点 checkbox 改为只读状态条 + 明确的解除按钮。
+   避免空会话输入行被大热区吞掉，也避免误点后立即清掉已绑定会话（用户 2026-11-30 定案）。 */
+.binding-session-status {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 32px;
+  padding: 5px 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  color: var(--text);
+  background: var(--surface-input);
+  font-size: 12px;
+}
+.binding-session-status .status-dot {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: var(--ok);
+}
+.binding-session-status .status-dot.is-silent {
+  background: var(--dim);
+}
+.binding-session-status .rowBtn {
+  margin-left: auto;
+}
+/* 会话弹层：工作区筛选条横向滚动，筛选不改变 session 存储值，只缩小候选视图。 */
+.settings-session-popover {
+  min-width: min(420px, calc(100vw - 24px));
+}
+.session-picker-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 2px 8px;
+}
+.session-picker-toolbar > .input {
+  flex: 1 1 auto;
+  min-width: 0;
+  background: var(--surface-input);
+}
+.session-workspace-filter {
+  display: flex;
+  gap: 5px;
+  padding: 2px 0 8px;
+  margin-bottom: 5px;
+  border-bottom: 1px solid var(--border-soft);
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.session-workspace-filter > button {
+  flex: 0 0 auto;
+  max-width: 190px;
+  padding: 4px 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-soft);
+  font-size: 11px;
+  line-height: 1.3;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.session-workspace-filter > button span {
+  margin-left: 4px;
+  opacity: 0.75;
+}
+.session-workspace-filter > button:hover {
+  color: var(--text);
+  border-color: var(--border);
+}
+.session-workspace-filter > button.is-active {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  background: var(--accent-soft);
+}
+.settings-session-id {
+  color: var(--dim);
+  font-family: var(--mono);
+  font-size: 10px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+/* 每个任务域先用一条“任务导语”说明这组设置解决什么问题，再进入字段卡片。
+   避免设置页只有一串技术标签，用户不知道该先改哪一项。 */
+.settings-task-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
+  border-radius: 8px;
+  background: var(--accent-softer);
+}
+.settings-task-banner strong {
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+}
+.settings-task-banner p {
+  margin: 3px 0 0;
+  color: var(--text-soft);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.settings-task-banner > span {
+  color: var(--text-soft);
+  font-size: 11px;
+  white-space: nowrap;
+}
 /* 设置页的字段标签列加宽到 172px 并禁止断行。
  *
  * 全局 `.kv-grid` 是 140px，装不下「外部数据刷新时间（小时）」这类
@@ -2012,7 +2127,17 @@ body {
   background: var(--surface-layer);
   padding: 10px 12px;
 }
-/* 表单控件实底：背景图不透过 input/select；focus 由下方 binding 规则给强调。 */
+/* 表单控件实底：背景图不透过 input/select；所有键盘焦点统一显示强调环。
+   视觉层级从“输入框”改成“当前编辑项”，下拉打开时也保持同一焦点语言。 */
+.settings-page .card.setting-card .input:focus,
+.settings-page .card.setting-card .selectInput:focus,
+.settings-page .card.setting-card .rowBtn:focus-visible,
+.settings-page .card.setting-card .primaryButton:focus-visible,
+.settings-page .card.setting-card .secondaryButton:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+}
 .settings-page .card.setting-card .input,
 .settings-page .card.setting-card .selectInput {
   background: var(--surface-input);
@@ -2046,14 +2171,12 @@ body {
 .kv-grid .v > .input.wideInput {
   width: 100%;
 }
-/* kv-grid 里的控件:统一宽度、和全站 .input/.selectInput 对齐。
- *
- * ⚠️ 2026-11 修对齐:原先纯输入框 max-width 460、带单位的框又走另一套收缩规则,
- * 于是同一张卡里「1.5 的框」和「10 的框」宽度不同、右端参差。现在两者统一
- * 定宽 180px(与 .setting-input-unit 的输入框同宽),整列右端严格对齐。 */
+/* 桌面常规字段保留紧凑输入框；长枚举/候选改为自适应宽度并设 420px 上限，
+   避免「提示音 done 完成音 (opencode bip-bop)」这类完整标签被 180px 压缩。 */
 .kv-grid .v > .input,
 .kv-grid .v > .selectInput {
-  width: 180px;
+  width: min(100%, 420px);
+  max-width: 420px;
   box-sizing: border-box;
 }
 /* 独占整行的 wide 字段(可重试错误码等):输入框必须撑满整行。
@@ -4837,6 +4960,8 @@ body {
 .session-field.invalid > .input {
   border-color: var(--danger, #d33);
 }
+/* 兼容旧 class：当前 TargetPicker / SessionPicker 已全部迁移到 portal。
+   保留这些定义，避免未重建页面或第三方复用 class 时出现无样式弹层。 */
 .session-pop {
   position: absolute;
   z-index: 20;
@@ -4954,6 +5079,411 @@ body {
     grid-column: auto;
     justify-self: stretch;
   }
+}
+/* ── 设置页统一交互控件（2026-11-30 重新设计） ─────────────────────────
+ * 所有 select / datalist / 输入型候选都使用同一套按钮 + portal 弹层：
+ * 弹层不再被卡片 overflow 裁切，长选项自然换行，键盘可完成整个主流程。 */
+.settings-select {
+  display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
+  position: relative;
+}
+.settings-select-native {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  min-width: 0 !important;
+  padding: 0 !important;
+  margin: -1px !important;
+  overflow: hidden !important;
+  clip: rect(0, 0, 0, 0) !important;
+  clip-path: inset(50%) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
+}
+.settings-select-trigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 0 10px;
+  text-align: left;
+  color: var(--text);
+  background: var(--surface-input);
+  cursor: pointer;
+  appearance: none;
+}
+.settings-select-trigger:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  background: var(--surface-hover);
+}
+.settings-select-trigger[aria-expanded="true"] {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.settings-select-value {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.settings-select-caret {
+  flex: 0 0 auto;
+  color: var(--text-soft);
+  transition: transform 120ms ease;
+}
+.settings-select-trigger[aria-expanded="true"] .settings-select-caret {
+  transform: rotate(180deg);
+}
+/* .kv-grid 的 .v 是网格项，suggestion/select 必须自身撑满才不会被列拉伸或压扁；
+   同时统一 select 与外层 suggestion 的 32px 高度，避免箭头中心偏离字段中心。 */
+.kv-grid .v > .settings-select,
+.kv-grid .v > .settings-suggestion {
+  display: flex;
+  flex: 0 1 420px;
+  width: min(100%, 420px);
+  min-width: 0;
+  height: 32px;
+}
+.kv-grid .v > .settings-select > .settings-select-trigger,
+.kv-grid .v > .settings-suggestion {
+  width: 100%;
+}
+/* portal 浮层：宽度由 PopoverField 按锚点/视口计算；选项永不 nowrap 截断。 */
+.settings-popover {
+  position: fixed;
+  z-index: 10000;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  overflow: hidden;
+  padding: 5px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 12px 36px var(--shadow), 0 2px 8px rgb(0 0 0 / 16%);
+  overscroll-behavior: contain;
+  animation: settings-popover-in 100ms ease-out;
+}
+@keyframes settings-popover-in {
+  from { opacity: 0; transform: translateY(-3px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.settings-picker-options {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+.settings-select-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 9px 10px;
+  border-radius: 6px;
+  color: var(--text);
+  cursor: pointer;
+  outline: none;
+  overflow-wrap: anywhere;
+  user-select: none;
+}
+.settings-select-option + .settings-select-option {
+  margin-top: 2px;
+}
+.settings-select-option.is-active {
+  background: var(--surface-hover);
+}
+.settings-select-option.is-selected {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.settings-select-option[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.settings-select-option > svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+.settings-select-option-main {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.settings-select-option-label {
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.settings-select-option-desc {
+  color: var(--text-soft);
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.settings-picker-popover {
+  max-height: min(420px, calc(100vh - 24px));
+}
+.settings-select-popover {
+  padding: 5px;
+}
+.picker-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 10px;
+  color: var(--text-soft);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.picker-status.is-error {
+  color: var(--bad);
+}
+.target-popover-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 2px 7px;
+  margin-bottom: 5px;
+  border-bottom: 1px solid var(--border-soft);
+}
+.target-popover-search > .input {
+  flex: 1 1 auto;
+  min-width: 0;
+  background: var(--surface-input);
+}
+.target-popover-count {
+  flex: 0 0 auto;
+  color: var(--text-soft);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.settings-picker-spinner {
+  display: inline-block;
+  flex: 0 0 auto;
+  width: 12px;
+  height: 12px;
+  border: 2px solid color-mix(in srgb, currentColor 25%, transparent);
+  border-top-color: currentColor;
+  border-radius: 50%;
+  animation: settings-spin 700ms linear infinite;
+}
+@keyframes settings-spin { to { transform: rotate(360deg); } }
+.settings-target-option {
+  align-items: center;
+}
+.target-kind-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text-soft);
+  background: var(--surface-deep);
+  font-size: 11px;
+}
+.target-kind-icon.is-group {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: var(--accent-soft);
+}
+.settings-session-silent {
+  border-bottom: 1px solid var(--border-soft);
+  border-radius: 6px 6px 0 0;
+  margin-bottom: 4px;
+  padding-bottom: 11px;
+}
+/* 可手填候选：输入显示层与箭头合并成单一选择器，避免「选择」按钮像第二列独立字段。
+   真实 input 透明承载可编辑/表单值，覆盖层负责展示完整候选名；箭头始终垂直居中。 */
+/* 输入显示层与箭头合并成单一选择器。实际尺寸只由全局 .input 规则决定，
+   避免继承宿主 .kv-grid/.v 的行盒规则造成 24px 高度或箭头偏移。 */
+.settings-suggestion {
+  display: inline-flex;
+  position: relative;
+  box-sizing: border-box;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  height: 32px !important;
+  min-height: 32px !important;
+  margin: 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-input);
+  line-height: 30px;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+.settings-suggestion:hover:not(.is-disabled) {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+}
+.settings-suggestion:focus-within,
+.settings-suggestion.is-open {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.settings-suggestion > .input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  border: 0;
+  padding: 0 34px 0 10px;
+  color: transparent;
+  caret-color: var(--text);
+  background: transparent;
+  box-shadow: none;
+  z-index: 1;
+}
+.settings-suggestion > .input:focus {
+  border-color: transparent;
+  box-shadow: none;
+  outline: none;
+}
+.settings-suggestion > .input:disabled {
+  cursor: not-allowed;
+}
+.settings-suggestion-value {
+  min-width: 0;
+  padding: 0 34px 0 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-size: 13px;
+  line-height: 30px;
+  pointer-events: none;
+}
+.settings-suggestion-trigger {
+  position: absolute;
+  z-index: 2;
+  top: 1px;
+  right: 1px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 28px !important;
+  min-height: 28px !important;
+  line-height: 28px !important;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  color: var(--text-soft);
+  background: transparent;
+  cursor: pointer;
+}
+.settings-suggestion-trigger:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--surface-hover);
+}
+.settings-suggestion-trigger[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+.settings-suggestion-trigger svg {
+  transition: transform 120ms ease;
+}
+.settings-suggestion:has(.input:disabled) {
+  opacity: 0.55;
+}
+.settings-suggestion-current {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  font-size: 11px;
+}
+.picker-input-shell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.picker-input-shell > .input {
+  flex: 1 1 auto;
+  min-width: 0;
+  background: var(--surface-input);
+}
+.settings-picker-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  flex: 0 0 auto;
+  height: 32px;
+  padding: 0 10px;
+  background: var(--surface-input);
+  white-space: nowrap;
+}
+.settings-picker-trigger[aria-expanded="true"] {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+/* 页面信息层级：卡片标题下增加任务导语，字段不再是一整片无分组的键值表。 */
+.setting-card-intro {
+  margin: 5px 0 0;
+  color: var(--text-soft);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.card-count-pill {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: 999px;
+  color: var(--text-soft);
+  font-size: 11px;
+  white-space: nowrap;
+}
+@media (max-width: 600px) {
+  /* 手机改为“标签在上、控件在下”，彻底移除 172px 标签列对下拉的挤压。 */
+  .settings-page .kv-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+    margin-bottom: 14px;
+  }
+  .settings-page .kv-grid .k {
+    line-height: 1.4;
+    min-height: 0;
+    padding-top: 4px;
+    white-space: normal;
+  }
+  .settings-page .kv-grid .v {
+    min-width: 0;
+  }
+  .kv-grid .v > .input,
+  .kv-grid .v > .selectInput,
+  .kv-grid .v > .settings-select,
+  .kv-grid .v > .settings-suggestion {
+    width: 100%;
+    max-width: 100%;
+  }
+  .settings-popover {
+    border-radius: 8px;
+  }
+  .settings-suggestion-trigger {
+    padding: 0 8px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .settings-popover { animation: none; }
+  .settings-picker-spinner { animation-duration: 1600ms; }
+  .settings-select-caret { transition: none; }
 }
 /* 「更多」折叠区：唤醒词 / 定时唤醒，独立浅背景面板 + 虚线边框，仅展开时出现，
    收起时卡片保持紧凑（m08493 优化样式）。 */

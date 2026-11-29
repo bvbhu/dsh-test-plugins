@@ -75,14 +75,42 @@ describe("设置页长标签卡片布局类", () => {
     expect(css).toMatch(/\.binding-field > \.input,[\s\S]*?background: var\(--surface-input\)/);
   });
 
-  it("会话绑定接入 SL 目标列表且允许不绑定（用户 m08493）", () => {
-    // 列表不可用时保留手填；TargetPicker 显示 name/remark + ID；SessionPicker 可清空。
+  it("会话绑定接入合并 SL 目标列表且允许不绑定（用户 2026-11-30 交互重设计）", () => {
+    // 好友与群聊同列搜索/选择，选中项自动同步 route/kind；备注优先、ID 可见。
     expect(panelTs).toContain("rendererApi.listBotTargets()");
-    expect(panelTs).toContain("function TargetPicker");
-    expect(panelTs).toContain("item.remark ? ` · Remark: ${item.remark}`");
-    expect(panelTs).toContain('item.groupName ? ` · Name: ${item.groupName}`');
+    expect(panelTs).toContain("function targetChoices");
+    expect(panelTs).toContain("...targets.friends.map");
+    expect(panelTs).toContain("...targets.groups.map");
+    expect(panelTs).toContain("choice.remark.trim() || choice.name.trim()");
     expect(panelTs).toContain("不绑定（静默）");
-    expect(panelTs).toContain('props.onChange("")');
+    expect(panelTs).toContain("props.onChange(hit?.id ?? \"\")");
+    expect(panelTs).toContain("不绑定（静默）");
+    expect(panelTs).toContain('session-workspace-filter');
+    expect(panelTs).toContain('label: "好友"');
+    expect(panelTs).toContain('label: "群聊"');
+    expect(panelTs).toContain("全部 <span>{results.length}</span>");
+    expect(panelTs).toMatch(/session-unbound[\s\S]{0,700}binding-session-status/);
+    expect(panelTs).not.toMatch(/session-unbound[\s\S]{0,700}type="checkbox"/);
+  });
+
+  it("目标与会话搜索保持 DOM 焦点，用 activedescendant 导航（2026-11-30 复核修复）", () => {
+    // 不可聚焦 option 不能靠 .focus() 换项；方向键只更新 activeIndex，Enter 再提交。
+    const pickerSections = ["function TargetPicker", "function SessionPicker"].map((name) => {
+      const start = panelTs.indexOf(name);
+      return panelTs.slice(start, panelTs.indexOf("\nfunction ", start + name.length));
+    });
+    for (const picker of pickerSections) {
+      expect(picker).toContain('role="combobox"');
+      expect(picker).toContain("aria-activedescendant");
+      expect(picker).toContain("setActiveIndex(next)");
+      expect(picker).toContain("searchRef.current?.focus()");
+      expect(picker).toContain('tabIndex={-1}');
+      expect(picker).not.toMatch(/getElementById\([^\n]+\)\?\.focus\(\)/);
+    }
+    expect(pickerSections[0]).toContain('aria-controls={open ? optionsId : undefined}');
+    expect(pickerSections[0]).toContain('role="listbox" aria-label="QQ 好友与群聊目标"');
+    expect(pickerSections[1]).toContain('`${optionsId}-silent`');
+    expect(pickerSections[1]).toContain("if (activeIndex === 0) choose(null)");
   });
 
   it("模式与通知目标统一新语义，旧主人/owner 文案不再出现（m08493）", () => {
@@ -102,9 +130,25 @@ describe("设置页长标签卡片布局类", () => {
     expect(constants).not.toContain('key: "bot.mhy.signin.ownerQQ"');
   });
 
-  it("通知目标列表与绑定共用 SL 选择器，窄屏不溢出（m08493）", () => {
-    expect(css).toContain(".notify-target-row {");
-    expect(css).toContain(".target-pop {");
-    expect(css).toMatch(/@media \(max-width: 560px\)[\s\S]*?\.notify-target-row/);
+  it("设置页下拉全部改为可搜索 portal 弹层，长选项不截断（2026-11-30）", () => {
+    expect(panelTs).not.toContain("<datalist");
+    expect(panelTs).not.toMatch(/<select\s/);
+    expect(panelTs).toContain("SettingsSelect");
+    expect(panelTs).toContain("SuggestionInput");
+    expect(panelTs).toContain("PopoverField");
+    expect(panelTs).toContain("SETTINGS_CARD_INTRO");
+  });
+
+  it("统一下拉与候选弹层具备键盘、长文本和主题样式", () => {
+    expect(css).toContain(".settings-popover {");
+    expect(css).toContain("position: fixed;");
+    expect(css).toContain(".settings-select-option-label {");
+    expect(css).toContain("white-space: normal;");
+    expect(css).toContain("overflow-wrap: anywhere;");
+    expect(css).toContain(".settings-picker-options {");
+    expect(css).toContain("overscroll-behavior: contain;");
+    expect(css).toContain("@media (prefers-reduced-motion: reduce)");
+    expect(css).toContain("var(--surface-input)");
+    expect(css).toContain("var(--accent-soft)");
   });
 });

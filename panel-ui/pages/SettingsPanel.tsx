@@ -42,11 +42,11 @@ import {
 } from "./settings-rules";
 import type { CooldownRule, RuleGroups, TierRule, WindowProfileRow } from "./settings-rules";
 import { moveItemTo, insertIndexAt, outsideRect } from "../components/logical-model-dnd.js";
+import { PopoverField } from "../components/PopoverField.js";
+import { PickerButton, SettingsSelect, SuggestionInput } from "../components/SettingsSelect.js";
 import type {
   BotBindingsRead,
   BotSettingsRead,
-  BotTargetFriendView,
-  BotTargetGroupView,
   BotTargetList,
   DeploymentItem,
   LogicalModelGroup,
@@ -114,6 +114,15 @@ const SETTINGS_TABS = [
   { key: "bot", label: "Bot" },
 ] as const;
 type SettingsTab = (typeof SETTINGS_TABS)[number]["key"];
+
+/** 设置卡的任务导语（2026-11-30「重新设计交互与页面显示」）：每屏先说明这一卡影响什么，
+ *  再把字段分组；不再让用户只看技术键名猜操作后果。 */
+const SETTINGS_CARD_INTRO: Record<string, string> = {
+  gateway: "控制网关监听与访问方式；修改后保存设置。",
+  external_refresh: "控制外部数据多久刷新一次，避免请求过于频繁。",
+  retry: "决定请求失败后的重试力度与退避节奏；下方曲线随草稿实时变化。",
+  ui: "调整列表与历史记录的显示容量。",
+};
 
 
 /* ── 退避曲线(与 backoffChart computed 对齐,草稿值实时重算) ── */
@@ -414,22 +423,72 @@ async function readBotTargets(force = false): Promise<BotTargetList> {
   return botTargetsInflight;
 }
 
-/** SL 目标选择器（用户 m08493）：备注优先、名称其次，始终显示 ID；列表不可用时允许手填。
- *  kind=private/group 与通知目标存储同形，绑定路由的 private/group 前缀也共用此控件。 */
-function TargetPicker(props: {
+interface TargetChoice {
   kind: "private" | "group";
+  id: string;
+  name: string;
+  remark: string;
+  originalName: string;
+}
+
+/** 目标显示统一「备注优先 → 原名称 → ID」（用户 2026-11-30 定案）。
+ *  选中项无需保留 remark 做持久化：QQ 列表加载后从 id 实时解析显示。 */
+function targetLabel(choice: Pick<TargetChoice, "name" | "remark" | "originalName" | "id">): string {
+  return choice.remark.trim() || choice.name.trim() || choice.originalName.trim() || choice.id;
+}
+
+function targetChoices(targets: BotTargetList | null): TargetChoice[] {
+  if (targets === null) return [];
+  return [
+    ...targets.friends.map((item): TargetChoice => ({
+      kind: "private",
+      id: item.id,
+      name: item.name,
+      remark: item.remark,
+      originalName: item.nickname,
+    })),
+    ...targets.groups.map((item): TargetChoice => ({
+      kind: "group",
+      id: item.id,
+      name: item.name,
+      remark: item.remark,
+      originalName: item.groupName,
+    })),
+  ];
+}
+
+function findTargetChoice(targets: BotTargetList | null, kind: "private" | "group", id: string): TargetChoice | undefined {
+  const source: TargetChoice[] = targets === null ? [] : targetChoices(targets);
+  return source.find((item) => item.kind === kind && item.id === id);
+}
+
+/** 组合目标选择器（用户 2026-11-30 优化）：好友与群聊合并搜索/浏览，不再靠 Route 切换过滤。
+ *  选中项同步 route/kind；备注显示在目标字段，原名称只在弹层辅助行出现；手填回退保留。 */
+function TargetPicker(props: {
   value: string;
-  remark?: string;
-  onChange: (target: { id: string; remark?: string }) => void;
+  initialKind: "private" | "group";
+  onChange: (target: { kind: "private" | "group"; id: string; remark?: string }) => void;
   busy: boolean;
-  label?: string;
 }): React.JSX.Element {
   const [targets, setTargets] = React.useState<BotTargetList | null>(null);
   const [loading, setLoading] = React.useState(false);
   const [open, setOpen] = React.useState(false);
   const [query, setQuery] = React.useState("");
+  const [kind, setKind] = React.useState<"private" | "group">(props.initialKind);
   const [loadError, setLoadError] = React.useState("");
+  const [activeIndex, setActiveIndex] = React.useState(0);
   const requestId = React.useRef(0);
+  const anchorRef = React.useRef<HTMLInputElement>(null);
+  const searchRef = React.useRef<HTMLInputElement>(null);
+  const searchFocusRef = React.useRef(false);
+  const popoverId = React.useId();
+  const optionsId = `${popoverId}-options`;
+  const close = React.useCallback((): void => {
+    searchFocusRef.current = false;
+    setOpen(false);
+  }, []);
+
+  React.useEffect(() => setKind(props.initialKind), [props.initialKind]);
 
   const load = React.useCallback(async (force = false): Promise<void> => {
     const id = ++requestId.current;
@@ -448,195 +507,446 @@ function TargetPicker(props: {
     }
   }, []);
 
-  // Bot 页只加载一次；开关/刷新由浏览按钮按需触发（SL 未连接时仍保留手填）。
   React.useEffect(() => {
     void load();
   }, [load]);
 
   const items = React.useMemo(() => {
-    const source: Array<BotTargetFriendView | BotTargetGroupView> =
-      props.kind === "private" ? (targets?.friends ?? []) : (targets?.groups ?? []);
+    const source = targetChoices(targets);
     const q = query.trim().toLowerCase();
     if (q === "") return source;
     return source.filter((item) =>
-      [item.id, item.name, item.remark, "nickname" in item ? item.nickname : "groupName" in item ? item.groupName : ""]
+      [item.id, item.name, item.remark, item.originalName, item.kind === "private" ? "好友" : "群聊"]
         .some((text) => String(text).toLowerCase().includes(q)),
     );
-  }, [props.kind, query, targets]);
+  }, [query, targets]);
+
+  React.useEffect(() => setActiveIndex(0), [query]);
+  React.useLayoutEffect(() => {
+    if (open && searchFocusRef.current) {
+      const timer = window.setTimeout(() => searchRef.current?.focus(), 0);
+      return () => window.clearTimeout(timer);
+    }
+    if (!open) setQuery("");
+  }, [open]);
+
+  const selected = findTargetChoice(targets, kind, props.value);
+  const display = selected === undefined ? props.value : targetLabel(selected);
+  const choose = (item: TargetChoice): void => {
+    setKind(item.kind);
+    props.onChange({ kind: item.kind, id: item.id, remark: targetLabel(item) });
+    setQuery("");
+    close();
+    anchorRef.current?.focus();
+  };
 
   return (
-    <label className={`binding-field target-field${props.kind === "group" ? " is-group" : ""}`}>
-      <span>{props.label ?? (props.kind === "private" ? "好友 / Private message" : "群聊 / Group")}</span>
-      <input
-        className="input"
-        placeholder={props.kind === "private" ? "QQ号，或搜索备注 / 昵称" : "群号，或搜索群备注 / 群名"}
-        value={props.value}
-        disabled={props.busy}
-        onFocus={() => setOpen(true)}
-        onChange={(ev) => props.onChange({ id: ev.target.value, remark: props.remark })}
-      />
-      <button
-        type="button"
-        className="rowBtn"
-        disabled={props.busy}
-        onClick={() => {
-          setOpen((v) => !v);
-          if (!open) void load(true);        }}
-      >
-        {loading ? "读取中…" : "浏览"}
-      </button>
-      {open ? (
-        <ul className="session-pop target-pop">
-          <li className="target-search">
-            <input
-              className="input"
-              placeholder="搜索备注 / 名称 / ID"
-              value={query}
-              onChange={(ev) => setQuery(ev.target.value)}
-            />
-          </li>
-          {loadError ? <li className="hint">SL 列表读取失败：{loadError}；可继续手填 ID。</li> : null}
-          {!loadError && !targets?.connected ? (
-            <li className="hint">SL 未连接{targets?.error ? `：${targets.error}` : ""}；可继续手填 ID。</li>
-          ) : null}
-          {items.length === 0 && targets?.connected && !loading ? (
-            <li className="hint">{props.kind === "private" ? "暂无好友" : "暂无群聊"}（仍可手填 ID）</li>
-          ) : null}
-          {items.map((item) => (
-            <li key={item.id}>
-              <button
-                type="button"
-                className="session-pop-item"
-                disabled={props.busy}
-                onClick={() => {
-                  props.onChange({ id: item.id, remark: item.remark || item.name });
-                  setOpen(false);
-                }}
-              >
-                <span className="session-pop-title">{item.name}</span>
-                <span className="session-pop-id">
-                  {item.id}
-                  {item.remark ? ` · Remark: ${item.remark}` : ""}
-                  {!item.remark && "nickname" in item && item.nickname ? ` · Name: ${item.nickname}` : ""}
-                  {!item.remark && "groupName" in item && item.groupName ? ` · Name: ${item.groupName}` : ""}
+    <div className="binding-field target-field">
+      <span>目标 / Target</span>
+      <div className="picker-input-shell">
+        <input
+          ref={anchorRef}
+          className="input"
+          role="combobox"
+          aria-label="目标 / Target"
+          aria-haspopup="listbox"
+          aria-expanded={open}
+          aria-controls={open ? optionsId : undefined}
+          aria-activedescendant={open && activeIndex >= 0 ? `${optionsId}-option-${activeIndex}` : undefined}
+          aria-autocomplete="list"
+          placeholder="搜索 QQ 备注 / 好友 / 群聊，或输入 ID"
+          value={display}
+          disabled={props.busy}
+          title={selected === undefined ? props.value : `${targetLabel(selected)} · ${selected.kind === "private" ? "好友" : "群聊"} · ${selected.id}`}
+          onFocus={() => {
+            searchFocusRef.current = true;
+            setOpen(true);
+          }}
+          onBlur={() => {
+            // 仅把可视的 QQ 备注还原成 ID；没有列表命中时才保留用户手填。
+            if (selected !== undefined && display.trim() !== props.value) props.onChange({ kind, id: selected.id, remark: display });
+          }}
+          onChange={(event) => {
+            const raw = event.target.value;
+            if (selected !== undefined && raw === display) {
+              props.onChange({ kind, id: props.value, remark: display });
+              return;
+            }
+            props.onChange({ kind, id: raw });
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+              event.preventDefault();
+              setOpen(true);
+              if (items.length > 0) {
+                searchFocusRef.current = false;
+                setActiveIndex(event.key === "ArrowDown" ? 0 : items.length - 1);
+              }
+            } else if (event.key === "Enter" && open && items[activeIndex] !== undefined) {
+              event.preventDefault();
+              choose(items[activeIndex]);
+            } else if (event.key === "Escape" && open) {
+              event.preventDefault();
+              close();
+            }
+          }}
+        />
+        <PickerButton
+          open={open}
+          loading={loading}
+          disabled={props.busy}
+          onClick={() => {
+            if (open) {
+              close();
+              return;
+            }
+            searchFocusRef.current = false;
+            setOpen(true);
+            void load(true);
+          }}
+        />
+      </div>
+      <PopoverField open={open} anchorRef={anchorRef} labelId={optionsId} ariaLabel="QQ 好友与群聊目标" onClose={close} className="settings-picker-popover" minWidth={340} maxHeight={360} presentation>
+        <div className="target-popover-search">
+          <input
+            ref={searchRef}
+            className="input"
+            role="combobox"
+            aria-label="搜索 QQ 备注、名称或 ID"
+            aria-haspopup="listbox"
+            aria-expanded="true"
+            aria-controls={optionsId}
+            aria-activedescendant={items[activeIndex] === undefined ? undefined : `${optionsId}-option-${activeIndex}`}
+            aria-autocomplete="list"
+            placeholder="搜索备注 / 好友 / 群聊 / ID"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                event.preventDefault();
+                if (items.length === 0) return;
+                const next = event.key === "ArrowDown"
+                  ? (activeIndex + 1) % items.length
+                  : activeIndex <= 0 ? items.length - 1 : activeIndex - 1;
+                setActiveIndex(next);
+                searchRef.current?.focus();
+              } else if (event.key === "Enter" && items[activeIndex] !== undefined) {
+                event.preventDefault();
+                choose(items[activeIndex]);
+              }
+            }}
+          />
+          <span className="target-popover-count">{items.length} 个目标</span>
+        </div>
+        {loading && targets === null ? <div className="picker-status"><span className="settings-picker-spinner" aria-hidden="true" />正在读取 QQ 列表…</div> : null}
+        {loadError ? <div className="picker-status is-error">SL 列表读取失败：{loadError}；可继续手填 ID。</div> : null}
+        {!loadError && !targets?.connected ? <div className="picker-status">SL 未连接{targets?.error ? `：${targets.error}` : ""}；可继续手填 ID。</div> : null}
+        {!loading && !loadError && targets?.connected && items.length === 0 ? <div className="picker-status">{query ? "没有匹配的好友或群聊" : "QQ 列表为空"}（仍可手填 ID）</div> : null}
+        <div id={optionsId} className="settings-picker-options" role="listbox" aria-label="QQ 好友与群聊目标">
+          {items.map((item, index) => (
+            <div
+              key={`${item.kind}:${item.id}`}
+              id={`${popoverId}-options-option-${index}`}
+              role="option"
+              aria-selected={item.kind === kind && item.id === props.value}
+              tabIndex={-1}
+              className={`settings-select-option settings-target-option${index === activeIndex ? " is-active" : ""}${item.kind === kind && item.id === props.value ? " is-selected" : ""}`}
+              onPointerMove={() => setActiveIndex(index)}
+              onClick={() => choose(item)}
+            >
+              <span className={`target-kind-icon${item.kind === "group" ? " is-group" : ""}`} aria-hidden="true">
+                {item.kind === "private" ? "友" : "群"}
+              </span>
+              <span className="settings-select-option-main">
+                <span className="settings-select-option-label">{targetLabel(item)}</span>
+                <span className="settings-select-option-desc">
+                  {item.kind === "private" ? "好友" : "群聊"} · {item.id}
+                  {item.originalName && item.originalName !== targetLabel(item) ? ` · ${item.originalName}` : ""}
                 </span>
-              </button>
-            </li>
+              </span>
+              {item.kind === kind && item.id === props.value ? (
+                <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8 3 3 6-6" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>
+              ) : null}
+            </div>
           ))}
-        </ul>
-      ) : null}
-    </label>
+        </div>
+        <div className="picker-status target-popover-help">↑↓ 选择 · Enter 确认 · Esc 关闭；SL 不可用时可直接输入 ID</div>
+      </PopoverField>
+    </div>
   );
 }
 
-/** 会话选择器：输入即搜（复用 searchBotSessions），下拉可浏览；解析失败标红但不阻止保存（用户 m04768 定案）。
- *  m08493 允许空 session：空值 = 未配置 / 静默，不标红；清空按钮显式提交 session=""。 */
+interface SessionPickerResult {
+  id: string;
+  title: string;
+  workspace: string;
+}
+
+function sessionWorkspaceLabel(workspace: string): string {
+  const normalized = workspace.replace(/\\/g, "/").replace(/\/+$/, "");
+  const leaf = normalized.split("/").filter(Boolean).pop() ?? workspace;
+  return `${leaf || workspace}  ·  ${workspace}`;
+}
+
+/** 会话选择器（用户 2026-11-30 交互重设计）：弹层内按工作区分组，再按标题搜索。
+ *  分组只是视图筛选，存储仍只提交完整 session id；空 session 始终表示静默。 */
 function SessionPicker(props: { value: string; onChange: (session: string) => void; busy: boolean }): React.JSX.Element {
-  const [results, setResults] = React.useState<Array<{ id: string; title: string; workspace: string }>>([]);
+  const [results, setResults] = React.useState<SessionPickerResult[]>([]);
   const [open, setOpen] = React.useState(false);
   const [searched, setSearched] = React.useState(false);
+  const [loading, setLoading] = React.useState(false);
+  const [activeIndex, setActiveIndex] = React.useState(0);
+  const [query, setQuery] = React.useState("");
+  const [workspaceFilter, setWorkspaceFilter] = React.useState("");
+  const [activeWorkspace, setActiveWorkspace] = React.useState("");
   const timer = React.useRef<number | undefined>(undefined);
+  const requestId = React.useRef(0);
+  const anchorRef = React.useRef<HTMLInputElement>(null);
+  const searchRef = React.useRef<HTMLInputElement>(null);
+  const searchFocusRef = React.useRef(false);
+  const popoverId = React.useId();
+  const optionsId = `${popoverId}-options`;
+  const close = React.useCallback((): void => {
+    searchFocusRef.current = false;
+    setOpen(false);
+  }, []);
+
+  const search = React.useCallback(async (term: string): Promise<void> => {
+    const id = ++requestId.current;
+    setLoading(true);
+    try {
+      const hits = await rendererApi.searchBotSessions(term, 200);
+      if (id === requestId.current) setResults(hits);
+    } catch {
+      if (id === requestId.current) setResults([]);
+    } finally {
+      if (id === requestId.current) {
+        setLoading(false);
+        setSearched(true);
+      }
+    }
+  }, []);
 
   // value 命中搜索结果（全等或前缀）→ 视为已解析；空值不标红。
   const resolved = React.useMemo(() => {
-    const v = props.value.trim();
-    if (v === "") return null;
-    const hits = results.filter((r) => r.id === v || r.id.startsWith(v));
+    const value = props.value.trim();
+    if (value === "") return null;
+    const hits = results.filter((hit) => hit.id === value || hit.id.startsWith(value));
     return hits.length > 0 ? hits : null;
   }, [props.value, results]);
 
-  // 输入防抖 300ms 触发服务端搜索；搜索失败按「未解析」处理（不阻塞保存）。
+  // 输入仍提交原始值；只有从候选中选择才改为完整 id，保留 m04768 手填语义。
   React.useEffect(() => {
-    if (timer.current !== undefined) clearTimeout(timer.current);
+    if (timer.current !== undefined) window.clearTimeout(timer.current);
     if (props.value.trim() === "") {
       setResults([]);
       setSearched(false);
       return;
     }
-    timer.current = window.setTimeout(() => {
-      void rendererApi
-        .searchBotSessions(props.value.trim() === "" ? "" : props.value, 50)
-        .then((hits) => {
-          setResults(hits);
-          setSearched(true);
-        })
-        .catch(() => {
-          setResults([]);
-          setSearched(true);
-        });
-    }, 300);
+    timer.current = window.setTimeout(() => void search(props.value), 300);
     return () => {
-      if (timer.current !== undefined) clearTimeout(timer.current);
+      if (timer.current !== undefined) window.clearTimeout(timer.current);
     };
-  }, [props.value]);
+  }, [props.value, search]);
+
+  const workspaces = React.useMemo(() => {
+    const counts = new Map<string, { workspace: string; count: number }>();
+    for (const hit of results) {
+      const entry = counts.get(hit.workspace) ?? { workspace: hit.workspace, count: 0 };
+      entry.count += 1;
+      counts.set(hit.workspace, entry);
+    }
+    return [...counts.values()].sort((a, b) => a.workspace.localeCompare(b.workspace, "zh-CN"));
+  }, [results]);
+
+  React.useEffect(() => {
+    if (workspaceFilter !== "" && !workspaces.some((entry) => entry.workspace === workspaceFilter)) setWorkspaceFilter("");
+  }, [workspaceFilter, workspaces]);
+
+  const options = React.useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const scope = workspaceFilter || activeWorkspace;
+    const selectedId = props.value.trim();
+    // 搜索时保留已选会话，避免用户只搜「反馈」却看不到当前已绑定的其他会话。
+    return results.filter((hit) => {
+      const matchesWorkspace = scope === "" || hit.workspace === scope;
+      const isSelected = selectedId !== "" && (hit.id === selectedId || hit.id.startsWith(selectedId));
+      const matchesQuery = q === "" || `${hit.id} ${hit.title} ${hit.workspace}`.toLowerCase().includes(q);
+      return matchesWorkspace && (matchesQuery || isSelected);
+    });
+  }, [activeWorkspace, props.value, query, results, workspaceFilter]);
+
+  React.useEffect(() => setActiveIndex(0), [query, results, workspaceFilter]);
+  React.useLayoutEffect(() => {
+    if (open) {
+      if (searchFocusRef.current) window.setTimeout(() => searchRef.current?.focus(), 0);
+      return;
+    }
+    setQuery("");
+  }, [open]);
 
   const display = resolved ? `${shortWorkspace(resolved[0]!.workspace)} / ${resolved[0]!.title}` : props.value;
+  const choose = (hit: SessionPickerResult | null): void => {
+    props.onChange(hit?.id ?? "");
+    close();
+    anchorRef.current?.focus();
+  };
+  const browse = (): void => {
+    if (open) {
+      close();
+      return;
+    }
+    searchFocusRef.current = false;
+    setOpen(true);
+    void search("");
+  };
+  const optionId = (index: number): string => `${optionsId}-option-${index}`;
+
   return (
-    <label className={`binding-field session-field${resolved === null && searched && props.value.trim() !== "" ? " invalid" : ""}`}>
+    <div className={`binding-field session-field${resolved === null && searched && props.value.trim() !== "" ? " invalid" : ""}`}>
       <span>会话 / Session</span>
-      <input
-        className="input"
-        placeholder="会话 ID / 前缀 / 标题，或点右侧浏览"
-        value={props.value.trim() === "" ? "" : display}
-        disabled={props.busy}
-        onFocus={() => setOpen(true)}
-        onChange={(ev) => props.onChange(ev.target.value)}
-      />
-      <button
-        type="button"
-        className="rowBtn"
-        disabled={props.busy}
-        onClick={() => {
-          setOpen((v) => !v);
-          if (!open) {
-            // 空值时浏览展示全部候选，便于从未绑定切换到具体会话。
-            void rendererApi.searchBotSessions(props.value.trim() === "" ? "" : props.value, 50).then((hits) => setResults(hits)).catch(() => setResults([]));
-          }
-        }}
-      >
-        浏览
-      </button>
-      {open ? (
-        <ul className="session-pop">
-          <li className="session-empty-action">
+      <div className="picker-input-shell">
+        <input
+          ref={anchorRef}
+          className="input"
+          role="combobox"
+          aria-label="会话 / Session"
+          aria-haspopup="listbox"
+          aria-expanded={open}
+          aria-controls={open ? optionsId : undefined}
+          aria-activedescendant={open ? activeIndex === 0 ? `${optionsId}-silent` : optionId(activeIndex) : undefined}
+          aria-autocomplete="list"
+          placeholder="会话 ID / 前缀 / 标题，或点右侧浏览"
+          value={props.value.trim() === "" ? "" : display}
+          disabled={props.busy}
+          title={resolved?.[0]?.id ?? props.value}
+          onFocus={() => {
+            searchFocusRef.current = true;
+            setOpen(true);
+          }}
+          onChange={(event) => props.onChange(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+              event.preventDefault();
+              setOpen(true);
+              if (options.length > 0) {
+                searchFocusRef.current = false;
+                setActiveIndex(event.key === "ArrowDown" ? 0 : options.length);
+              }
+            } else if (event.key === "Enter" && open) {
+              event.preventDefault();
+              if (activeIndex === 0) choose(null);
+              else choose(options[activeIndex - 1]);
+            } else if (event.key === "Escape" && open) {
+              event.preventDefault();
+              close();
+            }
+          }}
+        />
+        <PickerButton open={open} loading={loading} disabled={props.busy} onClick={browse} />
+      </div>
+      <PopoverField open={open} anchorRef={anchorRef} labelId={optionsId} ariaLabel="会话绑定候选" onClose={close} className="settings-session-popover" minWidth={420} maxHeight={360} presentation>
+        <div className="session-picker-toolbar">
+          <input
+            ref={searchRef}
+            className="input"
+            role="combobox"
+            aria-label="搜索会话标题或 ID"
+            aria-haspopup="listbox"
+            aria-expanded="true"
+            aria-controls={optionsId}
+            aria-activedescendant={activeIndex === 0 ? `${optionsId}-silent` : optionId(activeIndex)}
+            aria-autocomplete="list"
+            placeholder="搜索会话标题 / ID"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                event.preventDefault();
+                if (options.length === 0) {
+                  setActiveIndex(0);
+                  return;
+                }
+                const next = event.key === "ArrowDown"
+                  ? (activeIndex + 1) % (options.length + 1)
+                  : activeIndex <= 0 ? options.length : activeIndex - 1;
+                setActiveIndex(next);
+                searchRef.current?.focus();
+              } else if (event.key === "Enter") {
+                event.preventDefault();
+                if (activeIndex === 0) choose(null);
+                else choose(options[activeIndex - 1]);
+              }
+            }}
+          />
+          <span className="target-popover-count">{options.length} 个会话</span>
+        </div>
+        <div className="session-workspace-filter" role="group" aria-label="按工作区筛选">
+          <button type="button" className={workspaceFilter === "" ? "is-active" : ""} onClick={() => { setWorkspaceFilter(""); setActiveWorkspace(""); }}>
+            全部 <span>{results.length}</span>
+          </button>
+          {workspaces.map((entry) => (
             <button
+              key={entry.workspace}
               type="button"
-              className="session-pop-item"
-              disabled={props.busy}
-              onClick={() => {
-                props.onChange("");
-                setOpen(false);
-              }}
+              className={workspaceFilter === entry.workspace ? "is-active" : ""}
+              title={entry.workspace}
+              onClick={() => { setWorkspaceFilter(entry.workspace); setActiveWorkspace(entry.workspace); }}
             >
-              <span className="session-pop-title">不绑定（静默）</span>
-              <span className="session-pop-id">session="" · 此绑定不路由任何消息</span>
+              {shortWorkspace(entry.workspace)} <span>{entry.count}</span>
             </button>
-          </li>
-          {results.length === 0 ? (
-            <li className="hint">无匹配会话（仍可按原样保存）</li>
-          ) : (
-            results.map((hit) => (
-              <li key={hit.id}>
-                <button
-                  type="button"
-                  className="session-pop-item"
-                  disabled={props.busy}
-                  onClick={() => {
-                    props.onChange(hit.id);
-                    setOpen(false);
-                  }}
-                >
-                  <span className="session-pop-title">{shortWorkspace(hit.workspace)} / {hit.title}</span>
-                  <span className="session-pop-id">{hit.id}</span>
-                </button>
-              </li>
-            ))
-          )}
-        </ul>
-      ) : null}
-      {props.value.trim() === "" ? <span className="hint">不绑定（静默）：此绑定不路由任何消息</span> : null}
+          ))}
+        </div>
+        {loading && results.length === 0 ? <div className="picker-status"><span className="settings-picker-spinner" aria-hidden="true" />正在读取会话…</div> : null}
+        <div id={optionsId} className="settings-picker-options" role="listbox" aria-label="会话绑定候选">
+          <div
+            id={`${optionsId}-silent`}
+            role="option"
+            aria-selected={props.value.trim() === ""}
+            tabIndex={-1}
+            className={`settings-select-option settings-session-silent${props.value.trim() === "" ? " is-selected" : ""}`}
+            onPointerMove={() => setActiveIndex(0)}
+            onClick={() => choose(null)}
+          >
+            <span className="settings-select-option-main">
+              <span className="settings-select-option-label">不绑定（静默）</span>
+              <span className="settings-select-option-desc">session="" · 此绑定不路由任何消息</span>
+            </span>
+            {props.value.trim() === "" ? (
+              <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8 3 3 6-6" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>
+            ) : null}
+          </div>
+          {options.map((hit, index) => {
+            const optionIndex = index + 1;
+            return (
+              <div
+                key={hit.id}
+                id={optionId(optionIndex)}
+                role="option"
+                aria-selected={hit.id === props.value}
+                tabIndex={-1}
+                className={`settings-select-option${optionIndex === activeIndex ? " is-active" : ""}${hit.id === props.value ? " is-selected" : ""}`}
+                onPointerMove={() => setActiveIndex(optionIndex)}
+                onClick={() => choose(hit)}
+              >
+                <span className="settings-select-option-main">
+                  <span className="settings-select-option-label">{hit.title}</span>
+                  <span className="settings-select-option-desc">{sessionWorkspaceLabel(hit.workspace)}</span>
+                  <span className="settings-session-id">{hit.id}</span>
+                </span>
+                {hit.id === props.value ? (
+                  <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8 3 3 6-6" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>
+                ) : null}
+              </div>
+            );
+          })}
+        </div>
+        {!loading && options.length === 0 ? <div className="picker-status">没有匹配会话；可更换工作区、清空搜索，或直接在上方输入 ID。</div> : null}
+        <div className="picker-status">↑↓ 选择 · Enter 确认 · Esc 关闭；工作区仅筛选展示，不改变存储值</div>
+      </PopoverField>
+      {props.value.trim() === "" ? <span className="hint">静默：此绑定不会路由消息。可从上方浏览选择具体会话。</span> : null}
       {resolved === null && searched && props.value.trim() !== "" ? <span className="hint">未在会话索引中匹配到，仍可按原样保存</span> : null}
-    </label>
+    </div>
   );
 }
 
@@ -664,7 +974,7 @@ function BindingRow(props: {
       <div className="binding-head">
         <div className="binding-head-title">
           <span className={`kind-badge${kind === "group" ? " is-group" : ""}`}>
-            {kind === "group" ? "Group" : "Private message"}
+            {kind === "group" ? "群聊" : "好友"}
           </span>
           <span className="binding-number" title={props.row.route}>
             {number}
@@ -681,55 +991,56 @@ function BindingRow(props: {
         </div>
       </div>
       <div className="binding-field-grid">
-        <label className="binding-field">
-          <span>路由 / Route</span>
-          <select
-            className="input selectInput"
+        <div className="binding-field">
+          <span>类型 / Type</span>
+          <SettingsSelect
+            label="类型 / Type"
             value={kind}
-            disabled={props.busy}
-            onChange={(ev) => props.onPatch({ route: `${ev.target.value}:${number}` })}
-          >
-            <option value="private">Private message</option>
-            <option value="group">Group</option>
-          </select>
-        </label>
+            busy={props.busy}
+            options={[
+              { value: "private", label: "好友", shortLabel: "好友" },
+              { value: "group", label: "群聊", shortLabel: "群聊" },
+            ]}
+            onChange={(next) => props.onPatch({ route: `${next}:${number}` })}
+          />
+        </div>
         <TargetPicker
-          kind={kind}
+          initialKind={kind}
           value={number}
-          onChange={({ id }) => props.onPatch({ route: `${kind}:${id}` })}
+          onChange={({ kind: nextKind, id }) => props.onPatch({ route: `${nextKind}:${id}` })}
           busy={props.busy}
-          label="目标 / Target"
         />
-        <label className="binding-field">
+        <div className="binding-field">
           <span>模式 / Mode</span>
-          <select
-            className="input selectInput"
+          <SettingsSelect
+            label="模式 / Mode"
             value={props.row.mode}
-            disabled={props.busy}
-            onChange={(ev) =>
-              props.onPatch({ mode: ev.target.value as "chat" | "group-assistant" | "personal-assistant" })
-            }
-          >
-            <option value="chat">Chat</option>
-            <option value="group-assistant">Assistant</option>
-            <option value="personal-assistant">Super Assistant</option>
-          </select>
-        </label>
-        <label className="binding-field session-unbound">
+            busy={props.busy}
+            options={[
+              { value: "chat", label: "Chat", shortLabel: "Chat", description: "普通对话，按唤醒词或定时触发" },
+              { value: "group-assistant", label: "Assistant", shortLabel: "Assistant", description: "群聊助手，不开放跨会话权限" },
+              { value: "personal-assistant", label: "Super Assistant", shortLabel: "Super Assistant", description: "私聊超级助手，开放跨会话权限" },
+            ]}
+            onChange={(mode) => props.onPatch({ mode: mode as "chat" | "group-assistant" | "personal-assistant" })}
+          />
+        </div>
+        <div className="binding-field session-unbound">
           <span>会话绑定 / Session binding</span>
-          <label className="setting-check">
-            <input
-              type="checkbox"
-              className="checkInput"
-              checked={props.row.session.trim() === ""}
-              disabled={props.busy}
-              onChange={(ev) => {
-                if (ev.target.checked) props.onPatch({ session: "" });
-              }}
-            />
-            不绑定（静默）
-          </label>
-        </label>
+          <div className="binding-session-status">
+            <span className={`status-dot${props.row.session.trim() === "" ? " is-silent" : ""}`} aria-hidden="true" />
+            <span>{props.row.session.trim() === "" ? "静默 · 不路由消息" : "已绑定会话"}</span>
+            {props.row.session.trim() !== "" ? (
+              <button
+                type="button"
+                className="rowBtn"
+                disabled={props.busy}
+                onClick={() => props.onPatch({ session: "" })}
+              >
+                解除绑定
+              </button>
+            ) : null}
+          </div>
+        </div>
         <SessionPicker value={props.row.session} busy={props.busy} onChange={(session) => props.onPatch({ session })} />
       </div>
       {more ? (
@@ -1262,36 +1573,25 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
       );
     } else if (spec.kind === "enum") {
       control = (
-        <select
-          className="input selectInput"
+        <SettingsSelect
+          label={spec.label}
           value={value}
-          disabled={busy}
-          onChange={(ev) => setBotValue(section, spec, ev.target.value)}
-        >
-          {(spec.options ?? []).map((opt) => (
-            <option key={opt.value} value={opt.value}>{opt.label}</option>
-          ))}
-        </select>
+          busy={busy}
+          options={(spec.options ?? []).map((opt) => ({ value: opt.value, label: opt.label }))}
+          onChange={(next) => setBotValue(section, spec, next)}
+        />
       );
     } else if ((spec.suggestions ?? []).length > 0) {
-      // str 字段带候选（提示音音源）：datalist 既可选内置名，也可直接粘贴
-      // 外部文件路径（用户 m07165 定案：内置音名或路径二选一）。
+      // 手填路径 + 可搜索候选弹层取代原生 datalist（用户 2026-11-30「重新设计交互」）：
+      // 既保留 m07165 的内置音名/外部路径二选一，又让长选项完整可读。
       control = (
-        <>
-          <input
-            className="input"
-            type="text"
-            list={`bot-suggestions-${spec.key}`}
-            value={value}
-            disabled={busy}
-            onChange={(ev) => setBotValue(section, spec, ev.target.value)}
-          />
-          <datalist id={`bot-suggestions-${spec.key}`}>
-            {(spec.suggestions ?? []).map((opt) => (
-              <option key={opt.value} value={opt.value}>{opt.label}</option>
-            ))}
-          </datalist>
-        </>
+        <SuggestionInput
+          label={spec.label}
+          value={value}
+          busy={busy}
+          suggestions={(spec.suggestions ?? []).map((option) => ({ value: option.value, label: option.label }))}
+          onChange={(next) => setBotValue(section, spec, next)}
+        />
       );
     } else {
       control = (
@@ -1355,18 +1655,13 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
       );
     } else if (kind === "enum") {
       control = (
-        <select
-          className="input selectInput"
+        <SettingsSelect
+          label={spec.label}
           value={value}
-          disabled={busy}
-          onChange={(ev) => setValue(section, spec, ev.target.value)}
-        >
-          {(spec.options ?? []).map((opt) => (
-            <option key={opt.value} value={opt.value}>
-              {opt.label}
-            </option>
-          ))}
-        </select>
+          busy={busy}
+          options={(spec.options ?? []).map((opt) => ({ value: opt.value, label: opt.label }))}
+          onChange={(next) => setValue(section, spec, next)}
+        />
       );
     } else if (kind === "json") {
       control = (
@@ -1861,19 +2156,14 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
               <React.Fragment key={spec.key}>
                 <span className="k">{spec.label}</span>
                 <span className="v">
-                  <select
-                    className="input selectInput"
+                  <SettingsSelect
+                    label={spec.label}
                     value={value}
-                    disabled={busy}
-                    onChange={(ev) => setValue("route", spec, ev.target.value)}
-                  >
-                    <option value="">不重路由</option>
-                    {options.map((n) => (
-                      <option key={n} value={n}>
-                        {labelOf(n)}
-                      </option>
-                    ))}
-                  </select>
+                    busy={busy}
+                    emptyLabel="不重路由"
+                    options={options.map((name) => ({ value: name, label: labelOf(name) }))}
+                    onChange={(next) => setValue("route", spec, next)}
+                  />
                 </span>
               </React.Fragment>
             );
@@ -1995,7 +2285,11 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     return (
       <section key={section} id={section} className="card setting-card">
         <div className="card-head">
-          <h2>{meta.title}</h2>
+          <div>
+            <h2>{meta.title}</h2>
+            {SETTINGS_CARD_INTRO[section] ? <p className="setting-card-intro">{SETTINGS_CARD_INTRO[section]}</p> : null}
+          </div>
+          <span className="card-count-pill">{specs.length} 项</span>
         </div>
         {body}
       </section>
@@ -2089,6 +2383,13 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
             {/* 调度:选什么模型(优先级列表 / 时段配置 / 其它调度参数) */}
             {activeTab === "scheduler" ? (
               <>
+                <section className="settings-task-banner" aria-label="调度设置说明">
+                  <div>
+                    <strong>调度决定每次请求交给哪个模型</strong>
+                    <p>先选模型优先级，再用时段和冷却规则处理高峰、过期与故障切换。</p>
+                  </div>
+                  <span>草稿实时生效预览 · 保存后写入配置</span>
+                </section>
                 {schedulerPanels()}
                 {profilesCard()}
                 {miscSchedCard()}
@@ -2097,6 +2398,13 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
             {/* 策略:怎么请求(重试+退避 / 冷却) */}
             {activeTab === "policy" ? (
               <>
+                <section className="settings-task-banner" aria-label="策略设置说明">
+                  <div>
+                    <strong>策略决定请求失败后如何重试</strong>
+                    <p>调整重试次数与退避曲线；冷却规则可在渠道异常时暂时停止调度。</p>
+                  </div>
+                  <span>保存后对新请求生效</span>
+                </section>
                 {sectionCard("retry")}
                 {cooldownCard()}
               </>
@@ -2116,18 +2424,13 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                     <div className="kv-grid">
                       <span className="k">记录档位</span>
                       <span className="v">
-                        <select
-                          className="input selectInput"
+                        <SettingsSelect
+                          label="记录档位"
                           value={reqLog.content_mode}
-                          disabled={busy}
-                          onChange={(ev) => void saveReqLog(ev.target.value as RequestLogContentMode)}
-                        >
-                          {reqLog.content_modes.map((m) => (
-                            <option key={m.value} value={m.value}>
-                              {m.label}
-                            </option>
-                          ))}
-                        </select>
+                          busy={busy}
+                          options={reqLog.content_modes.map((mode) => ({ value: mode.value, label: mode.label }))}
+                          onChange={(next) => void saveReqLog(next as RequestLogContentMode)}
+                        />
                       </span>
                       {/* 落盘位置:标签左 / 内容右,**同一行**(用户 2026-11:不要分行) */}
                       <span className="k">落盘位置</span>
@@ -2169,6 +2472,13 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
             {activeTab === "bot" ? (
               botData ? (
                 <div className="settings-body">
+                  <section className="settings-task-banner" aria-label="Bot 设置说明">
+                    <div>
+                      <strong>Bot 决定谁可以调用、消息发往哪里</strong>
+                      <p>先配置通知接收目标，再为 QQ 好友或群聊绑定 DSH 会话；不绑定会话表示静默。</p>
+                    </div>
+                    <span>QQ 列表不可用时可手动输入 ID</span>
+                  </section>
                   {/* SnowLuma 托管配置 */}
                   <section id="bot-snowluma" className="card setting-card">
                     <div className="card-head"><h2>SnowLuma</h2></div>
@@ -2196,30 +2506,30 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                       <ul className="notify-target-list">
                         {notifyTargets.map((target, index) => (
                           <li key={index} className="notify-target-row">
-                            <label className="binding-field">
+                            <div className="binding-field">
                               <span>类型 / Type</span>
-                              <select
-                                className="input selectInput"
+                              <SettingsSelect
+                                label="类型 / Type"
                                 value={target.kind}
-                                disabled={busy}
-                                onChange={(ev) =>
+                                busy={busy}
+                                options={[
+                                  { value: "private", label: "好友", shortLabel: "好友" },
+                                  { value: "group", label: "群聊", shortLabel: "群聊" },
+                                ]}
+                                onChange={(kind) =>
                                   setNotifyTargets((rows) =>
-                                    rows.map((row, i) => (i === index ? { ...row, kind: ev.target.value as "private" | "group" } : row)),
+                                    rows.map((row, i) => (i === index ? { ...row, kind: kind as "private" | "group", id: "", remark: "" } : row)),
                                   )
                                 }
-                              >
-                                <option value="private">Private message</option>
-                                <option value="group">Group</option>
-                              </select>
-                            </label>
+                              />
+                            </div>
                             <TargetPicker
-                              kind={target.kind}
+                              initialKind={target.kind}
                               value={target.id}
-                              remark={target.remark}
                               busy={busy}
-                              onChange={({ id, remark }) =>
+                              onChange={({ kind, id, remark }) =>
                                 setNotifyTargets((rows) =>
-                                  rows.map((row, i) => (i === index ? { ...row, id, remark: id.trim() === "" ? row.remark : (remark ?? row.remark) } : row)),
+                                  rows.map((row, i) => (i === index ? { ...row, kind, id, remark: id.trim() === "" ? row.remark : (remark ?? row.remark) } : row)),
                                 )
                               }
                             />

@@ -19,6 +19,8 @@ export type { LogicalMember, LogicalModelEditorProps, StrategyKey } from "./comp
 export { default as ClientPaths } from "./components/ClientPaths";
 export { NavTabs } from "./components/NavTabs";
 export type { NavTabItem } from "./components/NavTabs";
+export { SettingsSelect, SuggestionInput } from "./components/SettingsSelect";
+export type { SelectOption, SuggestionOption } from "./components/SettingsSelect";
 
 export { default as OverviewPage } from "./pages/OverviewPage";
 export { default as UsageStatsPage } from "./pages/UsageStatsPage";
