@@ -73,7 +73,11 @@ function remoteHead() {
 }
 
 function ensureRepoReady() {
-  const status = git(REPO, ["status", "--porcelain"]);
+  // .update-backup/ 是本脚本自己的备份输出，不算「不干净」
+  const status = git(REPO, ["status", "--porcelain"])
+    .split(/\r?\n/)
+    .filter((line) => !line.startsWith("?? .update-backup/"))
+    .join("\n");
   if (status.trim() !== "") {
     say(`✗ 仓库工作区不干净，先提交或清理：\n${status}`);
     process.exit(1);
