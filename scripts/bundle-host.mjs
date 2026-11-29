@@ -11,7 +11,6 @@
 //   src/bot-assistant-row.ts → lib/bot-assistant.js (bound assistant row)
 //   src/bot-session-tools.ts  → lib/bot-session-tools.js (chat/assistant shared tools)
 //   src/bot-notify-row.ts    → lib/bot-notify.js    (owner notify row)
-//   src/settings-row.ts      → lib/settings.js      (bot.mhy.* settings row)
 //   src/channel-trae-row.ts  → lib/channel-trae.js  (trae channel sub-row)
 //   src/channel-workbuddy-row.ts → lib/channel-workbuddy.js (workbuddy channel sub-row)
 //   src/channel-sensenova-row.ts → lib/channel-sensenova.js (sensenova channel sub-row)
@@ -75,7 +74,6 @@ const entries = [
   { entry: "src/bot-assistant-row.ts", out: "bot-assistant.js" },
   { entry: "src/bot-session-tools.ts", out: "bot-session-tools.js" },
   { entry: "src/bot-notify-row.ts", out: "bot-notify.js" },
-  { entry: "src/settings-row.ts", out: "settings.js" },
   { entry: "src/channel-trae-row.ts", out: "channel-trae.js" },
   { entry: "src/channel-workbuddy-row.ts", out: "channel-workbuddy.js" },
   { entry: "src/channel-sensenova-row.ts", out: "channel-sensenova.js" },

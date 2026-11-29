@@ -7,9 +7,6 @@
  *   所有卡片纵向铺满全宽);
  * - 四卡:外部数据刷新 / 调度规则(可视化四组编辑器 + 原始 JSON 折叠视图)/
  *   重试策略(两小节 + 内联退避曲线 SVG)/ 界面;
- * - 「渠道子组件」入口卡(页首):六个渠道行各自的总开关配置项**独立成页**
- *   (ChannelSettingsPage),默认挂在本设置页上;网关核心未启用时落 DSH 组件
- *   设置页(各渠道行的 enabled Config);
  * - 请求日志卡(独立端点,change 即保存)+ 只读信息卡;
  * - 底部 sticky 保存栏(.ui-content 内):「N 项未保存」/「没有未保存的改动」+ 放弃改动 + 保存设置。
  *
@@ -26,7 +23,6 @@
  */
 import React from "react";
 import { rendererApi } from "../api";
-import ChannelSettingsPage from "./ChannelSettingsPage";
 import {
   CooldownRuleRow,
   RULES_PRIORITY_KEYS,
@@ -357,8 +353,6 @@ export default function SettingsPage(): React.JSX.Element {
   const [msg, setMsg] = React.useState("");
   const [err, setErr] = React.useState("");
   const [activeTab, setActiveTab] = React.useState<SettingsTab>("scheduler");
-  // 渠道子组件独立设置页的开合:true 时整页让位给 ChannelSettingsPage(见页首入口卡)。
-  const [channelView, setChannelView] = React.useState(false);
 
   // 调度规则编辑器状态
   const [ruleGroups, setRuleGroups] = React.useState<RuleGroups>(freshGroups());
@@ -1321,30 +1315,7 @@ export default function SettingsPage(): React.JSX.Element {
       {busy ? <p className="hint">加载中…</p> : null}
       {err ? <p className="ov-err">{err}</p> : null}
 
-      {/* 渠道子组件入口:独立设置页(ChannelSettingsPage)默认挂在本页上 ——
-          2026-11-29 用户定案:子组件配置项独立于网关核心设置页;网关核心未启用
-          (面板路由未挂载)时,开关落 DSH 组件设置页(各渠道行 enabled Config)。 */}
-      {!channelView ? (
-        <section className="card setting-card">
-          <div className="card-head">
-            <h2>渠道子组件</h2>
-          </div>
-          <div className="kv-grid">
-            <span className="k">
-              Trae / WorkBuddy / SenseNova / MiniMax / Qoder / CodeArts 六个渠道子组件各自的总开关,独立设置页管理。
-            </span>
-            <span className="v">
-              <button type="button" className="primaryButton" onClick={() => setChannelView(true)}>
-                打开渠道子组件设置 →
-              </button>
-            </span>
-          </div>
-        </section>
-      ) : (
-        <ChannelSettingsPage onBack={() => setChannelView(false)} />
-      )}
-
-      {data && !channelView ? (
+      {data ? (
         <>
           {/* 二级导航:与「模型」页的 `.subtabs/.subtab` **同款** ——
               用户 2026-11 定案「统一子标题样式,不要用量统计的 usage-seg」。 */}
@@ -1379,7 +1350,7 @@ export default function SettingsPage(): React.JSX.Element {
                 {cooldownCard()}
               </>
             ) : null}
-            {/* 其他:原先的「集成 / 界面 / 系统」零散项合并到此(渠道子组件已独立成页) */}
+            {/* 其他:原先的「集成 / 界面 / 系统」零散项合并到此 */}
             {activeTab === "misc" ? (
               <>
                 {sectionCard("external_refresh")}

@@ -229,9 +229,11 @@ export function apply(ctx: Context): void { /* 只做 effect 注册 */ }
 | 新增/调整逻辑模型与调度 | `core/scheduler/`、`core/config/providers.ts`、`core/router/` |
 | 新增上游连接器 | `core/connectors/`（沿用 `openai-compat.ts` 或对应协议实现）+ 行/面板接线 |
 | 新增渠道子组件 | `src/channel-*-row.ts` + `cordis.patch.yml` + 面板开关（`channel.enabled.<provider>`） |
-| 新增/修改设置项 | `settings-row.ts` 的 Config schema + `panel/overview.ts` 的 SETTING_FIELDS + 面板 UI |
+| 新增/修改 bot 配置项 | 对应 bot 行各自的 Config schema（schemastery volatile，dsh-settings 自动投影），配置随子组件走 |
 | 改面板页面 | `panel-ui/pages/`、`panel-ui/components/`、`panel-ui/api.ts` |
-| 改对外网关 | `src/routes.ts`、`src/components/api-interface/` |
+| 改对外网关（路由/协议形状） | `src/routes.ts`、`src/components/api-interface/` |
+| 改对外网关端口/挂载方式 | `src/external-port-row.ts`（独立 node:http 固定端口，默认 4000）、`src/panel-host.ts` |
+| 改 external-usage 统计归并映射 | `src/usage-external.ts`、`panel/constants.ts` 的 `external_usage.*_renames` |
 | 改构建产物 | `scripts/bundle-host.mjs`、`scripts/bundle-client.mjs`，改后 `pnpm build` |
 
 ## 团队工作流
@@ -244,7 +246,8 @@ export function apply(ctx: Context): void { /* 只做 effect 注册 */ }
 |---|---|---|
 | `daily-banwatch` | 读取 `docs/daily-banwatch-task.md`，执行巡检 + 签到，回传报告 | 每日定时任务（schedule-613b46db） |
 | `compact-fix` | 读取 `docs/compact-trigger-task.md`，修复源码缺陷，跑 typecheck/test | 源码缺陷修复任务 |
-| `settings-page` | 读取 `docs/settings-page-task.md`，面板设置页字段与渲染维护 | 面板设置项新增/修改 |
+| `settings-page` | 读取 `docs/settings-page-task.md`，子组件配置入口（Config schema + DSH 设置页投影）与面板设置项维护；也读 `docs/external-usage-map-task.md` 做统计归并映射表设置项 | 配置入口/设置项新增或重构 |
+| `gateway-port` | 读取 `docs/gateway-port-task.md`，对外网关独立固定端口（OpenAI/Messages 兼容 API）的接线与维护 | 对外网关端口/挂载方式改动 |
 | `build-verify` | `pnpm verify` + `pnpm build` + `lib/` 产物自检 | 源码改动后需确认构建产物 |
 | `arch-scan` | `test/arch.test.ts` 行隔离静态扫描 | 改 `src/` 行结构后 |
 | `doc-update` | 更新 README/DETAILS/AGENTS.md 对应章节 | 架构或约定变化后 |

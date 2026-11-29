@@ -39,7 +39,7 @@ export interface ChannelRowDefinition {
   /**
    * schemastery schema(全字段 volatile)—— 不加 `z<ChannelRowConfig>` 注解:
    * volatile 字段的 resolve 类型是 Volatile<T> 包装,注解会与纯接口不匹配
-   * (schemastery 惯用法,同 settings-row.ts)。
+   * (schemastery 惯用法,同各 bot 行的 Config schema)。
    */
   Config: ChannelRowSchema;
   apply(ctx: Context, config: ChannelRowConfig): void;
@@ -58,7 +58,7 @@ export function defineChannelRow(provider: string, label: string): ChannelRowDef
   const serviceName = `asOneChannel${provider[0]!.toUpperCase()}${provider.slice(1)}`;
   const settingKey = `channel.enabled.${provider}`;
 
-  /** 读 live 开关(任何异常回退启用 —— 配置 bug 不许拖垮行,同 settings-row 哲学)。 */
+  /** 读 live 开关(任何异常回退启用 —— 配置 bug 不许拖垮行)。 */
   const readEnabled = (config: ChannelRowConfig): boolean => {
     try {
       return config.enabled.get();

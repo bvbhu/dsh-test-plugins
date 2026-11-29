@@ -8,12 +8,29 @@
  *
  * 依赖核心行的 `asOneCore` 服务（runtime.db.statsExternalDaily），跨行只经
  * 该服务或宿主事件,不 import 任何其他行模块。
+ *
+ * 统计归并映射（用户 m01373 定案）：`external_usage.provider_renames` /
+ * `external_usage.model_renames` 两个 JSON 设置项在 apply 时读一次，
+ * 传给采集器做落库前归并；空 `{}` = 用内置逐条核对表，坏 JSON 回退空并 warn。
  */
 
 import { AS_ONE_PROVIDER } from "./llm-adapter.js";
-import { createExternalUsageCollector, sessionIdOf } from "./usage-external.js";
+import {
+	createExternalUsageCollector,
+	parseRenameTable,
+	sessionIdOf,
+} from "./usage-external.js";
 import type { Context } from "./context-types.js";
 import type { AsOneCoreService } from "./core-service.js";
+
+/**
+ * 统计归并映射设置键（用户 m01373 定案：供应商名 + 模型名都做归并）。
+ * 空 `{}` = 用内置逐条核对表；设置 JSON 坏/非对象 → warn 并回退空（走内置表）。
+ */
+const SETTING_KEYS = {
+	provider: "external_usage.provider_renames",
+	model: "external_usage.model_renames",
+} as const;
 
 export const name = "@bvbhu/as-one/external-usage";
 export const inject = ["asOneCore"];
@@ -34,8 +51,19 @@ export function apply(ctx: Context): void {
       let offEvent: (() => void) | undefined;
       let offDisposed: (() => void) | undefined;
       try {
+        // 设置项为空 = 用内置核对表（用户 m01373 定案）；坏 JSON 回退空对象并 warn。
+        const providerRenames = parseRenameTable(
+          runtime.getSetting(SETTING_KEYS.provider),
+          ctx.logger,
+        );
+        const modelRenames = parseRenameTable(
+          runtime.getSetting(SETTING_KEYS.model),
+          ctx.logger,
+        );
         collector = createExternalUsageCollector({
           exclude: [AS_ONE_PROVIDER],
+          providerRenames,
+          modelRenames,
           record: (sample) => {
             runtime.db.statsExternalDaily.record({
               day: sample.day,

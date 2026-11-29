@@ -165,6 +165,22 @@ export const SETTING_FIELDS: SettingFieldSpec[] = [
     max: 168,
   },
   {
+    // 统计归并映射表(供应商名):代码读取键 external_usage.provider_renames
+    // (src/external-usage-row.ts SETTING_KEYS)。空 {} = 用内置逐条核对表。
+    key: "external_usage.provider_renames",
+    def: "{}",
+    kind: "json",
+    label: "外部用量 · 供应商名归并映射",
+  },
+  {
+    // 统计归并映射表(模型名):代码读取键 external_usage.model_renames。
+    // 空 {} = 不做模型归并。
+    key: "external_usage.model_renames",
+    def: "{}",
+    kind: "json",
+    label: "外部用量 · 模型名归并映射",
+  },
+  {
     key: "scheduler.rules_p1",
     def: "",
     kind: "json",
@@ -357,47 +373,5 @@ export const SETTING_FIELDS: SettingFieldSpec[] = [
       { value: "quilt", label: "分块-合并" },
     ],
     section: "compaction",
-  },
-  // ── 渠道子组件(channel.enabled.<provider>) ──────────────────────────
-  // 六个渠道行(trae / workbuddy / sensenova / minimax / qoder / codearts)
-  // 各自的总开关。键由 src/channel-row-factory.ts 的镜像写入 setting 表
-  // (值 "1"/"0",默认启用),设置页只读写这一键,不碰渠道行逻辑。
-  // 2026-11-29 用户要求补上这个设置入口 —— 此前 SETTING_FIELDS 里没有
-  // 任何 channel.* 键,设置页无从读写,开关只能去 DSH 设置页改。
-  {
-    key: "channel.enabled.trae",
-    def: "1",
-    kind: "bool",
-    label: "Trae",
-  },
-  {
-    key: "channel.enabled.workbuddy",
-    def: "1",
-    kind: "bool",
-    label: "WorkBuddy",
-  },
-  {
-    key: "channel.enabled.minimax",
-    def: "1",
-    kind: "bool",
-    label: "MiniMax",
-  },
-  {
-    key: "channel.enabled.qoder",
-    def: "1",
-    kind: "bool",
-    label: "Qoder",
-  },
-  {
-    key: "channel.enabled.sensenova",
-    def: "1",
-    kind: "bool",
-    label: "SenseNova",
-  },
-  {
-    key: "channel.enabled.codearts",
-    def: "1",
-    kind: "bool",
-    label: "CodeArts",
   },
 ];

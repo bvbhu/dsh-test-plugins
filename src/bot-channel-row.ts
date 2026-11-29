@@ -9,8 +9,9 @@
  * - **SnowLuma 由本行托管**：spawn `node index.mjs`（cwd = SL 目录，其 launcher
  *   即此入口），**先探测端口再 spawn**（已在跑就不双开）；心跳（缺省 60s）探测
  *   进程活性，死了/卡死（端口连不通连续 N 轮）重拉；行卸载 tree-kill
- *   （Windows `taskkill /PID x /T /F`）。托管配置走 setting 表键
- *   `bot.channel.snowLuma.*`（autoStart 缺省开、dir、port）。
+ *   （Windows `taskkill /PID x /T /F`）。托管配置走本行 Config schema
+ *   （DSH 设置页可编辑，volatile；用户 m01011 定案：Config 随子组件走）；
+ *   setting 表键 `bot.channel.snowLuma.*` 为兜底（autoStart 缺省开、dir、port）。
  * - 行间零互 import（arch.test R1）：只 import type 共享类型模块
  *   ./bot-channel-service.js 与 ./core-service.js，不 import 任何其他行。
  * - 单向发送，不做状态机、不做故障降级；连不上就 warn 一次后 resolve。
@@ -24,8 +25,11 @@ import { connect as netConnect } from "node:net";
 import { existsSync } from "node:fs";
 import type { ChildProcess } from "node:child_process";
 import type { Socket } from "node:net";
+import type { Volatile } from "@deepseek-ai/cordis";
 import type { Context } from "./context-types.js";
 import type { AsOneCoreService } from "./core-service.js";
+import z from "@deepseek-ai/schemastery";
+
 import { MiniWebSocket } from "./bot-ws-client.js";
 import { normalizeHistoryMessages } from "./bot-history.js";
 import type {
@@ -259,7 +263,29 @@ function resolveNodeExe(): string {
   return process.execPath;
 }
 
-/** SnowLuma 托管配置（setting 表键 bot.channel.snowLuma.*，缺省兜底）。 */
+/**
+ * Plugin config: the SnowLuma托管 settings exposed in the DSH settings UI.
+ * 用户 m01011 定案：Config schema 随子组件走（settings 行已删除）。
+ * resolve 后 volatile 字段为 Volatile<T> 引用（live 值）。
+ */
+export interface SnowLumaPluginConfig {
+  autoStart: Volatile<boolean>;
+  port: Volatile<number>;
+  dir: Volatile<string>;
+  heartbeatMs: Volatile<number>;
+}
+
+/** DSH Loader 校验用 schema（全 volatile；dsh-settings describe() 自动投影设置页表单）。 */
+export const Config = z
+  .object({
+    autoStart: z.boolean().default(true).volatile(),
+    port: z.number().default(DEFAULT_SNOWLUMA_PORT).volatile(),
+    dir: z.string().default(DEFAULT_SNOWLUMA_DIR).volatile(),
+    heartbeatMs: z.number().default(DEFAULT_SNOWLUMA_HEARTBEAT_MS).volatile(),
+  })
+  .volatile();
+
+/** SnowLuma 托管配置（resolver 输出纯值；Config live 值 + setting 表兜底）。 */
 interface SnowLumaConfig {
   autoStart: boolean;
   port: number;
@@ -267,8 +293,29 @@ interface SnowLumaConfig {
   heartbeatMs: number;
 }
 
-/** 从 setting 表读 SnowLuma 托管配置；读失败/空值一律走缺省。 */
-function resolveSnowLumaConfig(setting: { get(key: string): { v?: string | null } | undefined }): SnowLumaConfig {
+/**
+ * 沿 Volatile 对象走 dotted path（"autoStart"）取 live 值引用；任一段缺失 → undefined。
+ * 与 bot-mhy-row 的 getVolatile 同形（行间零互 import，各行私有副本）。
+ */
+function getVolatile(root: unknown, path: string): Volatile<unknown> | undefined {
+  let cur: unknown = root;
+  for (const part of path.split(".")) {
+    if (cur === null || typeof cur !== "object") return undefined;
+    cur = (cur as Record<string, unknown>)[part];
+  }
+  return cur as Volatile<unknown> | undefined;
+}
+
+/**
+ * 解析 SnowLuma 托管配置。**双源**：
+ *  1. 本行 Config（Volatile live 值，DSH 设置页可编辑）——首选；
+ *  2. setting 表 `bot.channel.snowLuma.*`（兼容旧数据/设置页缺席时的兜底）。
+ * 两源都读失败/空值一律走缺省，不让配置 bug 拖垮本行。
+ */
+function resolveSnowLumaConfig(
+  config: SnowLumaPluginConfig | undefined,
+  setting: { get(key: string): { v?: string | null } | undefined },
+): SnowLumaConfig {
   const str = (key: string, fallback: string): string => {
     try {
       return setting.get(key)?.v ?? fallback;
@@ -276,13 +323,25 @@ function resolveSnowLumaConfig(setting: { get(key: string): { v?: string | null 
       return fallback;
     }
   };
-  const autoStart = str("bot.channel.snowLuma.autoStart", "1") !== "0";
-  const port = Number(str("bot.channel.snowLuma.port", String(DEFAULT_SNOWLUMA_PORT)));
-  const heartbeat = Number(str("bot.channel.snowLuma.heartbeatMs", String(DEFAULT_SNOWLUMA_HEARTBEAT_MS)));
+  /** Config live 值；设置页缺席/字段缺失/读取失败 → undefined（回退 setting 表）。 */
+  const cVal = (path: string): unknown => {
+    if (!config) return undefined;
+    try {
+      return getVolatile(config, path)?.get();
+    } catch {
+      return undefined;
+    }
+  };
+  const autoStartVal = cVal("autoStart");
+  const port = Number(String(cVal("port") ?? str("bot.channel.snowLuma.port", String(DEFAULT_SNOWLUMA_PORT))).trim());
+  const heartbeat = Number(
+    String(cVal("heartbeatMs") ?? str("bot.channel.snowLuma.heartbeatMs", String(DEFAULT_SNOWLUMA_HEARTBEAT_MS))).trim(),
+  );
   return {
-    autoStart,
+    autoStart:
+      autoStartVal !== undefined ? autoStartVal === true : str("bot.channel.snowLuma.autoStart", "1") !== "0",
     port: Number.isInteger(port) && port > 0 && port <= 65_535 ? port : DEFAULT_SNOWLUMA_PORT,
-    dir: str("bot.channel.snowLuma.dir", DEFAULT_SNOWLUMA_DIR).trim() || DEFAULT_SNOWLUMA_DIR,
+    dir: String(cVal("dir") ?? str("bot.channel.snowLuma.dir", DEFAULT_SNOWLUMA_DIR)).trim() || DEFAULT_SNOWLUMA_DIR,
     heartbeatMs: Number.isFinite(heartbeat)
       ? Math.min(Math.max(heartbeat, SNOWLUMA_HEARTBEAT_MIN_MS), SNOWLUMA_HEARTBEAT_MAX_MS)
       : DEFAULT_SNOWLUMA_HEARTBEAT_MS,
@@ -463,7 +522,7 @@ function toBotFrame(frame: unknown, selfIdRef: { current: string | null }): AsOn
   };
 }
 
-export function apply(ctx: Context): void {
+export function apply(ctx: Context, config: SnowLumaPluginConfig): void {
   const core = (ctx as unknown as { get(name: string): unknown }).get("asOneCore") as
     | AsOneCoreService
     | undefined;
@@ -474,10 +533,10 @@ export function apply(ctx: Context): void {
 
   ctx.effect(
     async () => {
-      const config = makeConfigService(core);
+      const botConfig = makeConfigService(core);
       const emitter = ctx as unknown as { emit(event: string, payload: unknown): void };
       /** SnowLuma 托管：先解析配置并起 supervisor，再连它暴露的 OneBot WS。 */
-      const snowLumaCfg = resolveSnowLumaConfig(core.runtime.db.setting);
+      const snowLumaCfg = resolveSnowLumaConfig(config, core.runtime.db.setting);
       const snowLuma = startSnowLumaSupervisor(ctx, snowLumaCfg);
       const snowLumaWsUrl = `ws://127.0.0.1:${snowLumaCfg.port}/?access_token=${SNOWLUMA_WS_TOKEN}`;
 
@@ -715,7 +774,7 @@ export function apply(ctx: Context): void {
 
       // setup 完成（WS 监听已装）：provide 两个服务（lead 契约修正 3）。
       ctx.provide("asOneBotChannel", channel);
-      ctx.provide("asOneBotConfig", config);
+      ctx.provide("asOneBotConfig", botConfig);
       connect();
 
       return () => {

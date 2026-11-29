@@ -24,9 +24,6 @@
       name: '@bvbhu/as-one/external-port'
     - id: as-one-external-usage
       name: '@bvbhu/as-one/external-usage'
-    # settings 行：bot.mhy.* live 配置（DSH 设置页可编辑），须在 bot 组前装载。
-    - id: as-one-settings
-      name: '@bvbhu/as-one/settings'
     # bot 组：通道先行（chat/assistant/notify 都 inject asOneBotChannel），
     # mhy 不依赖通道可独立加载。
     - id: as-one-bot-channel

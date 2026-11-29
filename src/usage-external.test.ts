@@ -2,8 +2,14 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
 	createExternalUsageCollector,
+	EXTERNAL_PROVIDER_RENAMES,
 	ExternalUsageFold,
 	GATEWAY_PROVIDER_HISTORY,
+	mergeRenames,
+	parseRenameTable,
+	renameExternalModel,
+	renameExternalProvider,
+	renameProviderWith,
 	routeOf,
 	sessionIdOf,
 	tokensOf,
@@ -330,5 +336,124 @@ describe("subagent 委派标记", () => {
 				},
 			}),
 		).toHaveLength(1);
+	});
+});
+
+describe("归并映射工具", () => {
+	it("renameExternalProvider 用内置表归并,未登记的原样返回", () => {
+		expect(renameExternalProvider("yn")).toBe("hyperai");
+		expect(renameExternalProvider("sensenova-2")).toBe("sensenova");
+		expect(renameExternalProvider("minmax")).toBe("minimax");
+		expect(renameExternalProvider("unknown-provider")).toBe("unknown-provider");
+	});
+
+	it("renameProviderWith 用传入表,完全相等匹配 + trim,空串返回空", () => {
+		// 表键在 parseRenameTable 阶段已 trim;函数只 trim 输入值、按原样键查找。
+		const table = { foo: "bar", exact: "merged" };
+		expect(renameProviderWith("  foo  ", table)).toBe("bar");
+		expect(renameProviderWith("exact", table)).toBe("merged");
+		// 不做模糊/前缀匹配
+		expect(renameProviderWith("exact-suffix", table)).toBe("exact-suffix");
+		expect(renameProviderWith("", table)).toBe("");
+		expect(renameProviderWith("   ", table)).toBe("");
+	});
+
+	it("renameExternalModel 同语义,未登记的原样返回", () => {
+		const table = { "deepseek-v4.1-flash": "deepseek-flash", "glm-5.2": "glm" };
+		expect(renameExternalModel("deepseek-v4.1-flash", table)).toBe("deepseek-flash");
+		expect(renameExternalModel(" glm-5.2 ", table)).toBe("glm"); // 输入 trim 后命中
+		expect(renameExternalModel("other-model", table)).toBe("other-model");
+		expect(renameExternalModel("", table)).toBe("");
+	});
+
+	it("mergeRenames:内置打底,设置表覆盖同名键 + 新增键,undefined 原样", () => {
+		const builtin = { a: "builtin-a", b: "builtin-b" };
+		const merged = mergeRenames(builtin, { a: "override-a", c: "new-c" });
+		expect(merged).toEqual({ a: "override-a", b: "builtin-b", c: "new-c" });
+		// undefined / 空对象 = 完全用内置表
+		expect(mergeRenames(builtin, undefined)).toBe(builtin);
+		expect(mergeRenames(builtin, {})).toEqual(builtin);
+		// 内置表不被改写
+		expect(EXTERNAL_PROVIDER_RENAMES["yn"]).toBe("hyperai");
+	});
+
+	it("parseRenameTable:空值 → {},合法 JSON 键值 trim", () => {
+		expect(parseRenameTable(null)).toEqual({});
+		expect(parseRenameTable(undefined)).toEqual({});
+		expect(parseRenameTable("   ")).toEqual({});
+		expect(parseRenameTable(' { " foo ": " bar ", "x":" y " } ')).toEqual({ foo: "bar", x: "y" });
+	});
+
+	it("parseRenameTable:坏 JSON / 非对象 / 值非字符串 → warn 并回退空对象", () => {
+		const warn = vi.fn();
+		expect(parseRenameTable("{not-json", { warn })).toEqual({});
+		expect(parseRenameTable("[1,2,3]", { warn })).toEqual({});
+		expect(parseRenameTable("null", { warn })).toEqual({});
+		expect(parseRenameTable('{"good":"ok","bad":123}', { warn })).toEqual({ good: "ok" });
+		// 坏 JSON、数组、null、非字符串值各 warn 一次 = 4 次
+		expect(warn).toHaveBeenCalledTimes(4);
+	});
+});
+
+describe("collector 落库归并", () => {
+	function sampleEvent(provider: string, model: string) {
+		return {
+			type: "assistant/message",
+			time: AT,
+			data: {
+				turn: 1,
+				step: 1,
+				usage: { inputTokens: 10, outputTokens: 1 },
+				message: { source: { provider, model } },
+			},
+		};
+	}
+
+	it("provider 用内置表归并后落库,model 用设置表归并", () => {
+		const record = vi.fn();
+		const collector = createExternalUsageCollector({
+			record,
+			exclude: ["as-one"],
+			modelRenames: { "deepseek-v4.1-flash": "deepseek-flash" },
+		});
+		collector.onEvent("s1", sampleEvent("yn", "deepseek-v4.1-flash"));
+		expect(record).toHaveBeenCalledTimes(1);
+		expect(record.mock.calls[0]?.[0]).toMatchObject({
+			provider: "hyperai", // 内置表 yn → hyperai
+			model: "deepseek-flash", // 设置表归并
+		});
+	});
+
+	it("provider 设置表覆盖内置 + 新增键都生效", () => {
+		const record = vi.fn();
+		const collector = createExternalUsageCollector({
+			record,
+			exclude: ["as-one"],
+			providerRenames: { yn: "custom-yn", "new-provider": "new-group" },
+		});
+		collector.onEvent("s1", sampleEvent("yn", "m"));
+		collector.onEvent("s2", sampleEvent("new-provider", "m"));
+		expect(record.mock.calls.map((c) => c[0].provider)).toEqual(["custom-yn", "new-group"]);
+	});
+
+	it("未登记的 provider/model 原样落库", () => {
+		const record = vi.fn();
+		const collector = createExternalUsageCollector({ record, exclude: ["as-one"] });
+		collector.onEvent("s1", sampleEvent("plain-provider", "plain-model"));
+		expect(record.mock.calls[0]?.[0]).toMatchObject({
+			provider: "plain-provider",
+			model: "plain-model",
+		});
+	});
+
+	it("exclude 判定用原始 provider:即使归并表能改也不落库", () => {
+		const record = vi.fn();
+		const collector = createExternalUsageCollector({
+			record,
+			exclude: ["as-one"],
+			providerRenames: { "as-one": "not-gateway" }, // 试图把网关名改掉
+		});
+		collector.onEvent("s1", sampleEvent("as-one", "m"));
+		expect(record).not.toHaveBeenCalled(); // fold 阶段就用原始名排掉了
 	});
 });

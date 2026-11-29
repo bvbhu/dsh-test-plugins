@@ -23,7 +23,6 @@ export type { NavTabItem } from "./components/NavTabs";
 export { default as OverviewPage } from "./pages/OverviewPage";
 export { default as UsageStatsPage } from "./pages/UsageStatsPage";
 export { default as SettingsPage } from "./pages/SettingsPage";
-export { default as ChannelSettingsPage } from "./pages/ChannelSettingsPage";
 export { default as ModelsPage } from "./pages/models/ModelsPage";
 export { default as LogicalModelsPage } from "./pages/models/LogicalModelsPage";
 export { default as DeploymentsPage } from "./pages/models/DeploymentsPage";

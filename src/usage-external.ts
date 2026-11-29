@@ -101,9 +101,78 @@ export function isDelegationMarker(provider: string, model: string): boolean {
 
 /** 把账号级 provider 名归到厂商名;没登记的原样返回(含空串)。 */
 export function renameExternalProvider(raw: string): string {
+	return renameProviderWith(raw, EXTERNAL_PROVIDER_RENAMES);
+}
+
+/**
+ * 用指定归并表把账号级 provider 名归到厂商名;没登记的原样返回(含空串)。
+ * 与 {@link renameExternalProvider} 同语义，只是表可换（collector 用合成后的表）；
+ * **逐条核对、不做模糊匹配** —— 键必须完全相等，这条纪律对设置表同样适用。
+ */
+export function renameProviderWith(
+	raw: string,
+	table: Readonly<Record<string, string>>,
+): string {
 	const name = typeof raw === "string" ? raw.trim() : "";
 	if (name === "") return "";
-	return EXTERNAL_PROVIDER_RENAMES[name] ?? name;
+	return table[name] ?? name;
+}
+
+/**
+ * 把「原始模型名」归到归并名;没登记的原样返回(含空串)。
+ * 用户 m01373 定案：模型名也要归并（同一模型的不同名字合并到一行）。
+ * 与 provider 同纪律：完全相等匹配，不做前缀/模糊匹配。
+ */
+export function renameExternalModel(raw: string, table: Readonly<Record<string, string>>): string {
+	const name = typeof raw === "string" ? raw.trim() : "";
+	if (name === "") return "";
+	return table[name] ?? name;
+}
+
+/**
+ * 合成最终归并表：内置表打底，设置表覆盖同名键并可新增键。
+ *
+ * 设置项语义：空 `{}` = 完全用内置表（provider 侧的历史核对成果不丢）；
+ * 用户 m01373 定案后，provider 与 model 两张表都走这里合成。
+ * 设置 JSON 解析失败/非对象 → 回退内置表并 warn（坏 JSON 不让采集崩掉）。
+ */
+export function mergeRenames(
+	builtin: Readonly<Record<string, string>>,
+	override: Readonly<Record<string, string>> | undefined,
+): Readonly<Record<string, string>> {
+	if (!override) return builtin;
+	return { ...builtin, ...override };
+}
+
+/**
+ * 把设置项里的 JSON 字符串洗成归并表。
+ * 空串/null = 空对象（用户没配）；非对象、数组、值非字符串一律 warn 并回退空对象，
+ * 让调用方拿空表去走内置表兜底，坏 JSON 不拖垮采集。
+ */
+export function parseRenameTable(
+	raw: string | null | undefined,
+	logger?: { warn?(message: string, error?: unknown): void },
+): Readonly<Record<string, string>> {
+	if (raw === null || raw === undefined || raw.trim() === "") return {};
+	try {
+		const parsed: unknown = JSON.parse(raw);
+		if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+			logger?.warn?.("[as-one] 统计归并映射不是 JSON 对象，忽略:", raw);
+			return {};
+		}
+		const out: Record<string, string> = {};
+		for (const [key, value] of Object.entries(parsed)) {
+			if (typeof value !== "string") {
+				logger?.warn?.(`[as-one] 统计归并映射 ${key} 的值不是字符串，忽略该项`);
+				continue;
+			}
+			out[key.trim()] = value.trim();
+		}
+		return out;
+	} catch (err) {
+		logger?.warn?.("[as-one] 统计归并映射 JSON 解析失败，忽略:", err);
+		return {};
+	}
 }
 
 /** 一条要落库的外部用量增量。 */
@@ -310,6 +379,10 @@ export interface ExternalUsageCollectorDeps {
 	record(sample: ExternalUsageSample): void;
 	/** 不归本模块管的 provider(默认 `GATEWAY_PROVIDER_HISTORY`)。 */
 	exclude?: readonly string[];
+	/** 设置项覆盖/新增的 provider 归并映射(内置表之外；用户 m01373 定案)。 */
+	providerRenames?: Readonly<Record<string, string>>;
+	/** 设置项的模型名归并映射(内置没有模型表，默认空)。 */
+	modelRenames?: Readonly<Record<string, string>>;
 	logger?: { warn?(message: string, error?: unknown): void };
 }
 
@@ -329,6 +402,9 @@ export interface ExternalUsageCollector {
  */
 export function createExternalUsageCollector(deps: ExternalUsageCollectorDeps): ExternalUsageCollector {
 	const exclude = new Set(deps.exclude ?? GATEWAY_PROVIDER_HISTORY);
+	// 内置表打底 + 设置项覆盖/新增；空设置项 = 完全用内置核对表。
+	const providerTable = mergeRenames(EXTERNAL_PROVIDER_RENAMES, deps.providerRenames);
+	const modelTable: Readonly<Record<string, string>> = deps.modelRenames ?? {};
 	const folds = new Map<string, ExternalUsageFold>();
 	const counters = { unknownRoute: 0, excluded: 0, recorded: 0 };
 
@@ -349,10 +425,14 @@ export function createExternalUsageCollector(deps: ExternalUsageCollectorDeps): 
 			}
 			for (const sample of samples) {
 				// 汇总到厂商名之后再落库(账号序号不留在统计里);exclude 判定用的是原始名。
-				const provider = renameExternalProvider(sample.provider);
-				if (provider === "") continue;
+				// 用户 m01373 定案：模型名同样归并，位置与 provider 一致（record 前、一个样本归一次）。
+				const provider = renameProviderWith(sample.provider, providerTable);
+				const model = renameExternalModel(sample.model, modelTable);
+				if (provider === "" || model === "") continue;
 				try {
-					deps.record(provider === sample.provider ? sample : { ...sample, provider });
+					deps.record(provider === sample.provider && model === sample.model
+						? sample
+						: { ...sample, provider, model });
 					counters.recorded += 1;
 				} catch (err) {
 					deps.logger?.warn?.("[as-one] 外部用量落库失败", err);

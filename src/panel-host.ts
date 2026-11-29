@@ -6,11 +6,14 @@
  * 网关描述(`gatewayState` / `restartGateway`)与 sensenova 池播种在这里补上,
  * 面板方法本身全部来自共享包,行为天然一致。
  *
- * ⚠️ 插件模式没有独立网关端口:OpenAI 兼容路由(`/v1/*`)挂的是 DSH 宿主的
- * `ctx.webServer`,生命周期归 DSH。所以:
- * - `gatewayState.gateway` 给一个**恒就绪的占位描述**(端口取配置值,面板要显示
- *   base_url 与就绪状态);
- * - `restartGateway` 如实返回「插件模式不能重启」,不假装成功。
+ * ⚠️ 用户 m01373/m01374 定案:OpenAI/Messages 兼容 API(`/v1/*`)由
+ * `external-port` 行在**独立固定端口**上自起 node:http server 提供(默认 4000,
+ * 可在该行 Config 里改;改端口需重载插件)。这边的 `gatewayState` 只用于面板
+ * 展示 base_url / 就绪状态,不持有真实 server:
+ * - `gatewayState.gateway.close` 保持空操作(真实 server 的 disposer 在
+ *   `external-port` 行的 ctx.effect 里,跨行不互相 import —— R1);
+ * - `restartGateway` 如实说明独立端口由 external-port 行托管,重载插件即重建。
+ * 默认端口仍取 4000,不从 external-port 的 Config 跨行读取,避免破坏行隔离。
  */
 
 import type { PanelContext } from "@as-one/panel/src/context.js";
@@ -41,8 +44,8 @@ export function createPanelHost(rt: AsOneRuntime, options: PanelHostOptions = {}
   const gatewayHost = options.gatewayHost ?? "127.0.0.1";
 
   /**
-   * 网关状态占位:插件自己不开端口,`close` 是空操作(路由由宿主 `ctx.webServer`
-   * 持有,disposer 在 `index.ts` 的 ctx.effect 里)。`error: null` 表示「路由已挂」。
+   * 网关状态占位:独立端口的真实 server 归 `external-port` 行持有,这里 `close`
+   * 保持空操作(行间不互相 import —— R1)。`error: null` 表示「网关描述就绪」。
    */
   const gatewayState = {
     gateway: {
@@ -64,7 +67,7 @@ export function createPanelHost(rt: AsOneRuntime, options: PanelHostOptions = {}
     gatewayState,
     gatewayHost,
     restartGateway: async (): Promise<string> =>
-      "插件模式:网关由宿主 DSH 进程托管,面板不能重启它(重载插件即重建路由)",
+      "独立端口由 external-port 行托管,面板不能重启它(重载插件即重建)",
     startedAtMs: rt.startedAtMs,
     // 额度就绪门跟着 runtime 走：面板诊断读调度排序前要先等它，否则会把
     // 「还没刷新过」显示成「调度坏了」（2026-11-18 数据统一）。
