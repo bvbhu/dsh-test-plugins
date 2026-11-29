@@ -243,6 +243,8 @@ export function apply(ctx: Context): void { /* 只做 effect 注册 */ }
 | 角色名 | 职责 | 触发条件 |
 |---|---|---|
 | `daily-banwatch` | 读取 `docs/daily-banwatch-task.md`，执行巡检 + 签到，回传报告 | 每日定时任务（schedule-613b46db） |
+| `compact-fix` | 读取 `docs/compact-trigger-task.md`，修复源码缺陷，跑 typecheck/test | 源码缺陷修复任务 |
+| `settings-page` | 读取 `docs/settings-page-task.md`，面板设置页字段与渲染维护 | 面板设置项新增/修改 |
 | `build-verify` | `pnpm verify` + `pnpm build` + `lib/` 产物自检 | 源码改动后需确认构建产物 |
 | `arch-scan` | `test/arch.test.ts` 行隔离静态扫描 | 改 `src/` 行结构后 |
 | `doc-update` | 更新 README/DETAILS/AGENTS.md 对应章节 | 架构或约定变化后 |
