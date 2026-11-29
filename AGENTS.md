@@ -234,6 +234,32 @@ export function apply(ctx: Context): void { /* 只做 effect 注册 */ }
 | 改对外网关 | `src/routes.ts`、`src/components/api-interface/` |
 | 改构建产物 | `scripts/bundle-host.mjs`、`scripts/bundle-client.mjs`，改后 `pnpm build` |
 
+## 团队工作流
+
+主会话只负责分派任务与汇总结果，**不直接执行**巡检、签到、构建等长任务。所有任务复用固定角色的子代理——按**角色**创建，不按**任务**创建。
+
+### 固定角色
+
+| 角色名 | 职责 | 触发条件 |
+|---|---|---|
+| `daily-banwatch` | 读取 `docs/daily-banwatch-task.md`，执行巡检 + 签到，回传报告 | 每日定时任务（schedule-613b46db） |
+| `build-verify` | `pnpm verify` + `pnpm build` + `lib/` 产物自检 | 源码改动后需确认构建产物 |
+| `arch-scan` | `test/arch.test.ts` 行隔离静态扫描 | 改 `src/` 行结构后 |
+| `doc-update` | 更新 README/DETAILS/AGENTS.md 对应章节 | 架构或约定变化后 |
+
+### 调用规则
+
+1. **先查后建**：`list_agents({})` 查找角色是否已存在；存在则 `send_message`，不存在则 `subagent({name:"<角色名>", ...})`。
+2. **按角色不按任务**：子代理名固定为角色名（如 `daily-banwatch`），不随任务变化（如 `巡检-20261129` 是错的）。
+3. **主会话不空等**：子代理 running 时不阻塞主会话，间隔 1 小时重试转发，至少 5 次后继续等待或交用户手动干预。
+4. **转发只传路径**：子代理自己读任务文件，主会话只转一个路径（如 `docs/daily-banwatch-task.md`），不转发全文。
+5. **结果回传**：子代理完成后 `send_message` 回 lead；主会话追加日志、处理需同步的缺陷。
+6. **兜底**：转发失败或子代理不可用时，主会话读取任务文件自行兜底，日志注明。
+
+### 新增角色
+
+新增固定角色时：先在 `docs/` 下写任务说明文件，在 AGENTS.md 本表加一行，再建子代理。角色一旦创建就长期复用，不因单次任务完成而销毁。
+
 ## 参考
 
 - 用户文档：`README.md`（安装与形态）、`DETAILS.md`（存储、统计、重路由、构建）。
