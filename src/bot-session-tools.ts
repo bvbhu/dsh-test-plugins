@@ -201,21 +201,37 @@ export function apply(ctx: Context): void {
 			}
 		};
 
+		/**
+		 * ⚠️ 工具 parameters 必须是合法 JSON Schema：顶层 `type: "object"` + `properties`，
+		 * 必填项从旧的「属性内 required:true」平移到顶层 `required` 数组。
+		 *
+		 * 为什么（2026-11-30 缺陷修复）：llm-adapter 的 toChatTools 与 qoder 连接器都
+		 * **原样透传** parameters，而 qoder 上游校验严格 —— 旧的裸属性形状
+		 * （`{ text: { type: "string", required: true } }`）没有顶层 type，上游直接报
+		 * `Invalid schema for function 'deliver_message': schema must be a JSON Schema of
+		 * 'type: "object"', got 'type: null'` 并 400，bot 三档会话在 qoder 车道上全挂。
+		 * 在定义处归一而不是在 toChatTools 出口变换：定义是真源，宿主 prompt 渲染
+		 * （renderBashExample 按 `parameters.type === "object"` 读取）、PTC 工具模式
+		 * 记录与各上游全部受益；出口变换会把定义层缺陷掩盖成运行时魔法。
+		 */
 		const disposeSearch = tools.register({
 			name: "search_sessions",
 			description:
 				"按标题或会话 ID 子串搜索宿主上的其他 DSH 会话，返回 id 与标题列表（最多 100 条）。"
 				+ "空结果请换个更短的关键词。",
 			parameters: {
-				query: {
-					type: "string",
-					required: true,
-					description: "会话标题或 ID 的子串（大小写不敏感）。",
+				type: "object",
+				properties: {
+					query: {
+						type: "string",
+						description: "会话标题或 ID 的子串（大小写不敏感）。",
+					},
+					limit: {
+						type: "number",
+						description: "最多返回条数，1–100，缺省 20。",
+					},
 				},
-				limit: {
-					type: "number",
-					description: "最多返回条数，1–100，缺省 20。",
-				},
+				required: ["query"],
 			},
 			output: { schema: { type: "string" }, render: renderText },
 			async execute(args: { query?: unknown; limit?: unknown }) {
@@ -240,11 +256,16 @@ export function apply(ctx: Context): void {
 				+ "回复必须通过本工具发送（私聊和群聊都一样）：每条新到用户消息只能成功发送一次，单次上限 3000 字；"
 				+ "发送成功即结束回合，不要重复调用。",
 			parameters: {
-				text: {
-					type: "string",
-					required: true,
-					description: "要发回 QQ 的回复正文（≤3000 字）。",
+				// JSON Schema 形状（顶层 type:"object"）：见 disposeSearch 注释 ——
+				// qoder 上游对工具 schema 校验严格，裸属性形状会整条车道 400。
+				type: "object",
+				properties: {
+					text: {
+						type: "string",
+						description: "要发回 QQ 的回复正文（≤3000 字）。",
+					},
 				},
+				required: ["text"],
 			},
 			output: { schema: { type: "string" }, render: renderText },
 			async execute(args: { text?: unknown }, exec: unknown) {
@@ -265,16 +286,18 @@ export function apply(ctx: Context): void {
 				+ "session 支持会话 ID、唯一前缀或标题（可用 search_sessions 先查）。"
 				+ "投递后对方会话自行处理并回复，回复留在对方会话里，不会发回 QQ。",
 			parameters: {
-				session: {
-					type: "string",
-					required: true,
-					description: "目标 DSH 会话的 ID、唯一前缀或标题。",
+				type: "object",
+				properties: {
+					session: {
+						type: "string",
+						description: "目标 DSH 会话的 ID、唯一前缀或标题。",
+					},
+					text: {
+						type: "string",
+						description: `要投递给对方的消息正文（≤${SEND_MAX_CHARS} 字）。`,
+					},
 				},
-				text: {
-					type: "string",
-					required: true,
-					description: `要投递给对方的消息正文（≤${SEND_MAX_CHARS} 字）。`,
-				},
+				required: ["session", "text"],
 			},
 			output: { schema: { type: "string" }, render: renderText },
 			async execute(args: { session?: unknown; text?: unknown }, exec: unknown) {
@@ -316,15 +339,18 @@ export function apply(ctx: Context): void {
 				+ "session 支持会话 ID、唯一前缀或标题（可用 search_sessions 先查）；"
 				+ "返回用户与助手的文本消息（助手只取正文，不含推理与工具调用）。",
 			parameters: {
-				session: {
-					type: "string",
-					required: true,
-					description: "目标 DSH 会话的 ID、唯一前缀或标题。",
+				type: "object",
+				properties: {
+					session: {
+						type: "string",
+						description: "目标 DSH 会话的 ID、唯一前缀或标题。",
+					},
+					limit: {
+						type: "number",
+						description: "返回最近多少条消息，1–100，缺省 20。",
+					},
 				},
-				limit: {
-					type: "number",
-					description: "返回最近多少条消息，1–100，缺省 20。",
-				},
+				required: ["session"],
 			},
 			output: { schema: { type: "string" }, render: renderText },
 			async execute(args: { session?: unknown; limit?: unknown }, exec: unknown) {
@@ -369,9 +395,12 @@ export function apply(ctx: Context): void {
 				+ "唤醒后的会话只能看到触发的那一条消息，需要上下文（之前谁说了什么）时用本工具。"
 				+ "返回按时间升序的最近消息列表，含发送者与文本。",
 			parameters: {
-				limit: {
-					type: "number",
-					description: "最近多少条，1–100，缺省 20。",
+				type: "object",
+				properties: {
+					limit: {
+						type: "number",
+						description: "最近多少条，1–100，缺省 20。",
+					},
 				},
 			},
 			output: { schema: { type: "string" }, render: renderText },

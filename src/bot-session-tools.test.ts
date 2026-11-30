@@ -141,6 +141,61 @@ function call(tools: Map<string, { def: unknown; dispose: () => void }>, name: s
 	return def.execute(args, exec) as Promise<string>;
 }
 
+describe("bot 工具 parameters 必须是合法 JSON Schema（2026-11-30 缺陷修复）", () => {
+	/** JSON Schema 的最小合法形状校验：顶层 type:"object" + properties 是对象。 */
+	function assertObjectSchema(schema: unknown): asserts schema is {
+		type: "object";
+		properties: Record<string, { type: string }>;
+		required?: string[];
+	} {
+		expect(schema, "parameters 必须是对象").toBeTypeOf("object");
+		const s = schema as Record<string, unknown>;
+		expect(s["type"], "顶层必须有 type:\"object\"（qoder 上游校验严格，缺了整条车道 400）").toBe("object");
+		expect(s["properties"], "properties 必须是对象").toBeTypeOf("object");
+		const required = s["required"];
+		if (required !== undefined) {
+			expect(Array.isArray(required), "required 必须是数组（JSON Schema 顶层形态）").toBe(true);
+		}
+	}
+
+	const TOOL_NAMES = ["search_sessions", "deliver_message", "send_to_session", "read_session", "qq_recent_history"];
+
+	it("五个 bot 工具的 parameters 全部是顶层 type:object 的 JSON Schema", () => {
+		fixture([{ route: "private:3187192488", session: "session-a", mode: "assistant" }], ["session-a"]);
+		const { tools } = run();
+		for (const name of TOOL_NAMES) {
+			const entry = tools.get(name);
+			expect(entry, `tool ${name} 未注册`).toBeTruthy();
+			const def = entry!.def as { parameters?: unknown };
+			assertObjectSchema(def.parameters);
+		}
+	});
+
+	it("deliver_message：text 为 string 且在顶层 required（必填从属性内平移而来）", () => {
+		fixture([{ route: "private:3187192488", session: "session-a", mode: "assistant" }], ["session-a"]);
+		const { tools } = run();
+		const def = tools.get("deliver_message")!.def as {
+			parameters: { type: string; properties: Record<string, { type: string }>; required?: string[] };
+		};
+		expect(def.parameters.properties["text"]).toEqual({ type: "string", description: expect.any(String) });
+		expect(def.parameters.required).toContain("text");
+		// 旧的非法形状（属性内 required:true）不得再出现。
+		expect((def.parameters.properties["text"] as Record<string, unknown>)["required"]).toBeUndefined();
+	});
+
+	it("其余工具的必填声明也在顶层 required 数组", () => {
+		fixture([{ route: "private:3187192488", session: "session-a", mode: "assistant" }], ["session-a"]);
+		const { tools } = run();
+		const defOf = (name: string) => tools.get(name)!.def as { parameters: { required?: string[]; properties: Record<string, unknown> } };
+		expect(defOf("search_sessions").parameters.required).toEqual(["query"]);
+		expect(defOf("send_to_session").parameters.required).toEqual(["session", "text"]);
+		expect(defOf("read_session").parameters.required).toEqual(["session"]);
+		// qq_recent_history 没有必填参数，不给 required（空数组合法但无意义）。
+		expect(defOf("qq_recent_history").parameters.required).toBeUndefined();
+		expect(defOf("qq_recent_history").parameters.properties["limit"]).toEqual({ type: "number", description: expect.any(String) });
+	});
+});
+
 describe("search_sessions", () => {
 	it("命中标题/ID 子串返回列表；无命中给提示", async () => {
 		fixture([], ["session-abc12345", "session-def67890"]);

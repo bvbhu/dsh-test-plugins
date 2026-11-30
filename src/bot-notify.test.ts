@@ -149,7 +149,11 @@ function fixture(
       ? parsed.sounds.map((s) => String((s as { url?: string }).url ?? s))
       : [];
   }
-  return { ctx, sent, emitSession, emitAgent, chimePoll, dispose: () => disposers.forEach((fn) => fn()) };
+  /** 模拟 bot-channel 帧到达（行内订阅 asOne:bot-message，与 bot-chat 同事件）。 */
+  function emitFrame(kind: "private" | "group", targetId: string, text: string): void {
+    for (const fn of listeners.get("asOne:bot-message") ?? []) fn({ messageType: kind, targetId, text });
+  }
+  return { ctx, sent, emitSession, emitAgent, emitFrame, chimePoll, dispose: () => disposers.forEach((fn) => fn()) };
 }
 
 describe("bot-notify 完成通知的发送门控（集成）", () => {
@@ -203,6 +207,63 @@ describe("bot-notify 完成通知的发送门控（集成）", () => {
     f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
     expect(f.sent).toHaveLength(1);
   });
+});
+
+describe("bot-notify 通知回话的消息形状（2026-11-30 缺陷修复）", () => {
+	/**
+	 * 宿主 adoptSessionEvent 对 user/message 事件的断言口径（从宿主源码核对）：
+	 * data.id 非空 string、data.role === "user"、source.kind 非空、content 是数组。
+	 * 旧实现只给 content + source，注入即抛 "session event lacks an identified
+	 * message"，会话被写坏 —— 这里按同一口径断言修复后的投递形状。
+	 */
+	/** 替身 agents：get 返回带 steer 捕获的 agent（inbox 为空让完成通知放行）。 */
+	function steerFixture() {
+		const steered: unknown[] = [];
+		const f = fixture();
+		f.ctx.agents = {
+			get: () => ({
+				agent: {
+					inbox: { nextTurn: [], nextStep: [] },
+					steer: (m: unknown) => steered.push(m),
+					followup: () => {},
+				},
+			}),
+		};
+		return { f, steered };
+	}
+
+	it("回复通知转进会话 → steer 的是带 id/role/source 的完整用户消息", async () => {
+		const { f, steered } = steerFixture();
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		expect(f.sent).toHaveLength(1); // 完成通知已发，进入等待窗口
+		f.emitFrame("private", "3187192488", "帮我加个功能");
+		expect(steered).toHaveLength(1);
+		const msg = steered[0] as {
+			id?: unknown;
+			role?: unknown;
+			content?: unknown;
+			source?: { kind?: unknown };
+		};
+		// adoptSessionEvent 的四条硬断言。
+		expect(typeof msg.id === "string" && msg.id !== "").toBe(true);
+		expect(msg.role).toBe("user");
+		expect(msg.source).toEqual({ kind: "user" });
+		expect(Array.isArray(msg.content)).toBe(true);
+		expect(msg.content).toEqual([{ type: "text", text: "帮我加个功能" }]);
+	});
+
+	it("无字回复（≤1 字符）走总结分支，不投递会话", async () => {
+		const { f, steered } = steerFixture();
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		f.emitFrame("private", "3187192488", "好");
+		expect(steered).toHaveLength(0);
+		expect(f.sent).toHaveLength(2); // 通知 + 总结
+		expect(f.sent[1]).toContain("会话");
+	});
 });
 
 /** 用户 m08493 定案：通知目标可配置多项（含群聊）。给一组路由写绑定表。 */

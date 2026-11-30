@@ -28,6 +28,9 @@ import type { AsOneCoreService } from "./core-service.js";
 import type { AsOneBotChannelService, AsOneBotConfigService } from "./bot-channel-service.js";
 import { handoffOnce } from "./bot-channel-service.js";
 import { bindingFor, chatKeyOf, loadBindings } from "./bot-bindings.js";
+// buildUserMessage 是纯函数（bot-relay.ts），构造带 id/role 的宿主用户消息；
+// 通知行与 bot-chat/bot-assistant 的投递形状保持一致（见 deliverToSession 注释）。
+import { buildUserMessage } from "./bot-relay.js";
 
 /** 通知接收账号缺省值（bot.notify.qq 未配置时使用；用户 m08493 定案：多目标 + 群聊）。 */
 const OWNER_QQ_FALLBACK = "3187192488";
@@ -548,16 +551,23 @@ export function apply(ctx: Context): void {
 		};
 	}, "@bvbhu/as-one/bot-notify: chime routes");
 
-	/** 把主人输入转进会话：steer 优先，followup 兜底；Agent 不接受输入就回话告知。 */
+	/**
+	 * 把主人输入转进会话：steer 优先，followup 兜底；Agent 不接受输入就回话告知。
+	 *
+	 * 消息形状必须经 buildUserMessage（带 id/role）：宿主 adoptSessionEvent 对
+	 * user/message 事件断言 `data.id` 为非空 string 且 `data.role === "user"`
+	 * （报错文案 "session event lacks an identified message"）。旧实现只给
+	 * content + source，注入的事件过不了校验、会话被写坏（2026-11-30 缺陷修复，
+	 * 形状与 bot-relay / bot-session-tools 的投递对齐）。
+	 */
 	const deliverToSession = (sessionId: string, text: string): void => {
 		const agent = rawAgentOf(agents, sessionId);
 		if (!agent || typeof agent !== "object") {
 			sendOwner(`会话 ${labelOf(sessionId)} 现在没打开，投不进去：先在 DSH 里打开它，再回复通知。`);
 			return;
 		}
-		const outgoing = { content: [{ type: "text", text }], source: { kind: "user" } };
 		try {
-			handoffOnce(agent, outgoing);
+			handoffOnce(agent, buildUserMessage(text));
 		} catch (err) {
 			ctx.logger?.warn?.(`[as-one] bot-notify deliver failed (${sessionId}):`, err);
 			sendOwner(`投递到会话 ${labelOf(sessionId)} 失败：${String(err)}`);
