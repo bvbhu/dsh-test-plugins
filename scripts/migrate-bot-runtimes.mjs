@@ -230,13 +230,22 @@ export function relatedProcesses(processes, selfPid = process.pid) {
 	const excluded = (row) => scriptChain.has(row.pid)
 		|| row.pid === selfPid
 		|| (/\b(?:node|powershell|pwsh|cmd|conhost)(?:\.exe)?\b/i.test(row.name) && /migrate-bot-runtimes\.mjs/i.test(row.command));
-	const roots = processes.filter((row) => !excluded(row) && /\b(?:DeepSeek Harness|dsh(?:\.exe)?|electron|SnowLuma|Yunzai|redis-server|memurai)(?:\.exe)?\b/i.test(`${row.name} ${row.command}`));
+	/**
+	 * Electron 的崩溃上报子进程（QQ / VS Code / DSH 都有）命令行固定带
+	 * `--annotation=prod=Electron`，会被下面 `electron` 兜底规则误判成 DSH：
+	 * 2026-11-30 用户实测报出 QQ.exe 与 VS Code 的 crashpad_handler，把迁移
+	 * 一直挡在预检。它不监听端口、不持有 as-one.db，也不是要先停的业务进程，
+	 * **一律排除**；真正的 DSH 主进程仍由 `DeepSeek Harness` 命中，不会漏检。
+	 */
+	const isCrashpad = (row) => /--type=crashpad-handler|--monitor-self-annotation=ptype=crashpad-handler/i.test(row.command)
+		|| /^crashpad_handler(?:\.exe)?$/i.test(row.name);
+	const roots = processes.filter((row) => !excluded(row) && !isCrashpad(row) && /\b(?:DeepSeek Harness|dsh(?:\.exe)?|electron|SnowLuma|Yunzai|redis-server|memurai)(?:\.exe)?\b/i.test(`${row.name} ${row.command}`));
 	const selected = new Map(roots.map((row) => [row.pid, row]));
 	let changed = true;
 	while (changed) {
 		changed = false;
 		for (const row of processes) {
-			if (!excluded(row) && !selected.has(row.pid) && selected.has(row.ppid)) { selected.set(row.pid, row); changed = true; }
+			if (!excluded(row) && !isCrashpad(row) && !selected.has(row.pid) && selected.has(row.ppid)) { selected.set(row.pid, row); changed = true; }
 		}
 	}
 	return [...selected.values()].map((row) => ({ pid: row.pid, name: row.name })).sort((a, b) => a.pid - b.pid);
@@ -334,7 +343,15 @@ export async function runMigration(options, deps = {}) {
 		for (const entry of plan.entries) {
 			if (entry.directory) continue;
 			const target = join(staging, entry.rel);
-			if (!existsSync(target) || statSync(entry.source).size !== statSync(target).size || hashFile(entry.source) !== hashFile(target)) throw new Error(`迁移后校验失败：${entry.rel}`);
+			// 错误信息带上实际 size/hash：整目录复制几千个文件时，「校验失败」但不说
+			// 差在哪，只能靠猜（2026-11-30 用户实测 .git/config 就卡在这里）。
+			if (!existsSync(target)) throw new Error(`迁移后校验失败：${entry.rel}（目标不存在）`);
+			const sourceStat = statSync(entry.source);
+			const targetStat = statSync(target);
+			if (sourceStat.size !== targetStat.size) throw new Error(`迁移后校验失败：${entry.rel}（大小 src=${sourceStat.size} dst=${targetStat.size}）`);
+			const sourceHash = hashFile(entry.source);
+			const targetHash = hashFile(target);
+			if (sourceHash !== targetHash) throw new Error(`迁移后校验失败：${entry.rel}（同为 ${sourceStat.size} B，hash src=${sourceHash.slice(0, 12)} dst=${targetHash.slice(0, 12)}）`);
 			verified++;
 		}
 		if (existsSync(options.targetRoot)) rmSync(options.targetRoot, { recursive: true });

@@ -88,6 +88,33 @@ function testRelatedProcesses() {
 		{ pid: 10, ppid: 0, name: "Yunzai.exe", command: "app/app.js" },
 	];
 	check("独立 Yunzai 进程被发现", relatedProcesses(standaloneYunzai, 999).some((row) => row.pid === 10));
+
+	// 2026-11-30 用户实测：QQ 与 VS Code 的崩溃上报子进程命令行都带
+	// `--annotation=prod=Electron`，旧判据把它们当成 DSH，迁移永远过不了预检。
+	const otherElectronCrashpads = [
+		{
+			pid: 20,
+			ppid: 21,
+			name: "crashpad_handler.exe",
+			command: '"D:\\Program Files\\QQNT\\crashpad_handler.exe" --no-rate-limit --database=C:\\QQ\\Crashpad --annotation=prod=Electron',
+		},
+		{
+			pid: 22,
+			ppid: 23,
+			name: "Code.exe",
+			command: '"D:\\Program Files\\Microsoft VS Code\\Code.exe" --type=crashpad-handler --annotation=prod=Electron',
+		},
+	];
+	check("其它 Electron 应用的 crashpad 不算 DSH", relatedProcesses(otherElectronCrashpads, 999).length === 0);
+
+	// 真 DSH 在跑时仍要阻断，但它自己的 crashpad 子进程不该让报错列表变长。
+	const dshWithCrashpad = [
+		{ pid: 30, ppid: 0, name: "DeepSeek Harness.exe", command: "DeepSeek Harness" },
+		{ pid: 31, ppid: 30, name: "crashpad_handler.exe", command: "--type=crashpad-handler --annotation=prod=Electron" },
+	];
+	const dshFound = relatedProcesses(dshWithCrashpad, 999);
+	check("DSH 主进程仍被发现", dshFound.some((row) => row.pid === 30));
+	check("DSH 的 crashpad 子进程不参与阻断", !dshFound.some((row) => row.pid === 31));
 }
 
 async function testDefaultScan() {
