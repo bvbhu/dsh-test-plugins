@@ -410,35 +410,9 @@ export const SETTING_FIELDS: SettingFieldSpec[] = [
  * 缺键时由 getBotSettings 播种并回显(与 getSettings 同语义)。
  */
 export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
-  // SnowLuma OneBot v11 正向 WS 托管(src/bot-channel-row.ts)。
-  {
-    key: "bot.channel.snowLuma.autoStart",
-    def: "1",
-    kind: "bool",
-    label: "SnowLuma · 自启动",
-  },
-  {
-    key: "bot.channel.snowLuma.port",
-    def: "63717",
-    kind: "int",
-    label: "SnowLuma · 端口",
-    min: 1,
-    max: 65535,
-  },
-  {
-    key: "bot.channel.snowLuma.dir",
-    def: "D:\\projects\\bot\\SnowLuma-v1.14.13-win-x64-lite",
-    kind: "str",
-    label: "SnowLuma · 目录",
-  },
-  {
-    key: "bot.channel.snowLuma.heartbeatMs",
-    def: "60000",
-    kind: "int",
-    label: "SnowLuma · 心跳间隔（毫秒）",
-    min: 5000,
-    max: 3600000,
-  },
+  // SnowLuma（OneBot v11）托管配置已彻底移除（用户 m11099/m11110 定案，
+  // 2026-12-01）：bot.channel.snowLuma.* 四个字段连同 bot-channel 行的托管逻辑
+  // 一起下线，表里不再登记；QQ 通道改走官方机器人（bot.channel.qqbot.*）。
   // Yunzai 托管(src/bot-mhy-row.ts)。
   {
     key: "bot.mhy.yunzai.dir",
@@ -479,6 +453,65 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
     def: "00:02",
     kind: "str",
     label: "签到 · 时刻（HH:MM）",
+  },
+  // ── Bot 设置页改造（docs/bot-settings-page-impl.md「一」，2026-12-01）──
+  // Yunzai 卡：主人 / 独立通知目标 / 聊天人设 / 聊天工作区。后端 resolveConfig
+  // 读这四键；notify.targets 空数组=尊重删空，缺键=回退全局 bot.notify.targets。
+  {
+    key: "bot.mhy.master",
+    def: "",
+    kind: "str",
+    label: "主人 QQ",
+  },
+  {
+    key: "bot.mhy.notify.targets",
+    def: "[]",
+    kind: "json",
+    label: "通知接收目标（人+群）",
+  },
+  {
+    key: "bot.mhy.persona",
+    def: "",
+    kind: "str",
+    label: "聊天人设文件（空=不注入）",
+  },
+  {
+    key: "bot.mhy.workspace",
+    def: "",
+    kind: "str",
+    label: "聊天工作区（空=不自动建会话）",
+  },
+  // 模式说明文本：替换原提示词文件（prompts）逻辑，三种模式各自一段说明。
+  {
+    key: "bot.mode.chat.desc",
+    def: "",
+    kind: "str",
+    label: "模式说明 · 聊天",
+  },
+  {
+    key: "bot.mode.assistant.desc",
+    def: "",
+    kind: "str",
+    label: "模式说明 · 助理",
+  },
+  {
+    key: "bot.mode.super.desc",
+    def: "",
+    kind: "str",
+    label: "模式说明 · 超级助理",
+  },
+  // 按模式人设：助理/超级助理各自可选库内人设文件；空=不注入。
+  {
+    key: "bot.mode.assistant.persona",
+    def: "",
+    kind: "str",
+    label: "助理人设文件（空=不注入）",
+  },
+  {
+    key: "bot.mode.super.persona",
+    def: "",
+    kind: "str",
+    label: "超级助理人设文件（空=不注入）",
   },
   // 通知目标改由 bot.notify.targets（私聊 / 群聊多目标，JSON 字符串）提供；
   // 旧 bot.owner.qq 与 bot.mhy.signin.ownerQQ 只做后端兼容，不在设置页再暴露（m08493）。
@@ -556,13 +589,7 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
       { value: "notify-intervention", label: "干预通知" },
     ],
   },
-  // Qoder 积分用尽后的展示到期（用户 m11099 定案）：仅在既有 addOn 链路
-  // ①明细 → ②锚点补丁 → ③签到流水 → ④FIFO 全部算不出时生效，再回退上游
-  // 套餐 expiresAt。空/非法格式 = 未设置。
-  {
-    key: "bot.qoder.manualExpiry",
-    def: "",
-    kind: "str",
-    label: "Qoder · 手动到期时间（积分用尽后展示，格式 YYYY-MM-DD）",
-  },
+  // Qoder 手动到期（用户 m05365 定案）：不再新增 Qoder 专用设置项 —— 直接复用
+  // 现有「调度优先级」P2 档（`scheduler.rules_p2`）里 provider=qoder 规则的到期日。
+  // 读取见 panel/qoder.ts 的 manualExpiryFromTierRules。
 ];

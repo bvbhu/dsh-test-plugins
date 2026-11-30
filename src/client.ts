@@ -18,7 +18,6 @@ import { LOCALE_NS, en, zh } from "./client/locales.js";
 import { AsOnePanelIcon, AsOnePanelPage } from "./client/panel.js";
 import { AsOneCurrentModelBadge } from "./client/routeBadge.js";
 import {
-  BotChannelRowConfig,
   BotMhyRowConfig,
   ExternalPortRowConfig,
 } from "./client/rowConfig.js";
@@ -91,7 +90,6 @@ export function apply(ctx: Context, _config: Record<string, unknown> = {}): void
   // (README:「a bundle that is off shows no configure control」)。
   for (const [rowId, component] of [
     ["as-one-external-port", ExternalPortRowConfig],
-    ["as-one-bot-channel", BotChannelRowConfig],
     ["as-one-bot-mhy", BotMhyRowConfig],
   ] as const) {
     ctx.effect(() =>

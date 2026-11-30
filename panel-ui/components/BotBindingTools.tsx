@@ -2,7 +2,6 @@
  * Bot 绑定行的扩展控件（task-15）：
  * - 绑定级人设 / 模式说明选择器（四态：继承默认 / 不注入 / 库文件 / 自定义路径）+ 上传入口；
  * - 文件库管理（persona / audio / prompt，导入、重命名、删除）；
- * - SL / Yunzai 迁移说明卡（默认扫描 / --execute 手动执行，纯命令展示）；
  * - 一键新建 DSH 会话（createAndBindBotSession 原子返回真实 ID 与当前 route 绑定结果）。
  *
  * 全部走 rendererApi（panel/overview.ts 实现）；不绕过面板数据层。
@@ -14,7 +13,6 @@ import { rendererApi } from "../api";
 import type {
   BotFileEntry,
   BotFileKind,
-  BotMigrationKind,
   BotSessionMode,
   BotBindingView,
 } from "../api";
@@ -219,12 +217,12 @@ export function BotFileLibraryCard(props: {
   return (
     <section className="card setting-card" id="bot-file-library">
       <div className="card-head">
-        <h2>人设 / 提示词文件库</h2>
+        <h2>人设 / 提示音文件库</h2>
         <span className="card-count-pill">{list.length} 个文件</span>
       </div>
       <p className="setting-card-intro">
-        库目录：<code>~/.as-one/personas</code> · <code>~/.as-one/audio</code> · <code>~/.as-one/prompts</code>。
-        人设/模式说明在绑定行里选「库文件」即可引用；绑定里存的是库内相对名，重命名会同步更新引用。
+        库目录：<code>~/.as-one/personas</code> · <code>~/.as-one/audio</code>。
+        人设在模式卡/绑定行里选「库文件」引用；绑定里存的是库内相对名，重命名会同步更新引用。
       </p>
       <div className="kv-grid">
         <span className="k">类型</span>
@@ -234,9 +232,8 @@ export function BotFileLibraryCard(props: {
             value={tab}
             busy={props.busy}
             options={[
-              { value: "persona", label: "人设", description: ".md / .txt" },
+              { value: "persona", label: "人设", description: ".md / .markdown / .txt" },
               { value: "audio", label: "提示音", description: ".mp3 / .wav / .ogg / .m4a / .flac" },
-              { value: "prompt", label: "模式说明", description: ".md / .txt" },
             ]}
             onChange={(next) => setTab(next as BotFileKind)}
           />
@@ -309,44 +306,6 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-}
-
-/* ── SL / Yunzai 整目录迁移卡 ─────────────────────────────────────────── */
-
-export function BotMigrationCard(): React.JSX.Element {
-  const commandFor = (kind: BotMigrationKind, execute: boolean): string =>
-    `node scripts/migrate-bot-runtimes.mjs --kind ${kind} --source "D:\\path\\to\\${kind === "yunzai" ? "Yunzai\\app" : "SnowLuma"}"${execute ? " --execute" : ""}`;
-
-  return (
-    <section className="card setting-card" id="bot-dir-migration">
-      <div className="card-head">
-        <h2>SL / Yunzai 迁移脚本</h2>
-      </div>
-      <p className="setting-card-intro">
-        迁移由仓库脚本 <code>scripts/migrate-bot-runtimes.mjs</code> 完成，请在 DSH 运行环境中手动执行。
-        默认只扫描；显式加 <code>--execute</code> 才复制。目标为 <code>~/.as-one/runtimes/{`{snowluma|yunzai}`}/</code>，
-        逐文件大小 + SHA256 校验通过后才更新配置；任何复制/校验失败都不更新配置。
-      </p>
-      <div className="hint">
-        执行前必须正常停止 DSH、SnowLuma、Yunzai 与 Redis，并确认端口 63716、63717、2536、6379 全部释放。
-        脚本发现相关进程或任一端口占用会拒绝执行，不会 stop/kill，也不会自动启动或重启。
-      </div>
-      <div className="hint">
-        Yunzai 源目录应指向含 <code>app.js</code> 的 <code>app</code>；目标为 <code>~/.as-one/runtimes/yunzai/app</code>，
-        同级 <code>redis</code>、<code>login</code>、顶层启动/登录脚本会一并复制。硬链接会展开为独立文件，相对符号链接递归复制、越界链接报错；
-        <code>node_modules</code> 等目录默认也会复制；如需排除，请显式加 <code>--exclude-dir</code> / <code>--exclude-file</code>。
-      </div>
-      {(["yunzai", "snowluma"] as BotMigrationKind[]).map((kind) => (
-        <div className="bot-migration-block" key={kind}>
-          <div className="k">{kind === "yunzai" ? "Yunzai" : "SnowLuma"} 默认扫描</div>
-          <pre className="bot-migration-command"><code>{commandFor(kind, false)}</code></pre>
-          <div className="k">停止相关服务并确认端口释放后，显式执行</div>
-          <pre className="bot-migration-command"><code>{commandFor(kind, true)}</code></pre>
-        </div>
-      ))}
-      <div className="hint">页面不提供复制执行入口；请从上述命令开始，先看扫描结果，再决定是否加 --execute。</div>
-    </section>
-  );
 }
 
 /* ── 一键新建会话表单 ─────────────────────────────────────────────────── */

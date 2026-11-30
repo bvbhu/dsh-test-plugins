@@ -127,26 +127,69 @@ export function personaPrefixOf(text: string): string {
 	return `${PERSONA_HEADER}\n${t}\n\n`;
 }
 
-/** bindingPromptPrefixOf 的注入选项（全局默认人设回落）。 */
+/** bindingPromptPrefixOf 的注入选项（全局默认人设回落 + bot_setting 模式说明/人设）。 */
 export interface BindingPromptOptions {
 	/** 全局默认人设前缀（bot.persona.path 启用时的 personaPrefix()）；缺省视为无。 */
 	globalPersonaPrefix?: () => string;
+	/**
+	 * bot_setting 读取器（用户 2026-12-01 定案，docs/bot-settings-page-impl.md §三.5）：
+	 * 模式说明读 `bot.mode.*.desc`，人设读 `bot.mhy.persona` /
+	 * `bot.mode.assistant.persona` / `bot.mode.super.persona`。
+	 * 缺省（undefined）时全部回落到内置默认/全局人设，行为不变。
+	 */
+	settings?: (key: string) => string | undefined;
+	/** 人设文件目录（缺省 ~/.as-one/personas；文件库里的相对名落这里）。 */
+	personasDir?: string;
+}
+
+/** 模式 → 设置页「模式说明」键（用户 2026-12-01 定案）。 */
+export function modeDescKeyOf(mode: BotBindMode): string {
+	return `bot.mode.${mode}.desc`;
+}
+
+/** 模式 → 设置页「人设」键（聊天用 bot.mhy.persona；助理/超级助理按模式分列）。 */
+export function modePersonaKeyOf(mode: BotBindMode): string {
+	return mode === "chat" ? "bot.mhy.persona" : mode === "group-assistant" ? "bot.mode.assistant.persona" : "bot.mode.super.persona";
+}
+
+/** 人设文件目录：调用方注入优先，缺省 <as-one 根目录>/personas。 */
+function personasDirOf(opts: BindingPromptOptions | undefined): string {
+	const injected = String(opts?.personasDir ?? "").trim();
+	return injected !== "" ? injected : join(asOneHome(), "personas");
 }
 
 /**
- * 绑定级两段提示词前缀（用户 2026-11-30 定案：模式说明 + 人设卡，独立可配）。
+ * 模式说明文本（用户 2026-12-01 定案）：`bot.mode.*.desc` 非空优先；
+ * 未配置 → 回落内置 DEFAULT_MODE_PROMPTS（保持旧行为）。
+ */
+export function modeDescTextOf(mode: BotBindMode, opts?: BindingPromptOptions): string {
+	const raw = String(opts?.settings?.(modeDescKeyOf(mode)) ?? "").trim();
+	return raw !== "" ? raw : (DEFAULT_MODE_PROMPTS[mode] ?? "");
+}
+
+/** 模式人设段落：文件名（含扩展名）→ 内容 → 【人设】段落；未配置/读不到 → 空串。 */
+export function modePersonaPrefixOf(mode: BotBindMode, opts?: BindingPromptOptions): string {
+	const name = String(opts?.settings?.(modePersonaKeyOf(mode)) ?? "").trim();
+	if (name === "") return "";
+	return personaPrefixOf(readPromptFile(resolveBindingPath(join(personasDirOf(opts), name))));
+}
+
+/**
+ * 绑定级两段提示词前缀（用户 2026-11-30 定案：模式说明 + 人设卡，独立可配；
+ * 2026-12-01 修订：模式说明改读 bot.mode.*.desc、人设改读 bot.mhy.persona /
+ * bot.mode.assistant.persona / bot.mode.super.persona，绑定级字段仍最高优先）。
  *
- * - 模式说明：undefined = 继承内置 DEFAULT_MODE_PROMPTS[mode]；"" = 显式不注入模式段；
- *   "mode:<m>" = 指定内置说明；非空 = 读文件替换内置文案；
- * - 人设卡：personaPath 缺省 = 继承全局默认（opts.globalPersonaPrefix）；
- *   "" = 不注入；非空 = 本绑定文件；
+ * - 模式说明：绑定 modePromptPath 定义时按绑定（undefined=设置页 desc / 内置、
+ *   ""=不注入、"mode:<m>"=指定内置、非空=读文件）；未定义 → 设置页 desc → 内置；
+ * - 人设卡：绑定 personaPath 定义时按绑定（""=不注入、非空=本绑定文件）；
+ *   未定义 → 模式人设键（bot.mhy.persona / bot.mode.*.persona）→ 全局默认；
  * - 两段各自为空则不拼；文件按 mtime 缓存，下一条消息热切换。
  */
 export function bindingPromptPrefixOf(binding: BotBinding, opts?: BindingPromptOptions): string {
-	// undefined 与 "" 语义不同：undefined=继承内置说明，""=显式不注入模式段。
+	// undefined 与 "" 语义不同：undefined=继承设置页/内置说明，""=显式不注入模式段。
 	const customMode = binding.modePromptPath === undefined ? undefined : String(binding.modePromptPath).trim();
 	const modeText = customMode === undefined
-		? (DEFAULT_MODE_PROMPTS[binding.mode] ?? "")
+		? modeDescTextOf(binding.mode, opts)
 		: customMode === ""
 			? ""
 			: customMode.startsWith("mode:")
@@ -155,8 +198,9 @@ export function bindingPromptPrefixOf(binding: BotBinding, opts?: BindingPromptO
 	const modeSegment = modeText !== "" ? `【模式说明】\n${modeText}\n\n` : "";
 	let personaSegment = "";
 	if (binding.personaPath === undefined) {
-		// 全局 bot-persona 已返回「【人设】…」完整段落，不能二次包装。
-		personaSegment = opts?.globalPersonaPrefix?.() ?? "";
+		// 用户 2026-12-01 定案：先模式人设（bot.mhy.persona / bot.mode.*.persona），
+		// 未配置再回落全局默认（bot-persona 已返回「【人设】…」完整段落，不能二次包装）。
+		personaSegment = modePersonaPrefixOf(binding.mode, opts) || (opts?.globalPersonaPrefix?.() ?? "");
 	} else if (binding.personaPath !== "") {
 		personaSegment = personaPrefixOf(readPromptFile(resolveBindingPath(binding.personaPath)));
 	}

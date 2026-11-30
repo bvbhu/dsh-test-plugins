@@ -153,25 +153,6 @@ export function ExternalPortRowConfig({ t, view }: RowProps): React.JSX.Element 
   );
 }
 
-/** bot-channel 行:QQ 通道(SnowLuma)配置(bot_setting 表)。 */
-export function BotChannelRowConfig({ t, view }: RowProps): React.JSX.Element {
-  if (view === "summary") return <>{t("rowConfig.botChannel")}</>;
-  const load = (): Promise<PanelBotSettingsRead> => fetchBotSettings();
-  return (
-    <RowConfigForm
-      t={t}
-      load={load}
-      save={saveBotSettings}
-      fields={[
-        { key: "bot.channel.snowLuma.autoStart", label: t("rowConfig.snowLumaAutoStart"), kind: "bool" },
-        { key: "bot.channel.snowLuma.port", label: t("rowConfig.snowLumaPort"), kind: "int" },
-        { key: "bot.channel.snowLuma.dir", label: t("rowConfig.snowLumaDir"), kind: "text" },
-        { key: "bot.channel.snowLuma.heartbeatMs", label: t("rowConfig.snowLumaHeartbeat"), kind: "int" },
-      ]}
-    />
-  );
-}
-
 /** bot-mhy 行:云崽签到配置(bot_setting 表)。 */
 export function BotMhyRowConfig({ t, view }: RowProps): React.JSX.Element {
   if (view === "summary") return <>{t("rowConfig.botMhy")}</>;

@@ -4,7 +4,7 @@
  * 两行 import 各自 resolver（公开导出）不违反行隔离——测试不是行。
  */
 import { describe, expect, it } from "vitest";
-import { resolveSnowLumaConfig } from "./bot-channel-row.js";
+import { resolveQqbotCredential } from "./bot-channel-row.js";
 import { resolveConfig as resolveMhyConfig } from "./bot-mhy-row.js";
 
 /** 假 bot_setting 表：key → v，get 返回 {v} 与真实 repo 同形。 */
@@ -19,44 +19,23 @@ function fakeBotSetting(rows: Record<string, string> = {}) {
   };
 }
 
-describe("bot-channel resolveSnowLumaConfig：只读 bot_setting", () => {
-  it("缺省值：autoStart 开、默认端口/目录/心跳", () => {
+describe("bot-channel resolveQqbotCredential：只读 bot_setting（QQ 官方机器人凭据）", () => {
+  it("缺省：appId/secret 均为空串（缺凭据由行 warn 后不连）", () => {
     const db = fakeBotSetting();
-    const cfg = resolveSnowLumaConfig(db);
-    expect(cfg.autoStart).toBe(true);
-    expect(cfg.port).toBe(63717);
-    expect(cfg.dir).toBe("D:\\projects\\bot\\SnowLuma-v1.14.13-win-x64-lite");
-    expect(cfg.heartbeatMs).toBe(60_000);
-    expect(db.reads).toContain("bot.channel.snowLuma.autoStart");
-    expect(db.reads).toContain("bot.channel.snowLuma.port");
-    expect(db.reads).toContain("bot.channel.snowLuma.dir");
-    expect(db.reads).toContain("bot.channel.snowLuma.heartbeatMs");
+    expect(resolveQqbotCredential(db)).toEqual({ appId: "", secret: "" });
+    expect(db.reads).toContain("bot.channel.qqbot.appId");
+    expect(db.reads).toContain("bot.channel.qqbot.secret");
   });
 
-  it("bot_setting 显式值生效（autoStart=0 / 端口 / 目录 / 心跳钳制）", () => {
-    const cfg = resolveSnowLumaConfig(
-      fakeBotSetting({
-        "bot.channel.snowLuma.autoStart": "0",
-        "bot.channel.snowLuma.port": "12345",
-        "bot.channel.snowLuma.dir": "D:\\custom\\SnowLuma",
-        "bot.channel.snowLuma.heartbeatMs": "999999999",
-      }),
-    );
-    expect(cfg.autoStart).toBe(false);
-    expect(cfg.port).toBe(12345);
-    expect(cfg.dir).toBe("D:\\custom\\SnowLuma");
-    expect(cfg.heartbeatMs).toBe(3_600_000);
-  });
-
-  it("非法端口回落默认；心跳低于下限钳到下限", () => {
-    const cfg = resolveSnowLumaConfig(
-      fakeBotSetting({
-        "bot.channel.snowLuma.port": "99999",
-        "bot.channel.snowLuma.heartbeatMs": "1",
-      }),
-    );
-    expect(cfg.port).toBe(63717);
-    expect(cfg.heartbeatMs).toBe(5_000);
+  it("显式值生效并 trim", () => {
+    expect(
+      resolveQqbotCredential(
+        fakeBotSetting({
+          "bot.channel.qqbot.appId": " 1906587396 ",
+          "bot.channel.qqbot.secret": " abc ",
+        }),
+      ),
+    ).toEqual({ appId: "1906587396", secret: "abc" });
   });
 });
 
@@ -107,5 +86,48 @@ describe("bot-mhy resolveConfig：只读 bot_setting（签到直推目标走 not
       }),
     );
     expect(cfg.notifyTargets).toEqual([{ kind: "group", id: "20002" }]);
+  });
+
+  it("用户 2026-12-01 定案：bot.mhy.master/notify.targets/persona/workspace 生效", async () => {
+    const cfg = await resolveMhyConfig(
+      fakeBotSetting({
+        "bot.mhy.master": " 10001 ",
+        "bot.mhy.notify.targets": JSON.stringify([{ kind: "private", id: "10001" }, { kind: "group", id: "20002", remark: "测试群" }]),
+        "bot.mhy.persona": "大肥鱼.md",
+        "bot.mhy.workspace": "D:\\projects\\as-one",
+        "bot.mhy.qqbot.token": "1905667918:S",
+      }),
+    );
+    expect(cfg.masterQQ).toBe("10001");
+    expect(cfg.notifyTargets).toEqual([
+      { kind: "private", id: "10001" },
+      { kind: "group", id: "20002", remark: "测试群" },
+    ]);
+    expect(cfg.chatPersona).toBe("大肥鱼.md");
+    expect(cfg.chatWorkspace).toBe("D:\\projects\\as-one");
+    expect(cfg.qqbotToken).toBe("1905667918:S");
+  });
+
+  it("bot.mhy.notify.targets 空数组=尊重删空（不回退全局）；缺键才回退", async () => {
+    const empty = await resolveMhyConfig(
+      fakeBotSetting({ "bot.mhy.notify.targets": "[]", "bot.notify.targets": JSON.stringify([{ kind: "private", id: "9" }]) }),
+    );
+    expect(empty.notifyTargets).toEqual([]); // 删空生效
+
+    const missing = await resolveMhyConfig(
+      fakeBotSetting({ "bot.notify.targets": JSON.stringify([{ kind: "private", id: "9" }]) }),
+    );
+    expect(missing.notifyTargets).toEqual([{ kind: "private", id: "9" }]); // 缺键回退全局
+  });
+
+  it("master 缺省回退 bot.owner.qq；非法 targets JSON 回退全局", async () => {
+    const cfg = await resolveMhyConfig(
+      fakeBotSetting({
+        "bot.owner.qq": "3187192488",
+        "bot.mhy.notify.targets": "{bad json",
+      }),
+    );
+    expect(cfg.masterQQ).toBe("3187192488");
+    expect(cfg.notifyTargets.length).toBeGreaterThan(0);
   });
 });

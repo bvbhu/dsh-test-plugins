@@ -491,7 +491,7 @@ describe("bot_setting(bot 组配置独立表,与 setting 同形)", () => {
 	it("entries 按前缀批量读(bot.tier. 一族一键)", () => {
 		db.botSetting.set("bot.tier.qq_official", "1");
 		db.botSetting.set("bot.tier.qq_internal", "2");
-		db.botSetting.set("bot.channel.snowLuma.port", "3000");
+		db.botSetting.set("bot.mhy.yunzai.port", "3000");
 		expect(db.botSetting.entries("bot.tier.").map((r) => r.k)).toEqual([
 			"bot.tier.qq_internal",
 			"bot.tier.qq_official",

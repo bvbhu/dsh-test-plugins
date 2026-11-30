@@ -19,20 +19,12 @@
 import React from "react";
 import { rendererApi } from "../api";
 import type {
-  CheckinChannelStatus,
-  CheckinOverview,
   GatewayStatus,
   InflightLogicalGroup,
   RecentRequest,
   RuntimeSnapshot,
 } from "../api";
 import { fmtCount, fmtDuration } from "../format";
-import {
-  checkinDone,
-  checkinProgress,
-  checkinSignedText,
-  formatCheckinCreditInline,
-} from "@as-one/panel/src/checkin-chip-format.js";
 
 /** 「直连」文案:逻辑模型为空 = 客户端直接调真实模型。 */
 const DIRECT_LABEL = "直连";
@@ -135,74 +127,6 @@ function truncate(text: string, max: number): string {
     .sort((a, b) => b.n - a.n || a.real_model.localeCompare(b.real_model));
 }
 
-/** 单渠道签到状态行(总览「每日签到」卡)。 */
-function CheckinRow({ c }: { c: CheckinChannelStatus }): React.JSX.Element {
-  let state = "已签";
-  let cls = "ok";
-  if (!c.supported) {
-    state = "不支持";
-    cls = "na";
-  } else if (c.error) {
-    state = "查询失败";
-    cls = "err";
-  } else if (c.accounts === 0) {
-    // 支持签到但一个账号都没有:确定状态,不是「查不到」。
-    state = "无账号";
-    cls = "na";
-  } else if (c.checkedIn === null) {
-    state = "未知";
-    cls = "na";
-  } else {
-    // 状态词走共享纯函数(**总览卡与渠道 chip 同一份**):
-    // 「2/3 已签」/「0/3 未签」。以前这里 `checkedIn === 0` 也拼「已签」,
-    // 于是出现「0/2 已签」这种自相矛盾的状态(2026-11-14 用户截图)。
-    state = checkinSignedText(c);
-    cls = checkinDone(c) ? "ok" : "warn";
-  }
-
-  // 2026-11-17 用户定案：签到行**只显示两样东西** —— 是否签到（state）+ 本次可领积分。
-  // reason（「可领取 N 积分(干跑,未写)」这类上游原文）、连签天数、error 文案一律不写，
-  // 既不做可见文本也不塞进 title，避免把内部风控/干跑口径暴露给使用者。
-  const meta: string[] = [];
-  const credit = formatCheckinCreditInline(c);
-  if (credit !== null) meta.push(`今日 ${credit}`);
-
-  return (
-    <div className="ov-checkinRow">
-      <span className="ov-checkinName">{c.label}</span>
-      <span className={`ov-checkinState is-${cls}`}>{state}</span>
-      <span className="ov-checkinMeta">{meta.join(" · ")}</span>
-    </div>
-  );
-}
-
-/**
- * 总览「每日签到」隐藏的渠道。
- *
- * ⚠️ 2026-11-08 **清空**:WorkBuddy 已重新在「模型 → 渠道」页显性化(用户定案),
- * 总览的签到行同时恢复显示。风险由**代码级缓解**(账号节流 / 首用自检 / 11140 熔断)
- * 承担;界面上的风控提示已在 2026-11-15 按用户定案移除。
- * 保留这个集合(空集)是因为过滤逻辑本身还有用:将来若要临时隐藏某渠道,
- * 加一行即可,不必再改渲染流程。
- */
-const HIDDEN_CHECKIN_ROWS = new Set<string>();
-
-/**
- * 展示口径:过滤掉隐藏渠道 + **0 账号的渠道**(头部计数与行列表共用同一份)。
- *
- * ⚠️ 0 账号过滤(2026-11-09 用户定案「accounts === 0 直接隐藏行」):
- * 一个还没导入账号的渠道,签到状态是「未知」而不是「有问题」——摆一行
- * 「未知 / 该渠道没有带令牌的凭据」既占位又像故障。后端也已经不返回它,
- * 这里再挡一层,保证计数分母永远等于看得见的行数。
- */
-function shownCheckinChannels(
-  channels: CheckinChannelStatus[] | undefined,
-): CheckinChannelStatus[] {
-  return (channels ?? []).filter(
-    (c) => !HIDDEN_CHECKIN_ROWS.has(c.provider) && c.accounts > 0,
-  );
-}
-
 export default function OverviewPage(): React.JSX.Element {
   const [status, setStatus] = React.useState<GatewayStatus | null>(null);
   const [error, setError] = React.useState("");
@@ -246,52 +170,15 @@ export default function OverviewPage(): React.JSX.Element {
     }
   }, []);
 
-  /** 每日签到:状态只拉一次(签到是上游可感接口,别放进 5s 轮询)。 */
-  const [checkin, setCheckin] = React.useState<CheckinOverview | null>(null);
-  const [checkinLoading, setCheckinLoading] = React.useState(true);
-  const [checkinBusy, setCheckinBusy] = React.useState(false);
-  const [checkinMsg, setCheckinMsg] = React.useState("");
-  const [checkinErr, setCheckinErr] = React.useState("");
-
-  const loadCheckin = React.useCallback(async () => {
-    setCheckinLoading(true);
-    try {
-      setCheckin(await rendererApi.checkinOverview());
-      setCheckinErr("");
-    } catch (e) {
-      setCheckinErr(e instanceof Error ? e.message : String(e));
-    } finally {
-      setCheckinLoading(false);
-    }
-  }, []);
-
-  /** 全部签到:确认是真写(confirm=true),完成后重拉状态。 */
-  const claimAll = React.useCallback(async () => {
-    setCheckinBusy(true);
-    setCheckinMsg("");
-    setCheckinErr("");
-    try {
-      const r = await rendererApi.checkinAll(true);
-      setCheckinMsg(r.message);
-      if (r.channels?.length) setCheckin({ channels: r.channels });
-      if (!r.ok) setCheckinErr("没有渠道签到成功");
-    } catch (e) {
-      setCheckinErr(e instanceof Error ? e.message : String(e));
-    } finally {
-      setCheckinBusy(false);
-    }
-  }, []);
-
   React.useEffect(() => {
     void load();
     void loadRecentLimit();
-    void loadCheckin();
     //: 沿用固定 5s 轮询。
     const timer = window.setInterval(() => {
       void load();
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [load, loadRecentLimit, loadCheckin]);
+  }, [load, loadRecentLimit]);
 
   /**
    * 保存条数 —— 时机是失焦 / 回车(React 的 onChange 是每键击,与 Vue 的
@@ -343,19 +230,6 @@ export default function OverviewPage(): React.JSX.Element {
         cooldown: status.cooldown_count,
       }
     : null;
-
-  /** 每日签到展示口径:隐藏 WorkBuddy 后只统计**展示出来的**渠道。 */
-  const shownCheckin = React.useMemo(
-    () => shownCheckinChannels(checkin?.channels),
-    [checkin],
-  );
-
-  /**
-   * 头部 N/M 与行状态共用 `checkinDone`(只看 checkedIn > 0)。
-   * 2026-11-15:旧分子要求 `pending === 0`,trae 按设备放行时 1 签 N-1 被挡,
-   * 行显示「已签」却被计数排除 → 四个渠道都签了却显示 3/4。
-   */
-  const checkinCount = React.useMemo(() => checkinProgress(shownCheckin), [shownCheckin]);
 
   /** 实时日志按对话分组(conv 为 null 的按 real_model_id 归类),组间按时间排序。 */
   const recentConvGroups = React.useMemo<RecentConvGroup[]>(() => {
@@ -437,42 +311,6 @@ export default function OverviewPage(): React.JSX.Element {
           ) : null}
         </div>
       ) : null}
-
-      {/* ── 每日签到:各渠道状态 + 全部签到 ─────────────────────────────── */}
-      <div className="ov-checkin">
-        <div className="ov-checkinHead">
-          <h2>
-            每日签到
-            {checkin?.channels?.length ? (
-              <span className="count">
-                {checkinCount.done}/{checkinCount.total}
-              </span>
-            ) : null}
-          </h2>
-          <button
-            className="btn"
-            disabled={checkinBusy || checkinLoading}
-            title="对所有支持签到的渠道签到(含已从列表隐藏的 WorkBuddy)"
-            onClick={() => void claimAll()}
-          >
-            {checkinBusy ? "签到中…" : "全部签到"}
-          </button>
-        </div>
-        {checkinErr ? <div className="ov-checkinErr">{checkinErr}</div> : null}
-        {checkinMsg ? <div className="ov-checkinMsg">{checkinMsg}</div> : null}
-        {checkinLoading && !checkin ? (
-          <p className="na">加载签到状态…</p>
-        ) : (
-          <div className="ov-checkinRows">
-            {shownCheckin.map((c) => (
-              <CheckinRow key={c.provider} c={c} />
-            ))}
-            {!shownCheckin.length ? (
-              <p className="na">没有支持签到的渠道</p>
-            ) : null}
-          </div>
-        )}
-      </div>
 
       {inflight ? (
         <>

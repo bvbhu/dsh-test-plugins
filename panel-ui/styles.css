@@ -1104,81 +1104,6 @@ body {
   line-height: 18px;
 }
 
-/* ── 每日签到(总览)──────────────────────────────────────────── */
-.ov-checkin {
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 10px 12px;
-  background: var(--surface);
-  margin-top: 12px;
-}
-.ov-checkinHead {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 6px;
-}
-.ov-checkinHead h2 {
-  margin: 0;
-  font-size: 13px;
-  font-weight: 600;
-}
-.ov-checkinHead .count {
-  margin-left: 6px;
-  color: var(--muted, #888);
-  font-weight: 400;
-}
-.ov-checkinRows {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.ov-checkinRow {
-  display: grid;
-  grid-template-columns: 110px 90px 1fr;
-  align-items: baseline;
-  gap: 8px;
-  font-size: 12px;
-}
-.ov-checkinName {
-  font-weight: 500;
-}
-.ov-checkinState {
-  font-weight: 600;
-}
-.ov-checkinState.is-ok {
-  color: #1a7f37;
-}
-.ov-checkinState.is-warn {
-  color: #b35900;
-}
-.ov-checkinState.is-err {
-  color: #c62828;
-}
-.ov-checkinState.is-na {
-  color: var(--muted, #888);
-  font-weight: 400;
-}
-.ov-checkinMeta {
-  color: var(--muted, #888);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.ov-checkinMsg {
-  font-size: 12px;
-  color: #1a7f37;
-  margin-bottom: 4px;
-  word-break: break-all;
-}
-.ov-checkinErr {
-  font-size: 12px;
-  color: #c62828;
-  margin-bottom: 4px;
-  word-break: break-all;
-}
-
 /* ── 运行中:在途明细──────────────────────────────────────── */
 .ov-inflight {
   border: 1px solid var(--border);
@@ -2001,35 +1926,6 @@ body {
   font-size: 10px;
   line-height: 1.4;
   overflow-wrap: anywhere;
-}
-/* 每个任务域先用一条“任务导语”说明这组设置解决什么问题，再进入字段卡片。
-   避免设置页只有一串技术标签，用户不知道该先改哪一项。 */
-.settings-task-banner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px 18px;
-  padding: 12px 14px;
-  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
-  border-radius: 8px;
-  background: var(--accent-softer);
-}
-.settings-task-banner strong {
-  color: var(--text);
-  font-size: 13px;
-  font-weight: 600;
-}
-.settings-task-banner p {
-  margin: 3px 0 0;
-  color: var(--text-soft);
-  font-size: 12px;
-  line-height: 1.55;
-}
-.settings-task-banner > span {
-  color: var(--text-soft);
-  font-size: 11px;
-  white-space: nowrap;
 }
 /* 设置页的字段标签列加宽到 172px 并禁止断行。
  *
@@ -5049,6 +4945,35 @@ body {
     justify-self: stretch;
   }
 }
+/* 通知目标编辑器工具行（全局 / Yunzai 两份共用，2026-12-01）。 */
+.notify-target-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+/* 卡内小节标题（Yunzai 卡里的「通知接收目标（人+群）」）。 */
+.card-subhead {
+  margin: 14px 0 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-soft);
+}
+.card-subhead h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+/* 模式说明文本框：与 .input 同宽，允许纵向拉伸。 */
+.bot-mode-desc {
+  width: 100%;
+  min-height: 74px;
+  padding: 8px 10px;
+  font: inherit;
+  line-height: 1.5;
+  resize: vertical;
+}
 /* ── 设置页统一交互控件（2026-11-30 重新设计） ─────────────────────────
  * 所有 select / datalist / 输入型候选都使用同一套按钮 + portal 弹层：
  * 弹层不再被卡片 overflow 裁切，长选项自然换行，键盘可完成整个主流程。 */
@@ -5529,12 +5454,79 @@ body {
 }
 .picker-status.is-error { color: var(--danger, #c00); }
 
-.bot-file-library-card,
-.bot-migration-card {
+/* ── Bot 设置页：白底黑字控件（用户 m11110 2026-12-01 截图定案） ───────────
+ * 用户明确要求 Bot 设置页的所有下拉/弹层固定白底黑字，**不跟随深色主题变暗**；
+ * 主选项黑色、次要说明深灰小字。弹层走 portal 挂在 body，祖先作用域够不到，
+ * 所以由 SettingsSelect/SuggestionInput 的 popoverClassName 把 .bot-popover
+ * 带到弹层根节点；触发按钮/输入框用 bot tab 容器的 .bot-settings 限定。
+ * 只影响 Bot 设置页，不改其它页面下拉。 */
+.bot-settings .settings-select-trigger,
+.bot-settings .settings-suggestion > .input,
+.bot-settings .selectInput,
+.bot-settings .input {
+  background: #fff;
+  color: #111;
+  border-color: #c5ccd6;
+}
+.bot-settings .settings-select-trigger:hover:not(:disabled) {
+  background: #f3f6fa;
+  border-color: #aab4c2;
+}
+.bot-settings .settings-select-caret,
+.bot-settings .settings-suggestion-trigger,
+.bot-settings .settings-suggestion-value {
+  color: #333;
+}
+.bot-settings .settings-suggestion.is-open > .input:focus,
+.bot-settings .settings-select-trigger[aria-expanded="true"] {
+  border-color: #6b7a90;
+  box-shadow: 0 0 0 3px rgb(107 122 144 / 18%);
+}
+.settings-popover.bot-popover {
+  background: #fff;
+  color: #111;
+  border-color: #c5ccd6;
+  box-shadow: 0 12px 36px rgb(15 23 42 / 22%), 0 2px 8px rgb(15 23 42 / 14%);
+}
+.settings-popover.bot-popover .settings-select-option {
+  color: #111;
+}
+.settings-popover.bot-popover .settings-select-option.is-active {
+  background: #eef2f7;
+}
+.settings-popover.bot-popover .settings-select-option.is-selected {
+  color: #111;
+  background: #e3e9f2;
+}
+.settings-popover.bot-popover .settings-select-option-label {
+  color: #111;
+  font-weight: 500;
+}
+.settings-popover.bot-popover .settings-select-option-desc {
+  color: #5b6472;
+}
+.settings-popover.bot-popover .settings-suggestion-current {
+  color: #111;
+  background: #e3e9f2;
+}
+.settings-popover.bot-popover .target-popover-search > .input,
+.settings-popover.bot-popover .settings-suggestion-search {
+  background: #fff;
+  color: #111;
+  border-color: #c5ccd6;
+}
+.settings-popover.bot-popover .target-popover-count,
+.settings-popover.bot-popover .picker-status {
+  color: #5b6472;
+}
+.settings-popover.bot-popover .settings-select-caret {
+  color: #333;
+}
+
+.bot-file-library-card {
   margin-top: 14px;
 }
-.bot-file-library-toolbar,
-.bot-migration-actions {
+.bot-file-library-toolbar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -5596,53 +5588,6 @@ body {
 .bot-file-rename .input {
   flex: 1 1 220px;
   min-width: 0;
-}
-
-.bot-migration-block {
-  margin-top: 12px;
-  padding-top: 12px;
-  border-top: 1px solid var(--border);
-}
-.bot-migration-block:first-of-type {
-  margin-top: 0;
-}
-.bot-migration-command {
-  margin: 4px 0 12px;
-  padding: 8px 10px;
-  max-width: 100%;
-  overflow-x: auto;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--surface-deep, #f2f4f7);
-  color: var(--text, #111);
-  font-size: 12px;
-  line-height: 1.5;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-.bot-migration-scan {
-  margin-top: 8px;
-  padding: 8px 10px;
-  border: 1px dashed var(--border);
-  border-radius: 6px;
-  background: var(--surface-deep, #f2f4f7);
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--text-soft);
-  overflow-wrap: anywhere;
-}
-.bot-migration-scan.is-error {
-  border-style: solid;
-  color: var(--danger, #c00);
-}
-.bot-migration-ports {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 14px;
-}
-.bot-migration-ports .is-busy {
-  color: var(--danger, #c00);
-  font-weight: 600;
 }
 
 .visually-hidden {

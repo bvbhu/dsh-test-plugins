@@ -119,7 +119,6 @@ export type {
 
 export type BotFileKind = "persona" | "audio" | "prompt";
 export type BotSessionMode = "chat" | "group-assistant" | "personal-assistant";
-export type BotMigrationKind = "yunzai" | "snowluma";
 
 export interface BotFileEntry {
   name: string;

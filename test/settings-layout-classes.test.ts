@@ -167,7 +167,9 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).toContain('value: "personal-assistant"');
     expect(panelTs).toContain('id="bot-notify"');
     expect(panelTs).toContain("Notification Targets");
-    expect(panelTs).not.toContain("主人");
+    // 2026-12-01 用户定案：Yunzai 卡重新引入「主人」语义（bot.mhy.master），
+    // 旧的 bot.owner.qq / ownerQQ 键仍不得回归。
+    expect(panelTs).toContain("主人");
     expect(panelTs).not.toContain("群助理");
     expect(panelTs).not.toContain("个人助理");
     expect(panelTs).not.toContain('botSpecsOf("bot.owner")');
@@ -210,27 +212,12 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).toContain("modePromptPath");
     expect(panelTs).toContain("重试绑定");
     expect(panelTs).toContain("pendingBind");
-    // 文件库与迁移卡片接入。
+    // 文件库接入（迁移卡已随 SnowLuma 彻底移除，用户 m11110）。
     expect(panelTs).toContain("BotFileLibraryCard");
-    expect(panelTs).toContain("BotMigrationCard");
     expect(panelTs).toContain("listBotFiles");
     expect(botToolsTs).toContain("importBotFile");
     expect(panelTs).toContain("renameBotFile");
     expect(panelTs).toContain("deleteBotFile");
-    // 最新需求：迁移只展示手动脚本命令，页面不得保留复制执行入口。
-    expect(botToolsTs).toContain("migrate-bot-runtimes.mjs");
-    expect(botToolsTs).toContain("--execute");
-    expect(botToolsTs).not.toContain("执行迁移");
-    expect(botToolsTs).not.toContain("executeBotDirMigration");
-    expect(botToolsTs).not.toContain("scanBotDirMigration");
-    expect(botToolsTs).not.toContain("preflightBotDirs");
-    expect(panelTs).not.toContain("executeBotDirMigration");
-    expect(botToolsTs).toContain("63716");
-    expect(botToolsTs).toContain("63717");
-    expect(botToolsTs).toContain("2536");
-    expect(botToolsTs).toContain("6379");
-    expect(botToolsTs).toContain("硬链接");
-    expect(botToolsTs).toContain("SHA256");
     // 内置模式说明只存稳定键，不把长提示词正文带进绑定。
     expect(botToolsTs).toContain("mode:chat");
     expect(botToolsTs).toContain("mode:group-assistant");
@@ -242,7 +229,6 @@ describe("设置页长标签卡片布局类", () => {
     expect(css).toContain(".session-create-trigger");
     expect(css).toContain(".bot-file-picker");
     expect(css).toContain(".bot-file-library-card");
-    expect(css).toContain(".bot-migration-card");
   });
 
   it("task-20：创建成功同步当前行、弹层 dialog/Tab、375 文件行与四态回显", () => {

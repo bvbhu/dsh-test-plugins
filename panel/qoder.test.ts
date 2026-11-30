@@ -12,6 +12,7 @@ import {
   ensureQoderProviderRow,
   estimatedAddOnExpirySec,
   healQoderWindows,
+  manualExpiryFromTierRules,
   parseManualExpiryMs,
   stripMemberFromLogicalModels,
   syncSelectedRealModels,
@@ -646,5 +647,37 @@ describe("viewExpiresAt 积分用尽回退链（用户 m11099，2026-11-30）", 
     expect(parseManualExpiryMs("2027/01/01")).toBeNull();
     expect(parseManualExpiryMs(null)).toBeNull();
     expect(parseManualExpiryMs(undefined)).toBeNull();
+  });
+});
+
+describe("manualExpiryFromTierRules 复用 P2 规则（用户 m05365，2026-12-01）", () => {
+  const manualMs = new Date(2027, 0, 1, 8, 30, 0, 0).getTime();
+
+  it("provider=qoder 的规则到期日即手动到期；其它 provider 忽略", () => {
+    const raw = JSON.stringify([
+      { provider: "trae", model: "x", expires_at: "2026-12-03" },
+      { provider: "qoder", model: "", expires_at: "2027-01-01" },
+    ]);
+    expect(manualExpiryFromTierRules(raw)).toBe(new Date(2027, 0, 1).getTime());
+  });
+
+  it("取第一条带合法到期日的 qoder 规则；无到期日的跳过", () => {
+    const raw = JSON.stringify([
+      { provider: "qoder", model: "a" },
+      { provider: "qoder", model: "b", expires_at: "2027-01-01 08:30" },
+      { provider: "qoder", model: "c", expires_at: "2027-02-01" },
+    ]);
+    expect(manualExpiryFromTierRules(raw)).toBe(manualMs);
+  });
+
+  it("没有 qoder 规则 / 空串 / 坏 JSON / 非数组 → null（按未配置）", () => {
+    expect(manualExpiryFromTierRules("")).toBeNull();
+    expect(manualExpiryFromTierRules(null)).toBeNull();
+    expect(manualExpiryFromTierRules("not json")).toBeNull();
+    expect(manualExpiryFromTierRules(JSON.stringify({ provider: "qoder" }))).toBeNull();
+    expect(
+      manualExpiryFromTierRules(JSON.stringify([{ provider: "qoder", expires_at: "bad" }])),
+    ).toBeNull();
+    expect(manualExpiryFromTierRules(JSON.stringify([{ provider: "trae" }]))).toBeNull();
   });
 });

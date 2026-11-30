@@ -2,7 +2,38 @@ import { describe, it, expect } from "vitest";
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
 import type { AddressInfo } from "node:net";
-import { MiniWebSocket } from "../bot-ws-client.js";
+import { MiniWebSocket, parseWsUrl } from "../bot-ws-client.js";
+
+describe("parseWsUrl（ws/wss 分流）", () => {
+  it("ws:// 默认端口 80，secure=false", () => {
+    expect(parseWsUrl("ws://127.0.0.1:63717/?access_token=x")).toEqual({
+      secure: false,
+      host: "127.0.0.1",
+      port: 63717,
+      path: "/?access_token=x",
+    });
+    expect(parseWsUrl("ws://example.com/a").port).toBe(80);
+  });
+
+  it("wss:// 默认端口 443，secure=true（官方网关）", () => {
+    expect(parseWsUrl("wss://api.sgroup.qq.com/websocket")).toEqual({
+      secure: true,
+      host: "api.sgroup.qq.com",
+      port: 443,
+      path: "/websocket",
+    });
+    expect(parseWsUrl("wss://api.sgroup.qq.com:8443/ws?x=1")).toMatchObject({
+      secure: true,
+      port: 8443,
+      path: "/ws?x=1",
+    });
+  });
+
+  it("非法 URL 抛错", () => {
+    expect(() => parseWsUrl("http://x/")).toThrow(/bad url/);
+    expect(() => parseWsUrl("not a url")).toThrow(/bad url/);
+  });
+});
 
 /**
  * 用 node:http 手写一个最小 RFC 6455 服务端，验证 MiniWebSocket 客户端：

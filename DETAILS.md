@@ -95,35 +95,15 @@ dsh plugin --profile <name> add github:bvbhu/dsh-test-plugins#dsh-as-one
 
 ### `.as-one` 文件库
 
-- 目录：`~/.as-one/personas/`（文本人设）、`~/.as-one/audio/`（音频）、`~/.as-one/prompts/`（模式说明/提示词）。
-- 文本只接受 `.md` / `.markdown` / `.txt`；音频接受 `.mp3` / `.wav` / `.ogg` / `.m4a` / `.flac`。
-- 导入同名文件**不覆盖**；重命名会同步绑定里的 `personaPath` / `modePromptPath`，同步写失败会回滚重命名；删除会保护仍被绑定或全局 `bot.persona.path` / `bot.chime.sound.*` 引用的文件。
-- 读取文本时 UI 必须带文件种类（`persona` / `prompt`），避免同名文件歧义；音频不提供文本读取。
+- （暂缓：人设/提示音/提示词等文件库的文档待功能定稿后统一编写。）
 
 ### SnowLuma / Yunzai 运行目录迁移
 
-迁移**只由用户手动运行**脚本，服务端与面板不提供复制入口：
-
-```sh
-node scripts/migrate-bot-runtimes.mjs --kind snowluma --source "D:\SnowLuma"
-node scripts/migrate-bot-runtimes.mjs --kind yunzai --source "D:\bot\yunzai-qqbot\app"
-```
-
-- 默认**只扫描预览**，不复制、不改配置；确认后追加 `--execute` 才执行。
-- 前置：`--source` 必须是 SnowLuma 根目录（含 `index.mjs`）或 Yunzai 的 `app` 目录（含 `app.js`）；可用 `--home` / `--db` 指定 as-one 根目录与库路径。`as-one.db` 必须已存在且已有 `bot_setting` 表（脚本不会创建新库）；目标目录已存在且非空时拒绝执行。
-- 执行前强制检查 DSH、SnowLuma、Yunzai、Redis 进程以及端口 `63716` / `63717` / `2536` / `6379` 全部释放；任一运行中即拒绝，**没有绕过开关**。脚本**绝不 stop/kill**，用户需先手动正常停止这些程序。
-- 默认**整目录复制**（含 `node_modules`），不默认丢文件；只有显式 `--exclude-dir <名>` / `--exclude-file <正则>` 才逐项排除。Yunzai 的 redis/login 同级目录与启动脚本会一并复制。
-- 外部 pnpm-store 不作为第二真源复制；`node_modules` 已随整目录迁移，迁移后不要重新指向旧 store。
-- 硬链接展开为独立文件；源内相对符号链接展开，越界或失效符号链接直接报错拒绝；逐文件大小 + SHA256 校验。
-- 目标为 `~/.as-one/runtimes/snowluma` 或 `~/.as-one/runtimes/yunzai/app`；复制/校验全部成功后，才以单事务更新 `bot_setting` 的 `bot.channel.snowLuma.dir` / `bot.mhy.yunzai.dir`；不重写 profile 或 `cordis.patch.yml`，失败不更新配置。
-- 迁移完成后手动启动 DSH；请确认旧的 SnowLuma / Yunzai / Redis 进程没有残留（脚本不负责停止或清理进程）。
+- 一次性事件，记录在内部文档 `docs/runtimes-migration.md`（不写入公开文档）。
 
 ### 大肥鱼文本人设来源
 
-- 文本人设：`assets/personas/deepseek-qq.md`；来源记录：`assets/personas/deepseek-qq.source.md`。
-- 来源卡片：`aigengtu.com/persona`（镜像 `molikna.xyz`），卡片 ID `xiaojingyu`，作者标注「QQ Agent 内置」，创建日期 2026-09-14。
-- **非官方同人**：「大肥鱼」/「蓝色大肥鱼」/「小鲸鱼」/「DeepSeek 娘」/「鲸鱼娘」是中文社区对 DeepSeek 蓝色鲸鱼 logo 的同人娘化昵称，**DeepSeek 官方没有此人设角色**。
-- 仅保留**文本格式**（原 `prompt.txt` 正文）；不是 SillyTavern V2 chara 卡，也没有 `persona.json` / PNG 内嵌元数据。站点声明免费复制/下载，未见明确 CC 协议，按社区免费分享、个人自用处理。
+- （暂缓：人设相关文档待功能定稿后统一编写。）
 
 ## 构建与检查
 

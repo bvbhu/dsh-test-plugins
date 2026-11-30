@@ -129,14 +129,14 @@ describe("saveSettings 校验(两种提交形状)", () => {
 describe("bot_setting 读写", () => {
   it("getBotSettings 独立播种 bot_setting,不碰 setting 表", async () => {
     const setting = makeRepo();
-    const botSetting = makeRepo({ "bot.channel.snowLuma.port": "9999" });
+    const botSetting = makeRepo({ "bot.mhy.yunzai.port": "9999" });
     const dom = createOverviewDomain(ctxWith(setting, botSetting), deps);
 
     const read = await dom.methods.getBotSettings();
 
     expect(botSetting.entriesCalls).toEqual([""]);
     // 显式值优先,不被默认覆盖。
-    expect(read.values["bot.channel.snowLuma.port"]).toBe("9999");
+    expect(read.values["bot.mhy.yunzai.port"]).toBe("9999");
     // 其余键仍按默认播种（m07761 后 tier/wakeup 已移出设置页，不再有对应 spec）。
     expect(read.values["bot.persona.path"]).toBe("");
     expect(botSetting.rows.get("bot.persona.path")).toBe("");
@@ -144,25 +144,23 @@ describe("bot_setting 读写", () => {
     expect([...setting.rows.keys()].some((k) => k.startsWith("bot."))).toBe(false);
   });
 
-  it("getBotSettings 按两段段名分组（bot.channel / bot.mhy / bot.notify / bot.persona / bot.chime / bot.qoder）", async () => {
-    // 回归：段名曾按第一个点截断，全部落进 "bot"，而设置页按 bot.channel 读值
+  it("getBotSettings 按两段段名分组（bot.mhy / bot.mode / bot.notify / bot.persona / bot.chime）", async () => {
+    // 回归：段名曾按第一个点截断，全部落进 "bot"，而设置页按 bot.mhy 读值
     // → 所有 Bot 字段显示为空（用户 m01738 截图的空表单）。
-    const botSetting = makeRepo({ "bot.channel.snowLuma.port": "63717" });
+    const botSetting = makeRepo({ "bot.mhy.yunzai.port": "2537" });
     const dom = createOverviewDomain(ctxWith(makeRepo(), botSetting), deps);
 
     const read = await dom.methods.getBotSettings();
 
     expect(Object.keys(read.sections).sort()).toEqual([
-      "bot.channel",
       "bot.chime",
       "bot.mhy",
+      "bot.mode",
       "bot.notify",
       "bot.persona",
-      "bot.qoder",
     ]);
     // 每个值都能在「它所属的两段段名」下取回——这是 UI 的实际读取路径。
-    expect(read.sections["bot.channel"]?.["bot.channel.snowLuma.port"]).toBe("63717");
-    expect(read.sections["bot.mhy"]?.["bot.mhy.yunzai.port"]).toBe("2536");
+    expect(read.sections["bot.mhy"]?.["bot.mhy.yunzai.port"]).toBe("2537");
     // 通知多目标替代旧单 QQ 设置（m08493）；默认 JSON 数组，不再显示 owner 语义。
     expect(read.sections["bot.notify"]?.["bot.notify.targets"]).toBe("[]");
     expect(read.specs.some((s) => s.key === "bot.owner.qq")).toBe(false);
@@ -180,10 +178,6 @@ describe("bot_setting 读写", () => {
     const doneSpec = read.specs.find((s) => s.key === "bot.chime.sound.done");
     expect(doneSpec?.kind).toBe("str");
     expect(doneSpec?.suggestions?.some((o) => o.value === "ringtone")).toBe(true);
-    // Qoder 手动到期（用户 m11099）：空默认、str 类型，进入 bot.qoder 段。
-    expect(read.sections["bot.qoder"]?.["bot.qoder.manualExpiry"]).toBe("");
-    const manualSpec = read.specs.find((s) => s.key === "bot.qoder.manualExpiry");
-    expect(manualSpec?.kind).toBe("str");
   });
 
   it("saveBotSettings 校验后写 bot_setting,与 setting 解耦", async () => {
@@ -192,11 +186,11 @@ describe("bot_setting 读写", () => {
     const dom = createOverviewDomain(ctxWith(setting, botSetting), deps);
 
     const ok = await dom.methods.saveBotSettings({
-      "bot.channel.snowLuma.port": "63888",
+      "bot.mhy.yunzai.port": "63888",
       "bot.persona.path": "my-persona.md",
     });
     expect(ok.ok).toBe(true);
-    expect(botSetting.rows.get("bot.channel.snowLuma.port")).toBe("63888");
+    expect(botSetting.rows.get("bot.mhy.yunzai.port")).toBe("63888");
     expect(botSetting.rows.get("bot.persona.path")).toBe("my-persona.md");
     expect(setting.rows.size).toBe(0);
 
@@ -208,7 +202,7 @@ describe("bot_setting 读写", () => {
   it("bot 键不能经 saveSettings 写进 setting 表(未知键)", async () => {
     const setting = makeRepo();
     const dom = createOverviewDomain(ctxWith(setting, makeRepo()), deps);
-    const res = await dom.methods.saveSettings({ "bot.channel.snowLuma.port": "1" });
+    const res = await dom.methods.saveSettings({ "bot.mhy.yunzai.port": "1" });
     expect(res.ok).toBe(false);
     expect(setting.rows.size).toBe(0);
   });

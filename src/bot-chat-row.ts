@@ -34,12 +34,31 @@ import {
 import type { BotBinding } from "./bot-bindings.js";
 import { createRelay } from "./bot-relay.js";
 import type { RelayAgents, RelayRoute } from "./bot-relay.js";
+import { createAutoSessions } from "./bot-auto-session.js";
+import { createBotSessionViaHost } from "./bot-session-host.js";
+import type { HostSessionDeps } from "./bot-session-host.js";
 
 export const name = "@bvbhu/as-one/bot-chat";
 export const inject = ["asOneBotChannel", "asOneBotConfig", "asOneBotPersona", "agents"];
 
 /** 定时唤醒巡检间隔。 */
 const SCHEDULE_TICK_MS = 30_000;
+
+/** bot_setting 读取器窄投影（用户 2026-12-01 定案：模式说明/人设改读 bot_setting）。 */
+type BotSettingDb = { get(key: string): { v?: string | null } | undefined };
+
+/** 从宿主 core 服务取 bot_setting；缺失返回 undefined（读不到按未配置处理）。 */
+function botSettingOf(ctx: Context): BotSettingDb | undefined {
+	try {
+		const core = (ctx as unknown as { get(name: string): unknown }).get("asOneCore") as
+			| { runtime?: { db?: { botSetting?: BotSettingDb } } }
+			| undefined;
+		const db = core?.runtime?.db?.botSetting;
+		return db && typeof db.get === "function" ? db : undefined;
+	} catch {
+		return undefined;
+	}
+}
 
 /** 引用上下文前缀（QQ「回复」一条消息时，让会话知道在回复什么）。 */
 function quotedPrefix(f: AsOneBotFrame): string {
@@ -81,16 +100,90 @@ export function apply(ctx: Context): void {
 		const agents = (ctx as unknown as { agents?: RelayAgents }).agents;
 		const relay = createRelay({ agents, channel, logger: ctx.logger });
 
+		/**
+		 * bot_setting 读取器（用户 2026-12-01 定案）：模式说明读 bot.mode.*.desc、
+		 * 人设读 bot.mhy.persona / bot.mode.*.persona；读不到按未配置处理。
+		 */
+		const botSetting = botSettingOf(ctx);
+		const settings = (key: string): string | undefined => {
+			try {
+				return botSetting?.get(key)?.v ?? undefined;
+			} catch {
+				return undefined;
+			}
+		};
+
+		/**
+		 * 聊天档自动会话（用户 2026-12-01 定案，docs/bot-settings-page-impl.md §三.4）：
+		 * bot.mhy.workspace 非空时按「聊天对象」自动建会话并缓存；每次投递前校验，
+		 * 归档/删除/损坏 → 重建后再投递。workspace 为空 → 退回绑定会话。
+		 */
+		const hostSessionDeps: HostSessionDeps = {};
+		const injectSessionDeps = (): void => {
+			const inject = (ctx as unknown as { inject?: (names: string[], cb: (child: { get(name: string): unknown }) => void) => void }).inject;
+			if (typeof inject !== "function") return;
+			inject.call(ctx, ["sessionController", "workspaceRegistry"], (child) => {
+				const sc = child.get("sessionController") as
+					| {
+							create: (req: { workspaceId?: string; cwd?: string }) => Promise<{ sessionId: string }>;
+							rename?: (req: { sessionId: string; title: string }) => Promise<void>;
+					  }
+					| undefined;
+				const ws = child.get("workspaceRegistry") as
+					| { list: () => Array<{ id: string; title: string; path: string }> }
+					| undefined;
+				if (sc && typeof sc.create === "function") {
+					hostSessionDeps.createSession = async (a) => {
+						try {
+							const res = await sc.create(a);
+							return { ok: true as const, sessionId: res.sessionId };
+						} catch (err) {
+							return { ok: false as const, error: err instanceof Error ? err.message : String(err) };
+						}
+					};
+				}
+				if (sc && typeof sc.rename === "function") {
+					hostSessionDeps.renameSession = async (a) => {
+						try {
+							await sc.rename!(a);
+							return { ok: true as const };
+						} catch (err) {
+							return { ok: false as const, error: err instanceof Error ? err.message : String(err) };
+						}
+					};
+				}
+				if (ws && typeof ws.list === "function") {
+					hostSessionDeps.findWorkspaceByPath = (path) => {
+						const norm = (p: string) => p.replace(/[\\/]+/g, "/").replace(/\/+$/, "").toLowerCase();
+						for (const entry of ws.list()) {
+							if (norm(entry.path) === norm(path)) return { id: entry.id, name: entry.title, path: entry.path };
+						}
+						return undefined;
+					};
+				}
+			});
+		};
+		injectSessionDeps();
+		const autoSessions = createAutoSessions({
+			workspace: () => settings("bot.mhy.workspace") ?? "",
+			create: (a) =>
+				createBotSessionViaHost(
+					{ mode: "chat", location: { kind: "workspace", path: a.workspace }, title: a.title },
+					hostSessionDeps,
+				),
+			log: (message) => ctx.logger?.warn?.(message),
+		});
+
 		/** 人设段落（启用且文件可读时非空；chat 档投递前拼接；assistant 档不消费本行）。 */
 		const personaPrefixOf = (): string => (persona?.personaPrefix() ?? "");
 
 		/**
-		 * 绑定级两段提示词（用户 2026-11-30 定案）：模式说明 + 人设卡，各自可配、
-		 * 下一条消息热切换。缺省人设回落全局默认（bot.persona.path）；
-		 * personaPath="" 显式不注入；非空 = 本绑定自己的文件。
+		 * 绑定级两段提示词（用户 2026-11-30 定案，2026-12-01 修订）：模式说明读
+		 * bot.mode.*.desc、人设读 bot.mhy.persona（聊天档）→ 未配置回落全局默认；
+		 * 绑定级 personaPath / modePromptPath 仍最高优先。
 		 */
 		const promptPrefixOf = (binding: BotBinding): string =>
-			bindingPromptPrefixOf(binding, { globalPersonaPrefix: personaPrefixOf });
+			bindingPromptPrefixOf(binding, { globalPersonaPrefix: personaPrefixOf, settings });
 
 		/** 未绑定 / 未解析 / 被跳过只记一次日志（避免每条消息刷屏）。 */
 		const logged = new Map<string, number>();
@@ -144,14 +237,41 @@ export function apply(ctx: Context): void {
 					: true;
 			if (!woken) return;
 
+			const target: RelayRoute = { kind: f.messageType, id: f.targetId };
+			const deliverText = promptPrefixOf(binding) + incomingText(f);
+			// 用户 2026-12-01 定案：配置了聊天工作区 → 按聊天对象自动建/维护会话；
+			// 投递失败（归档/删除/损坏）→ 丢弃缓存重建后重试一次。
+			if (autoSessions.enabled()) {
+				const autoKey = chatKeyOf(f.messageType, f.targetId);
+				void (async () => {
+					let sessionId = await autoSessions.sessionFor(autoKey);
+					if (sessionId === "") {
+						// 自动会话不可用（能力缺失/建失败）→ 退回绑定会话，别把消息吞掉。
+						sessionId = sessionOf(binding);
+						if (sessionId === "") return;
+					}
+					try {
+						await relay.deliver(sessionId, target, deliverText);
+					} catch (err) {
+						autoSessions.invalidate(autoKey);
+						ctx.logger?.warn?.(`[as-one] bot-chat 自动会话投递失败，重建后重试（${autoKey}）：`, err);
+						const retry = await autoSessions.sessionFor(autoKey);
+						if (retry === "") return;
+						try {
+							await relay.deliver(retry, target, deliverText);
+						} catch (err2) {
+							ctx.logger?.warn?.(`[as-one] bot-chat deliver failed (${retry}):`, err2);
+						}
+					}
+				})();
+				return;
+			}
+
 			const sessionId = sessionOf(binding);
 			if (sessionId === "") return;
-			const target: RelayRoute = { kind: f.messageType, id: f.targetId };
-			void relay
-				.deliver(sessionId, target, promptPrefixOf(binding) + incomingText(f))
-				.catch((err: unknown) => {
-					ctx.logger?.warn?.(`[as-one] bot-chat deliver failed (${sessionId}):`, err);
-				});
+			void relay.deliver(sessionId, target, deliverText).catch((err: unknown) => {
+				ctx.logger?.warn?.(`[as-one] bot-chat deliver failed (${sessionId}):`, err);
+			});
 		});
 
 		/** 会话事件 → 中继记账（回答只发回由 QQ 投递触发的回合）。 */

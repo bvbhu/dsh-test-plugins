@@ -63,8 +63,11 @@ import type { PanelContext } from "./context.js";
 import { quotaHub } from "@as-one/core/src/datahub/index.js";
 import { credentialKey } from "@as-one/core/src/config/credentials.js";
 
-/** Qoder 手动到期设置键（用户 m11099 定案；值见 BOT_SETTING_FIELDS）。 */
-const BOT_MANUAL_EXPIRY_KEY = "bot.qoder.manualExpiry";
+/**
+ * P2「调度优先级」档的既有设置键（用户 m05365 定案：Qoder 手动到期直接复用
+ * P2 规则里 provider=qoder 那条的到期日，不新增 Qoder 专用设置项/页面）。
+ */
+const P2_TIER_RULES_KEY = "scheduler.rules_p2";
 
 /** 领域产物:面板方法集合。 */
 export interface QoderDomain {
@@ -618,10 +621,10 @@ export function createQoderDomain(ctx: PanelContext): QoderDomain {
             // 签到流水优先：有真实领取时刻时按它算最早到期（中断场景阶梯会算晚）。
             // 读失败/无流水 → null → viewExpiresAt 回退 2026-11-05 阶梯口径。
             const ledger = readQoderCheckin(ctx.db.credential.get(region, name)?.raw_json ?? null);
-            // 手动到期只在积分用尽、既有链路算不出时生效；直接读 bot_setting，
-            // 不走 overview 的异步聚合，避免把一次简单展示变成跨域依赖。
-            const manualExpiryMs = parseManualExpiryMs(
-              ctx.db.botSetting.get(BOT_MANUAL_EXPIRY_KEY)?.v,
+            // 手动到期复用 P2「调度优先级」设置：provider=qoder 那条规则的到期日。
+            // 直接读 setting 表（同步），不走 overview 的异步聚合。
+            const manualExpiryMs = manualExpiryFromTierRules(
+              ctx.db.setting.get(P2_TIER_RULES_KEY)?.v,
             );
             const view = creditsView(region, name, usage, undefined, ledger, manualExpiryMs);
             out.push(view);
@@ -950,6 +953,35 @@ export function parseManualExpiryMs(raw: string | null | undefined): number | nu
 }
 
 /**
+ * 从 P2「调度优先级」规则里读 Qoder 手动到期（用户 m05365 定案）。
+ *
+ * 复用现有设置而不是新增 Qoder 专用项：用户在 P2 档加一条 provider=qoder 的
+ * 规则，它的到期日（`expires_at`，YYYY-MM-DD）就是手动到期时间；没有这条规则
+ * （或到期日为空/非法）按「未设置」。列表顺序即优先级，取第一条带合法到期日
+ * 的 qoder 规则；JSON 损坏/不是数组一律按未配置，不抛错。
+ */
+export function manualExpiryFromTierRules(raw: string | null | undefined): number | null {
+  const text = (raw ?? "").trim();
+  if (text === "") return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed)) return null;
+  for (const item of parsed) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
+    const rule = item as Record<string, unknown>;
+    if (rule["provider"] !== "qoder") continue;
+    const expires = typeof rule["expires_at"] === "string" ? rule["expires_at"] : "";
+    const ms = parseManualExpiryMs(expires);
+    if (ms !== null && ms > 0) return ms;
+  }
+  return null;
+}
+
+/**
  * 组装 credits 视图的「最近到期」。
  *
  * 用户 2026-11-05 定案:**只按签到积分推算,不再用上游套餐级 expiresAt** ——
@@ -957,7 +989,8 @@ export function parseManualExpiryMs(raw: string | null | undefined): number | nu
  * 一层),而签到积分按 FIFO 阶梯估算反而可预期。addOn 无余额 → null(不虚报)。
  *
  * 优先级(2026-12-01 用户 m05404 定案,**暂时**口径):
- * 1. 手动配置(`bot.qoder.manualExpiry`,用户 m11099 定案)——显式设置永远最优先;
+ * 1. 手动配置(P2「调度优先级」里 provider=qoder 规则的到期日,用户 m05365 定案
+ *    复用现有设置;见 {@link manualExpiryFromTierRules})——显式设置永远最优先;
  * 2. 「剩余积分 → 包数 → 倒序到期日」临时补丁(anchorLadderExpirySec)——
  *    上游不给明细、qoder cli 未下载前的首选口径,对齐截图 12/08;
  * 3. 上游任意参考值:资源包明细 → 最早未用尽包的到期(真实值,上游若给);

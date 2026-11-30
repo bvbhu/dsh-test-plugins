@@ -75,6 +75,7 @@
 - 保持 `core/` 不依赖宿主、行之间不互相 import。
 - 所有状态从 `as-one.db` 读写；例外仅限 `~/.as-one/bot-bindings.json` 与 Bot 文件库（`personas/` / `audio/` / `prompts/`），不引入其它第二真源或旁路配置。
 - 用中文注释记录决策依据；补测试。
+- **README 属公开文档**：只保留标题、介绍、安装命令；非必要内容不写进 README，细节放 `DETAILS.md` 与 `docs/`（`docs/` 不随包分发）。
 
 **⚠️ Ask first**
 - 改动数据库 schema / 迁移逻辑。
@@ -97,7 +98,7 @@
 | 更新安装态（手工） | `scripts/update-as-one.mjs`（构建 → 推送核对 → 备份 → 直接替换安装态 → 自检；仅 client 半变更时刷新浏览器即可，host 半变更需重启 DSH） |
 | 签到 + 免费模型扫描 | `scripts/checkin-free-scan.mjs`（签到 → 6 渠道目录刷新 → 筛免费模型；需 DSH 在运行） |
 | 改 QQ 绑定 / 一键建会话 / 两段提示词 / 文件库 | `~/.as-one/bot-bindings.json`、`src/bot-bindings.ts`、`src/bot-assets.ts`、`src/bot-session-host.ts`、`src/panel-host.ts` |
-| 迁移 SnowLuma / Yunzai 运行目录 | `scripts/migrate-bot-runtimes.mjs`（用户手动：默认只预览，`--execute` 才复制；先停 DSH/SL/Yunzai/Redis） |
+| 迁移 SnowLuma / Yunzai 运行目录 | 已完成（2026-11-30 → `~/.as-one/runtimes/`），一次性事件记录在 `docs/runtimes-migration.md`（内部文档） |
 | 新增/调整逻辑模型与调度 | `core/scheduler/`、`core/config/providers.ts`、`core/router/` |
 | 新增上游连接器 | `core/connectors/`（沿用 `openai-compat.ts` 或对应协议实现）+ 行/面板接线 |
 | 新增渠道子组件 | `src/channel-*-row.ts` + `cordis.patch.yml` + 面板开关（`channel.enabled.<provider>`） |

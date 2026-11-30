@@ -42,6 +42,22 @@ function incomingText(f: AsOneBotFrame): string {
 	return `${quoted}[群 ${f.targetId} @] ${name}：${f.text.trim()}`;
 }
 
+/** bot_setting 读取器窄投影（用户 2026-12-01 定案：模式说明/人设改读 bot_setting）。 */
+type BotSettingDb = { get(key: string): { v?: string | null } | undefined };
+
+/** 从宿主 core 服务取 bot_setting；缺失返回 undefined（读不到按未配置处理）。 */
+function botSettingOf(ctx: Context): BotSettingDb | undefined {
+	try {
+		const core = (ctx as unknown as { get(name: string): unknown }).get("asOneCore") as
+			| { runtime?: { db?: { botSetting?: BotSettingDb } } }
+			| undefined;
+		const db = core?.runtime?.db?.botSetting;
+		return db && typeof db.get === "function" ? db : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 export function apply(ctx: Context): void {
 	const channel =
 		(ctx as unknown as { get(name: string): unknown }).get("asOneBotChannel") as
@@ -61,6 +77,15 @@ export function apply(ctx: Context): void {
 	ctx.effect(() => {
 		const agents = (ctx as unknown as { agents?: RelayAgents }).agents;
 		const relay = createRelay({ agents, channel, logger: ctx.logger });
+		/** bot_setting 读取器（模式说明 bot.mode.*.desc / 人设 bot.mode.*.persona）。 */
+		const botSetting = botSettingOf(ctx);
+		const settings = (key: string): string | undefined => {
+			try {
+				return botSetting?.get(key)?.v ?? undefined;
+			} catch {
+				return undefined;
+			}
+		};
 
 		/** 未绑定 / 未解析 / 被跳过只记一次日志（避免每条消息刷屏）。 */
 		const logged = new Map<string, number>();
@@ -109,7 +134,7 @@ export function apply(ctx: Context): void {
 			const sessionId = sessionOf(binding);
 			if (sessionId === "") return;
 			const target: RelayRoute = { kind: f.messageType, id: f.targetId };
-			void relay.deliver(sessionId, target, bindingPromptPrefixOf(binding, { globalPersonaPrefix }) + incomingText(f)).catch((err: unknown) => {
+			void relay.deliver(sessionId, target, bindingPromptPrefixOf(binding, { globalPersonaPrefix, settings }) + incomingText(f)).catch((err: unknown) => {
 				ctx.logger?.warn?.(`[as-one] bot-assistant deliver failed (${sessionId}):`, err);
 			});
 		});

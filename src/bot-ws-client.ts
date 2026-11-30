@@ -1,9 +1,36 @@
 import { connect as netConnect } from "node:net";
+import { connect as tlsConnect } from "node:tls";
 import { randomBytes } from "node:crypto";
 import type { Socket } from "node:net";
 
+/** 解析后的 WS 连接参数（供 MiniWebSocket 与单测共用）。 */
+export interface WsUrlParts {
+  /** wss:// → true（走 node:tls），ws:// → false（走 node:net）。 */
+  secure: boolean;
+  host: string;
+  port: number;
+  /** path + query（SnowLuma OneBot 的 access_token 走 query，丢了握手会被拒）。 */
+  path: string;
+}
+
 /**
- * 极简 OneBot WS 客户端（RFC 6455 客户端侧子集）：纯 node:net 实现，不引 ws 包。
+ * 解析 ws:// / wss:// URL。
+ *
+ * 用户 m11099 定案（2026-12-01，QQ 官方机器人迁移）：官方网关是
+ * `wss://api.sgroup.qq.com/websocket`，MiniWebSocket 原来只认 `ws://`，
+ * 这里把 scheme/默认端口（ws→80 / wss→443）解析独立成纯函数，TLS 分支
+ * 在 connect() 里按 secure 选 node:tls；ws:// 行为不变。
+ */
+export function parseWsUrl(url: string): WsUrlParts {
+  const m = /^(wss?):\/\/([^/:]+)(?::(\d+))?([^?]*)(?:\?(.*))?$/.exec(url.trim());
+  if (!m) throw new Error(`MiniWebSocket: bad url ${url}`);
+  const secure = m[1] === "wss";
+  const port = m[3] ? Number(m[3]) : secure ? 443 : 80;
+  return { secure, host: m[2], port, path: m[4] + (m[5] ? `?${m[5]}` : "") };
+}
+
+/**
+ * 极简 OneBot WS 客户端（RFC 6455 客户端侧子集）：纯 node:net/node:tls 实现，不引 ws 包。
  * 原因：引 CJS 依赖会让 esbuild 产物带上 __require shim，宿主按 ESM import
  * 加载行模块时 "Dynamic require of ... is not supported" 直接炸（重启后整行
  * 加载失败，SL 永远拉不起来）。覆盖：握手、文本帧收发（分片重组）、
@@ -19,14 +46,14 @@ class MiniWebSocket {
   private readonly host: string;
   private readonly port: number;
   private readonly path: string;
+  private readonly secure: boolean;
 
   constructor(url: string) {
-    const m = /^ws:\/\/([^/:]+)(?::(\d+))?([^?]*)(?:\?(.*))?$/.exec(url.trim());
-    if (!m) throw new Error(`MiniWebSocket: bad url ${url}`);
-    this.host = m[1];
-    this.port = m[2] ? Number(m[2]) : 80;
-    // 查询串必须带上（SnowLuma OneBot 的 access_token 走 query，丢了握手会被拒）
-    this.path = m[3] + (m[4] ? `?${m[4]}` : "");
+    const parts = parseWsUrl(url);
+    this.host = parts.host;
+    this.port = parts.port;
+    this.path = parts.path;
+    this.secure = parts.secure;
     this.connect();
   }
 
@@ -59,7 +86,10 @@ class MiniWebSocket {
   }
 
   private connect(): void {
-    const sock = netConnect({ host: this.host, port: this.port });
+    // wss:// 走 TLS（servername=host，SNI 必需）；ws:// 保持原样。
+    const sock = this.secure
+      ? tlsConnect({ host: this.host, port: this.port, servername: this.host })
+      : netConnect({ host: this.host, port: this.port });
     this.sock = sock;
     sock.on("error", (err: Error) => {
       this.state = 3;
@@ -76,13 +106,27 @@ class MiniWebSocket {
       this.emit("close");
       this.destroy();
     });
-    sock.on("connect", () => {
-      const key = randomBytes(16).toString("base64");
-      sock.write(
-        `GET ${this.path} HTTP/1.1\r\nHost: ${this.host}\r\nUpgrade: websocket\r\n` +
-          `Connection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`,
-      );
+    sock.on("secureConnect", () => {
+      if (this.secure) this.sendHandshake();
     });
+    sock.on("connect", () => {
+      if (!this.secure) this.sendHandshake();
+    });
+  }
+
+  /** 发 RFC 6455 升级请求（ws/wss 共用；TLS 在 secureConnect 后才发）。 */
+  private sendHandshake(): void {
+    const sock = this.sock;
+    if (!sock) return;
+    const hostHeader =
+      (this.secure && this.port === 443) || (!this.secure && this.port === 80)
+        ? this.host
+        : `${this.host}:${this.port}`;
+    const key = randomBytes(16).toString("base64");
+    sock.write(
+      `GET ${this.path} HTTP/1.1\r\nHost: ${hostHeader}\r\nUpgrade: websocket\r\n` +
+        `Connection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+    );
   }
 
   private parseHandshake(): void {

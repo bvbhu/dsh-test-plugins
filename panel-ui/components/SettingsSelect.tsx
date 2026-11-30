@@ -22,6 +22,8 @@ export function SettingsSelect(props: {
   busy?: boolean;
   label: string;
   className?: string;
+  /** portal 弹层根节点附加类名（弹层挂在 body，祖先作用域够不到它）。 */
+  popoverClassName?: string;
   emptyLabel?: string;
 }): React.JSX.Element {
   const [open, setOpen] = React.useState(false);
@@ -126,7 +128,7 @@ export function SettingsSelect(props: {
         labelId={optionsId}
         ariaLabel={props.label}
         onClose={close}
-        className="settings-select-popover"
+        className={`settings-select-popover${props.popoverClassName ? ` ${props.popoverClassName}` : ""}`}
         presentation
       >
         <div id={optionsId} role="listbox" aria-label={props.label}>
@@ -174,6 +176,8 @@ export function SuggestionInput(props: {
   busy?: boolean;
   label: string;
   placeholder?: string;
+  /** portal 弹层根节点附加类名（弹层挂在 body，祖先作用域够不到它）。 */
+  popoverClassName?: string;
 }): React.JSX.Element {
   const [open, setOpen] = React.useState(false);
   const [editing, setEditing] = React.useState(false);
@@ -316,7 +320,7 @@ export function SuggestionInput(props: {
         labelId={optionsId}
         ariaLabel={props.label}
         onClose={close}
-        className="settings-suggestion-popover"
+        className={`settings-suggestion-popover${props.popoverClassName ? ` ${props.popoverClassName}` : ""}`}
         minWidth={340}        maxHeight={360}
         presentation
       >

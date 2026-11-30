@@ -47,7 +47,6 @@ import { PickerButton, SettingsSelect, SuggestionInput } from "../components/Set
 import {
   BotFileLibraryCard,
   BotFileStatePicker,
-  BotMigrationCard,
   SessionCreateButton,
 } from "../components/BotBindingTools.js";
 import type {
@@ -973,6 +972,74 @@ function SessionPicker(props: {
   );
 }
 
+/** 通知接收目标编辑器（人+群）—— 全局 bot.notify.targets 与 Yunzai 独立的
+ *  bot.mhy.notify.targets 共用同一套行（用户 2026-12-01 定案：复用现有组件）。 */
+function NotifyTargetsEditor(props: {
+  rows: Array<{ kind: "private" | "group"; id: string; remark: string }>;
+  onChange: React.Dispatch<React.SetStateAction<Array<{ kind: "private" | "group"; id: string; remark: string }>>>;
+  busy: boolean;
+  emptyHint: string;
+}): React.JSX.Element {
+  return (
+    <>
+      <div className="notify-target-toolbar">
+        <button
+          type="button"
+          className="rowBtn"
+          disabled={props.busy}
+          onClick={() => props.onChange((rows) => [...rows, { kind: "private", id: "", remark: "" }])}
+        >
+          ＋ 添加目标
+        </button>
+      </div>
+      {props.rows.length === 0 ? (
+        <div className="hint">{props.emptyHint}</div>
+      ) : (
+        <ul className="notify-target-list">
+          {props.rows.map((target, index) => (
+            <li key={index} className="notify-target-row">
+              <TargetPicker
+                initialKind={target.kind}
+                value={target.id}
+                busy={props.busy}
+                onChange={({ kind, id, remark }) =>
+                  props.onChange((rows) =>
+                    rows.map((row, i) =>
+                      i === index ? { ...row, kind, id, remark: id.trim() === "" ? row.remark : (remark ?? row.remark) } : row,
+                    ),
+                  )
+                }
+              />
+              <label className="binding-field">
+                <span>备注</span>
+                <input
+                  className="input"
+                  placeholder="可选，仅用于显示"
+                  value={target.remark}
+                  disabled={props.busy}
+                  onChange={(ev) =>
+                    props.onChange((rows) =>
+                      rows.map((row, i) => (i === index ? { ...row, remark: ev.target.value } : row)),
+                    )
+                  }
+                />
+              </label>
+              <button
+                type="button"
+                className="rowBtn danger"
+                disabled={props.busy}
+                onClick={() => props.onChange((rows) => rows.filter((_, i) => i !== index))}
+              >
+                删除
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </>
+  );
+}
+
 /** 绑定行草稿：personaPath / modePromptPath 在绑定级独立保存，
  *  这里用 UI 局部别名避免并行开发时对 panel/** 的重复声明。 */
 type BindingDraftRow = BotBindingsRead["bindings"][number] & {
@@ -1223,6 +1290,10 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   /** Notification Targets 草稿：仅编辑 specs 暴露的 bot.notify.targets，旧单 QQ 键不在 UI 显示。 */
   const [notifyTargets, setNotifyTargets] = React.useState<Array<{ kind: "private" | "group"; id: string; remark: string }>>([]);
   const [notifyTargetsMsg, setNotifyTargetsMsg] = React.useState("");
+  /** Yunzai 独立通知目标（bot.mhy.notify.targets，2026-12-01 定案）：空数组=尊重删空，
+   *  缺键=回退全局目标；与全局编辑器同组件、独立草稿。 */
+  const [mhyNotifyTargets, setMhyNotifyTargets] = React.useState<Array<{ kind: "private" | "group"; id: string; remark: string }>>([]);
+  const [mhyNotifyTargetsMsg, setMhyNotifyTargetsMsg] = React.useState("");
 
   const [keyCopied, setKeyCopied] = React.useState(false);
 
@@ -1259,24 +1330,107 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
       setNotifyTargetsMsg(
         parsedTargets === null ? "现有 Notification Targets 不是合法目标数组；添加目标并保存后将重建。" : "",
       );
+      // Yunzai 独立目标（bot.mhy.notify.targets）：缺键 → 空数组=继承全局，
+      // 这里只做回显，保存时才写；坏 JSON 按「需重建」提示。
+      const rawMhy = next["bot.mhy"]?.["bot.mhy.notify.targets"] ?? "[]";
+      const parsedMhy = parseNotifyTargetDraft(rawMhy);
+      setMhyNotifyTargets(parsedMhy ?? []);
+      setMhyNotifyTargetsMsg(
+        parsedMhy === null ? "现有 Yunzai 通知目标不是合法数组；添加目标并保存后将重建。" : "",
+      );
     } catch (e) {
       setErr(`读取 Bot 配置失败:${errText(e)}`);
     }
   }
 
   /** 会话绑定表读取（真源是 bot-bindings.json,失败只在本卡提示,不阻塞 Bot 配置保存）。 */
+  /** 人设下拉选项：库内人设文件名；空值选项由 emptyLabel 表达（用户 2026-12-01 定案）。 */
+  function personaOptions(): Array<{ value: string; label: string }> {
+    return botFiles.persona.map((file) => ({ value: file.name, label: file.name }));
+  }
+
+  /** bot 下拉行（str 键 + 固定候选 + 空选项）：设置页统一弹层，Bot 页白底。 */
+  function botSelectRow(
+    section: string,
+    key: string,
+    label: string,
+    emptyLabel: string,
+    options: Array<{ value: string; label: string }>,
+  ): React.JSX.Element {
+    const value = botDraft[section]?.[key] ?? "";
+    const opts =
+      value !== "" && !options.some((option) => option.value === value)
+        ? [{ value, label: value }, ...options]
+        : options;
+    return (
+      <React.Fragment key={key}>
+        <span className="k">{label}</span>
+        <span className="v">
+          <SettingsSelect
+            label={label}
+            value={value}
+            busy={busy}
+            emptyLabel={emptyLabel}
+            popoverClassName="bot-popover"
+            options={opts}
+            onChange={(next) => setBotValue(section, { key, kind: "str", label } as SettingSpec, next)}
+          />
+        </span>
+      </React.Fragment>
+    );
+  }
+
+  /** bot 多行说明行（模式说明文本）。 */
+  function botTextareaRow(section: string, key: string, label: string): React.JSX.Element {
+    const value = botDraft[section]?.[key] ?? "";
+    return (
+      <React.Fragment key={key}>
+        <span className="k">{label}</span>
+        <span className="v">
+          <textarea
+            className="input bot-mode-desc"
+            rows={3}
+            value={value}
+            disabled={busy}
+            title={label}
+            onChange={(ev) => setBotValue(section, { key, kind: "str", label } as SettingSpec, ev.target.value)}
+          />
+        </span>
+      </React.Fragment>
+    );
+  }
+
+  /** bot spec 按完整键取（Bot 页新增键不在默认 botField 列表里）。 */
+  function botSpec(key: string): SettingSpec | undefined {
+    return botData?.specs.find((spec) => !spec.hidden && spec.key === key);
+  }
+
   async function loadBindings(): Promise<void> {
     try {
       const r = await rendererApi.getBotBindings();
       setBindings(r);
-      setBindingsDraft(r.bindings.map((b) => ({ ...b, wakeWords: [...b.wakeWords] }) as BindingDraftRow));
-      setScheduleEveryDraft(
-        Object.fromEntries(
-          r.bindings.flatMap((b, i) =>
-            b.schedule ? [[i, formatScheduleEvery(b.schedule.everySeconds)]] : [],
+      if (r.bindings.length > 0) {
+        setBindingsDraft(r.bindings.map((b) => ({ ...b, wakeWords: [...b.wakeWords] }) as BindingDraftRow));
+        setScheduleEveryDraft(
+          Object.fromEntries(
+            r.bindings.flatMap((b, i) =>
+              b.schedule ? [[i, formatScheduleEvery(b.schedule.everySeconds)]] : [],
+            ),
           ),
-        ),
-      );
+        );
+        return;
+      }
+      // 用户 2026-12-01 定案：绑定区重做前先填 3–4 条测试数据供查看。
+      // 只进 UI 草稿（未写 bot-bindings.json），不点保存就不会落盘；绑定区结构不动。
+      const samples: BindingDraftRow[] = [
+        { route: "private:10001", session: "", mode: "chat", wakeWords: [], schedule: null },
+        { route: "group:20002", session: "", mode: "chat", wakeWords: [], schedule: null },
+        { route: "private:10003", session: "", mode: "personal-assistant", wakeWords: [], schedule: null },
+        { route: "group:20004", session: "", mode: "group-assistant", wakeWords: [], schedule: null },
+      ];
+      setBindingsDraft(samples);
+      setScheduleEveryDraft({});
+      setBindingsMsg("已填入 4 条测试绑定（仅 UI 草稿，未写入 bot-bindings.json；看完可删除或直接放弃改动）。");
     } catch (e) {
       setBindingsMsg(`读取绑定表失败:${errText(e)}`);
     }
@@ -1556,6 +1710,9 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     const originalTargets = botData.sections["bot.notify"]?.["bot.notify.targets"] ?? "[]";
     const parsedOriginalTargets = parseNotifyTargetDraft(originalTargets);
     if (parsedOriginalTargets === null || JSON.stringify(notifyTargets) !== JSON.stringify(parsedOriginalTargets)) n++;
+    const originalMhyTargets = botData.sections["bot.mhy"]?.["bot.mhy.notify.targets"] ?? "[]";
+    const parsedOriginalMhy = parseNotifyTargetDraft(originalMhyTargets);
+    if (parsedOriginalMhy === null || JSON.stringify(mhyNotifyTargets) !== JSON.stringify(parsedOriginalMhy)) n++;
     return n;
   }
 
@@ -1566,6 +1723,11 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
       setMsg(`通知目标第 ${invalidNotifyIndex + 1} 条未填写 ID`);
       return;
     }
+    const invalidMhyIndex = mhyNotifyTargets.findIndex((target) => target.id.trim() === "");
+    if (invalidMhyIndex >= 0) {
+      setMsg(`Yunzai 通知目标第 ${invalidMhyIndex + 1} 条未填写 ID`);
+      return;
+    }
     const payload = botChangedPayload();
     // Notification Targets 用专用编辑器写同一 bot_setting 键，仍走原保存端点（m08493）。
     const originalTargets = botData?.sections["bot.notify"]?.["bot.notify.targets"] ?? "[]";
@@ -1574,6 +1736,15 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
       payload["bot.notify"] = {
         ...(payload["bot.notify"] ?? {}),
         "bot.notify.targets": JSON.stringify(notifyTargets),
+      };
+    }
+    // Yunzai 独立目标（用户 2026-12-01）：与全局同编辑器；空数组=尊重删空（不回退）。
+    const originalMhyTargets = botData?.sections["bot.mhy"]?.["bot.mhy.notify.targets"] ?? "[]";
+    const parsedOriginalMhy = parseNotifyTargetDraft(originalMhyTargets);
+    if (parsedOriginalMhy === null || JSON.stringify(mhyNotifyTargets) !== JSON.stringify(parsedOriginalMhy)) {
+      payload["bot.mhy"] = {
+        ...(payload["bot.mhy"] ?? {}),
+        "bot.mhy.notify.targets": JSON.stringify(mhyNotifyTargets),
       };
     }
     if (Object.keys(payload).length === 0) {
@@ -1776,6 +1947,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
           label={spec.label}
           value={value}
           busy={busy}
+          popoverClassName="bot-popover"
           options={(spec.options ?? []).map((opt) => ({ value: opt.value, label: opt.label }))}
           onChange={(next) => setBotValue(section, spec, next)}
         />
@@ -1788,6 +1960,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
           label={spec.label}
           value={value}
           busy={busy}
+          popoverClassName="bot-popover"
           suggestions={(spec.suggestions ?? []).map((option) => ({ value: option.value, label: option.label }))}
           onChange={(next) => setBotValue(section, spec, next)}
         />
@@ -2605,29 +2778,14 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
             {/* 调度:选什么模型(优先级列表 / 时段配置 / 其它调度参数) */}
             {activeTab === "scheduler" ? (
               <>
-                <section className="settings-task-banner" aria-label="调度设置说明">
-                  <div>
-                    <strong>调度决定每次请求交给哪个模型</strong>
-                    <p>先选模型优先级，再用时段和冷却规则处理高峰、过期与故障切换。</p>
-                  </div>
-                  <span>草稿实时生效预览 · 保存后写入配置</span>
-                </section>
                 {schedulerPanels()}
                 {profilesCard()}
                 {miscSchedCard()}
-                {qoderManualExpiryCard()}
               </>
             ) : null}
             {/* 策略:怎么请求(重试+退避 / 冷却) */}
             {activeTab === "policy" ? (
               <>
-                <section className="settings-task-banner" aria-label="策略设置说明">
-                  <div>
-                    <strong>策略决定请求失败后如何重试</strong>
-                    <p>调整重试次数与退避曲线；冷却规则可在渠道异常时暂时停止调度。</p>
-                  </div>
-                  <span>保存后对新请求生效</span>
-                </section>
                 {sectionCard("retry")}
                 {cooldownCard()}
               </>
@@ -2694,86 +2852,55 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
             {/* Bot:bot.* 键独立走 bot_setting 表(用户 m02265/m02331 定案)。 */}
             {activeTab === "bot" ? (
               botData ? (
-                <div className="settings-body">
-                  <section className="settings-task-banner" aria-label="Bot 设置说明">
-                    <div>
-                      <strong>Bot 决定谁可以调用、消息发往哪里</strong>
-                      <p>先配置通知接收目标，再为 QQ 好友或群聊绑定 DSH 会话；不绑定会话表示静默。</p>
-                    </div>
-                    <span>QQ 列表不可用时可手动输入 ID</span>
-                  </section>
-                  {/* SnowLuma 托管配置 */}
-                  <section id="bot-snowluma" className="card setting-card">
-                    <div className="card-head"><h2>SnowLuma</h2></div>
-                    <div className="kv-grid">
-                      {botSpecsOf("bot.channel").map((s) => botField("bot.channel", s))}
-                    </div>
-                  </section>
+                <div className="settings-body bot-settings">
                   {/* Notification Targets：私聊 / 群聊多目标，bot.notify.targets 是唯一设置入口（m08493）。
                       旧单 QQ 键仅由后端兼容读取，不在这里显示或迁移。 */}
                   <section id="bot-notify" className="card setting-card">
                     <div className="card-head">
-                      <h2>通知接收目标 / Notification Targets</h2>
-                      <button
-                        type="button"
-                        className="rowBtn"
-                        disabled={busy}
-                        onClick={() => setNotifyTargets((rows) => [...rows, { kind: "private", id: "", remark: "" }])}
-                      >
-                        添加目标 / Add target
-                      </button>
+                      <h2>全局通知接收目标</h2>
                     </div>
-                    {notifyTargets.length === 0 ? (
-                      <div className="hint">未配置目标；缺省私聊 3187192488。</div>
-                    ) : (
-                      <ul className="notify-target-list">
-                        {notifyTargets.map((target, index) => (
-                          <li key={index} className="notify-target-row">
-                            <TargetPicker
-                              initialKind={target.kind}
-                              value={target.id}
-                              busy={busy}
-                              onChange={({ kind, id, remark }) =>
-                                setNotifyTargets((rows) =>
-                                  rows.map((row, i) => (i === index ? { ...row, kind, id, remark: id.trim() === "" ? row.remark : (remark ?? row.remark) } : row)),
-                                )
-                              }
-                            />
-                            <label className="binding-field">
-                              <span>备注 / Remark</span>
-                              <input
-                                className="input"
-                                placeholder="可选，仅用于显示"
-                                value={target.remark}
-                                disabled={busy}
-                                onChange={(ev) =>
-                                  setNotifyTargets((rows) =>
-                                    rows.map((row, i) => (i === index ? { ...row, remark: ev.target.value } : row)),
-                                  )
-                                }
-                              />
-                            </label>
-                            <button
-                              type="button"
-                              className="rowBtn danger"
-                              disabled={busy}
-                              onClick={() => setNotifyTargets((rows) => rows.filter((_, i) => i !== index))}
-                            >
-                              删除
-                            </button>
-                          </li>
-                        ))}
-                      </ul>
-                    )}
+                    <NotifyTargetsEditor
+                      rows={notifyTargets}
+                      onChange={setNotifyTargets}
+                      busy={busy}
+                      emptyHint="未配置目标；缺省私聊 3187192488。"
+                    />
                     {notifyTargetsMsg ? <p className="hint">{notifyTargetsMsg}</p> : null}
                   </section>
-                  {/* Yunzai 托管 + 签到：不再有第二份通知目标配置，签到复用上方多目标。 */}
+                  {/* Yunzai：托管 + 签到 + 主人 + 独立通知目标 + 聊天人设/工作区（用户 2026-12-01 定案，
+                      docs/bot-settings-page-impl.md「二」）。 */}
                   <section id="bot-yunzai" className="card setting-card">
                     <div className="card-head"><h2>Yunzai</h2></div>
                     <div className="kv-grid">
-                      {botSpecsOf("bot.mhy").map((s) => botField("bot.mhy", s))}
+                      {botSpec("bot.mhy.master") ? botField("bot.mhy", botSpec("bot.mhy.master")!) : null}
+                      {botSpecsOf("bot.mhy")
+                        .filter((s) => !["bot.mhy.master", "bot.mhy.persona", "bot.mhy.workspace", "bot.mhy.notify.targets"].includes(s.key))
+                        .map((s) => botField("bot.mhy", s))}
+                      {botSpec("bot.mhy.workspace") ? botField("bot.mhy", botSpec("bot.mhy.workspace")!) : null}
+                      {botSelectRow("bot.mhy", "bot.mhy.persona", "聊天人设文件", "（不注入）", personaOptions())}
                     </div>
-                    <p className="hint">签到通知使用上方「通知接收目标 / Notification Targets」。</p>
+                    <div className="card-subhead"><h3>通知接收目标（人+群）</h3></div>
+                    <NotifyTargetsEditor
+                      rows={mhyNotifyTargets}
+                      onChange={setMhyNotifyTargets}
+                      busy={busy}
+                      emptyHint="未配置 Yunzai 独立目标；缺省回退上方全局目标。"
+                    />
+                    {mhyNotifyTargetsMsg ? <p className="hint">{mhyNotifyTargetsMsg}</p> : null}
+                    <p className="hint">签到通知使用这里的目标；留空（无目标）则继承上方全局目标，显式删除后不再继承。</p>
+                  </section>
+                  {/* 模式说明：三种模式各一段说明文本；助理/超级助理各可选人设（用户 2026-12-01 定案）。
+                      聊天人设统一由 Yunzai 卡的「聊天人设文件」承担（bot.mhy.persona）。 */}
+                  <section id="bot-modes" className="card setting-card">
+                    <div className="card-head"><h2>模式说明</h2></div>
+                    <div className="kv-grid">
+                      {botTextareaRow("bot.mode", "bot.mode.chat.desc", "聊天 · 说明")}
+                      {botTextareaRow("bot.mode", "bot.mode.assistant.desc", "助理 · 说明")}
+                      {botSelectRow("bot.mode", "bot.mode.assistant.persona", "助理 · 人设", "（不选择）", personaOptions())}
+                      {botTextareaRow("bot.mode", "bot.mode.super.desc", "超级助理 · 说明")}
+                      {botSelectRow("bot.mode", "bot.mode.super.persona", "超级助理 · 人设", "（不选择）", personaOptions())}
+                    </div>
+                    <p className="hint">说明文本会作为该模式的提示段注入投递；人设为空表示不注入。</p>
                   </section>
                   {/* 提示音：总开关 + 事件→音效映射（用户 m04768 定案，bot_setting 键 bot.chime.*）
                       ⚠️ 本卡片标签带「（内置名或音频文件路径）」长说明，比常规标签长
@@ -2797,8 +2924,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                     onRename={(kind, oldName, newName) => void handleBotFileRename(kind, oldName, newName)}
                     onDelete={(kind, name) => void handleBotFileDelete(kind, name)}
                   />
-                  {/* SL/Yunzai 迁移：纯脚本使用说明/命令展示；页面没有扫描或复制执行入口。 */}
-                  <BotMigrationCard />
                   {/* 会话绑定：bot-bindings.json 为唯一真源，面板编辑后整份写回。 */}
                   <section id="bot-bindings" className="card setting-card">
                     <div className="card-head"><h2>会话绑定</h2></div>
@@ -2900,37 +3025,16 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
               <button type="button" className="secondaryButton" disabled={busy} onClick={discard}>
                 放弃改动
               </button>
-              {/* 调度页可改 Qoder 手动到期(bot_setting 键)：主设置与 Bot 配置
-                  各自有改动时两个保存按钮并存，各自只提交自己那半（m05365）。 */}
-              {activeTab === "scheduler" ? (
-                <>
-                  <button
-                    type="button"
-                    className="primaryButton"
-                    disabled={busy || totalChanged() === 0}
-                    onClick={() => void save()}
-                  >
-                    保存设置
-                  </button>
-                  {botTotalChanged() > 0 ? (
-                    <button
-                      type="button"
-                      className="primaryButton"
-                      disabled={busy}
-                      onClick={() => void saveBot()}
-                    >
-                      保存 Bot 配置
-                    </button>
-                  ) : null}
-                </>
-              ) : activeTab === "bot" ? (
+              {/* Bot 设置页保存文案按用户 2026-12-01 定案改为「保存本页设置」；
+                  Qoder 手动到期已改在 P2 调度优先级页配置，不再需要调度页双按钮。 */}
+              {activeTab === "bot" ? (
                 <button
                   type="button"
                   className="primaryButton"
                   disabled={busy || botTotalChanged() === 0}
                   onClick={() => void saveBot()}
                 >
-                  保存 Bot 配置
+                  保存本页设置
                 </button>
               ) : (
                 <button

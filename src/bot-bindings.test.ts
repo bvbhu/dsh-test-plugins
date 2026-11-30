@@ -8,11 +8,16 @@ import {
 	DEFAULT_WAKE_WORDS,
 	asOneHome,
 	bindingFor,
+	bindingPromptPrefixOf,
 	bindingsFilePath,
 	chatKeyOf,
 	formatInterval,
 	loadBindings,
 	matchWakeWord,
+	modeDescKeyOf,
+	modeDescTextOf,
+	modePersonaKeyOf,
+	modePersonaPrefixOf,
 	normalizeBinding,
 	parseBindings,
 	parseInterval,
@@ -22,6 +27,7 @@ import {
 	targetOfRoute,
 	workspaceOfSession,
 } from "./bot-bindings.js";
+import type { BotBinding } from "./bot-bindings.js";
 
 const temps: string[] = [];
 
@@ -222,5 +228,57 @@ describe("会话引用解析", () => {
 		const hits = searchSessions("标题甲", env);
 		expect(hits).toHaveLength(1);
 		expect(hits[0]).toMatchObject({ id: "session-sr00001", title: "标题甲", workspace: "D:\\projects\\bot" });
+	});
+});
+
+describe("模式说明 / 模式人设改读 bot_setting（用户 2026-12-01 定案）", () => {
+	it("键映射：desc 按模式；人设 chat→bot.mhy.persona、助理→assistant、超级助理→super", () => {
+		expect(modeDescKeyOf("chat")).toBe("bot.mode.chat.desc");
+		expect(modeDescKeyOf("group-assistant")).toBe("bot.mode.group-assistant.desc");
+		expect(modePersonaKeyOf("chat")).toBe("bot.mhy.persona");
+		expect(modePersonaKeyOf("group-assistant")).toBe("bot.mode.assistant.persona");
+		expect(modePersonaKeyOf("personal-assistant")).toBe("bot.mode.super.persona");
+	});
+
+	it("desc：设置页文本优先；未配置回落内置默认", () => {
+		const settings = (key: string) => (key === "bot.mode.chat.desc" ? "自定义聊天说明" : undefined);
+		expect(modeDescTextOf("chat", { settings })).toBe("自定义聊天说明");
+		expect(modeDescTextOf("group-assistant", { settings })).toContain("群助理"); // 内置默认
+		expect(modeDescTextOf("chat", { settings: () => "  " })).toContain("QQ"); // 空白 → 内置
+	});
+
+	it("模式人设：文件名从 personas 目录读内容并包【人设】；空/不存在 → 空串", () => {
+		const home = mkTmp();
+		const personas = join(home, "personas");
+		mkdirSync(personas, { recursive: true });
+		writeFileSync(join(personas, "助手.md"), "你是助理。", "utf8");
+		const settings = (key: string) =>
+			key === "bot.mode.assistant.persona" ? "助手.md" : key === "bot.mode.super.persona" ? "不存在.md" : undefined;
+		expect(modePersonaPrefixOf("group-assistant", { settings, personasDir: personas })).toBe("【人设】\n你是助理。\n\n");
+		expect(modePersonaPrefixOf("personal-assistant", { settings, personasDir: personas })).toBe(""); // 文件不存在
+		expect(modePersonaPrefixOf("chat", { settings, personasDir: personas })).toBe(""); // 未配置
+	});
+
+	it("bindingPromptPrefixOf 接入 bot_setting：模式说明+人设两段；绑定字段仍最高优先", () => {
+		const home = mkTmp();
+		const personas = join(home, "personas");
+		mkdirSync(personas, { recursive: true });
+		writeFileSync(join(personas, "聊天.md"), "聊天人设", "utf8");
+		const settings = (key: string) =>
+			({ "bot.mode.chat.desc": "聊天说明", "bot.mhy.persona": "聊天.md" })[key as string];
+		const binding = {
+			route: "private:1",
+			session: "s",
+			mode: "chat",
+			wakeWords: [],
+			schedule: null,
+		} as BotBinding;
+		const text = bindingPromptPrefixOf(binding, { settings, personasDir: personas });
+		expect(text).toContain("【模式说明】\n聊天说明");
+		expect(text).toContain("【人设】\n聊天人设");
+
+		// 绑定级 personaPath="" 显式不注入 → 覆盖模式人设；modePromptPath="" 不注入模式段
+		const override = bindingPromptPrefixOf({ ...binding, personaPath: "", modePromptPath: "" }, { settings, personasDir: personas });
+		expect(override).toBe("");
 	});
 });
