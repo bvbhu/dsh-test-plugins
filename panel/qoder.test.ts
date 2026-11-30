@@ -546,29 +546,28 @@ describe("viewExpiresAt 签到流水兜底（锚点补丁之下）", () => {
   });
 });
 
-describe("viewExpiresAt 上游资源包明细优先（2026-11-30 截图实证）", () => {
+describe("viewExpiresAt 暂时优先级：临时补丁压过上游明细（用户 m05404，2026-12-01）", () => {
   const DAY_MS = 86_400_000;
   // 本地 2026-11-30 12:00；阶梯外推 11 笔会算成 31−11=20 天后 = 12-20
   const NOW2 = new Date(2026, 10, 30, 12, 0, 0, 0).getTime();
   const usage = {
     addOnQuota: { total: 1800, used: 700, remaining: 1100, percentage: 0.61 },
   } as unknown as QoderUsage;
+  // 18 包：12/18…12/03（12/13 缺口、同日多笔），后 7 包已 0 credits
+  const packs = [
+    { credits: 100, expiresAtSec: 1_795_760_000 }, // 2026-12-03 —— 最早未用尽
+    { credits: 100, expiresAtSec: 1_795_846_400 }, // 12-07
+    { credits: 0, expiresAtSec: 1_795_932_800 }, // 已用尽，不参与
+    { credits: 100, expiresAtSec: 1_796_870_400 }, // 12-18
+  ];
 
-  it("截图场景：11 包有余额 + 缺口（12/13 缺）→ 取最早未用尽包 12/03，不是阶梯 12/20", () => {
-    // 18 包：12/18…12/03（12/13 缺口、同日多笔），后 7 包已 0 credits
-    const packs = [
-      { credits: 100, expiresAtSec: 1_795_760_000 }, // 2026-12-03 —— 最早未用尽
-      { credits: 100, expiresAtSec: 1_795_846_400 }, // 12-07
-      { credits: 0, expiresAtSec: 1_795_932_800 }, // 已用尽，不参与
-      { credits: 100, expiresAtSec: 1_796_870_400 }, // 12-18
-    ];
+  it("暂时口径：无手动值时临时补丁压过真实明细（12/20，而非 12/03）", () => {
     expect(earliestPackExpirySec(packs)).toBe(1_795_760_000);
-    const sec = viewExpiresAt(
-      { ...usage, addOnPacks: packs },
-      NOW2,
-    )!;
-    expect(sec).toBe(1_795_760_000);
-    // 反证：阶梯口径（无明细）会算成 20 天后 —— 正是被真实明细纠正的偏差
+    // 临时补丁优先于上游明细（用户 m05404 暂时定案；移除补丁后明细升回）
+    expect(viewExpiresAt({ ...usage, addOnPacks: packs }, NOW2)).toBe(
+      anchorLadderExpirySec(1100, NOW2),
+    );
+    // 反证：阶梯口径（无明细）会算成 20 天后 —— 补丁正是对齐它的口径
     expect(estimatedAddOnExpirySec(1100, NOW2)!).toBe(Math.floor(NOW2 / 1000) + 20 * 86400);
   });
 
@@ -625,6 +624,14 @@ describe("viewExpiresAt 积分用尽回退链（用户 m11099，2026-11-30）", 
       addOnQuota: { total: 1800, used: 700, remaining: 1100, percentage: 0.61 },
     } as unknown as QoderUsage;
     expect(viewExpiresAt(withCredits, NOW, null, manualMs)).toBe(Math.floor(manualMs / 1000));
+  });
+
+  it("手动值优先于上游资源包明细（用户 m05404 暂时优先级）", () => {
+    const withPacks = {
+      addOnQuota: { total: 1800, used: 700, remaining: 1100, percentage: 0.61 },
+      addOnPacks: [{ credits: 100, expiresAtSec: 1_795_760_000 }],
+    } as unknown as QoderUsage;
+    expect(viewExpiresAt(withPacks, NOW, null, manualMs)).toBe(Math.floor(manualMs / 1000));
   });
 
   it("解析函数：合法两种格式；空/非法按未设置", () => {

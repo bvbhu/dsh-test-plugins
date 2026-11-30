@@ -956,15 +956,18 @@ export function parseManualExpiryMs(raw: string | null | undefined): number | nu
  * 那个"真实值"对 qoder 也不准(trial/套餐混合,且与我们可用的 addOn 口径不在
  * 一层),而签到积分按 FIFO 阶梯估算反而可预期。addOn 无余额 → null(不虚报)。
  *
- * 优先级(2026-11-30 用户 m10311 定案修订;用户 m11099 2026-12-01 修正策略):
- * 1. 上游资源包明细 → 最早未用尽包的到期(真实值,上游若给);
- * 2. 手动配置(用户 m11099 定案)——用户显式设置的到期时间优先于临时补丁;
- * 3. 「剩余积分 → 包数 → 倒序到期日」临时补丁(anchorLadderExpirySec)——
+ * 优先级(2026-12-01 用户 m05404 定案,**暂时**口径):
+ * 1. 手动配置(`bot.qoder.manualExpiry`,用户 m11099 定案)——显式设置永远最优先;
+ * 2. 「剩余积分 → 包数 → 倒序到期日」临时补丁(anchorLadderExpirySec)——
  *    上游不给明细、qoder cli 未下载前的首选口径,对齐截图 12/08;
+ * 3. 上游任意参考值:资源包明细 → 最早未用尽包的到期(真实值,上游若给);
  * 4. 本地签到流水(`qoder-checkin-store`)→ 真实领取时刻推算;
  * 5. 2026-11-05 FIFO 阶梯估算(兜底,行为不变);
  * 6. 上游套餐 expiresAt(积分用尽后的最后参考);
  * 7. null。
+ * 注意:第 2 条是**暂时**压过第 3 条的——用户 m05404 明确「暂时的优先级:
+ * 手动配置值 → 临时补丁 → 上游任意参考值,后续我再下任务移除这个临时补丁」,
+ * 届时移除 anchorLadderExpirySec 后明细自然升回第 2 位。
  */
 export function viewExpiresAt(
   usage: QoderUsage,
@@ -972,12 +975,12 @@ export function viewExpiresAt(
   ledger?: readonly QoderCheckinEntry[] | null,
   manualExpiryMs?: number | null,
 ): number | null {
-  const fromPacks = earliestPackExpirySec(usage.addOnPacks);
-  if (fromPacks !== null && fromPacks > 0) return fromPacks;
   if (manualExpiryMs !== null && manualExpiryMs !== undefined && manualExpiryMs > 0) {
     return Math.floor(manualExpiryMs / 1000);
   }
   const fromAnchor = anchorLadderExpirySec(usage.addOnQuota?.remaining ?? null, nowMs, ledger);
+  if (fromAnchor !== null && fromAnchor > 0) return fromAnchor;
+  const fromPacks = earliestPackExpirySec(usage.addOnPacks);
   if (fromAnchor !== null && fromAnchor > 0) return fromAnchor;
   if (ledger !== undefined && ledger !== null && ledger.length > 0) {
     const ms = earliestExpiryMsOf(ledger, nowMs);

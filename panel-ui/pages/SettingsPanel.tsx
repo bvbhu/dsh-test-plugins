@@ -2379,6 +2379,29 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   }
 
   /**
+   * Qoder 手动到期卡 —— 用户 m05365 定案:手动到期时间直接配在调度优先级页
+   * (P2 段语境),不复用 Bot 页(Bot 页本来也不渲染 bot.qoder.* 字段)。
+   * 键仍是 bot_setting 的 `bot.qoder.manualExpiry`(后端 viewExpiresAt 读取),
+   * 读写走 botDraft / setBotValue,保存与 Bot 页共用 saveBot()。
+   */
+  function qoderManualExpiryCard(): React.JSX.Element | null {
+    const spec = botData?.specs.find((s) => !s.hidden && s.key === "bot.qoder.manualExpiry");
+    if (!spec) return null;
+    return (
+      <section key="qoder-manual-expiry" className="card setting-card" id="qoder-manual-expiry">
+        <div className="card-head">
+          <h2>Qoder 手动到期</h2>
+        </div>
+        <div className="kv-grid kv-wide-grid">{botField("bot.qoder", spec)}</div>
+        <p className="hint">
+          积分用尽后展示的到期时间（格式 YYYY-MM-DD，可留空）。暂时优先级：手动配置值 → 临时补丁
+          → 上游参考值（用户 m05404）。
+        </p>
+      </section>
+    );
+  }
+
+  /**
    * 冷却卡 —— 供应商级冷却覆盖 + 逻辑模型成员（冷却分钟），合成一张。
    *
    * 2026-11 用户定案:
@@ -2592,6 +2615,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                 {schedulerPanels()}
                 {profilesCard()}
                 {miscSchedCard()}
+                {qoderManualExpiryCard()}
               </>
             ) : null}
             {/* 策略:怎么请求(重试+退避 / 冷却) */}
@@ -2863,7 +2887,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
               ) : (
                 "没有未保存的改动"
               )}
-              {activeTab === "bot" && botTotalChanged() > 0 ? (
+              {botTotalChanged() > 0 ? (
                 <>
                   {" · "}
                   <span className="setting-savebar-dot" />
@@ -2876,7 +2900,30 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
               <button type="button" className="secondaryButton" disabled={busy} onClick={discard}>
                 放弃改动
               </button>
-              {activeTab === "bot" ? (
+              {/* 调度页可改 Qoder 手动到期(bot_setting 键)：主设置与 Bot 配置
+                  各自有改动时两个保存按钮并存，各自只提交自己那半（m05365）。 */}
+              {activeTab === "scheduler" ? (
+                <>
+                  <button
+                    type="button"
+                    className="primaryButton"
+                    disabled={busy || totalChanged() === 0}
+                    onClick={() => void save()}
+                  >
+                    保存设置
+                  </button>
+                  {botTotalChanged() > 0 ? (
+                    <button
+                      type="button"
+                      className="primaryButton"
+                      disabled={busy}
+                      onClick={() => void saveBot()}
+                    >
+                      保存 Bot 配置
+                    </button>
+                  ) : null}
+                </>
+              ) : activeTab === "bot" ? (
                 <button
                   type="button"
                   className="primaryButton"
