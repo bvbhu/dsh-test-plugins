@@ -5,6 +5,7 @@ import type { QoderCatalogModel, QoderUsage } from "@as-one/core/src/connectors/
 import { QODER_REGION_CONFIGS } from "@as-one/core/src/connectors/qoder-wire.js";
 
 import {
+  anchorLadderExpirySec,
   checkinEach,
   createQoderDomain,
   earliestPackExpirySec,
@@ -15,6 +16,7 @@ import {
   syncSelectedRealModels,
   viewExpiresAt,
 } from "./qoder.js";
+import { earliestExpiryMsOf } from "@as-one/core/src/connectors/qoder-checkin-store.js";
 import type { PanelContext } from "./context.js";
 
 let db: AsOneDatabase;
@@ -438,7 +440,7 @@ describe("签到积分「参考到期」估算(estimatedAddOnExpirySec / viewExp
       { userQuota: { total: 300, used: 100, remaining: 200, percentage: 0.33 }, addOnQuota: { total: 700, used: 313, remaining: 387, percentage: 0.45 }, expiresAt: 1_800_000_000 } as never,
       NOW,
     );
-    expect(sec).toBe(estimatedAddOnExpirySec(387, NOW));
+    expect(sec).toBe(anchorLadderExpirySec(387, NOW));
     expect(sec).not.toBe(1_800_000_000);
   });
 
@@ -459,7 +461,48 @@ describe("签到积分「参考到期」估算(estimatedAddOnExpirySec / viewExp
   });
 });
 
-describe("viewExpiresAt 签到流水优先（2026-11-30 中断修复）", () => {
+describe("viewExpiresAt 锚点倒序补丁优先（用户 m10311，2026-11-30）", () => {
+  const DAY_MS = 86_400_000;
+  // 本地 2026-11-30 12:00；默认锚点 2026-12-18 00:00（UTC+8）
+  const NOW2 = new Date(2026, 10, 30, 12, 0, 0, 0).getTime();
+  const usage = {
+    addOnQuota: { total: 1800, used: 700, remaining: 1100, percentage: 0.61 },
+  } as unknown as QoderUsage;
+
+  it("remaining=1100 → n=11 → 最早 = 12/18 − 10 天 = 2026-12-08（用户样例）", () => {
+    expect(anchorLadderExpirySec(1100, NOW2)).toBe(1_796_659_200); // 2026-12-08 00:00 UTC+8
+    expect(viewExpiresAt(usage, NOW2)).toBe(1_796_659_200);
+  });
+
+  it("remaining=1800 → n=18 → 最早 = 12/18 − 17 天 = 2026-12-01（落在 12/01~02 区间）", () => {
+    expect(anchorLadderExpirySec(1800, NOW2)).toBe(1_796_054_400); // 2026-12-01 00:00 UTC+8
+  });
+
+  it("remaining=0 / null / undefined → null（无未用尽包）", () => {
+    expect(anchorLadderExpirySec(0, NOW2)).toBeNull();
+    expect(anchorLadderExpirySec(-5, NOW2)).toBeNull();
+    expect(anchorLadderExpirySec(null, NOW2)).toBeNull();
+    expect(anchorLadderExpirySec(undefined, NOW2)).toBeNull();
+    expect(viewExpiresAt({ ...usage, addOnQuota: { ...usage.addOnQuota!, remaining: 0 } }, NOW2)).toBeNull();
+  });
+
+  it("流水推导锚点：最新一笔领取 11-18 → 锚点 12/18，1100 → 12/08（锚点不写死）", () => {
+    const ledger = [{ claimed_at_ms: new Date(2026, 10, 18, 9, 0, 0, 0).getTime(), credit: 100, validity_days: 30 }];
+    // 最新一笔到期 = 11-18 + 30 = 12-18 09:00；n=11 → 最早 12-08 09:00
+    expect(anchorLadderExpirySec(1100, NOW2, ledger)).toBe(1_796_691_600);
+  });
+
+  it("流水里最新一笔更晚 → 锚点跟着走（11-20 领 → 锚点 12-20，1100 → 12-10）", () => {
+    const ledger = [{ claimed_at_ms: new Date(2026, 10, 20, 9, 0, 0, 0).getTime(), credit: 100, validity_days: 30 }];
+    expect(anchorLadderExpirySec(1100, NOW2, ledger)).toBe(1_796_864_400); // 2026-12-10 09:00 UTC+8
+  });
+
+  it("非整包 remaining（1150 → n=12）按 ceil 取包数", () => {
+    expect(anchorLadderExpirySec(1150, NOW2)).toBe(1_796_572_800); // 12-18 − 11 天 = 12-07
+  });
+});
+
+describe("viewExpiresAt 签到流水兜底（锚点补丁之下）", () => {
   const DAY_MS = 86_400_000;
   const NOW = new Date(2026, 10, 5, 12, 0, 0, 0).getTime(); // 与上一 describe 同口径
   // 池里 2 笔（remaining=200）：5 天前领的 + 3 天前领的（中间断过 1 天）
@@ -471,37 +514,41 @@ describe("viewExpiresAt 签到流水优先（2026-11-30 中断修复）", () => 
     addOnQuota: { total: 200, used: 0, remaining: 200, percentage: 1 },
   } as never;
 
-  it("中断场景：最早到期按真实领取时刻（25 天后），不被阶梯算晚成 29 天", () => {
+  it("锚点补丁优先：中断流水按最新一笔锚定（26 天后），流水最早值(25 天)让位", () => {
+    // 锚点 = 最新一笔(NOW-3d)+30 = NOW+27d；n=2 → 最早 = NOW+26d
     const sec = viewExpiresAt(usage, NOW, interrupted)!;
-    expect(sec * 1000).toBe(NOW + 25 * DAY_MS);
-    // 反证：阶梯口径（无流水）会算成 29 天后 —— 正是本修复要纠正的偏差
-    expect(estimatedAddOnExpirySec(200, NOW)!).toBe(NOW / 1000 + 29 * 86400);
+    expect(sec * 1000).toBe(NOW + 26 * DAY_MS);
+    // 反证：旧流水口径（earliestExpiryMsOf）给 NOW+25d；锚点补丁口径为 26d
+    expect(earliestExpiryMsOf(interrupted, NOW)!).toBe(NOW + 25 * DAY_MS);
   });
 
-  it("无流水（null/undefined）→ 回退 2026-11-05 阶梯口径，行为不变", () => {
-    expect(viewExpiresAt(usage, NOW, null)).toBe(estimatedAddOnExpirySec(200, NOW));
-    expect(viewExpiresAt(usage, NOW, undefined)).toBe(estimatedAddOnExpirySec(200, NOW));
+  it("无流水 → 锚点补丁用默认锚点 12/18（n=2 → 12/17），不再直接走阶梯", () => {
+    expect(viewExpiresAt(usage, NOW, null)).toBe(anchorLadderExpirySec(200, NOW));
+    expect(viewExpiresAt(usage, NOW, undefined)).toBe(anchorLadderExpirySec(200, NOW));
+    expect(viewExpiresAt(usage, NOW, null)!).toBe(1_797_436_800); // 2026-12-17 00:00 UTC+8
   });
 
-  it("流水全过期（积分另有来源）→ 回退阶梯，不虚报「无到期」", () => {
+  it("流水全过期 → 无锚点证据，用默认锚点（remaining>0 时不虚报 null）", () => {
     const allExpired = [{ claimed_at_ms: NOW - 31 * DAY_MS, credit: 100, validity_days: 30 }];
-    expect(viewExpiresAt(usage, NOW, allExpired)).toBe(estimatedAddOnExpirySec(200, NOW));
+    expect(viewExpiresAt(usage, NOW, allExpired)).toBe(anchorLadderExpirySec(200, NOW, allExpired));
   });
 
-  it("流水给出比阶梯更早的到期时以流水为准（连续签到场景两者一致）", () => {
+  it("连续签到场景：锚点补丁与流水口径一致（28 天后）", () => {
+    // 连续 2 笔（remaining=200 → n=2）：最新 NOW-1d 领的，锚点 = NOW+29d
     const continuous = [
       { claimed_at_ms: NOW - 2 * DAY_MS, credit: 100, validity_days: 30 },
       { claimed_at_ms: NOW - 1 * DAY_MS, credit: 100, validity_days: 30 },
-      { claimed_at_ms: NOW, credit: 100, validity_days: 30 },
     ];
+    // 锚点补丁：NOW+29d − 1d = NOW+28d；流水最早值：NOW-2d+30d = NOW+28d，一致
     expect(viewExpiresAt(usage, NOW, continuous)! * 1000).toBe(NOW + 28 * DAY_MS);
+    expect(earliestExpiryMsOf(continuous, NOW)!).toBe(NOW + 28 * DAY_MS);
   });
 });
 
 describe("viewExpiresAt 上游资源包明细优先（2026-11-30 截图实证）", () => {
   const DAY_MS = 86_400_000;
   // 本地 2026-11-30 12:00；阶梯外推 11 笔会算成 31−11=20 天后 = 12-20
-  const NOW2 = new Date(2026, 11, 30, 12, 0, 0, 0).getTime();
+  const NOW2 = new Date(2026, 10, 30, 12, 0, 0, 0).getTime();
   const usage = {
     addOnQuota: { total: 1800, used: 700, remaining: 1100, percentage: 0.61 },
   } as unknown as QoderUsage;
@@ -524,27 +571,29 @@ describe("viewExpiresAt 上游资源包明细优先（2026-11-30 截图实证）
     expect(estimatedAddOnExpirySec(1100, NOW2)!).toBe(Math.floor(NOW2 / 1000) + 20 * 86400);
   });
 
-  it("全用尽但 addOn 仍有余额（积分另有来源）→ 明细给不出，回退流水/阶梯", () => {
+  it("全用尽但 addOn 仍有余额（积分另有来源）→ 明细给不出，回退锚点补丁", () => {
     const allUsed = [
       { credits: 0, expiresAtSec: 1_795_760_000 },
       { credits: 0, expiresAtSec: 1_796_870_400 },
     ];
     expect(earliestPackExpirySec(allUsed)).toBeNull();
     expect(viewExpiresAt({ ...usage, addOnPacks: allUsed }, NOW2)).toBe(
-      estimatedAddOnExpirySec(1100, NOW2),
+      anchorLadderExpirySec(1100, NOW2),
     );
   });
 
-  it("明细存在但无到期日 → 无法排序，回退流水", () => {
+  it("明细存在但无到期日 → 无法排序，回退锚点补丁（流水锚点优先）", () => {
     const noDates = [{ credits: 100, expiresAtSec: undefined }];
     const ledger = [{ claimed_at_ms: NOW2 - 5 * DAY_MS, credit: 100, validity_days: 30 }];
+    // 流水锚点 = NOW2-5d+30d = NOW2+25d；n=11 → 最早 = NOW2+15d
     expect(viewExpiresAt({ ...usage, addOnPacks: noDates }, NOW2, ledger)! * 1000).toBe(
-      NOW2 + 25 * DAY_MS,
+      NOW2 + 15 * DAY_MS,
     );
   });
 
-  it("无明细 → 流水 → 阶梯 两级回退（行为不变）", () => {
-    expect(viewExpiresAt(usage, NOW2, null)).toBe(estimatedAddOnExpirySec(1100, NOW2));
-    expect(viewExpiresAt(usage, NOW2, undefined)).toBe(estimatedAddOnExpirySec(1100, NOW2));
+  it("无明细 → 锚点补丁（默认锚点 12/18，1100 → 12/08），阶梯仅作更低兜底", () => {
+    expect(viewExpiresAt(usage, NOW2, null)).toBe(anchorLadderExpirySec(1100, NOW2));
+    expect(viewExpiresAt(usage, NOW2, undefined)).toBe(anchorLadderExpirySec(1100, NOW2));
+    expect(viewExpiresAt(usage, NOW2, null)).toBe(1_796_659_200);
   });
 });

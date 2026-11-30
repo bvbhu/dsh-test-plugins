@@ -839,6 +839,56 @@ export function estimatedAddOnExpirySec(
 }
 
 /**
+ * 临时补丁锚点（用户 m10311 定案，2026-11-30）：「最新未用尽包」的到期日。
+ *
+ * 上游 API 不给逐包明细（task-25 实测），qoder cli 未下载前只能按剩余积分
+ * 倒推包数与到期日。锚点语义 = **最新一笔领取日 + 30 天**（每包领取后
+ * validityDays 有效，最新包的到期即最新领取 + 30 天）——不写死 12/18：
+ * 流水有效时从流水推导，无流水/流水全过期时用下面的默认值。
+ *
+ * 默认值对齐用户截图（2026-11-30，7565 账号）：最新未用尽包到期 12/18。
+ * 上游给明细（addOnPacks）或 qoder cli 落地后可另算真源，届时可调此常量。
+ */
+export const QODER_PACK_ANCHOR_DEFAULT_SEC = 1_797_523_200; // 2026-12-18 00:00 UTC+8
+
+/**
+ * 「剩余积分 → 包数 → 倒序到期日」临时补丁（用户 m10311 定案）。
+ *
+ * 公式：n = ceil(remaining/100) 个未用尽包；第 n 个（最新）包到期 = 锚点，
+ * 往前每天一包 → 最早未用尽包到期 = 锚点 − (n−1) 天。
+ *
+ *   remaining=1100 → n=11 → 最早 = 12/18 − 10 天 = **2026-12-08**（截图一致）
+ *   remaining=1800 → n=18 → 最早 = 12/18 − 17 天 = **2026-12-01**
+ *     （截图 0-credit 包到 12/02：12/02 是最老「已用尽」包；全 18 包未用尽
+ *     时最早落在 12/01，与 12/01~12/02 区间一致）
+ *
+ * 锚点来源：流水里最新一笔的到期（最新领取 + validityDays），流水有效
+ * （最新一笔尚未到期）才采信；无流水/流水全过期用 `QODER_PACK_ANCHOR_DEFAULT_SEC`。
+ * remaining ≤ 0 → null（无未用尽包）。
+ */
+export function anchorLadderExpirySec(
+  remaining: number | null | undefined,
+  nowMs: number = Date.now(),
+  ledger?: readonly QoderCheckinEntry[] | null,
+): number | null {
+  if (remaining === null || remaining === undefined || !(remaining > 0)) return null;
+  const n = Math.max(1, Math.ceil(remaining / QODER_DAILY_CHECKIN_CREDITS));
+  // 锚点 = 最新一笔领取的到期（最新领取 + validityDays）；流水有效（最新一笔
+  // 尚未到期）才采信，全过期/无流水 → 默认锚点。
+  let anchorMs = QODER_PACK_ANCHOR_DEFAULT_SEC * 1000;
+  if (ledger !== undefined && ledger !== null && ledger.length > 0) {
+    let latestExpiryMs = Number.NEGATIVE_INFINITY;
+    for (const e of ledger) {
+      const expiry = e.claimed_at_ms + Math.max(1, e.validity_days) * 86_400_000;
+      if (expiry > latestExpiryMs) latestExpiryMs = expiry;
+    }
+    if (latestExpiryMs > nowMs) anchorMs = latestExpiryMs;
+  }
+  const earliestMs = anchorMs - (n - 1) * 86_400_000;
+  return Math.floor(earliestMs / 1000);
+}
+
+/**
  * 上游资源包明细 → 最早「仍有余额」包的到期（epoch 秒）。
  *
  * 2026-11-30 用户截图实证：上游 addOn 逐包给 credits + 到期日（18 包 × 100，
@@ -865,10 +915,12 @@ export function earliestPackExpirySec(
  * 那个"真实值"对 qoder 也不准(trial/套餐混合,且与我们可用的 addOn 口径不在
  * 一层),而签到积分按 FIFO 阶梯估算反而可预期。addOn 无余额 → null(不虚报)。
  *
- * 优先级(2026-11-30 修订,用户截图实证上游逐包给真实到期):
- * 1. 上游资源包明细 → 最早未用尽包的到期（真实值，中断/多笔/缺口全对）；
- * 2. 本地签到流水(`qoder-checkin-store`,仅上游未给明细时) → 真实领取时刻推算；
- * 3. 2026-11-05 FIFO 阶梯估算（无任何事实源时的兜底,行为不变）。
+ * 优先级(2026-11-30 用户 m10311 定案修订):
+ * 1. 上游资源包明细 → 最早未用尽包的到期(真实值,上游若给);
+ * 2. 「剩余积分 → 包数 → 倒序到期日」临时补丁(anchorLadderExpirySec)——
+ *    上游不给明细、qoder cli 未下载前的首选口径,对齐截图 12/08;
+ * 3. 本地签到流水(`qoder-checkin-store`)→ 真实领取时刻推算;
+ * 4. 2026-11-05 FIFO 阶梯估算(兜底,行为不变)。
  * 套餐级 expiresAt 仍不用。
  */
 export function viewExpiresAt(
@@ -878,6 +930,8 @@ export function viewExpiresAt(
 ): number | null {
   const fromPacks = earliestPackExpirySec(usage.addOnPacks);
   if (fromPacks !== null && fromPacks > 0) return fromPacks;
+  const fromAnchor = anchorLadderExpirySec(usage.addOnQuota?.remaining ?? null, nowMs, ledger);
+  if (fromAnchor !== null && fromAnchor > 0) return fromAnchor;
   if (ledger !== undefined && ledger !== null && ledger.length > 0) {
     const ms = earliestExpiryMsOf(ledger, nowMs);
     if (ms !== null) return Math.floor(ms / 1000);
