@@ -27,6 +27,7 @@ import {
   QODER_REGIONS,
   QODER_REGION_CONFIGS,
   isQoderRegion,
+  type QoderAddOnPack,
   type QoderCampaign,
   type QoderCatalogModel,
   type QoderCheckinOutcome,
@@ -38,6 +39,12 @@ import {
   getQoderClient,
   type QoderUpstreamErrorRecord,
 } from "@as-one/core/src/connectors/qoder.js";
+import {
+  earliestExpiryMsOf,
+  markQoderCheckin,
+  readQoderCheckin,
+  type QoderCheckinEntry,
+} from "@as-one/core/src/connectors/qoder-checkin-store.js";
 import type { CredentialSummary } from "@as-one/core/src/config/types.js";
 import { defaultConcurrencyOf } from "@as-one/core/src/config/concurrency-defaults.js";
 import type { AsOneDatabase } from "@as-one/core/src/db/database.js";
@@ -605,7 +612,10 @@ export function createQoderDomain(ctx: PanelContext): QoderDomain {
           }
           try {
             const usage = await getQoderClient(region).fetchUsage(pat);
-            const view = creditsView(region, name, usage);
+            // 签到流水优先：有真实领取时刻时按它算最早到期（中断场景阶梯会算晚）。
+            // 读失败/无流水 → null → viewExpiresAt 回退 2026-11-05 阶梯口径。
+            const ledger = readQoderCheckin(ctx.db.credential.get(region, name)?.raw_json ?? null);
+            const view = creditsView(region, name, usage, undefined, ledger);
             out.push(view);
             lastCredits.set(`${region}/${name}`, view);
             const key = credentialKey(region, name);
@@ -666,6 +676,24 @@ export function createQoderDomain(ctx: PanelContext): QoderDomain {
         }
         return checkinEach(region, targets, (pat) => getQoderClient(region).claimDailyCredits(pat)).then(
           (views) => {
+            // 真实领取 → 追加签到流水（到期计算的事实源）。already-claimed 不写：
+            // 没有新领取，写了会把到期点错误地刷新到今天。
+            const nowMs = Date.now();
+            for (const v of views) {
+              if (v.status !== "claimed") continue;
+              try {
+                markQoderCheckin(ctx.db, region, v.account, {
+                  claimedAtMs: nowMs,
+                  credit: v.amount ?? QODER_DAILY_CHECKIN_CREDITS,
+                  validityDays: v.validityDays ?? QODER_CHECKIN_VALIDITY_DAYS,
+                });
+                // 打掉进程内 credits 缓存：该账号「最近到期」现在有了新事实，
+                // 下次读必须重取，不能拿旧估算顶着。
+                lastCredits.delete(`${region}/${v.account}`);
+              } catch (error) {
+                console.error(`qoder 签到流水写入失败 (${v.account}): ${errorTextOf(error)}`);
+              }
+            }
             // ⚠️ 真签到动作后打掉 qoder 的签到日缓存(2026-11-07):
             // claimed 状态变了必须失效;already-claimed 也失效 —— 缓存里若
             // 还是「未签」,那它本来就是过期的(活动 10 点刷新,跨刻查的旧值)。
@@ -792,6 +820,10 @@ export function createQoderDomain(ctx: PanelContext): QoderDomain {
  *
  * 到期日 = 现在 + (31 − ceil(remaining/100)) 天。只是估算,用于「最近到期」的
  * 展示。
+ *
+ * ⚠️ 2026-11-30:该阶梯**隐含「每天连续签到」**。签到一旦中断,池内笔数不变但
+ * 最早那笔的领取时刻远早于此推算 —— 阶梯会把最早到期**算晚**。修复:有本地
+ * 签到流水(`qoder-checkin-store`)时优先按真实领取时刻算,阶梯退化为兜底。
  */
 export const QODER_DAILY_CHECKIN_CREDITS = 100;
 export const QODER_CHECKIN_VALIDITY_DAYS = 30;
@@ -807,13 +839,49 @@ export function estimatedAddOnExpirySec(
 }
 
 /**
+ * 上游资源包明细 → 最早「仍有余额」包的到期（epoch 秒）。
+ *
+ * 2026-11-30 用户截图实证：上游 addOn 逐包给 credits + 到期日（18 包 × 100，
+ * 到期 12/18…12/2，同一天可多笔、中断留缺口）。用尽（credits=0）的包已作废、
+ * 不参与；没给到期日的包无法排序，跳过。全用尽/无明细 → null（交给下层兜底）。
+ */
+export function earliestPackExpirySec(
+  packs: readonly QoderAddOnPack[] | null | undefined,
+): number | null {
+  if (packs === null || packs === undefined || packs.length === 0) return null;
+  let best: number | null = null;
+  for (const p of packs) {
+    if (!(p.credits > 0)) continue;
+    if (p.expiresAtSec === undefined) continue;
+    if (best === null || p.expiresAtSec < best) best = p.expiresAtSec;
+  }
+  return best;
+}
+
+/**
  * 组装 credits 视图的「最近到期」。
  *
  * 用户 2026-11-05 定案:**只按签到积分推算,不再用上游套餐级 expiresAt** ——
  * 那个"真实值"对 qoder 也不准(trial/套餐混合,且与我们可用的 addOn 口径不在
  * 一层),而签到积分按 FIFO 阶梯估算反而可预期。addOn 无余额 → null(不虚报)。
+ *
+ * 优先级(2026-11-30 修订,用户截图实证上游逐包给真实到期):
+ * 1. 上游资源包明细 → 最早未用尽包的到期（真实值，中断/多笔/缺口全对）；
+ * 2. 本地签到流水(`qoder-checkin-store`,仅上游未给明细时) → 真实领取时刻推算；
+ * 3. 2026-11-05 FIFO 阶梯估算（无任何事实源时的兜底,行为不变）。
+ * 套餐级 expiresAt 仍不用。
  */
-export function viewExpiresAt(usage: QoderUsage, nowMs: number = Date.now()): number | null {
+export function viewExpiresAt(
+  usage: QoderUsage,
+  nowMs: number = Date.now(),
+  ledger?: readonly QoderCheckinEntry[] | null,
+): number | null {
+  const fromPacks = earliestPackExpirySec(usage.addOnPacks);
+  if (fromPacks !== null && fromPacks > 0) return fromPacks;
+  if (ledger !== undefined && ledger !== null && ledger.length > 0) {
+    const ms = earliestExpiryMsOf(ledger, nowMs);
+    if (ms !== null) return Math.floor(ms / 1000);
+  }
   return estimatedAddOnExpirySec(usage.addOnQuota?.remaining ?? null, nowMs);
 }
 
@@ -822,6 +890,7 @@ function creditsView(
   account: string,
   usage: QoderUsage,
   nowMs: number = Date.now(),
+  ledger?: readonly QoderCheckinEntry[] | null,
 ): QoderCreditsView {
   return {
     region,
@@ -829,7 +898,7 @@ function creditsView(
     ok: true,
     error: null,
     userType: usage.userType ?? null,
-    expiresAt: viewExpiresAt(usage, nowMs),
+    expiresAt: viewExpiresAt(usage, nowMs, ledger),
     userQuota: usage.userQuota
       ? {
           total: usage.userQuota.total ?? null,

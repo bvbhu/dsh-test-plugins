@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { openDatabase, type AsOneDatabase } from "@as-one/core/src/db/database.js";
-import type { QoderCatalogModel } from "@as-one/core/src/connectors/qoder-wire.js";
+import type { QoderCatalogModel, QoderUsage } from "@as-one/core/src/connectors/qoder-wire.js";
 import { QODER_REGION_CONFIGS } from "@as-one/core/src/connectors/qoder-wire.js";
 
 import {
   checkinEach,
   createQoderDomain,
+  earliestPackExpirySec,
   ensureQoderProviderRow,
   estimatedAddOnExpirySec,
   healQoderWindows,
@@ -455,5 +456,95 @@ describe("签到积分「参考到期」估算(estimatedAddOnExpirySec / viewExp
       NOW,
     );
     expect(sec).toBeNull();
+  });
+});
+
+describe("viewExpiresAt 签到流水优先（2026-11-30 中断修复）", () => {
+  const DAY_MS = 86_400_000;
+  const NOW = new Date(2026, 10, 5, 12, 0, 0, 0).getTime(); // 与上一 describe 同口径
+  // 池里 2 笔（remaining=200）：5 天前领的 + 3 天前领的（中间断过 1 天）
+  const interrupted = [
+    { claimed_at_ms: NOW - 5 * DAY_MS, credit: 100, validity_days: 30 },
+    { claimed_at_ms: NOW - 3 * DAY_MS, credit: 100, validity_days: 30 },
+  ];
+  const usage = {
+    addOnQuota: { total: 200, used: 0, remaining: 200, percentage: 1 },
+  } as never;
+
+  it("中断场景：最早到期按真实领取时刻（25 天后），不被阶梯算晚成 29 天", () => {
+    const sec = viewExpiresAt(usage, NOW, interrupted)!;
+    expect(sec * 1000).toBe(NOW + 25 * DAY_MS);
+    // 反证：阶梯口径（无流水）会算成 29 天后 —— 正是本修复要纠正的偏差
+    expect(estimatedAddOnExpirySec(200, NOW)!).toBe(NOW / 1000 + 29 * 86400);
+  });
+
+  it("无流水（null/undefined）→ 回退 2026-11-05 阶梯口径，行为不变", () => {
+    expect(viewExpiresAt(usage, NOW, null)).toBe(estimatedAddOnExpirySec(200, NOW));
+    expect(viewExpiresAt(usage, NOW, undefined)).toBe(estimatedAddOnExpirySec(200, NOW));
+  });
+
+  it("流水全过期（积分另有来源）→ 回退阶梯，不虚报「无到期」", () => {
+    const allExpired = [{ claimed_at_ms: NOW - 31 * DAY_MS, credit: 100, validity_days: 30 }];
+    expect(viewExpiresAt(usage, NOW, allExpired)).toBe(estimatedAddOnExpirySec(200, NOW));
+  });
+
+  it("流水给出比阶梯更早的到期时以流水为准（连续签到场景两者一致）", () => {
+    const continuous = [
+      { claimed_at_ms: NOW - 2 * DAY_MS, credit: 100, validity_days: 30 },
+      { claimed_at_ms: NOW - 1 * DAY_MS, credit: 100, validity_days: 30 },
+      { claimed_at_ms: NOW, credit: 100, validity_days: 30 },
+    ];
+    expect(viewExpiresAt(usage, NOW, continuous)! * 1000).toBe(NOW + 28 * DAY_MS);
+  });
+});
+
+describe("viewExpiresAt 上游资源包明细优先（2026-11-30 截图实证）", () => {
+  const DAY_MS = 86_400_000;
+  // 本地 2026-11-30 12:00；阶梯外推 11 笔会算成 31−11=20 天后 = 12-20
+  const NOW2 = new Date(2026, 11, 30, 12, 0, 0, 0).getTime();
+  const usage = {
+    addOnQuota: { total: 1800, used: 700, remaining: 1100, percentage: 0.61 },
+  } as unknown as QoderUsage;
+
+  it("截图场景：11 包有余额 + 缺口（12/13 缺）→ 取最早未用尽包 12/03，不是阶梯 12/20", () => {
+    // 18 包：12/18…12/03（12/13 缺口、同日多笔），后 7 包已 0 credits
+    const packs = [
+      { credits: 100, expiresAtSec: 1_795_760_000 }, // 2026-12-03 —— 最早未用尽
+      { credits: 100, expiresAtSec: 1_795_846_400 }, // 12-07
+      { credits: 0, expiresAtSec: 1_795_932_800 }, // 已用尽，不参与
+      { credits: 100, expiresAtSec: 1_796_870_400 }, // 12-18
+    ];
+    expect(earliestPackExpirySec(packs)).toBe(1_795_760_000);
+    const sec = viewExpiresAt(
+      { ...usage, addOnPacks: packs },
+      NOW2,
+    )!;
+    expect(sec).toBe(1_795_760_000);
+    // 反证：阶梯口径（无明细）会算成 20 天后 —— 正是被真实明细纠正的偏差
+    expect(estimatedAddOnExpirySec(1100, NOW2)!).toBe(Math.floor(NOW2 / 1000) + 20 * 86400);
+  });
+
+  it("全用尽但 addOn 仍有余额（积分另有来源）→ 明细给不出，回退流水/阶梯", () => {
+    const allUsed = [
+      { credits: 0, expiresAtSec: 1_795_760_000 },
+      { credits: 0, expiresAtSec: 1_796_870_400 },
+    ];
+    expect(earliestPackExpirySec(allUsed)).toBeNull();
+    expect(viewExpiresAt({ ...usage, addOnPacks: allUsed }, NOW2)).toBe(
+      estimatedAddOnExpirySec(1100, NOW2),
+    );
+  });
+
+  it("明细存在但无到期日 → 无法排序，回退流水", () => {
+    const noDates = [{ credits: 100, expiresAtSec: undefined }];
+    const ledger = [{ claimed_at_ms: NOW2 - 5 * DAY_MS, credit: 100, validity_days: 30 }];
+    expect(viewExpiresAt({ ...usage, addOnPacks: noDates }, NOW2, ledger)! * 1000).toBe(
+      NOW2 + 25 * DAY_MS,
+    );
+  });
+
+  it("无明细 → 流水 → 阶梯 两级回退（行为不变）", () => {
+    expect(viewExpiresAt(usage, NOW2, null)).toBe(estimatedAddOnExpirySec(1100, NOW2));
+    expect(viewExpiresAt(usage, NOW2, undefined)).toBe(estimatedAddOnExpirySec(1100, NOW2));
   });
 });

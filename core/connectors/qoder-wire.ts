@@ -571,6 +571,50 @@ export interface QoderQuotaBucket {
   percentage: number | undefined;
 }
 
+/**
+ * 上游 addOn 资源包明细（2026-11-30 用户截图实证：`sash/api/v2/me/usage`
+ * 的 addOn 里逐包给 credits + 到期日，如 18 包 × 100 credits、到期 12/18…12/2）。
+ *
+ * 有了它就不再需要用 remaining/100 × 30 天阶梯倒推到期 —— 直接取
+ * 「仍有余额的包的最早到期」。字段名上游未给文档，按多种候选键宽容解析。
+ */
+export interface QoderAddOnPack {
+  /** 该包剩余 credits（0 = 已用尽，不参与最早到期）。 */
+  credits: number;
+  /** 该包到期时刻（epoch 秒）；缺失的包无法排序，跳过。 */
+  expiresAtSec: number | undefined;
+}
+
+/** 候选明细键（按可能性排序）；首个解析出非空包列表的胜出。 */
+const ADD_ON_PACK_KEYS = ["packs", "resourcePackages", "packages", "items", "details", "grants"] as const;
+
+function readAddOnPacks(addOnRaw: unknown): QoderAddOnPack[] | undefined {
+  if (typeof addOnRaw !== "object" || addOnRaw === null) return undefined;
+  const src = addOnRaw as Record<string, unknown>;
+  for (const key of ADD_ON_PACK_KEYS) {
+    const rows = src[key];
+    if (!Array.isArray(rows)) continue;
+    const packs: QoderAddOnPack[] = [];
+    for (const r of rows) {
+      if (typeof r !== "object" || r === null) continue;
+      const v = r as Record<string, unknown>;
+      const credits =
+        numOrUndefined(v["remaining"]) ??
+        numOrUndefined(v["amount"]) ??
+        numOrUndefined(v["credits"]) ??
+        numOrUndefined(v["credit"]);
+      const expiresAtSec = epochSecondsOf(
+        v["expiresAt"] ?? v["expireAt"] ?? v["expiry"] ?? v["expireAtSec"],
+      );
+      // 两个关键字段都没有 → 不像资源包条目，跳过（宽容解析不报错）。
+      if (credits === undefined && expiresAtSec === undefined) continue;
+      packs.push({ credits: credits ?? 0, expiresAtSec });
+    }
+    if (packs.length > 0) return packs;
+  }
+  return undefined;
+}
+
 export interface QoderUsage {
   userType: string | undefined;
   /** 套餐到期时间（秒）。 */
@@ -578,6 +622,8 @@ export interface QoderUsage {
   upgradeUrl: string | undefined;
   userQuota: QoderQuotaBucket | undefined;
   addOnQuota: (QoderQuotaBucket & { detailUrl: string | undefined }) | undefined;
+  /** addOn 资源包明细（上游给则解析；缺失 → undefined，走估算兜底）。 */
+  addOnPacks: QoderAddOnPack[] | undefined;
   orgResourcePackage:
     | {
         used: number | undefined;
@@ -647,6 +693,7 @@ export function parseUsage(payload: Record<string, unknown>): QoderUsage {
                 ? String((addOnRaw as Record<string, unknown>)["detailUrl"])
                 : undefined,
           },
+    addOnPacks: readAddOnPacks(addOnRaw),
     orgResourcePackage:
       org === undefined
         ? undefined
