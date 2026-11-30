@@ -620,13 +620,11 @@ describe("viewExpiresAt 积分用尽回退链（用户 m11099，2026-11-30）", 
     expect(viewExpiresAt({ ...exhausted, expiresAt: undefined }, NOW, null, null)).toBeNull();
   });
 
-  it("手动值不覆盖既有 addOn 链路（remaining>0 时仍取锚点补丁）", () => {
+  it("手动值优先于锚点补丁（用户 m11099 2026-12-01 修正策略）", () => {
     const withCredits = {
       addOnQuota: { total: 1800, used: 700, remaining: 1100, percentage: 0.61 },
     } as unknown as QoderUsage;
-    expect(viewExpiresAt(withCredits, NOW, null, manualMs)).toBe(
-      anchorLadderExpirySec(1100, NOW),
-    );
+    expect(viewExpiresAt(withCredits, NOW, null, manualMs)).toBe(Math.floor(manualMs / 1000));
   });
 
   it("解析函数：合法两种格式；空/非法按未设置", () => {
