@@ -23,6 +23,7 @@ import type { Context } from "./context-types.js";
 import {
 	DEFAULT_WAKE_WORDS,
 	bindingFor,
+	bindingPromptPrefixOf,
 	chatKeyOf,
 	loadBindings,
 	matchWakeWord,
@@ -80,8 +81,16 @@ export function apply(ctx: Context): void {
 		const agents = (ctx as unknown as { agents?: RelayAgents }).agents;
 		const relay = createRelay({ agents, channel, logger: ctx.logger });
 
-		/** 人设段落（启用且文件可读时非空；每条投递前拼上，assistant 档不消费本行）。 */
+		/** 人设段落（启用且文件可读时非空；chat 档投递前拼接；assistant 档不消费本行）。 */
 		const personaPrefixOf = (): string => (persona?.personaPrefix() ?? "");
+
+		/**
+		 * 绑定级两段提示词（用户 2026-11-30 定案）：模式说明 + 人设卡，各自可配、
+		 * 下一条消息热切换。缺省人设回落全局默认（bot.persona.path）；
+		 * personaPath="" 显式不注入；非空 = 本绑定自己的文件。
+		 */
+		const promptPrefixOf = (binding: BotBinding): string =>
+			bindingPromptPrefixOf(binding, { globalPersonaPrefix: personaPrefixOf });
 
 		/** 未绑定 / 未解析 / 被跳过只记一次日志（避免每条消息刷屏）。 */
 		const logged = new Map<string, number>();
@@ -139,7 +148,7 @@ export function apply(ctx: Context): void {
 			if (sessionId === "") return;
 			const target: RelayRoute = { kind: f.messageType, id: f.targetId };
 			void relay
-				.deliver(sessionId, target, personaPrefixOf() + incomingText(f))
+				.deliver(sessionId, target, promptPrefixOf(binding) + incomingText(f))
 				.catch((err: unknown) => {
 					ctx.logger?.warn?.(`[as-one] bot-chat deliver failed (${sessionId}):`, err);
 				});
@@ -179,7 +188,7 @@ export function apply(ctx: Context): void {
 					if (sessionId === "") continue;
 					lastFired.set(binding.route, now);
 					void relay
-						.deliver(sessionId, target, personaPrefixOf() + binding.schedule.prompt)
+						.deliver(sessionId, target, promptPrefixOf(binding) + binding.schedule.prompt)
 						.catch((err: unknown) => {
 							ctx.logger?.warn?.(`[as-one] bot-chat scheduled wake failed (${binding.route}):`, err);
 						});

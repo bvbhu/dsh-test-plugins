@@ -10,15 +10,17 @@
  * 跨行契约：只 import type / 共享模块，零运行时依赖其他行。
  */
 
-import type { AsOneBotChannelService, AsOneBotFrame } from "./bot-channel-service.js";
+import type { AsOneBotChannelService, AsOneBotFrame, AsOneBotPersonaService } from "./bot-channel-service.js";
 import type { Context } from "./context-types.js";
-import { bindingFor, chatKeyOf, loadBindings, resolveSessionRef } from "./bot-bindings.js";
+import { bindingFor, bindingPromptPrefixOf, chatKeyOf, loadBindings, resolveSessionRef } from "./bot-bindings.js";
 import type { BotBinding, BotBindMode } from "./bot-bindings.js";
 import { createRelay } from "./bot-relay.js";
 import type { RelayAgents, RelayRoute } from "./bot-relay.js";
 
 export const name = "@bvbhu/as-one/bot-assistant";
-export const inject = ["asOneBotChannel", "agents"];
+// bot-persona 注入（用户 2026-11-30 定案：三档模式均可选注入人设 —— assistant
+// 档此前不拼人设，现在 personaPath 缺省回落全局默认时必须能拿到全局段落）。
+export const inject = ["asOneBotChannel", "asOneBotPersona", "agents"];
 
 /** 本行负责的档位（个人助理；旧 'assistant' 值已在 normalizeBinding 迁移到此档）。 */
 const MODE: BotBindMode = "personal-assistant";
@@ -49,6 +51,13 @@ export function apply(ctx: Context): void {
 		ctx.logger?.warn?.("[as-one] bot channel service unavailable, bot-assistant row skipped");
 		return;
 	}
+	/** 人设段落（缺省继承全局默认；personaPath="" 不注入；非空走绑定文件）。 */
+	const persona =
+		(ctx as unknown as { get(name: string): unknown }).get("asOneBotPersona") as
+			| AsOneBotPersonaService
+			| undefined;
+	const globalPersonaPrefix = (): string => (persona?.personaPrefix() ?? "");
+
 	ctx.effect(() => {
 		const agents = (ctx as unknown as { agents?: RelayAgents }).agents;
 		const relay = createRelay({ agents, channel, logger: ctx.logger });
@@ -100,7 +109,7 @@ export function apply(ctx: Context): void {
 			const sessionId = sessionOf(binding);
 			if (sessionId === "") return;
 			const target: RelayRoute = { kind: f.messageType, id: f.targetId };
-			void relay.deliver(sessionId, target, incomingText(f)).catch((err: unknown) => {
+			void relay.deliver(sessionId, target, bindingPromptPrefixOf(binding, { globalPersonaPrefix }) + incomingText(f)).catch((err: unknown) => {
 				ctx.logger?.warn?.(`[as-one] bot-assistant deliver failed (${sessionId}):`, err);
 			});
 		});

@@ -20,8 +20,11 @@ import type { RendererApi } from "./types";
 import type {
   ApiResult,
   BotBindingsRead,
+  BotSessionCreateArgs,
+  BotSessionCreateResult,
   BotSettingsRead,
   BotTargetList,
+  BotWorkspaceEntry,
   ChannelAccount,
   ChannelCheckin,
   ChannelModelPatch,
@@ -66,6 +69,8 @@ import type {
 export type {
   ApiResult,
   BotBindingsRead,
+  BotSessionCreateArgs,
+  BotSessionCreateResult,
   BotSettingsRead,
   BotTargetList,
   ChannelAccount,
@@ -108,6 +113,31 @@ export type {
   UsageSource,
 } from "./types";
 
+/* ── task-14/18 Bot 会话、文件库与迁移接口的渲染层契约镜像 ──
+ * 保留局部类型以避开 panel/** 与 panel-ui/** 的并行开发冲突；共享 RendererApi
+ * 同步声明后本扩展仍兼容，rendererApi 始终经 panel/ 数据层调用。 */
+
+export type BotFileKind = "persona" | "audio" | "prompt";
+export type BotSessionMode = "chat" | "group-assistant" | "personal-assistant";
+export type BotMigrationKind = "yunzai" | "snowluma";
+
+export interface BotFileEntry {
+  name: string;
+  sizeBytes: number;
+  mtimeMs: number;
+}
+
+export interface BotFileText {
+  name: string;
+  text: string;
+}
+
+/** task-18 后迁移执行入口已下沉到手动脚本；面板契约不再暴露复制方法。 */
+export interface PanelRendererApi extends RendererApi {
+  /** 会话已创建但绑定失败时，只重试当前 route 的绑定（不重建会话）。 */
+  bindBotSession(a: { sessionId: string; binding: unknown; route?: string }): Promise<ApiResult>;
+}
+
 // ── 数据桥实现(宿主注入) ────────────────────────────────────────────────
 
 /**
@@ -116,7 +146,7 @@ export type {
  * Electron 渲染进程在 main.tsx 里注入 preload IPC,DSH 插件 client 注入
  * `POST /as-one/api/<method>`;页面代码两者皆不感知。
  */
-export function createPanelApi(): RendererApi {
+export function createPanelApi(): PanelRendererApi {
   const call = <T>(method: string, ...args: unknown[]): Promise<T> => invokePanel<T>(method, ...args);
 
   return {
@@ -359,6 +389,31 @@ export function createPanelApi(): RendererApi {
     async listBotTargets() {
       return call<BotTargetList>("listBotTargets");
     },
+    // Bot 会话创建 + 当前 route 原子绑定 / 文件库（task-14 契约）
+    async createAndBindBotSession(a: BotSessionCreateArgs & { binding: unknown; route?: string }) {
+      return call<BotSessionCreateResult>("createAndBindBotSession", a);
+    },
+    async bindBotSession(a: { sessionId: string; binding: unknown; route?: string }) {
+      return call<ApiResult>("bindBotSession", a);
+    },
+    async listBotWorkspaces() {
+      return call<BotWorkspaceEntry[]>("listBotWorkspaces");
+    },
+    async listBotFiles(kind: BotFileKind) {
+      return call<BotFileEntry[]>("listBotFiles", kind);
+    },
+    async importBotFile(kind: BotFileKind, name: string, contentBase64: string) {
+      return call<ApiResult>("importBotFile", kind, name, contentBase64);
+    },
+    async renameBotFile(kind: BotFileKind, oldName: string, newName: string) {
+      return call<ApiResult>("renameBotFile", kind, oldName, newName);
+    },
+    async deleteBotFile(kind: BotFileKind, name: string) {
+      return call<ApiResult>("deleteBotFile", kind, name);
+    },
+    async readBotFileText(name: string, kind?: BotFileKind) {
+      return call<BotFileText | null>("readBotFileText", name, kind);
+    },
     // 请求日志
     async getRequestLog() {
       return call<RequestLogStatus>("getRequestLog");
@@ -448,4 +503,4 @@ export function createPanelApi(): RendererApi {
 }
 
 /** 当前生效的面板数据源(宿主注入的 invoke 实现)。组件无需改动。 */
-export const rendererApi: RendererApi = createPanelApi();
+export const rendererApi: PanelRendererApi = createPanelApi();

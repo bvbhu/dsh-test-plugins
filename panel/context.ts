@@ -111,9 +111,29 @@ export interface PanelContext {
    * 可选：纯面板测试 / 老装配点没有它，相关方法返回明确的「能力不可用」。
    */
   botBindings?: {
-    load(): { file: string; bindings: Array<{ route: string; session: string; mode: "chat" | "group-assistant" | "personal-assistant"; workspace?: string; wakeWords: string[]; schedule: { everySeconds: number; prompt: string } | null }>; errors: string[] };
+    load(): { file: string; bindings: Array<{ route: string; session: string; mode: "chat" | "group-assistant" | "personal-assistant"; workspace?: string; wakeWords: string[]; schedule: { everySeconds: number; prompt: string } | null; personaPath?: string; modePromptPath?: string }>; errors: string[] };
     save(rawBindings: unknown[]): { ok: boolean; message: string; errors?: string[] };
     searchSessions(query: string, limit?: number): Array<{ id: string; title: string; workspace: string }>;
+    /** 一键创建并只绑定当前 route；未注入/创建/绑定失败均如实返回。 */
+    createAndBindSession(a: {
+      title?: string;
+      mode: "chat" | "group-assistant" | "personal-assistant";
+      location: { kind: "workspace" | "cwd"; path: string; workspaceId?: string };
+      binding: unknown;
+      route?: string;
+    }): Promise<{ ok: boolean; sessionId?: string; error?: string; warning?: string; bindSaved?: boolean }>;
+    /** 只绑定已创建会话的当前 route（不创建会话，供绑定失败重试）。 */
+    bindSession(a: { sessionId: string; binding: unknown; route?: string }): Promise<{ ok: boolean; sessionId?: string; error?: string; bindSaved?: boolean }>;
+    /** 真实 DSH 工作区列表（workspaceRegistry.list() 投影 id/name/path）。 */
+    listWorkspaces(): Array<{ id: string; name: string; path: string }>;
+    /** 文件库：人设/音频/提示词（~/.as-one/{personas,audio,prompts}）。 */
+    listFiles(kind: "persona" | "audio" | "prompt"): Array<{ name: string; sizeBytes: number; mtimeMs: number }>;
+    importFile(kind: "persona" | "audio" | "prompt", name: string, contentBase64: string): { ok: boolean; name?: string; message?: string };
+    renameFile(kind: "persona" | "audio" | "prompt", oldName: string, newName: string): { ok: boolean; name?: string; message?: string };
+    deleteFile(kind: "persona" | "audio" | "prompt", name: string): { ok: boolean; message?: string };
+    /** 全局配置引用探针（bot.persona.path / bot.chime.sound.*；rename/delete 保护用，宿主注入）。 */
+    globalFileReference?(kind: "persona" | "audio" | "prompt", name: string): boolean;
+    readFileText(name: string, kind?: "persona" | "audio" | "prompt"): { name: string; text: string } | null;
   };
   /**
    * Bot 通道能力（用户 m08493 定案：面板要 SL 好友/群列表）。

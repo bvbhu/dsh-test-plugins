@@ -45,9 +45,24 @@ const loaded = {
   errors: string[];
 };
 
+/** 新能力的最小可用桩：测试只验证绑定读写，桩其余方法返回安全默认值。 */
+const baseBotBindings: NonNullable<PanelContext["botBindings"]> = {
+  load: () => loaded,
+  save: () => ({ ok: true, message: "桩保存" }),
+  searchSessions: () => [],
+  createAndBindSession: async () => ({ ok: false, error: "桩" }),
+  bindSession: async () => ({ ok: false, error: "桩" }),
+  listWorkspaces: () => [],
+  listFiles: () => [],
+  importFile: () => ({ ok: false, message: "桩" }),
+  renameFile: () => ({ ok: false, message: "桩" }),
+  deleteFile: () => ({ ok: false, message: "桩" }),
+  readFileText: () => null,
+};
+
 describe("getBotBindings / saveBotBindings / searchBotSessions", () => {
   it("读：只回 bindings/errors，不暴露 file 路径", async () => {
-    const dom = createOverviewDomain(ctxWith({ load: () => loaded, save: () => ({ ok: true, message: "x" }), searchSessions: () => [] }), deps);
+    const dom = createOverviewDomain(ctxWith({ ...baseBotBindings, load: () => loaded }), deps);
     const read = await dom.methods.getBotBindings();
     expect(read).not.toHaveProperty("file");
     expect(read.bindings).toEqual(loaded.bindings);
@@ -59,20 +74,26 @@ describe("getBotBindings / saveBotBindings / searchBotSessions", () => {
       ok: true,
       message: `已保存 ${raw.length} 条绑定`,
     });
-    const dom = createOverviewDomain(ctxWith({ load: () => loaded, save, searchSessions: () => [] }), deps);
+    const dom = createOverviewDomain(ctxWith({ ...baseBotBindings, save }), deps);
     const ok = await dom.methods.saveBotBindings([{ route: "private:1", session: "s" }]);
     expect(ok.ok).toBe(true);
     expect(ok.message).toBe("已保存 1 条绑定");
 
     const failing = { ok: false, message: "绑定表校验失败，未写回", errors: ["第 0 条:route 不能为空"] };
-    const dom2 = createOverviewDomain(ctxWith({ load: () => loaded, save: () => failing, searchSessions: () => [] }), deps);
+    const dom2 = createOverviewDomain(ctxWith({ ...baseBotBindings, save: () => failing }), deps);
     const bad = await dom2.methods.saveBotBindings([]);
     expect(bad.ok).toBe(false);
     expect(bad.errors).toEqual(failing.errors);
   });
 
   it("搜索：透传宿主 searchSessions", async () => {
-    const dom = createOverviewDomain(ctxWith({ load: () => loaded, save: () => ({ ok: true, message: "" }), searchSessions: (q, l) => [{ id: "session-a", title: "标题", workspace: "slug-a" }] }), deps);
+    const dom = createOverviewDomain(
+      ctxWith({
+        ...baseBotBindings,
+        searchSessions: (q, l) => [{ id: "session-a", title: "标题", workspace: "slug-a" }],
+      }),
+      deps,
+    );
     const hits = await dom.methods.searchBotSessions("标题", 10);
     expect(hits).toEqual([{ id: "session-a", title: "标题", workspace: "slug-a" }]);
   });

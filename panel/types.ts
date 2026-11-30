@@ -1151,6 +1151,51 @@ export interface BotBindingView {
   workspace?: string;
   wakeWords: string[];
   schedule: { everySeconds: number; prompt: string } | null;
+  /**
+   * 人设文件（用户 2026-11-30 定案）：缺省 = 继承全局默认人设；"" = 显式不注入；
+   * 非空 = 本绑定自己的文件（库内相对名或绝对路径）。三档模式均可选，下一条消息热切换。
+   */
+  personaPath?: string;
+  /** 模式说明文件：缺省 = 内置默认模式说明；非空 = 文件内容替换内置文案。 */
+  modePromptPath?: string;
+}
+
+export interface BotSessionCreateArgs {
+  title?: string;
+  mode: "chat" | "group-assistant" | "personal-assistant";
+  /**
+   * 位置（必填）：kind=workspace 必须是真实 DSH 工作区（列表来自
+   * workspaceRegistry.list()）；kind=cwd 为任意已有目录。workspaceId 为真实
+   * registry id（缺省时宿主按 path 解析）。
+   */
+  location: { kind: "workspace" | "cwd"; path: string; workspaceId?: string };
+}
+
+/** 真实 DSH 工作区条目（workspaceRegistry.list() 投影；一键创建选位置用）。 */
+export interface BotWorkspaceEntry {
+  /** registry 真实 id（create 的 workspaceId）。 */
+  id: string;
+  /** 展示名（registry Workspace.title）。 */
+  name: string;
+  /** 规范化目录路径（realpath）。 */
+  path: string;
+}
+
+export interface BotSessionCreateResult {
+  ok: boolean;
+  sessionId?: string;
+  error?: string;
+  /** 创建成功但标题设置失败时的警告：真实 sessionId 仍保留，UI 应展示警告而非当作失败。 */
+  warning?: string;
+  /** createAndBindBotSession：当前 route 是否已写回；失败时仍保留真实 sessionId。 */
+  bindSaved?: boolean;
+}
+
+/** 创建成功但绑定失败后的重试入参：只写当前 route，绝不再创建 DSH 会话。 */
+export interface BotSessionBindArgs {
+  sessionId: string;
+  binding: unknown;
+  route?: string;
 }
 
 /** 绑定表读取结果（用户 m07761 定案：不向前端暴露 bot-bindings.json 路径）。 */
@@ -1424,6 +1469,26 @@ export interface RendererApi {
    * 连接不可用时 connected=false + error；调用有超时。
    */
   listBotTargets(): Promise<BotTargetList>;
+  /**
+   * 一键创建 DSH 会话并只保存当前 route（用户 2026-11-30 定案）。位置必填且必须
+   * 是已有目录；group-assistant 只接受真实 DSH 工作区。创建失败不返回假 ID；
+   * 创建成功但绑定失败时仍返回 sessionId 与 bindSaved:false，供 UI 重试。
+   */
+  createAndBindBotSession(a: BotSessionCreateArgs & { binding: unknown; route?: string }): Promise<BotSessionCreateResult>;
+  /** 创建成功但绑定失败后只重试当前 route 绑定；不创建新会话。 */
+  bindBotSession(a: BotSessionBindArgs): Promise<BotSessionCreateResult>;
+  /** 真实 DSH 工作区列表（workspaceRegistry.list() 投影 id/name/path；一键创建选位置用）。 */
+  listBotWorkspaces(): Promise<BotWorkspaceEntry[]>;
+  /** 列文件库（人设 ~/.as-one/personas、音频 audio、模式说明 prompts）。 */
+  listBotFiles(kind: "persona" | "audio" | "prompt"): Promise<Array<{ name: string; sizeBytes: number; mtimeMs: number }>>;
+  /** 导入文件（base64 内容；同名不覆盖，扩展名按种类白名单校验）。 */
+  importBotFile(kind: "persona" | "audio" | "prompt", name: string, contentBase64: string): Promise<ApiResult>;
+  /** 重命名库内文件并同步绑定引用（全局人设/音效引用保护：被引用时拒绝）。 */
+  renameBotFile(kind: "persona" | "audio" | "prompt", oldName: string, newName: string): Promise<ApiResult>;
+  /** 删除库内文件（绑定引用 + 全局 bot.persona.path / bot.chime.sound.* 引用保护）。 */
+  deleteBotFile(kind: "persona" | "audio" | "prompt", name: string): Promise<ApiResult>;
+  /** 读取人设文本（编辑器回填用；kind 传了就在该种类内查找，避免同名歧义）。 */
+  readBotFileText(name: string, kind?: "persona" | "audio" | "prompt"): Promise<{ name: string; text: string } | null>;
   // 请求日志
   getRequestLog(): Promise<RequestLogStatus>;
   setRequestLog(patch: {

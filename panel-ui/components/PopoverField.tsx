@@ -50,13 +50,33 @@ export function PopoverField(props: {
   onClose: () => void;
   className?: string;
   presentation?: boolean;
+  /** 弹层语义：默认 listbox；表单弹层传 dialog，避免把表单误标为选项列表。 */
+  role?: "listbox" | "dialog";
+  /** true（默认）时 Tab 关闭弹层；表单弹层传 false，让 Tab 在字段间移动。 */
+  closeOnTab?: boolean;
+  /** 打开后聚焦的标题/首个字段；表单弹层用于保证键盘可达。 */
+  initialFocusRef?: React.RefObject<HTMLElement>;
   minWidth?: number;
   maxHeight?: number;
   children: React.ReactNode;
 }): React.JSX.Element | null {
   const panelRef = React.useRef<HTMLDivElement>(null);
   const [position, setPosition] = React.useState<PopoverPosition | null>(null);
-  const { anchorRef, anchorContainerRef, className, labelId, labelledBy, ariaLabel, minWidth = 260, maxHeight = 320, onClose, open } = props;
+  const {
+    anchorRef,
+    anchorContainerRef,
+    className,
+    labelId,
+    labelledBy,
+    ariaLabel,
+    role = "listbox",
+    closeOnTab = true,
+    initialFocusRef,
+    minWidth = 260,
+    maxHeight = 320,
+    onClose,
+    open,
+  } = props;
 
   React.useLayoutEffect(() => {
     if (!open) {
@@ -100,7 +120,7 @@ export function PopoverField(props: {
         event.stopPropagation();
         onClose();
         anchorRef.current?.focus();
-      } else if (event.key === "Tab") {
+      } else if (event.key === "Tab" && closeOnTab) {
         onClose();
       }
     };
@@ -118,6 +138,12 @@ export function PopoverField(props: {
     };
   }, [anchorContainerRef, anchorRef, onClose, open]);
 
+  React.useEffect(() => {
+    if (!open || initialFocusRef?.current === undefined) return;
+    // 表单弹层聚焦标题，保证打开后键盘从首个可编辑字段开始；普通下拉仍聚焦触发按钮。
+    initialFocusRef.current?.focus();
+  }, [initialFocusRef, open]);
+
   if (!open || typeof document === "undefined") return null;
   return createPortal(
     <div
@@ -125,9 +151,9 @@ export function PopoverField(props: {
       id={props.presentation === true ? undefined : labelId}
       className={`settings-popover${className ? ` ${className}` : ""}`}
       data-side={position?.side ?? "bottom"}
-      role={props.presentation === true ? "presentation" : "listbox"}
+      role={props.presentation === true ? "presentation" : role}
       aria-label={props.presentation === true ? undefined : ariaLabel}
-      aria-labelledby={props.presentation === true || ariaLabel !== undefined ? undefined : labelledBy ?? labelId}
+      aria-labelledby={props.presentation === true || ariaLabel !== undefined || role === "dialog" ? undefined : labelledBy ?? labelId}
       style={
         position === null
           ? { left: -10000, top: -10000, width: minWidth, maxHeight: 0 }

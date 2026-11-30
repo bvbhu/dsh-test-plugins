@@ -52,8 +52,11 @@ import type {
   AccountInfo,
   ApiResult,
   BotBindingsRead,
+  BotSessionCreateArgs,
+  BotSessionCreateResult,
   BotSettingsRead,
   BotTargetList,
+  BotWorkspaceEntry,
   DataDirInfo,
   GatewayStatus,
   InflightLogicalGroup,
@@ -124,6 +127,22 @@ export interface OverviewDomain {
     searchBotSessions(query: string, limit?: number): Promise<Array<{ id: string; title: string; workspace: string }>>;
     /** SL 好友/群列表（用户 m08493 定案：面板选择通知目标/绑定路由用）。 */
     listBotTargets(): Promise<BotTargetList>;
+    /** 一键创建并绑定当前 route（经宿主 sessionController.create + rename）。 */
+    createAndBindBotSession(a: BotSessionCreateArgs & { binding: unknown; route?: string }): Promise<BotSessionCreateResult>;
+    /** 创建成功但绑定失败后只重试当前 route 绑定（不创建会话）。 */
+    bindBotSession(a: { sessionId: string; binding: unknown; route?: string }): Promise<BotSessionCreateResult>;
+    /** 真实 DSH 工作区列表（workspaceRegistry.list() 投影 id/name/path）。 */
+    listBotWorkspaces(): Promise<BotWorkspaceEntry[]>;
+    /** 文件库列表（人设/音频/提示词）。 */
+    listBotFiles(kind: "persona" | "audio" | "prompt"): Promise<Array<{ name: string; sizeBytes: number; mtimeMs: number }>>;
+    /** 导入文件（base64；同名不覆盖）。 */
+    importBotFile(kind: "persona" | "audio" | "prompt", name: string, contentBase64: string): Promise<ApiResult>;
+    /** 重命名库内文件并同步绑定引用。 */
+    renameBotFile(kind: "persona" | "audio" | "prompt", oldName: string, newName: string): Promise<ApiResult>;
+    /** 删除库内文件（绑定引用保护）。 */
+    deleteBotFile(kind: "persona" | "audio" | "prompt", name: string): Promise<ApiResult>;
+    /** 读取人设文本（编辑器回填；kind 传了就在该种类内查找，避免同名歧义）。 */
+    readBotFileText(name: string, kind?: "persona" | "audio" | "prompt"): Promise<{ name: string; text: string } | null>;
     getRequestLog(): Promise<RequestLogStatus>;
     setRequestLog(patch: { enabled?: boolean; content_mode?: RequestLogContentMode }): Promise<ApiResult>;
     getDataDir(): Promise<DataDirInfo>;
@@ -1481,6 +1500,60 @@ function validateSettingWrites(
       } catch (err) {
         return { friends: [], groups: [], connected: false, qq: null, error: String(err) };
       }
+    },
+
+    /**
+     * 一键创建 DSH 会话并只绑定当前 route。位置校验与真实 ID 由宿主负责；
+     * 绑定失败时保留真实 sessionId，避免用户重复创建。
+     */
+    async createAndBindBotSession(a: BotSessionCreateArgs & { binding: unknown; route?: string }): Promise<BotSessionCreateResult> {
+      if (!ctx.botBindings) return { ok: false, error: "绑定能力不可用：宿主未注入 botBindings" };
+      return ctx.botBindings.createAndBindSession(a);
+    },
+
+    /** 只重试绑定已创建会话；不创建新会话，避免重复产生 DSH session。 */
+    async bindBotSession(a: { sessionId: string; binding: unknown; route?: string }): Promise<BotSessionCreateResult> {
+      if (!ctx.botBindings) return { ok: false, error: "绑定能力不可用：宿主未注入 botBindings" };
+      return ctx.botBindings.bindSession(a);
+    },
+
+    /** 真实 DSH 工作区列表（workspaceRegistry.list() 投影；一键创建选位置用）。 */
+    async listBotWorkspaces(): Promise<BotWorkspaceEntry[]> {
+      if (!ctx.botBindings) return [];
+      return ctx.botBindings.listWorkspaces();
+    },
+
+    /** 文件库列表（人设/音频/提示词；~/.as-one/{personas,audio,prompts}）。 */
+    async listBotFiles(kind: "persona" | "audio" | "prompt"): Promise<Array<{ name: string; sizeBytes: number; mtimeMs: number }>> {
+      if (!ctx.botBindings) return [];
+      return ctx.botBindings.listFiles(kind);
+    },
+
+    /** 导入文件（同名不覆盖、扩展名白名单校验；错误以 ApiResult 回前端）。 */
+    async importBotFile(kind: "persona" | "audio" | "prompt", name: string, contentBase64: string): Promise<ApiResult> {
+      if (!ctx.botBindings) return { ok: false, message: "文件库能力不可用：宿主未注入 botBindings" };
+      const r = ctx.botBindings.importFile(kind, name, contentBase64);
+      return r.ok ? { ok: true, message: `已导入「${r.name ?? name}」` } : { ok: false, message: r.message };
+    },
+
+    /** 重命名库内文件并同步绑定引用。 */
+    async renameBotFile(kind: "persona" | "audio" | "prompt", oldName: string, newName: string): Promise<ApiResult> {
+      if (!ctx.botBindings) return { ok: false, message: "文件库能力不可用：宿主未注入 botBindings" };
+      const r = ctx.botBindings.renameFile(kind, oldName, newName);
+      return r.ok ? { ok: true, message: `已重命名为「${newName}」` } : { ok: false, message: r.message };
+    },
+
+    /** 删除库内文件（绑定引用 + 全局 bot.persona.path / bot.chime.sound.* 引用保护）。 */
+    async deleteBotFile(kind: "persona" | "audio" | "prompt", name: string): Promise<ApiResult> {
+      if (!ctx.botBindings) return { ok: false, message: "文件库能力不可用：宿主未注入 botBindings" };
+      const r = ctx.botBindings.deleteFile(kind, name);
+      return r.ok ? { ok: true, message: `已删除「${name}」` } : { ok: false, message: r.message };
+    },
+
+    /** 读取人设文本（编辑器回填；kind 传了就在该种类内查找，避免同名歧义）。 */
+    async readBotFileText(name: string, kind?: "persona" | "audio" | "prompt"): Promise<{ name: string; text: string } | null> {
+      if (!ctx.botBindings) return null;
+      return ctx.botBindings.readFileText(name, kind);
     },
 
     async getRequestLog(): Promise<RequestLogStatus> {

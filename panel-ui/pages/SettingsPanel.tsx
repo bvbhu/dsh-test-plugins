@@ -44,8 +44,17 @@ import type { CooldownRule, RuleGroups, TierRule, WindowProfileRow } from "./set
 import { moveItemTo, insertIndexAt, outsideRect } from "../components/logical-model-dnd.js";
 import { PopoverField } from "../components/PopoverField.js";
 import { PickerButton, SettingsSelect, SuggestionInput } from "../components/SettingsSelect.js";
+import {
+  BotFileLibraryCard,
+  BotFileStatePicker,
+  BotMigrationCard,
+  SessionCreateButton,
+} from "../components/BotBindingTools.js";
 import type {
   BotBindingsRead,
+  BotBindingView,
+  BotFileEntry,
+  BotFileKind,
   BotSettingsRead,
   BotTargetList,
   DeploymentItem,
@@ -693,7 +702,14 @@ function sessionWorkspaceLabel(workspace: string): string {
 
 /** 会话选择器（用户 2026-11-30 交互重设计）：弹层内按工作区分组，再按标题搜索。
  *  分组只是视图筛选，存储仍只提交完整 session id；空 session 始终表示静默。 */
-function SessionPicker(props: { value: string; onChange: (session: string) => void; busy: boolean }): React.JSX.Element {
+function SessionPicker(props: {
+  value: string;
+  onChange: (session: string) => void;
+  busy: boolean;
+  mode: "chat" | "group-assistant" | "personal-assistant";
+  binding: BotBindingView;
+  onCreateSession: (result: { sessionId: string; bindSaved: boolean; error?: string }) => Promise<{ ok: boolean; message?: string }>;
+}): React.JSX.Element {
   const [results, setResults] = React.useState<SessionPickerResult[]>([]);
   const [open, setOpen] = React.useState(false);
   const [searched, setSearched] = React.useState(false);
@@ -809,6 +825,7 @@ function SessionPicker(props: { value: string; onChange: (session: string) => vo
   return (
     <div className={`binding-field session-field${resolved === null && searched && props.value.trim() !== "" ? " invalid" : ""}`}>
       <span>会话 / Session</span>
+      <SessionCreateButton mode={props.mode} binding={props.binding} busy={props.busy} onCreated={props.onCreateSession} />
       <div ref={anchorContainerRef} className="picker-input-shell">
         <input
           ref={anchorRef}
@@ -956,19 +973,31 @@ function SessionPicker(props: { value: string; onChange: (session: string) => vo
   );
 }
 
+/** 绑定行草稿：personaPath / modePromptPath 在绑定级独立保存，
+ *  这里用 UI 局部别名避免并行开发时对 panel/** 的重复声明。 */
+type BindingDraftRow = BotBindingsRead["bindings"][number] & {
+  personaPath?: string;
+  modePromptPath?: string;
+};
+
 /** 一条绑定卡片（用户 m08493 截图反馈「页面也重做/优化」「优化样式」，2026-11-30 重排）：
  *  顶部摘要条（私聊/群徽标 + 号码 + 中文模式徽标 + 删除/更多操作），下方主编辑区
- *  （合并目标 / 模式 / 会话）；类型由合并目标自动决定，静默也只在会话候选中选择。
+ *  （合并目标 / 模式 / 会话 / 人设 / 模式说明）；类型由合并目标自动决定，静默也只在会话候选中选择。
  *  字段、默认值与保存语义不变（m04768 定案）；「更多」折叠区独立浅背景面板。 */
 function BindingRow(props: {
-  row: BotBindingsRead["bindings"][number];
+  row: BindingDraftRow;
   index: number;
   busy: boolean;
-  onPatch: (patch: Partial<BotBindingsRead["bindings"][number]>) => void;
+  files: Record<BotFileKind, BotFileEntry[]>;
+  onUploadFile: (kind: BotFileKind, file: File) => Promise<{ ok: boolean; message?: string }>;
+  onCreateSession: (result: { sessionId: string; bindSaved: boolean; error?: string }) => Promise<{ ok: boolean; message?: string }>;
+  onBound: () => void;
+  onPatch: (patch: Partial<BindingDraftRow>) => void;
   onRemove: () => void;
   setScheduleEvery: (fn: (prev: Record<number, string>) => Record<number, string>) => void;
 }): React.JSX.Element {
   const [more, setMore] = React.useState(false);
+  const [createdMsg, setCreatedMsg] = React.useState("");
   const kind = props.row.route.startsWith("group:") ? "group" : "private";
   const number = kind === "group" ? props.row.route.slice(6) : props.row.route.slice(8);
   const scheduleOn = props.row.schedule !== null;
@@ -1018,7 +1047,57 @@ function BindingRow(props: {
             onChange={(mode) => props.onPatch({ mode: mode as "chat" | "group-assistant" | "personal-assistant" })}
           />
         </div>
-        <SessionPicker value={props.row.session} busy={props.busy} onChange={(session) => props.onPatch({ session })} />
+        <SessionPicker
+          value={props.row.session}
+          busy={props.busy}
+          mode={props.row.mode}
+          binding={props.row}
+          onCreateSession={async (result) => {
+            if (!result.bindSaved) {
+              const retry = await props.onCreateSession(result);
+              if (retry.ok) {
+                props.onBound();
+                props.onPatch({ session: result.sessionId });
+                setCreatedMsg(retry.message || `已创建并绑定：${result.sessionId}`);
+              }
+              return retry;
+            }
+            // 服务端已写回当前 route；本地草稿必须同步真实 ID，否则随后整表保存会用旧 session 覆盖。
+            props.onBound();
+            props.onPatch({ session: result.sessionId });
+            setCreatedMsg(`已创建并绑定：${result.sessionId}`);
+            return { ok: true };
+          }}
+          onChange={(session) => {
+            setCreatedMsg("");
+            props.onPatch({ session });
+          }}
+        />
+        {createdMsg ? <div className="picker-status">{createdMsg}</div> : null}
+        <div className="binding-field">
+          <span>人设</span>
+          <BotFileStatePicker
+            kind="persona"
+            label="人设"
+            value={props.row.personaPath}
+            files={props.files.persona}
+            busy={props.busy}
+            onUploadFile={(file) => props.onUploadFile("persona", file)}
+            onChange={(personaPath) => props.onPatch({ personaPath })}
+          />
+        </div>
+        <div className="binding-field">
+          <span>模式说明</span>
+          <BotFileStatePicker
+            kind="prompt"
+            label="模式说明"
+            value={props.row.modePromptPath}
+            files={props.files.prompt}
+            busy={props.busy}
+            onUploadFile={(file) => props.onUploadFile("prompt", file)}
+            onChange={(modePromptPath) => props.onPatch({ modePromptPath })}
+          />
+        </div>
       </div>
       {more ? (
         <div className="binding-extra">
@@ -1128,8 +1207,17 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
 
   // 会话绑定表（bot-bindings.json 唯一真源,面板只做编辑入口；2026-11-29 定案）
   const [bindings, setBindings] = React.useState<BotBindingsRead | null>(null);
-  const [bindingsDraft, setBindingsDraft] = React.useState<BotBindingsRead["bindings"]>([]);
+  const [bindingsDraft, setBindingsDraft] = React.useState<BindingDraftRow[]>([]);
   const [bindingsMsg, setBindingsMsg] = React.useState("");
+  /** 一键创建会话成功但绑定保存失败时，保留真实 sessionId 供重试绑定（不造假会话）。 */
+  const [pendingBind, setPendingBind] = React.useState<{ sessionId: string; route: string } | null>(null);
+  // 文件库（persona / audio / prompt），绑定行选择器与文件库卡共用。
+  const [botFiles, setBotFiles] = React.useState<Record<BotFileKind, BotFileEntry[]>>({
+    persona: [],
+    audio: [],
+    prompt: [],
+  });
+  const [botFilesMsg, setBotFilesMsg] = React.useState("");
   /** 定时间隔的输入草稿：按行存人读文案（30m / 2h / 1d），保存时再解析成秒。 */
   const [scheduleEveryDraft, setScheduleEveryDraft] = React.useState<Record<number, string>>({});
   /** Notification Targets 草稿：仅编辑 specs 暴露的 bot.notify.targets，旧单 QQ 键不在 UI 显示。 */
@@ -1181,7 +1269,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     try {
       const r = await rendererApi.getBotBindings();
       setBindings(r);
-      setBindingsDraft(r.bindings.map((b) => ({ ...b, wakeWords: [...b.wakeWords] })));
+      setBindingsDraft(r.bindings.map((b) => ({ ...b, wakeWords: [...b.wakeWords] }) as BindingDraftRow));
       setScheduleEveryDraft(
         Object.fromEntries(
           r.bindings.flatMap((b, i) =>
@@ -1191,6 +1279,136 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
       );
     } catch (e) {
       setBindingsMsg(`读取绑定表失败:${errText(e)}`);
+    }
+  }
+
+  /** 文件库读取（单类型失败不阻塞其它类型；task-15 绑定选择器依赖）。 */
+  async function refreshBotFiles(kind: BotFileKind): Promise<void> {
+    try {
+      const files = await rendererApi.listBotFiles(kind);
+      setBotFiles((prev) => ({ ...prev, [kind]: files }));
+    } catch (e) {
+      setBotFilesMsg(`读取${kind === "persona" ? "人设" : kind === "audio" ? "音频" : "模式说明"}文件库失败:${errText(e)}`);
+    }
+  }
+
+  async function refreshAllBotFiles(): Promise<void> {
+    await Promise.all([
+      refreshBotFiles("persona"),
+      refreshBotFiles("audio"),
+      refreshBotFiles("prompt"),
+    ]);
+  }
+
+  function readFileAsBase64(file: File): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result ?? "").split(",")[1] ?? "");
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(file);
+    });
+  }
+
+  /** 导入文件到库；同名由服务端拒绝（不覆盖）。成功后刷新对应类型。 */
+  async function handleBotFileUpload(kind: BotFileKind, file: File): Promise<{ ok: boolean; message?: string }> {
+    try {
+      const base64 = await readFileAsBase64(file);
+      const r = await rendererApi.importBotFile(kind, file.name, base64);
+      if (!r.ok) {
+        setBotFilesMsg(r.message || "导入失败");
+        return { ok: false, message: r.message || "导入失败" };
+      }
+      setBotFilesMsg("");
+      await refreshBotFiles(kind);
+      return { ok: true };
+    } catch (e) {
+      const message = `导入失败:${errText(e)}`;
+      setBotFilesMsg(message);
+      return { ok: false, message };
+    }
+  }
+
+  /** 绑定行选择器已完成上传，这里只刷新库列表；不要再次导入导致同名拒绝。 */
+  async function refreshUploadedBotFile(kind: BotFileKind): Promise<{ ok: boolean; message?: string }> {
+    try {
+      await refreshBotFiles(kind);
+      return { ok: true };
+    } catch (e) {
+      const message = `刷新文件库失败:${errText(e)}`;
+      setBotFilesMsg(message);
+      return { ok: false, message };
+    }
+  }
+
+  async function handleBotFileRename(kind: BotFileKind, oldName: string, newName: string): Promise<void> {
+    try {
+      const r = await rendererApi.renameBotFile(kind, oldName, newName);
+      if (!r.ok) {
+        setBotFilesMsg(r.message || "重命名失败");
+        return;
+      }
+      setBotFilesMsg("");
+      await refreshBotFiles(kind);
+      // 服务端已同步持久化引用；本地草稿只做同名替换，不整表重载丢弃其它未保存编辑。
+      setBindingsDraft((rows) => rows.map((row) => {
+        if (kind === "persona" && row.personaPath === oldName) return { ...row, personaPath: newName };
+        if (kind === "prompt" && row.modePromptPath === oldName) return { ...row, modePromptPath: newName };
+        return row;
+      }));
+    } catch (e) {
+      setBotFilesMsg(`重命名失败:${errText(e)}`);
+    }
+  }
+
+  async function handleBotFileDelete(kind: BotFileKind, name: string): Promise<void> {
+    const referenced = bindingsDraft.some((row) =>
+      (kind === "persona" && row.personaPath === name) || (kind === "prompt" && row.modePromptPath === name),
+    );
+    if (referenced && !window.confirm(`当前绑定草稿仍引用「${name}」，删除后该引用将失效。仍要删除吗？`)) return;
+    try {
+      const r = await rendererApi.deleteBotFile(kind, name);
+      if (!r.ok) {
+        setBotFilesMsg(r.message || "删除失败");
+        return;
+      }
+      setBotFilesMsg("");
+      await refreshBotFiles(kind);
+      setBindingsDraft((rows) => rows.map((row) => {
+        if (kind === "persona" && row.personaPath === name) return { ...row, personaPath: "" };
+        if (kind === "prompt" && row.modePromptPath === name) return { ...row, modePromptPath: "" };
+        return row;
+      }));
+    } catch (e) {
+      setBotFilesMsg(`删除失败:${errText(e)}`);
+    }
+  }
+
+  /** 一键创建会话后只提交当前 route 的绑定；其它 dirty 行不回写（lead 定案）。
+   *  失败保留真实 sessionId + route，提示并允许重试，不把创建与全表保存耦合。 */
+  async function bindCurrentBinding(sessionId: string, route: string): Promise<{ ok: boolean; message?: string }> {
+    setBindingsMsg("");
+    setBusy(true);
+    try {
+      const draftRow = bindingsDraft.find((row) => row.route === route);
+      if (draftRow === undefined) {
+        const message = "当前绑定行已不存在，无法自动绑定";
+        setBindingsMsg(message);
+        return { ok: false, message };
+      }
+      const r = await rendererApi.bindBotSession({ sessionId, binding: draftRow, route });
+      if (!r.ok) throw new Error(r.message || "保存失败");
+      setPendingBind(null);
+      // 只更新当前行真实 ID，保留其它未保存草稿；不整表重载覆盖用户正在编辑的内容。
+      setBindingsDraft((rows) => rows.map((row) => (row.route === route ? { ...row, session: sessionId } : row)));
+      setBindingsMsg(r.message || "会话已创建并绑定");
+      return { ok: true };
+    } catch (e) {
+      setPendingBind({ sessionId, route });
+      const message = `会话已创建，但当前绑定保存失败：${errText(e)}（可点「重试绑定」）`;
+      setBindingsMsg(message);
+      return { ok: false, message };
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -1214,6 +1432,9 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
         session: row.session,
         mode: row.mode,
         wakeWords: row.wakeWords,
+        // personaPath/modePromptPath：undefined=继承默认，""=不注入，非空=库文件/自定义路径。
+        personaPath: row.personaPath,
+        modePromptPath: row.modePromptPath,
         ...(row.schedule
           ? {
               schedule: {
@@ -1289,6 +1510,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
       if (!tabLoadedRef.current.bot) {
         tabLoadedRef.current.bot = true;
         void loadBindings();
+        void refreshAllBotFiles();
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1593,7 +1815,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
 
   /* ── 会话绑定编辑辅助（bot-bindings.json 唯一真源；2026-11-29 定案） ── */
 
-  function patchBinding(index: number, patch: Partial<BotBindingsRead["bindings"][number]>): void {
+  function patchBinding(index: number, patch: Partial<BindingDraftRow>): void {
     setBindingsDraft((rows) => rows.map((row, i) => (i === index ? { ...row, ...patch } : row)));
   }
 
@@ -2541,6 +2763,18 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                       {botSpecsOf("bot.chime").map((s) => botField("bot.chime", s))}
                     </div>
                   </section>
+                  {/* 文件库：人设卡 / 音频 / 模式说明，绑定行选择器与导入共用。 */}
+                  <BotFileLibraryCard
+                    files={botFiles}
+                    message={botFilesMsg}
+                    busy={busy}
+                    onRefresh={(kind) => void refreshBotFiles(kind)}
+                    onUpload={(kind, file) => { void handleBotFileUpload(kind, file); }}
+                    onRename={(kind, oldName, newName) => void handleBotFileRename(kind, oldName, newName)}
+                    onDelete={(kind, name) => void handleBotFileDelete(kind, name)}
+                  />
+                  {/* SL/Yunzai 迁移：纯脚本使用说明/命令展示；页面没有扫描或复制执行入口。 */}
+                  <BotMigrationCard />
                   {/* 会话绑定：bot-bindings.json 为唯一真源，面板编辑后整份写回。 */}
                   <section id="bot-bindings" className="card setting-card">
                     <div className="card-head"><h2>会话绑定</h2></div>
@@ -2557,6 +2791,10 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                                 row={row}
                                 index={i}
                                 busy={busy}
+                                files={botFiles}
+                                onUploadFile={(kind) => refreshUploadedBotFile(kind)}
+                                onCreateSession={(result) => bindCurrentBinding(result.sessionId, row.route)}
+                                onBound={() => setPendingBind(null)}
                                 onPatch={(patch) => patchBinding(i, patch)}
                                 onRemove={() => removeBinding(i)}
                                 setScheduleEvery={setScheduleEveryDraft}
@@ -2578,7 +2816,18 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                           >
                             保存绑定表
                           </button>
-                          {bindingsMsg ? <span className="setting-savebar-msg">{bindingsMsg}</span> : null}
+                          {pendingBind ? (
+                            <button
+                              type="button"
+                              className="secondaryButton"
+                              disabled={busy}
+                              title={`重试绑定真实会话 ${pendingBind.sessionId}`}
+                              onClick={() => { void bindCurrentBinding(pendingBind.sessionId, pendingBind.route); }}
+                            >
+                              重试绑定
+                            </button>
+                          ) : null}
+                          {bindingsMsg ? <span className="setting-savebar-msg" title={bindingsMsg}>{bindingsMsg}</span> : null}
                         </div>
                       </div>
                     ) : (

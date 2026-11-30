@@ -1099,6 +1099,43 @@ export function dispatchPanel(panel: Panel, method: string, args: unknown[]): Pr
       return panel.searchBotSessions(String(a[0] ?? ""), a[1] === undefined ? undefined : Number(a[1]));
     // SL 好友/群列表(会话绑定与通知目标共用;连接不可用时 connected=false+error)
     case "listBotTargets": return panel.listBotTargets();
+    // 一键创建会话（创建+只保存当前 route）/ 文件库（用户 2026-11-30 定案）
+    case "createAndBindBotSession":
+      return panel.createAndBindBotSession((a[0] ?? {}) as {
+        title?: string;
+        mode: "chat" | "group-assistant" | "personal-assistant";
+        location: { kind: "workspace" | "cwd"; path: string; workspaceId?: string };
+        binding: unknown;
+        route?: string;
+      });
+    case "bindBotSession":
+      return panel.bindBotSession((a[0] ?? {}) as {
+        sessionId: string;
+        binding: unknown;
+        route?: string;
+      });
+    case "listBotWorkspaces": return panel.listBotWorkspaces();
+    case "listBotFiles":
+      return panel.listBotFiles((a[0] ?? "persona") as "persona" | "audio" | "prompt");
+    case "importBotFile":
+      return panel.importBotFile(
+        (a[0] ?? "persona") as "persona" | "audio" | "prompt",
+        String(a[1] ?? ""),
+        String(a[2] ?? ""),
+      );
+    case "renameBotFile":
+      return panel.renameBotFile(
+        (a[0] ?? "persona") as "persona" | "audio" | "prompt",
+        String(a[1] ?? ""),
+        String(a[2] ?? ""),
+      );
+    case "deleteBotFile":
+      return panel.deleteBotFile((a[0] ?? "persona") as "persona" | "audio" | "prompt", String(a[1] ?? ""));
+    case "readBotFileText":
+      return panel.readBotFileText(
+        String(a[0] ?? ""),
+        (a[1] === "persona" || a[1] === "prompt" ? a[1] : undefined) as "persona" | "prompt" | undefined,
+      );
     // 请求日志
     case "getRequestLog": return panel.getRequestLog();
     case "setRequestLog": return panel.setRequestLog((a[0] ?? {}) as { enabled?: boolean; content_mode?: "off" | "structure" | "full" | "edges" });

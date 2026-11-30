@@ -23,12 +23,19 @@
  *   workspace 可选，绑定会话的工作区（projcache cwd 或 slug）；面板显示「工作区短名/标题」用
  *   wakeWords 可选，聊天档群聊唤醒词；缺省用默认词表
  *   schedule 可选，定时唤醒：字符串间隔（如 "30m"）或 { every: "30m", prompt: "..." }
+ *   personaPath 可选，人设文件（用户 2026-11-30 定案）：缺省 = 继承全局默认人设
+ *            （bot.persona.path，chat 档旧行为）；"" = 显式不注入；非空 = 该绑定
+ *            自己的文件（三档模式均可选，下一条消息热切换）。库内文件存相对名，
+ *            绝对路径原样；重命名由文件库同步更新本字段。
+ *   modePromptPath 可选，模式说明：缺省 = 内置默认模式说明（见 DEFAULT_MODE_PROMPTS）；
+ *            "" = 显式不注入；"mode:<m>" = 指定内置说明；文件名 = 文件内容替换内置
+ *            文案。与人设卡两段独立。
  *
  * 读取按 mtime 缓存：改文件后下一条消息即生效，无需重启。
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 
 /** 绑定档位（用户 m04768 定案：聊天 / 群助理 / 个人助理三档；旧 'assistant' 迁移为 personal-assistant）。 */
 export type BotBindMode = "chat" | "group-assistant" | "personal-assistant";
@@ -56,6 +63,106 @@ export const DEFAULT_WAKE_WORDS = ["爱莉", "爱莉希雅", "昔涟", "elysia",
 /** 默认定时唤醒提示词。 */
 export const DEFAULT_SCHEDULE_PROMPT = "（定时唤醒）现在主动说一句话，像平常一样自然。";
 
+/**
+ * 内置默认模式说明（用户 2026-11-30 定案：两段提示词之一，与人设卡独立）。
+ * 每条投递前拼在入站文本前，告诉会话「这是 QQ 转发来的任务」以及各档位的行为约定。
+ * modePromptPath 非空时文件内容替换本文案。
+ */
+export const DEFAULT_MODE_PROMPTS: Record<BotBindMode, string> = {
+	chat: [
+		"你正在通过 QQ 与真人对话：消息由 bot 转发而来，可能带引用上下文与群聊来源标记。",
+		"回复要口语化、简短自然，像聊天；不必复述模式说明本身。",
+		"工具调用结果照常汇报，不要向用户解释内部机制。",
+		"",
+	].join("\n"),
+	"group-assistant": [
+		"你是一个群助理：消息来自 QQ 群聊转发（可能带发送者与群号标记）。",
+		"面向群里多位成员发言，回复简洁得体；被点名时优先回应点名者。",
+		"工具调用结果照常汇报；不确定时先问再做，不要臆测群成员意图。",
+		"",
+	].join("\n"),
+	"personal-assistant": [
+		"你是一个超级助理：消息来自 QQ 私聊转发，服务对象是单一主人。",
+		"可以主动安排与跟进事项；遇到需要其他会话/专门对话处理的任务，",
+		"优先建议主人转交对应会话，而不是在本会话硬做完。",
+		"工具调用结果照常汇报；回复自然、像私人助手。",
+		"",
+	].join("\n"),
+};
+
+/** 人设段落头（与 bot-persona 行同款：让会话明确这是设定而非用户发言）。 */
+const PERSONA_HEADER = "【人设】";
+
+/** 提示词文件内容缓存（按绝对路径 + mtime 双条件，改文件即重读）。 */
+const promptFileCache = new Map<string, { mtimeMs: number; text: string }>();
+
+/**
+ * 绑定提示词文件的绝对路径：绝对路径原样；相对名按 ~/.as-one/ 解析
+ * （与 bot-persona 行 resolvePath 同口径，文件库里的相对名落这里）。
+ */
+function resolveBindingPath(raw: string, env: NodeJS.ProcessEnv = process.env): string {
+	const p = raw.trim();
+	if (p === "") return "";
+	return isAbsolute(p) ? p : join(asOneHome(env), p);
+}
+
+/** 读提示词文件内容（stat/读失败一律空串，静默降级，不抛给消息路径）。 */
+function readPromptFile(path: string): string {
+	try {
+		const st = statSync(path);
+		const cached = promptFileCache.get(path);
+		if (cached && cached.mtimeMs === st.mtimeMs) return cached.text;
+		const text = readFileSync(path, "utf8").trim();
+		promptFileCache.set(path, { mtimeMs: st.mtimeMs, text });
+		return text;
+	} catch {
+		return "";
+	}
+}
+
+/** 人设文本 → 投递前缀段落（空文本不拼，避免每条消息带空头）。 */
+export function personaPrefixOf(text: string): string {
+	const t = String(text ?? "").trim();
+	if (t === "") return "";
+	return `${PERSONA_HEADER}\n${t}\n\n`;
+}
+
+/** bindingPromptPrefixOf 的注入选项（全局默认人设回落）。 */
+export interface BindingPromptOptions {
+	/** 全局默认人设前缀（bot.persona.path 启用时的 personaPrefix()）；缺省视为无。 */
+	globalPersonaPrefix?: () => string;
+}
+
+/**
+ * 绑定级两段提示词前缀（用户 2026-11-30 定案：模式说明 + 人设卡，独立可配）。
+ *
+ * - 模式说明：undefined = 继承内置 DEFAULT_MODE_PROMPTS[mode]；"" = 显式不注入模式段；
+ *   "mode:<m>" = 指定内置说明；非空 = 读文件替换内置文案；
+ * - 人设卡：personaPath 缺省 = 继承全局默认（opts.globalPersonaPrefix）；
+ *   "" = 不注入；非空 = 本绑定文件；
+ * - 两段各自为空则不拼；文件按 mtime 缓存，下一条消息热切换。
+ */
+export function bindingPromptPrefixOf(binding: BotBinding, opts?: BindingPromptOptions): string {
+	// undefined 与 "" 语义不同：undefined=继承内置说明，""=显式不注入模式段。
+	const customMode = binding.modePromptPath === undefined ? undefined : String(binding.modePromptPath).trim();
+	const modeText = customMode === undefined
+		? (DEFAULT_MODE_PROMPTS[binding.mode] ?? "")
+		: customMode === ""
+			? ""
+			: customMode.startsWith("mode:")
+				? (DEFAULT_MODE_PROMPTS[customMode.slice(5) as BotBindMode] ?? DEFAULT_MODE_PROMPTS[binding.mode] ?? "")
+				: readPromptFile(resolveBindingPath(customMode));
+	const modeSegment = modeText !== "" ? `【模式说明】\n${modeText}\n\n` : "";
+	let personaSegment = "";
+	if (binding.personaPath === undefined) {
+		// 全局 bot-persona 已返回「【人设】…」完整段落，不能二次包装。
+		personaSegment = opts?.globalPersonaPrefix?.() ?? "";
+	} else if (binding.personaPath !== "") {
+		personaSegment = personaPrefixOf(readPromptFile(resolveBindingPath(binding.personaPath)));
+	}
+	return modeSegment + personaSegment;
+}
+
 /** 一条绑定。 */
 export interface BotBinding {
 	route: string;
@@ -69,6 +176,18 @@ export interface BotBinding {
 	workspace?: string;
 	wakeWords: string[];
 	schedule: { everySeconds: number; prompt: string } | null;
+	/**
+	 * 人设文件（用户 2026-11-30 定案）：缺省 = 继承全局默认人设；"" = 显式不注入；
+	 * 非空 = 本绑定自己的文件（相对名按 ~/.as-one/ 解析，绝对路径原样）。
+	 * 三档模式均可选，运行时按 mtime 缓存读取，下一条消息热切换。
+	 */
+	personaPath?: string;
+	/**
+	 * 模式说明文件（用户 2026-11-30 定案）：undefined = 内置默认模式说明；
+	 * "" = 显式不注入模式段；"mode:<m>" = 指定内置说明；非空 = 文件内容替换内置
+	 * 文案。与人设卡两段独立、各自可编辑。
+	 */
+	modePromptPath?: string;
 }
 
 /** 加载结果。 */
@@ -171,6 +290,24 @@ export function chatKeyOf(messageType: "private" | "group", targetId: string): s
 	return `${messageType}:${targetId}`;
 }
 
+/**
+ * 绑定引用的文件名规范化（人设/模式说明共用）：字符串 → trim；空串合法
+ * （显式不注入）；否则必须是纯文件名（无分隔符、不以点开头、不含 ".."）。
+ * 非法值丢弃为 undefined（回落缺省语义），不报错 —— 手写 JSON 里多写一个
+ * 字段不该让整条绑定报废。
+ */
+function normalizeBindingFilePath(raw: unknown): string | undefined {
+	if (typeof raw !== "string") return undefined;
+	const v = raw.trim();
+	if (v === "") return "";
+	// 绝对路径原样接受（Windows 盘符或 POSIX 前导斜杠）；库内相对名允许
+	// "personas/x.md" 形式（resolveBindingPath 按 ~/.as-one/ 拼接）。
+	if (isAbsolute(v)) return v;
+	if (v === "." || v === ".." || v.startsWith("/") || v.startsWith(".")) return undefined;
+	if (/[\\]/.test(v) || /\.\./.test(v)) return undefined;
+	return v;
+}
+
 /** 路由键 → {kind,id}（定时唤醒用）。 */
 export function targetOfRoute(route: string): { kind: "private" | "group"; id: string } | null {
 	const match = /^(private|group):(.+)$/.exec(route);
@@ -183,7 +320,7 @@ export function normalizeBinding(raw: unknown, index: number): { binding: BotBin
 	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
 		return { binding: null, error: `bindings[${index}] 不是对象` };
 	}
-	const entry = raw as { route?: unknown; session?: unknown; mode?: unknown; workspace?: unknown; wakeWords?: unknown; schedule?: unknown };
+	const entry = raw as { route?: unknown; session?: unknown; mode?: unknown; workspace?: unknown; wakeWords?: unknown; schedule?: unknown; personaPath?: unknown; modePromptPath?: unknown };
 	const route = String(entry.route ?? "").trim();
 	const session = String(entry.session ?? "").trim();
 	if (!/^(private|group):.+$/.test(route)) {
@@ -200,6 +337,12 @@ export function normalizeBinding(raw: unknown, index: number): { binding: BotBin
 			: "chat";
 	const workspace = typeof entry.workspace === "string" ? entry.workspace.trim() : "";
 	const wakeWords = parseWakeWords(entry.wakeWords);
+	// 人设/模式说明文件名（用户 2026-11-30 定案）：只接受纯文件名 ——
+	// 库内文件统一放 ~/.as-one/{personas,prompts}/，绑定里存相对名（绝对路径
+	// 也接受，运行时 resolveBindingPath 原样用）。带路径分隔符或 ".." 的
+	// 手写值直接丢弃，避免绑定指向库外任意文件。
+	const personaPath = normalizeBindingFilePath(entry.personaPath);
+	const modePromptPath = normalizeBindingFilePath(entry.modePromptPath);
 	let schedule: BotBinding["schedule"] = null;
 	const rawSchedule = entry.schedule;
 	if (typeof rawSchedule === "string" && rawSchedule.trim() !== "") {
@@ -221,6 +364,8 @@ export function normalizeBinding(raw: unknown, index: number): { binding: BotBin
 			...(workspace !== "" ? { workspace } : {}),
 			wakeWords,
 			schedule,
+			...(personaPath !== undefined ? { personaPath } : {}),
+			...(modePromptPath !== undefined ? { modePromptPath } : {}),
 		},
 		error: "",
 	};
@@ -389,6 +534,22 @@ export interface SessionSummary {
 	title: string;
 	/** 工作区（projcache cwd 或 slug 解码名）；找不到为空串。 */
 	workspace: string;
+}
+
+/**
+ * 工作区目录列表（一键创建「选位置」用）：session 索引里出现过的 cwd
+ * 去重排序。索引 30 秒缓存，与 searchSessions 同源。
+ */
+export function listWorkspaces(env: NodeJS.ProcessEnv = process.env): string[] {
+	refreshSessionIndex(env);
+	const seen = new Set<string>();
+	const out: string[] = [];
+	for (const cwd of resolveCache.workspaces.values()) {
+		if (seen.has(cwd)) continue;
+		seen.add(cwd);
+		out.push(cwd);
+	}
+	return out.sort((a, b) => a.localeCompare(b));
 }
 
 /** 标题/ID 子串搜索：全等 → 前缀 → 子串，按命中质量排序。 */

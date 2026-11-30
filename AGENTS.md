@@ -73,7 +73,7 @@
 **✅ Always do**
 - 改完跑 `pnpm verify`；改源码后重建并提交 `lib/`。
 - 保持 `core/` 不依赖宿主、行之间不互相 import。
-- 所有状态从 `as-one.db` 读写，不引入第二个真源或旁路配置。
+- 所有状态从 `as-one.db` 读写；例外仅限 `~/.as-one/bot-bindings.json` 与 Bot 文件库（`personas/` / `audio/` / `prompts/`），不引入其它第二真源或旁路配置。
 - 用中文注释记录决策依据；补测试。
 
 **⚠️ Ask first**
@@ -87,6 +87,7 @@
 - 为了「通用化」而改动这个自用插件的既有行为或引入复杂度。
 - 在 `src/` 的行文件之间直接 import（用 `asOneCore` / 宿主事件）。
 - 把面板渲染层（`panel-ui/`）直接接到 DSH 宿主服务上，绕过 `panel/` 数据层。
+- 在 as-one 里自动停止/重启 DSH、SnowLuma、Yunzai、Redis；运行目录迁移只由用户手动运行脚本（脚本本身也不 stop/kill）。
 - 提交 `*.db`、`*.db-wal`、日志、本地数据目录。
 
 ## 常见任务速查
@@ -95,6 +96,8 @@
 |---|---|
 | 更新安装态（手工） | `scripts/update-as-one.mjs`（构建 → 推送核对 → 备份 → 直接替换安装态 → 自检；仅 client 半变更时刷新浏览器即可，host 半变更需重启 DSH） |
 | 签到 + 免费模型扫描 | `scripts/checkin-free-scan.mjs`（签到 → 6 渠道目录刷新 → 筛免费模型；需 DSH 在运行） |
+| 改 QQ 绑定 / 一键建会话 / 两段提示词 / 文件库 | `~/.as-one/bot-bindings.json`、`src/bot-bindings.ts`、`src/bot-assets.ts`、`src/bot-session-host.ts`、`src/panel-host.ts` |
+| 迁移 SnowLuma / Yunzai 运行目录 | `scripts/migrate-bot-runtimes.mjs`（用户手动：默认只预览，`--execute` 才复制；先停 DSH/SL/Yunzai/Redis） |
 | 新增/调整逻辑模型与调度 | `core/scheduler/`、`core/config/providers.ts`、`core/router/` |
 | 新增上游连接器 | `core/connectors/`（沿用 `openai-compat.ts` 或对应协议实现）+ 行/面板接线 |
 | 新增渠道子组件 | `src/channel-*-row.ts` + `cordis.patch.yml` + 面板开关（`channel.enabled.<provider>`） |
@@ -107,6 +110,6 @@
 
 ## 参考
 
-- 用户文档：`README.md`（安装与形态）、`DETAILS.md`（存储、统计、重路由、构建）。
+- 用户文档：`README.md`（安装与形态）、`DETAILS.md`（存储、统计、重路由、QQ Bot、构建）。
 - 项目介绍与架构：[docs/project-overview.md](docs/project-overview.md)。
 - 详细调研笔记在 `docs/`（该目录默认不入库，仅本地参考）。

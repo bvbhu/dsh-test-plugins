@@ -1,0 +1,111 @@
+/**
+ * 宿主侧一键创建 DSH 会话 —— 纯逻辑层（用户 m03784/m04053 定案）。
+ *
+ * 为什么单独一个文件：DSH 0.2.2-rc.5 的真实 API 与旧假设不同 ——
+ * `agents.createSession` 只收 {cwd, agentPreset?}，没有 title，也没有工作区
+ * 挂载；标题要创建后走 `sessionController.rename`，工作区要创建时传
+ * `workspaceId`（真实 id 来自 `workspaceRegistry.list()`，不是磁盘扫描）。
+ * 这一层把「位置 → 真实 DSH 调用」的映射收拢，宿主（src/index.ts）只负责
+ * 把 ctx 服务包成 deps，panel-host 只负责绑定 —— 行与逻辑都不互相 import。
+ */
+
+import { resolve } from "node:path";
+
+/** 真实 DSH 工作区条目（workspaceRegistry.list() 投影）。 */
+export interface BotWorkspaceEntry {
+  /** workspaceRegistry 的真实 id（DSH create 的 workspaceId）。 */
+  id: string;
+  /** 展示名（registry Workspace.title）。 */
+  name: string;
+  /** 规范化目录路径（realpath）。 */
+  path: string;
+}
+
+/** 宿主注入的 DSH 会话服务窄口（与具体宿主服务一一对应，便于测试替身）。 */
+export interface HostSessionDeps {
+  /** sessionController.create：{workspaceId?} 与 {cwd} 互斥二选一。 */
+  createSession?: (a: { workspaceId?: string; cwd?: string }) => Promise<{ ok: boolean; sessionId?: string; error?: string }>;
+  /** sessionController.rename：创建后设置标题。 */
+  renameSession?: (a: { sessionId: string; title: string }) => Promise<{ ok: boolean; error?: string }>;
+  /** workspaceRegistry：按规范化路径解析真实工作区条目。 */
+  findWorkspaceByPath?: (path: string) => BotWorkspaceEntry | undefined;
+}
+
+export interface HostSessionCreateArgs {
+  mode: "chat" | "group-assistant" | "personal-assistant";
+  location: { kind: "workspace" | "cwd"; path: string; workspaceId?: string };
+  title?: string;
+}
+
+export interface HostSessionCreateResult {
+  ok: boolean;
+  sessionId?: string;
+  error?: string;
+  /** 创建成功但标题设置失败：如实保留真实 sessionId 并给出警告。 */
+  warning?: string;
+}
+
+/**
+ * 经真实 DSH API 创建会话：
+ * - workspace 位置 → 解析真实 registry 条目 → createSession({workspaceId})，
+ *   不传 cwd（工作区分支由 DSH 自行处理挂载）；
+ * - cwd 位置 → createSession({cwd})，绝不冒充工作区；
+ * - 标题非空 → 创建成功后 rename；rename 失败只降级为 warning，不丢会话。
+ *
+ * 能力缺失（sessionController/workspaceRegistry 未注入）如实报错，绝不假成功。
+ */
+export async function createBotSessionViaHost(
+	a: HostSessionCreateArgs,
+	deps: HostSessionDeps,
+): Promise<HostSessionCreateResult> {
+	if (!deps.createSession) {
+		return { ok: false, error: "会话创建能力不可用：宿主未注入 sessionController" };
+	}
+	// 必须先判空再 resolve：resolve("") 会落到进程 cwd，空路径守卫会被绕过。
+	const rawPath = String(a.location?.path ?? "").trim();
+	if (rawPath === "") return { ok: false, error: "请选择会话位置（必须指定已有目录）" };
+	const expanded = resolve(rawPath);
+
+	let workspaceId: string | undefined;
+	if (a.location?.kind === "workspace") {
+		// 调用方已带真实 registry id（UI 从列表选择时带上）→ 直接使用；
+		// 否则按规范化路径从 registry 解析。两条路都不允许磁盘扫描冒充。
+		if (a.location.workspaceId) {
+			workspaceId = a.location.workspaceId;
+		} else {
+			if (!deps.findWorkspaceByPath) {
+				return { ok: false, error: "工作区能力不可用：宿主未注入 workspaceRegistry，不能创建工作区会话" };
+			}
+			const entry = deps.findWorkspaceByPath(expanded);
+			if (!entry) {
+				return { ok: false, error: `该路径不在真实 DSH 工作区列表中：${expanded}，请从候选项选择` };
+			}
+			workspaceId = entry.id;
+		}
+	}
+
+	const created = await deps.createSession(
+		workspaceId !== undefined ? { workspaceId } : { cwd: expanded },
+	);
+	if (!created.ok || !created.sessionId) return created;
+
+	const title = String(a.title ?? "").trim();
+	if (title !== "" && deps.renameSession) {
+		try {
+			const renamed = await deps.renameSession({ sessionId: created.sessionId, title });
+			if (!renamed.ok) {
+				return {
+					...created,
+					warning: `会话已创建，但标题设置失败：${renamed.error ?? "未知原因"}（真实会话 ${created.sessionId} 已保留）`,
+				};
+			}
+		} catch (err) {
+			// rename 抛错也不丢会话：真实 sessionId 必须交给调用方记录。
+			return {
+				...created,
+				warning: `会话已创建，但标题设置异常：${err instanceof Error ? err.message : String(err)}（真实会话 ${created.sessionId} 已保留）`,
+			};
+		}
+	}
+	return created;
+}

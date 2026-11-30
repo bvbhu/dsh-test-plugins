@@ -23,6 +23,7 @@ const panelTs = readFileSync(join(here, "..", "panel-ui", "pages", "SettingsPane
 const css = readFileSync(join(here, "..", "panel-ui", "styles.css"), "utf8");
 const popoverTs = readFileSync(join(here, "..", "panel-ui", "components", "PopoverField.tsx"), "utf8");
 const selectTs = readFileSync(join(here, "..", "panel-ui", "components", "SettingsSelect.tsx"), "utf8");
+const botToolsTs = readFileSync(join(here, "..", "panel-ui", "components", "BotBindingTools.tsx"), "utf8");
 
 describe("设置页长标签卡片布局类", () => {
   it("提示音卡与人设卡的 kv-grid 带专用类", () => {
@@ -196,5 +197,76 @@ describe("设置页长标签卡片布局类", () => {
     expect(css).toContain("@media (prefers-reduced-motion: reduce)");
     expect(css).toContain("var(--surface-input)");
     expect(css).toContain("var(--accent-soft)");
+  });
+
+  it("Bot 卡新增会话创建、绑定级人设/模式说明与文件库（task-15）", () => {
+    // 一键创建：真实 sessionId，失败不绑定，自动绑定只提交当前 route。
+    expect(panelTs).toContain("SessionCreateButton");
+    expect(botToolsTs).toContain("createAndBindBotSession");
+    expect(panelTs).toContain("bindBotSession");
+    expect(botToolsTs).toContain("listBotWorkspaces");
+    expect(panelTs).toContain("bindCurrentBinding");
+    expect(panelTs).toContain("personaPath");
+    expect(panelTs).toContain("modePromptPath");
+    expect(panelTs).toContain("重试绑定");
+    expect(panelTs).toContain("pendingBind");
+    // 文件库与迁移卡片接入。
+    expect(panelTs).toContain("BotFileLibraryCard");
+    expect(panelTs).toContain("BotMigrationCard");
+    expect(panelTs).toContain("listBotFiles");
+    expect(botToolsTs).toContain("importBotFile");
+    expect(panelTs).toContain("renameBotFile");
+    expect(panelTs).toContain("deleteBotFile");
+    // 最新需求：迁移只展示手动脚本命令，页面不得保留复制执行入口。
+    expect(botToolsTs).toContain("migrate-bot-runtimes.mjs");
+    expect(botToolsTs).toContain("--execute");
+    expect(botToolsTs).not.toContain("执行迁移");
+    expect(botToolsTs).not.toContain("executeBotDirMigration");
+    expect(botToolsTs).not.toContain("scanBotDirMigration");
+    expect(botToolsTs).not.toContain("preflightBotDirs");
+    expect(panelTs).not.toContain("executeBotDirMigration");
+    expect(botToolsTs).toContain("63716");
+    expect(botToolsTs).toContain("63717");
+    expect(botToolsTs).toContain("2536");
+    expect(botToolsTs).toContain("6379");
+    expect(botToolsTs).toContain("硬链接");
+    expect(botToolsTs).toContain("SHA256");
+    // 内置模式说明只存稳定键，不把长提示词正文带进绑定。
+    expect(botToolsTs).toContain("mode:chat");
+    expect(botToolsTs).toContain("mode:group-assistant");
+    expect(botToolsTs).toContain("mode:personal-assistant");
+    expect(botToolsTs).toContain("不会存长正文");
+    // 本轮无原生目录选择器；来源目录用文本输入 + workspace 候选。
+    expect(botToolsTs).not.toContain("showDirectoryPicker");
+    expect(botToolsTs).not.toContain("webkitdirectory");
+    expect(css).toContain(".session-create-trigger");
+    expect(css).toContain(".bot-file-picker");
+    expect(css).toContain(".bot-file-library-card");
+    expect(css).toContain(".bot-migration-card");
+  });
+
+  it("task-20：创建成功同步当前行、弹层 dialog/Tab、375 文件行与四态回显", () => {
+    // bindSaved=true 必须把真实 sessionId 写回本地草稿，避免后续整表保存旧值覆盖。
+    expect(panelTs).toContain("props.onPatch({ session: result.sessionId })");
+    expect(panelTs).toContain("已创建并绑定");
+    // 新建弹层是表单，不能继续用 listbox 语义或按 Tab 即关闭。
+    expect(botToolsTs).toContain('role="dialog"');
+    expect(botToolsTs).toContain("closeOnTab={false}");
+    expect(botToolsTs).toContain('aria-haspopup="dialog"');
+    expect(botToolsTs).toContain("aria-expanded={open}");
+    expect(popoverTs).toContain('role?: "listbox" | "dialog"');
+    expect(popoverTs).toContain("closeOnTab = true");
+    // 375px 文件行不得被长文件名撑出横向溢出。
+    expect(css).toContain("grid-template-columns: minmax(0, 1fr);");
+    expect(css).toMatch(/\.bot-file-row\s*\{[^}]*min-width:\s*0;/s);
+    // mode:* 内置键回显为“内置模式”，库文件空选择不保存 undefined。
+    expect(botToolsTs).toContain('state === "builtin"');
+    expect(botToolsTs).toContain("库文件态必须已选具体文件");
+    expect(botToolsTs).toContain("未选择前不会保存");
+    expect(botToolsTs).toContain("空自定义路径不提交");
+    // 不静默丢弃未保存草稿：删除确认、重命名聚焦、invalid 命中嵌套输入。
+    expect(panelTs).toContain("window.confirm");
+    expect(botToolsTs).toContain("autoFocus");
+    expect(css).toContain(".session-field.invalid .input");
   });
 });

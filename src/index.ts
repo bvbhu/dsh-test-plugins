@@ -21,10 +21,14 @@
 import { warmupDeepseekTokenizer } from "@as-one/core/src/tokenizer/deepseek.js";
 
 import { buildPanelRoutes } from "./panel-routes.js";
+import { createBotSessionViaHost } from "./bot-session-host.js";
+import { seedBundledPersonas } from "./bot-assets.js";
+import { asOneHome } from "./bot-bindings.js";
 import { AS_ONE_PROVIDER, AsOneLlmAdapter } from "./llm-adapter.js";
 import type { DshAttachmentService } from "./llm-types.js";
 import type { Context } from "./context-types.js";
 import type { AsOneCoreService } from "./core-service.js";
+import { resolve } from "node:path";
 import {
   internalSwitch,
   setCompactHost,
@@ -56,8 +60,70 @@ export function apply(ctx: Context): void {
 
   ctx.effect(
     () => {
+      // 内置人设资产幂等播种（task-23）：包内 assets/personas → ~/.as-one/personas，
+      // 让用户在面板文件库直接看到内置大肥鱼人设。幂等、绝不覆盖用户文件；
+      // 失败只告警，不阻断本行激活。
+      const seed = seedBundledPersonas(asOneHome());
+      if (!seed.ok) ctx.logger?.warn?.(`[as-one] 内置人设播种失败：${seed.message}`);
+      // 一键创建 DSH 会话（用户 m03784/m04053 定案）：DSH 0.2.2-rc.5 的真实 API
+      // 是 sessionController.create({workspaceId?, cwd}) + sessionController.
+      // rename（标题），工作区 id 来自 workspaceRegistry.list() —— 旧代码注入
+      // agents.createSession（只收 cwd，title 被静默丢弃，工作区从未真正挂载）。
+      // 服务缺失时 host 逻辑如实报「能力不可用」，绝不假成功、绝不磁盘扫描冒充。
+      const hostDeps: {
+        createSession?: (a: { workspaceId?: string; cwd?: string }) => Promise<{ ok: boolean; sessionId?: string; error?: string }>;
+        renameSession?: (a: { sessionId: string; title: string }) => Promise<{ ok: boolean; error?: string }>;
+        findWorkspaceByPath?: (path: string) => { id: string; name: string; path: string } | undefined;
+        listWorkspaces?: () => Array<{ id: string; name: string; path: string }>;
+      } = {};
+      ctx.inject(["sessionController", "workspaceRegistry"], (child) => {
+        const sessionController = child.get("sessionController") as
+          | {
+              create: (req: { workspaceId?: string; cwd?: string }) => Promise<{ sessionId: string }>;
+              rename: (req: { sessionId: string; title: string }) => Promise<void>;
+            }
+          | undefined;
+        const workspaceRegistry = child.get("workspaceRegistry") as
+          | { list: () => Array<{ id: string; title: string; path: string }> }
+          | undefined;
+        if (sessionController) {
+          hostDeps.createSession = async (a) => {
+            try {
+              const res = await sessionController.create(a);
+              return { ok: true as const, sessionId: res.sessionId };
+            } catch (err) {
+              return { ok: false as const, error: err instanceof Error ? err.message : String(err) };
+            }
+          };
+          hostDeps.renameSession = async (a) => {
+            try {
+              await sessionController.rename(a);
+              return { ok: true as const };
+            } catch (err) {
+              return { ok: false as const, error: err instanceof Error ? err.message : String(err) };
+            }
+          };
+        }
+        if (workspaceRegistry) {
+          hostDeps.findWorkspaceByPath = (path) => {
+            for (const ws of workspaceRegistry.list()) {
+              if (resolve(ws.path) === resolve(path)) return { id: ws.id, name: ws.title, path: ws.path };
+            }
+            return undefined;
+          };
+          hostDeps.listWorkspaces = () =>
+            workspaceRegistry.list().map((ws) => ({ id: ws.id, name: ws.title, path: ws.path }));
+        }
+      });
       // 面板要先建出来 —— 预热门要借它的 `syncAllQuota(true)` 打真实探针。
-      const panelRoutes = buildPanelRoutes(runtime);
+      const panelRoutes = buildPanelRoutes(runtime, {
+        createBotSession: (a) =>
+          createBotSessionViaHost(
+            { mode: a.mode, location: a.location, title: a.title },
+            hostDeps,
+          ),
+        listWorkspaces: () => hostDeps.listWorkspaces?.() ?? [],
+      });
 
       ctx.inject(["llm"], (child) => {
         child.effect(() => {

@@ -4921,7 +4921,7 @@ body {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.session-field > .rowBtn {
+.session-field > .rowBtn:not(.session-create-trigger) {
   position: absolute;
   right: 4px;
   top: 50%;
@@ -4929,7 +4929,7 @@ body {
   padding: 2px 8px;
   font-size: 12px;
 }
-.session-field.invalid > .input {
+.session-field.invalid .input {
   border-color: var(--danger, #d33);
 }
 /* 兼容旧 class：当前 TargetPicker / SessionPicker 已全部迁移到 portal。
@@ -5467,4 +5467,204 @@ body {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
   gap: 10px 14px;
+}
+
+/* task-15：会话一键创建、绑定级人设/模式说明、文件库与 SL/Yunzai 迁移（2026-11-30）。 */
+.session-field > .session-create-trigger {
+  align-self: flex-start;
+  margin-bottom: 2px;
+}
+.session-create-trigger {
+  flex: 0 0 auto;
+  padding: 5px 10px;
+  font-size: 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface, #fff);
+  color: var(--text, #111);
+  cursor: pointer;
+}
+.session-create-trigger:hover { background: var(--surface-deep, #f2f4f7); }
+.session-create-trigger:disabled { opacity: .55; cursor: not-allowed; }
+
+.bot-file-picker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.bot-file-picker-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 240px;
+}
+.bot-file-picker .picker-field {
+  flex: 1 1 180px;
+}
+.bot-file-picker .picker-field input {
+  width: 100%;
+  min-width: 0;
+}
+.bot-file-picker-file {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+.bot-file-picker-file > .settings-select {
+  width: 100%;
+}
+.picker-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.picker-field input {
+  min-width: 0;
+}
+.picker-status {
+  font-size: 12px;
+  color: var(--text-soft);
+}
+.picker-status.is-error { color: var(--danger, #c00); }
+
+.bot-file-library-card,
+.bot-migration-card {
+  margin-top: 14px;
+}
+.bot-file-library-toolbar,
+.bot-migration-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.bot-file-library-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.bot-file-row {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 10px;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-layer, var(--surface));
+}
+.bot-file-name {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.bot-file-title {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+}
+.bot-file-meta {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--text-soft);
+}
+.bot-file-actions {
+  display: flex;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+.bot-file-rename {
+  display: grid;
+  grid-template-columns: 90px minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.bot-file-rename .v {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.bot-file-rename .input {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.bot-migration-block {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.bot-migration-block:first-of-type {
+  margin-top: 0;
+}
+.bot-migration-command {
+  margin: 4px 0 12px;
+  padding: 8px 10px;
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-deep, #f2f4f7);
+  color: var(--text, #111);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.bot-migration-scan {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px dashed var(--border);
+  border-radius: 6px;
+  background: var(--surface-deep, #f2f4f7);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-soft);
+  overflow-wrap: anywhere;
+}
+.bot-migration-scan.is-error {
+  border-style: solid;
+  color: var(--danger, #c00);
+}
+.bot-migration-ports {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+}
+.bot-migration-ports .is-busy {
+  color: var(--danger, #c00);
+  font-weight: 600;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+@media (max-width: 600px) {
+  .bot-file-row {
+    flex-wrap: wrap;
+  }
+  .bot-file-name {
+    flex: 1 1 100%;
+  }
+  .bot-file-rename {
+    grid-template-columns: 1fr;
+  }
 }
