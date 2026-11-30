@@ -556,4 +556,13 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
       { value: "notify-intervention", label: "干预通知" },
     ],
   },
+  // Qoder 积分用尽后的展示到期（用户 m11099 定案）：仅在既有 addOn 链路
+  // ①明细 → ②锚点补丁 → ③签到流水 → ④FIFO 全部算不出时生效，再回退上游
+  // 套餐 expiresAt。空/非法格式 = 未设置。
+  {
+    key: "bot.qoder.manualExpiry",
+    def: "",
+    kind: "str",
+    label: "Qoder · 手动到期时间（积分用尽后展示，格式 YYYY-MM-DD）",
+  },
 ];

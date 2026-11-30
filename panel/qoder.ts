@@ -63,6 +63,9 @@ import type { PanelContext } from "./context.js";
 import { quotaHub } from "@as-one/core/src/datahub/index.js";
 import { credentialKey } from "@as-one/core/src/config/credentials.js";
 
+/** Qoder 手动到期设置键（用户 m11099 定案；值见 BOT_SETTING_FIELDS）。 */
+const BOT_MANUAL_EXPIRY_KEY = "bot.qoder.manualExpiry";
+
 /** 领域产物:面板方法集合。 */
 export interface QoderDomain {
   methods: {
@@ -615,7 +618,12 @@ export function createQoderDomain(ctx: PanelContext): QoderDomain {
             // 签到流水优先：有真实领取时刻时按它算最早到期（中断场景阶梯会算晚）。
             // 读失败/无流水 → null → viewExpiresAt 回退 2026-11-05 阶梯口径。
             const ledger = readQoderCheckin(ctx.db.credential.get(region, name)?.raw_json ?? null);
-            const view = creditsView(region, name, usage, undefined, ledger);
+            // 手动到期只在积分用尽、既有链路算不出时生效；直接读 bot_setting，
+            // 不走 overview 的异步聚合，避免把一次简单展示变成跨域依赖。
+            const manualExpiryMs = parseManualExpiryMs(
+              ctx.db.botSetting.get(BOT_MANUAL_EXPIRY_KEY)?.v,
+            );
+            const view = creditsView(region, name, usage, undefined, ledger, manualExpiryMs);
             out.push(view);
             lastCredits.set(`${region}/${name}`, view);
             const key = credentialKey(region, name);
@@ -909,6 +917,39 @@ export function earliestPackExpirySec(
 }
 
 /**
+ * 解析 Bot 设置里的手动到期时间（用户 m11099 定案）。
+ *
+ * 只接受 `YYYY-MM-DD` / `YYYY-MM-DD HH:mm` 两种页面可填格式；按运行环境本地
+ * 时区解释（与页面展示口径一致）。空串、非法格式、明显不合法的日期一律按
+ * 「未设置」返回 null，不抛错——设置项是自由文本，不能让一条脏数据打挂额度页。
+ */
+export function parseManualExpiryMs(raw: string | null | undefined): number | null {
+  const text = (raw ?? "").trim();
+  if (text === "") return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})(?: (\d{2}):(\d{2}))?$/.exec(text);
+  if (match === null) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = match[4] === undefined ? 0 : Number(match[4]);
+  const minute = match[5] === undefined ? 0 : Number(match[5]);
+  const ms = new Date(year, month - 1, day, hour, minute, 0, 0).getTime();
+  if (!Number.isFinite(ms)) return null;
+  // Date 会 rollover（如 2026-13-01 → 2027-01），回读组件必须与输入一致才算合法。
+  const readback = new Date(ms);
+  if (
+    readback.getFullYear() !== year ||
+    readback.getMonth() + 1 !== month ||
+    readback.getDate() !== day ||
+    readback.getHours() !== hour ||
+    readback.getMinutes() !== minute
+  ) {
+    return null;
+  }
+  return ms;
+}
+
+/**
  * 组装 credits 视图的「最近到期」。
  *
  * 用户 2026-11-05 定案:**只按签到积分推算,不再用上游套餐级 expiresAt** ——
@@ -921,12 +962,15 @@ export function earliestPackExpirySec(
  *    上游不给明细、qoder cli 未下载前的首选口径,对齐截图 12/08;
  * 3. 本地签到流水(`qoder-checkin-store`)→ 真实领取时刻推算;
  * 4. 2026-11-05 FIFO 阶梯估算(兜底,行为不变)。
- * 套餐级 expiresAt 仍不用。
+ * 5. 积分用尽且上面都算不出时：手动配置 → 上游套餐 expiresAt → null
+ *    （用户 m11099 定案；2026-11-05「套餐 expiresAt 不代表 addOn 到期」只约束
+ *    有 addOn 数据时的展示，这里是积分用尽后的最后参考）。
  */
 export function viewExpiresAt(
   usage: QoderUsage,
   nowMs: number = Date.now(),
   ledger?: readonly QoderCheckinEntry[] | null,
+  manualExpiryMs?: number | null,
 ): number | null {
   const fromPacks = earliestPackExpirySec(usage.addOnPacks);
   if (fromPacks !== null && fromPacks > 0) return fromPacks;
@@ -936,7 +980,13 @@ export function viewExpiresAt(
     const ms = earliestExpiryMsOf(ledger, nowMs);
     if (ms !== null) return Math.floor(ms / 1000);
   }
-  return estimatedAddOnExpirySec(usage.addOnQuota?.remaining ?? null, nowMs);
+  const fromFifo = estimatedAddOnExpirySec(usage.addOnQuota?.remaining ?? null, nowMs);
+  if (fromFifo !== null && fromFifo > 0) return fromFifo;
+  if (manualExpiryMs !== null && manualExpiryMs !== undefined && manualExpiryMs > 0) {
+    return Math.floor(manualExpiryMs / 1000);
+  }
+  if (usage.expiresAt !== undefined && usage.expiresAt > 0) return usage.expiresAt;
+  return null;
 }
 
 function creditsView(
@@ -945,6 +995,7 @@ function creditsView(
   usage: QoderUsage,
   nowMs: number = Date.now(),
   ledger?: readonly QoderCheckinEntry[] | null,
+  manualExpiryMs?: number | null,
 ): QoderCreditsView {
   return {
     region,
@@ -952,7 +1003,7 @@ function creditsView(
     ok: true,
     error: null,
     userType: usage.userType ?? null,
-    expiresAt: viewExpiresAt(usage, nowMs, ledger),
+    expiresAt: viewExpiresAt(usage, nowMs, ledger, manualExpiryMs),
     userQuota: usage.userQuota
       ? {
           total: usage.userQuota.total ?? null,

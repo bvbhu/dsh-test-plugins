@@ -12,6 +12,7 @@ import {
   ensureQoderProviderRow,
   estimatedAddOnExpirySec,
   healQoderWindows,
+  parseManualExpiryMs,
   stripMemberFromLogicalModels,
   syncSelectedRealModels,
   viewExpiresAt,
@@ -444,12 +445,12 @@ describe("签到积分「参考到期」估算(estimatedAddOnExpirySec / viewExp
     expect(sec).not.toBe(1_800_000_000);
   });
 
-  it("viewExpiresAt:addOn 无余额 → null(即使套餐有值也不显示)", () => {
+  it("viewExpiresAt:addOn 无余额 → 回退上游套餐 expiresAt(用户 m11099 定案)", () => {
     const sec = viewExpiresAt(
       { userQuota: { total: 300, used: 100, remaining: 200, percentage: 0.33 }, addOnQuota: { total: 0, used: 0, remaining: 0, percentage: 0 }, expiresAt: 1_800_000_000 } as never,
       NOW,
     );
-    expect(sec).toBeNull();
+    expect(sec).toBe(1_800_000_000);
   });
 
   it("viewExpiresAt:addOn 缺失 → null", () => {
@@ -595,5 +596,50 @@ describe("viewExpiresAt 上游资源包明细优先（2026-11-30 截图实证）
     expect(viewExpiresAt(usage, NOW2, null)).toBe(anchorLadderExpirySec(1100, NOW2));
     expect(viewExpiresAt(usage, NOW2, undefined)).toBe(anchorLadderExpirySec(1100, NOW2));
     expect(viewExpiresAt(usage, NOW2, null)).toBe(1_796_659_200);
+  });
+});
+
+describe("viewExpiresAt 积分用尽回退链（用户 m11099，2026-11-30）", () => {
+  const NOW = new Date(2026, 10, 30, 12, 0, 0, 0).getTime();
+  const exhausted = {
+    addOnQuota: { total: 100, used: 100, remaining: 0, percentage: 0 },
+    expiresAt: 1_800_000_000,
+  } as unknown as QoderUsage;
+  const manualMs = new Date(2027, 0, 1, 8, 30, 0, 0).getTime();
+
+  it("手动配置优先于上游套餐 expiresAt", () => {
+    expect(viewExpiresAt(exhausted, NOW, null, manualMs)).toBe(Math.floor(manualMs / 1000));
+  });
+
+  it("无手动值时回退上游套餐 expiresAt", () => {
+    expect(viewExpiresAt(exhausted, NOW, null, null)).toBe(1_800_000_000);
+    expect(viewExpiresAt(exhausted, NOW, null, undefined)).toBe(1_800_000_000);
+  });
+
+  it("手动值与套餐 expiresAt 都没有 → null", () => {
+    expect(viewExpiresAt({ ...exhausted, expiresAt: undefined }, NOW, null, null)).toBeNull();
+  });
+
+  it("手动值不覆盖既有 addOn 链路（remaining>0 时仍取锚点补丁）", () => {
+    const withCredits = {
+      addOnQuota: { total: 1800, used: 700, remaining: 1100, percentage: 0.61 },
+    } as unknown as QoderUsage;
+    expect(viewExpiresAt(withCredits, NOW, null, manualMs)).toBe(
+      anchorLadderExpirySec(1100, NOW),
+    );
+  });
+
+  it("解析函数：合法两种格式；空/非法按未设置", () => {
+    expect(parseManualExpiryMs("2027-01-01")).toBe(
+      new Date(2027, 0, 1, 0, 0, 0, 0).getTime(),
+    );
+    expect(parseManualExpiryMs("2027-01-01 08:30")).toBe(manualMs);
+    expect(parseManualExpiryMs("")).toBeNull();
+    expect(parseManualExpiryMs("   ")).toBeNull();
+    expect(parseManualExpiryMs("2027-13-01")).toBeNull();
+    expect(parseManualExpiryMs("2027-01-32")).toBeNull();
+    expect(parseManualExpiryMs("2027/01/01")).toBeNull();
+    expect(parseManualExpiryMs(null)).toBeNull();
+    expect(parseManualExpiryMs(undefined)).toBeNull();
   });
 });

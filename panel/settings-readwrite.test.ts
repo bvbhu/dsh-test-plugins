@@ -144,7 +144,7 @@ describe("bot_setting 读写", () => {
     expect([...setting.rows.keys()].some((k) => k.startsWith("bot."))).toBe(false);
   });
 
-  it("getBotSettings 按两段段名分组（bot.channel / bot.mhy / bot.notify / bot.persona / bot.chime）", async () => {
+  it("getBotSettings 按两段段名分组（bot.channel / bot.mhy / bot.notify / bot.persona / bot.chime / bot.qoder）", async () => {
     // 回归：段名曾按第一个点截断，全部落进 "bot"，而设置页按 bot.channel 读值
     // → 所有 Bot 字段显示为空（用户 m01738 截图的空表单）。
     const botSetting = makeRepo({ "bot.channel.snowLuma.port": "63717" });
@@ -158,6 +158,7 @@ describe("bot_setting 读写", () => {
       "bot.mhy",
       "bot.notify",
       "bot.persona",
+      "bot.qoder",
     ]);
     // 每个值都能在「它所属的两段段名」下取回——这是 UI 的实际读取路径。
     expect(read.sections["bot.channel"]?.["bot.channel.snowLuma.port"]).toBe("63717");
@@ -179,6 +180,10 @@ describe("bot_setting 读写", () => {
     const doneSpec = read.specs.find((s) => s.key === "bot.chime.sound.done");
     expect(doneSpec?.kind).toBe("str");
     expect(doneSpec?.suggestions?.some((o) => o.value === "ringtone")).toBe(true);
+    // Qoder 手动到期（用户 m11099）：空默认、str 类型，进入 bot.qoder 段。
+    expect(read.sections["bot.qoder"]?.["bot.qoder.manualExpiry"]).toBe("");
+    const manualSpec = read.specs.find((s) => s.key === "bot.qoder.manualExpiry");
+    expect(manualSpec?.kind).toBe("str");
   });
 
   it("saveBotSettings 校验后写 bot_setting,与 setting 解耦", async () => {
