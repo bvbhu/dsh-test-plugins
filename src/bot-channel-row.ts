@@ -24,6 +24,8 @@
  *   （不抛、不空转重连风暴）。
  */
 
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { Context } from "./context-types.js";
 import type { AsOneCoreService } from "./core-service.js";
 
@@ -87,6 +89,23 @@ import {
   NOTIFY_TARGETS_SETTING_KEY,
   parseNotifyTargets,
 } from "./bot-channel-service.js";
+import {
+  frameRoute,
+  NOTIFY_OPENIDS_SETTING_KEY,
+  OWNER_OPENID_SETTING_KEY,
+  parseBindingCommand,
+  parseStoredNotifyTargets,
+  renderNotifyTargets,
+} from "./bot-notify-binding.js";
+import {
+  asOneHome,
+  BINDINGS_ENV,
+  chatKeyOf,
+  invalidateBindingsCache,
+  parseBindings,
+  resolveSessionRef,
+  searchSessions,
+} from "./bot-bindings.js";
 
 export const name = "as-one-bot-channel";
 export const inject = ["webServer", "asOneCore"];
@@ -305,6 +324,152 @@ export function apply(ctx: Context): void {
       };
       /** Markdown 降级 warn 只打一次（同一原因重复刷屏没意义）。 */
       let markdownWarned = false;
+
+      /**
+       * D 节指令绑定（用户 2026-12-01 12:03 定案，m12007 私聊截图 + lead m12026 要求）：
+       * `#绑定 [会话]` / `#解绑` / `#状态`，私聊与群@ 都触发，命中后直接 channel.send
+       * 回执，不 emit `asOne:bot-message`（因此不走 LLM）。首次发指令者成为主人；
+       * 此后仅主人可绑定/解绑；不写 lastPrivate。
+       */
+      const commandReply = (route: { kind: "private" | "group"; id: string }, text: string): void => {
+        void Promise.resolve(channel.send(route, text)).catch((err: unknown) => {
+          ctx.logger?.warn?.("[as-one] 指令绑定回执发送失败:", err);
+        });
+      };
+      const readNotifyTargetsRaw = (): NotifyTarget[] => {
+        try {
+          // 只认真正落盘的内容：缺失时不要套 parseNotifyTargets 的缺省回落，
+          // 否则默认号会被当成「已经登记」，首次 #绑定 会被误判为已有主人。
+          return parseStoredNotifyTargets(readSetting(NOTIFY_TARGETS_SETTING_KEY)) ?? [];
+        } catch {
+          return [];
+        }
+      };
+      const writeNotifyTargets = (targets: NotifyTarget[]): void => {
+        writeSetting(NOTIFY_TARGETS_SETTING_KEY, renderNotifyTargets(targets));
+      };
+      const ownerOpenId = (): string => String(readSetting(OWNER_OPENID_SETTING_KEY) ?? "").trim();
+      const isOwner = (userId: string): boolean => {
+        const owner = ownerOpenId();
+        return owner !== "" && owner === userId;
+      };
+      const bindingsPath = (): string => {
+        const override = String(process.env[BINDINGS_ENV] ?? "").trim();
+        return override !== "" ? override : join(asOneHome(process.env), "bot-bindings.json");
+      };
+      const writeBindings = (routeKey: string, sessionId: string | null): void => {
+        try {
+          const file = bindingsPath();
+          let raw: unknown = {};
+          try {
+            raw = JSON.parse(readFileSync(file, "utf8")) as unknown;
+          } catch { /* 不存在/格式坏：重建最小文档 */ }
+          const parsed = parseBindings(raw);
+          const list = parsed.bindings.filter((b) => b.route !== routeKey);
+          if (sessionId !== null && sessionId !== "") {
+            list.push({
+              route: routeKey,
+              session: sessionId,
+              mode: "chat",
+              wakeWords: [],
+              schedule: null,
+            });
+          }
+          writeFileSync(file, JSON.stringify({ ...(raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}), bindings: list }, null, 2), "utf8");
+          invalidateBindingsCache();
+        } catch (err) {
+          ctx.logger?.warn?.(
+            `[as-one] 指令绑定写 bindings 失败：${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      };
+      const parseBindingsSafe = (): Array<{ route: string; session: string }> => {
+        try {
+          return parseBindings(JSON.parse(readFileSync(bindingsPath(), "utf8")) as unknown).bindings;
+        } catch {
+          return [];
+        }
+      };
+      const handleBindingCommand = (frame: AsOneBotFrame): boolean => {
+        const group = frame.messageType === "group";
+        if (group && !frame.atBot) return false; // 群聊未 @ 不识别，避免误触
+        const cmd = parseBindingCommand(String(frame.text ?? ""));
+        if (cmd.kind === "none") return false;
+        const routeKey = frameRoute(frame.messageType, frame.targetId, frame.userId);
+        const kind = group ? "group" : "private";
+        const id = group ? String(frame.targetId ?? "") : String(frame.userId || frame.targetId || "");
+        const route = { kind, id } as const;
+        if (id === "") {
+          commandReply(route, "⚠️ 无法识别当前路由");
+          return true;
+        }
+        // 主人身份永远按「人」算 = 发指令者的 openid（frame.userId）；群聊里那是
+        // member_openid，不是 group_openid。路由登记仍用 route id（群=group_openid）。
+        const actorId = String(frame.userId || frame.targetId || "");
+        // `#状态` 所有人可查（用户 2026-12-01 定案 D.3），也不因此认主。
+        if (cmd.kind === "status") {
+          const targets = readNotifyTargetsRaw();
+          const registered = targets.some((t) => t.kind === kind && t.id === id);
+          const binding = parseBindingsSafe().find((b) => b.route === routeKey);
+          commandReply(
+            route,
+            `📊 状态：通知 ${registered ? "已登记" : "未登记"}；会话 ${binding?.session || "无"}`,
+          );
+          return true;
+        }
+        // 首次绑定（未设主人 openid 且通知目标为空）→ 发指令者成为主人（D.3）。
+        const owner = ownerOpenId();
+        if (owner === "") {
+          if (readNotifyTargetsRaw().length > 0) {
+            // 主人没登记但已有通知目标：不悄悄换主人，按「仅主人可操作」处理。
+            commandReply(route, "⛔ 仅主人可操作");
+            return true;
+          }
+          // 官方协议事实：群里的 member_openid 是**群内**标识，与私聊 user_openid
+          // 不同源；拿它当主人会绑不上私聊通知。因此首次认主必须在私聊完成。
+          if (group) {
+            commandReply(route, "⚠️ 请先在私聊里发 #绑定 认主（群里的成员标识与私聊 openid 不同源）");
+            return true;
+          }
+          writeSetting(OWNER_OPENID_SETTING_KEY, actorId);
+        } else if (!isOwner(actorId)) {
+          commandReply(route, "⛔ 仅主人可操作");
+          return true;
+        }
+        if (cmd.kind === "unbind") {
+          writeNotifyTargets(readNotifyTargetsRaw().filter((t) => !(t.kind === kind && t.id === id)));
+          writeBindings(routeKey, null);
+          commandReply(route, "✅ 已解除绑定");
+          return true;
+        }
+        // #绑定 [会话]：先登记通知目标（无论是否带会话）。
+        const targets = readNotifyTargetsRaw();
+        if (!targets.some((t) => t.kind === kind && t.id === id)) {
+          targets.push({ kind, id });
+        }
+        writeNotifyTargets(targets);
+        if (cmd.sessionRef === "") {
+          commandReply(route, "✅ 已登记通知目标");
+          return true;
+        }
+        const hits = searchSessions(cmd.sessionRef);
+        if (hits.length > 1) {
+          const candidates = hits
+            .slice(0, 5)
+            .map((s) => `${s.id} ${s.title}`.trim())
+            .join(" / ");
+          commandReply(route, `⚠️ 会话标识匹配多个：${candidates}；请发更精确的 #绑定 [会话]`);
+          return true;
+        }
+        const sessionId = hits.length === 1 ? hits[0]!.id : resolveSessionRef(cmd.sessionRef);
+        if (sessionId === "") {
+          commandReply(route, "⚠️ 没找到该会话，请用会话 ID 前缀或标题再试");
+          return true;
+        }
+        writeBindings(routeKey, sessionId);
+        commandReply(route, `✅ 已登记通知目标；会话：${sessionId}`);
+        return true;
+      };
       /** 已发出的消息 id → 发出时刻（撤回限 2 分钟，超过就不再尝试）。 */
       const sentAt = new Map<string, number>();
       /** 撤回窗口（官方 2 分钟；留 5 秒余量避免边界失败）。 */
@@ -506,6 +671,7 @@ export function apply(ctx: Context): void {
         const frame = parseGatewayEvent(obj);
         if (frame) {
           recordSeen(frame);
+          if (handleBindingCommand(frame)) return; // 指令命中：只回执，不进 LLM（用户 2026-12-01 定案 D）
           emitter.emit("asOne:bot-message", frame);
           return;
         }

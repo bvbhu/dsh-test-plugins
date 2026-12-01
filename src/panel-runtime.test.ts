@@ -13,6 +13,7 @@ import {
   readBotApiToken,
   readPanelRuntime,
   resolvePanelBaseUrl,
+  resolvePanelBaseUrlFromHost,
   shouldRewriteRuntime,
   writePanelRuntimeIfChanged,
 } from "./panel-runtime.js";
@@ -60,6 +61,58 @@ describe("resolvePanelBaseUrl", () => {
     expect(resolvePanelBaseUrl("ftp://x/y", {})).toBeNull();
     expect(resolvePanelBaseUrl("not a url", {})).toBeNull();
     expect(resolvePanelBaseUrl("not a url", { DSH_WEB_URL: "http://127.0.0.1:9" })).toBe("http://127.0.0.1:9");
+  });
+});
+
+describe("resolvePanelBaseUrlFromHost（三档兜底，用户 m11906）", () => {
+  it("webApp 优先，其次 webServer origin，最后 DSH_WEB_URL", () => {
+    const env = { DSH_WEB_URL: "http://127.0.0.1:30003" } as NodeJS.ProcessEnv;
+    expect(
+      resolvePanelBaseUrlFromHost({
+        webAppUrl: "http://127.0.0.1:30001",
+        webServerOrigin: () => "http://127.0.0.1:30002",
+        env,
+      }),
+    ).toBe("http://127.0.0.1:30001");
+    expect(
+      resolvePanelBaseUrlFromHost({
+        webAppUrl: null,
+        webServerOrigin: () => "http://127.0.0.1:30002",
+        env,
+      }),
+    ).toBe("http://127.0.0.1:30002");
+    expect(resolvePanelBaseUrlFromHost({ webAppUrl: null, webServerOrigin: () => null, env })).toBe(
+      "http://127.0.0.1:30003",
+    );
+  });
+
+  it("webServer 只暴露 address/port 时按 http origin 兜底（IPv4 / IPv6）", () => {
+    const env = {} as NodeJS.ProcessEnv;
+    expect(
+      resolvePanelBaseUrlFromHost({
+        webAppUrl: "   ",
+        webServerAddress: () => ({ address: "127.0.0.1", port: 4000 }),
+        env,
+      }),
+    ).toBe("http://127.0.0.1:4000");
+    expect(
+      resolvePanelBaseUrlFromHost({
+        webAppUrl: null,
+        webServerAddress: () => ({ address: "::1", port: "4001" }),
+        env,
+      }),
+    ).toBe("http://[::1]:4001");
+  });
+
+  it("宿主来源全无效 → null，不猜端口", () => {
+    expect(
+      resolvePanelBaseUrlFromHost({
+        webAppUrl: "not a url",
+        webServerOrigin: () => "ftp://x/y",
+        webServerAddress: () => ({ address: "", port: null }),
+        env: {} as NodeJS.ProcessEnv,
+      }),
+    ).toBeNull();
   });
 });
 

@@ -649,10 +649,13 @@ export function apply(ctx: Context): void {
             return;
           }
           // openid 映射尽力从 yunzai sqlite 读；拿不到的目标跳过并 warn（不猜）。
+          // 与 bot-notify 保持一致（用户 2026-12-01 定案 D 节的 A.2）：非纯数字 id
+          // 本身就是 openid，直接使用；只有纯数字 QQ 号才需要查映射。
           const openIds = collectYunzaiOpenIds(cfg.yunzaiDir);
           for (const delivery of deliveries) {
-            const openId = openIds.get(delivery.id);
-            if (openId === undefined || openId === "") {
+            const raw = String(delivery.id ?? "").trim();
+            const openId = /^\d+$/.test(raw) ? (openIds.get(raw) ?? "") : raw;
+            if (openId === "") {
               ctx.logger?.warn?.(
                 `[as-one] bot-mhy: 拿不到 ${delivery.kind} ${delivery.id} 的 openid，签到通知跳过该目标`,
               );

@@ -12,8 +12,12 @@
  * MiniWebSocket 用 FakeSocket 替身（vi.mock）；access_token / 发送的 fetch 用 stub 替换，不打真实网络。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { apply, resolveQqbotCredential } from "./bot-channel-row.js";
+import { invalidateBindingsCache } from "./bot-bindings.js";
 import type { Context } from "./context-types.js";
 
 /** 可控假 WS：readyState / sent payload / 手动触发 open / message / close。 */
@@ -116,6 +120,9 @@ function fakeCtx(settings: Record<string, string> = {}, existingStore?: Map<stri
 
 const CREDS = { "bot.channel.qqbot.appId": "123456", "bot.channel.qqbot.secret": "s3cret" };
 
+/** D 节指令绑定用的临时目录（绑定表落盘）。 */
+const temps: string[] = [];
+
 beforeEach(() => {
 	// access_token 握手：POST getAppAccessToken → {access_token:"tok",expires_in:7200}
 	vi.stubGlobal(
@@ -128,6 +135,9 @@ afterEach(() => {
 	FakeSocket.instances = [];
 	vi.unstubAllGlobals();
 	vi.clearAllMocks();
+	for (const dir of temps.splice(0)) rmSync(dir, { recursive: true, force: true });
+	delete process.env.AS_ONE_BOT_BINDINGS;
+	invalidateBindingsCache();
 });
 
 describe("resolveQqbotCredential", () => {
@@ -338,6 +348,175 @@ describe("batch3 §A：listGroupMembers 用自动登记的 group_openid", () => 
 		expect(await channel.listGroupMembers(OPEN_A)).toBeNull();
 		expect(warns.some((w) => w.includes("群成员列表不可用"))).toBe(true);
 		dispose();
+	});
+});
+
+describe("D 节指令绑定（用户 2026-12-01 12:03 定案：m12007 私聊 + lead m12026）", () => {
+	const OPEN_USER = "USER-OPENID-AAA";
+	const OPEN_USER_B = "USER-OPENID-BBB";
+	const OPEN_GROUP = "GROUP-OPENID-GGG";
+
+	/** 就绪通道 + 可写 setting + 临时绑定表 + 发送捕获。 */
+	async function ready(settings: Record<string, string> = {}) {
+		const home = mkdtempSync(join(tmpdir(), "as-one-bind-"));
+		temps.push(home);
+		const bindingsFile = join(home, "bot-bindings.json");
+		writeFileSync(bindingsFile, JSON.stringify({ bindings: [] }), "utf8");
+		process.env.AS_ONE_BOT_BINDINGS = bindingsFile;
+		invalidateBindingsCache();
+
+		const { ctx, provided, emitted, warns, dispose, settings: store } = fakeCtx({ ...CREDS, ...settings });
+		apply(ctx);
+		const channel = provided["asOneBotChannel"] as {
+			send(t: { kind: "private" | "group"; id: string }, text: string): Promise<void>;
+		};
+		const sock = FakeSocket.instances[FakeSocket.instances.length - 1]!;
+		sock.open();
+		sock.message({ op: 10, d: { heartbeat_interval: 45000 } });
+		await vi.waitFor(() => expect(sock.sent.length).toBe(1));
+		sock.message({ op: 0, t: "READY", s: 1, d: { user: { id: "BOT" } } });
+		const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
+		// 回执走 channel.send → HTTP；统一返回成功帧。
+		fetchMock.mockResolvedValue({ ok: true, status: 200, text: async () => JSON.stringify({ id: "sent-1" }) });
+		fetchMock.mockClear();
+		const sent: { target: unknown; text: string }[] = [];
+		channel.send = async (target, text) => {
+			sent.push({ target, text });
+		};
+		return { sock, sent, emitted, warns, store, bindingsFile, dispose };
+	}
+
+	it("私聊 #绑定 首次即成为主人，写 bot.owner.openid + bot.notify.targets，且不进 LLM", async () => {
+		const f = await ready();
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "#绑定", author: { user_openid: OPEN_USER } } });
+		await vi.waitFor(() => expect(f.sent.length).toBe(1));
+		expect(f.store.get("bot.owner.openid")).toBe(OPEN_USER);
+		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([{ kind: "private", id: OPEN_USER }]);
+		expect(f.sent[0]!.text).toContain("已登记通知目标");
+		// 指令不走 LLM：没有 emit asOne:bot-message
+		expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(0);
+		f.dispose();
+	});
+
+	it("非指令帧照常 emit（不进指令分支）", async () => {
+		const f = await ready();
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "111", author: { user_openid: OPEN_USER } } });
+		expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(1);
+		expect(f.sent).toHaveLength(0);
+		f.dispose();
+	});
+
+	it("主人已定后，他人 #绑定 → ⛔ 仅主人可操作（不写目标、不进 LLM）", async () => {
+		const f = await ready({ "bot.owner.openid": OPEN_USER, "bot.notify.targets": JSON.stringify([{ kind: "private", id: OPEN_USER }]) });
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "#绑定", author: { user_openid: OPEN_USER_B } } });
+		await vi.waitFor(() => expect(f.sent.length).toBe(1));
+		expect(f.sent[0]!.text).toContain("仅主人可操作");
+		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([{ kind: "private", id: OPEN_USER }]);
+		expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(0);
+		f.dispose();
+	});
+
+	it("#解绑 移出通知目标并删除会话绑定", async () => {
+		const f = await ready({
+			"bot.owner.openid": OPEN_USER,
+			"bot.notify.targets": JSON.stringify([{ kind: "private", id: OPEN_USER }]),
+		});
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "#解绑", author: { user_openid: OPEN_USER } } });
+		await vi.waitFor(() => expect(f.sent.length).toBe(1));
+		expect(f.sent[0]!.text).toContain("已解除绑定");
+		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([]);
+		f.dispose();
+	});
+
+	it("#状态 所有人可查（未登记时也回，不认主）", async () => {
+		const f = await ready();
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "#状态", author: { user_openid: OPEN_USER_B } } });
+		await vi.waitFor(() => expect(f.sent.length).toBe(1));
+		expect(f.sent[0]!.text).toContain("未登记");
+		expect(f.store.get("bot.owner.openid")).toBeUndefined();
+		f.dispose();
+	});
+
+	it("群 @ 的 #绑定（主人已定）以 group_openid 登记通知目标，且不进 LLM", async () => {
+		const f = await ready({ "bot.owner.openid": OPEN_USER });
+		f.sock.message({
+			op: 0,
+			t: "GROUP_AT_MESSAGE_CREATE",
+			s: 2,
+			d: { content: "#绑定", group_openid: OPEN_GROUP, author: { member_openid: OPEN_USER } },
+		});
+		await vi.waitFor(() => expect(f.sent.length).toBe(1));
+		expect(f.sent[0]!.target).toEqual({ kind: "group", id: OPEN_GROUP });
+		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([{ kind: "group", id: OPEN_GROUP }]);
+		expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(0);
+		f.dispose();
+	});
+
+	it("群里首次 #绑定 → 不认主（成员 openid 与私聊 openid 不同源），提示去私聊", async () => {
+		const f = await ready();
+		f.sock.message({
+			op: 0,
+			t: "GROUP_AT_MESSAGE_CREATE",
+			s: 2,
+			d: { content: "#绑定", group_openid: OPEN_GROUP, author: { member_openid: OPEN_USER } },
+		});
+		await vi.waitFor(() => expect(f.sent.length).toBe(1));
+		expect(f.sent[0]!.text).toContain("请先在私聊");
+		expect(f.store.get("bot.owner.openid")).toBeUndefined();
+		expect(f.store.get("bot.notify.targets")).toBeUndefined();
+		f.dispose();
+	});
+
+	it("会话标识匹配多个 → 回候选列表，不写绑定", async () => {
+		const dshHome = mkdtempSync(join(tmpdir(), "as-one-dsh-"));
+		temps.push(dshHome);
+		const prevHome = process.env.DSH_HOME;
+		process.env.DSH_HOME = dshHome;
+		// 两个标题相同的会话 → 多候选
+		mkdirSync(join(dshHome, "sessions", "--tmp--"), { recursive: true });
+		mkdirSync(join(dshHome, "storages", "session_projcache", "sessions"), { recursive: true });
+		for (const id of ["session-aaa1", "session-bbb2"]) {
+			writeFileSync(join(dshHome, "sessions", "--tmp--", id), "", "utf8");
+			writeFileSync(
+				join(dshHome, "storages", "session_projcache", "sessions", `${id}.json`),
+				JSON.stringify({ record: { rows: { title: "同名会话" } } }),
+				"utf8",
+			);
+		}
+		try {
+			const f = await ready({ "bot.owner.openid": OPEN_USER });
+			f.sock.message({
+				op: 0,
+				t: "C2C_MESSAGE_CREATE",
+				s: 2,
+				d: { content: "#绑定 同名会话", author: { user_openid: OPEN_USER } },
+			});
+			await vi.waitFor(() => expect(f.sent.length).toBe(1));
+			expect(f.sent[0]!.text).toContain("匹配多个");
+			const bindings = JSON.parse(readFileSync(f.bindingsFile, "utf8")) as { bindings: unknown[] };
+			expect(bindings.bindings).toEqual([]);
+			f.dispose();
+		} finally {
+			if (prevHome === undefined) delete process.env.DSH_HOME;
+			else process.env.DSH_HOME = prevHome;
+		}
+	});
+
+	it("会话标识找不到 → 提示重试，不写绑定", async () => {
+		const f = await ready({ "bot.owner.openid": OPEN_USER });
+		f.sock.message({
+			op: 0,
+			t: "C2C_MESSAGE_CREATE",
+			s: 2,
+			d: { content: "#绑定 绝对不存在的会话名", author: { user_openid: OPEN_USER } },
+		});
+		await vi.waitFor(() => expect(f.sent.length).toBe(1));
+		expect(f.sent[0]!.text).toContain("没找到该会话");
+		// 通知目标仍已登记（D.2 语义：先登记目标）
+		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([{ kind: "private", id: OPEN_USER }]);
+		const bindings = JSON.parse(readFileSync(f.bindingsFile, "utf8")) as { bindings: unknown[] };
+		expect(bindings.bindings).toEqual([]);
+		f.dispose();
 	});
 });
 

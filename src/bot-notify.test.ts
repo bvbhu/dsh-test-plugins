@@ -4,12 +4,18 @@
  * 余下的 qq-* 前缀与排队判定沿用行内既有逻辑（queuedInputCountOf 私有，按行内
  * 观察点验证其语义不变）。
  */
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { invalidateBindingsCache } from "./bot-bindings.js";
 import { shouldSkipCompletionForSubagents } from "./bot-notify-row.js";
+
+/** 通知目标夹具（用户 m11906：官方 bot 只认 openid；纯数字 QQ号无映射会被跳过）。 */
+const OWNER_OPENID = "owner-openid-aaa";
+const OPENID_PRIVATE = "owner-openid-aaa";
+const OPENID_GROUP = "group-openid-ggg";
+const OPENID_OTHER = "stranger-openid-zzz";
 
 /** 用户 2026-11-29 定案：owner 通知也要 owner 在 bot-bindings.json 有绑定才发。
  *  两个夹具都临时写一份绑定表并通过 AS_ONE_BOT_BINDINGS 指给行，收尾清缓存。 */
@@ -19,11 +25,11 @@ afterEach(() => {
 	delete process.env.AS_ONE_BOT_BINDINGS;
 	invalidateBindingsCache();
 });
-function pointBindingsAtOwner(ownerQQ: string): void {
+function pointBindingsAtOwner(ownerRouteId: string, session = "session-a"): void {
 	const home = mkdtempSync(join(tmpdir(), "as-one-notify-"));
 	notifyTemps.push(home);
 	const file = join(home, "bot-bindings.json");
-	writeFileSync(file, JSON.stringify({ bindings: [{ route: `private:${ownerQQ}`, session: "session-notify", mode: "chat" }] }), "utf8");
+	writeFileSync(file, JSON.stringify({ bindings: [{ route: `private:${ownerRouteId}`, session, mode: "chat" }] }), "utf8");
 	process.env.AS_ONE_BOT_BINDINGS = file;
 	invalidateBindingsCache();
 }
@@ -81,7 +87,7 @@ function fixture(
   inbox?: { nextTurn?: unknown[]; nextStep?: unknown[] },
   botSetting?: Record<string, string>,
 ) {
-  pointBindingsAtOwner("3187192488"); // 缺省 owner：让 sendOwner 的 bindings 门控放行
+  pointBindingsAtOwner(OWNER_OPENID); // 缺省 owner：让 sendOwner 的 bindings 门控放行
   const listeners = new Map<string, ((...args: unknown[]) => void)[]>();
   const sent: string[] = [];
   // 行内 queuedInputCountOf 拿不到 inbox 会返回 undefined（保守跳过），
@@ -94,7 +100,7 @@ function fixture(
         return Promise.resolve();
       },
     },
-    asOneBotConfig: { isWakeupGloballyEnabled: () => true },
+    asOneBotConfig: { isWakeupGloballyEnabled: () => true, notifyTargets: () => [{ kind: "private", id: OWNER_OPENID }] },
     asOneCore: {
       subagentSessions,
       runtime: {
@@ -238,7 +244,7 @@ describe("bot-notify 通知回话的消息形状（2026-11-30 缺陷修复）", 
 		apply(f.ctx as never);
 		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
 		expect(f.sent).toHaveLength(1); // 完成通知已发，进入等待窗口
-		f.emitFrame("private", "3187192488", "帮我加个功能");
+		f.emitFrame("private", OWNER_OPENID, "帮我加个功能");
 		expect(steered).toHaveLength(1);
 		const msg = steered[0] as {
 			id?: unknown;
@@ -259,14 +265,15 @@ describe("bot-notify 通知回话的消息形状（2026-11-30 缺陷修复）", 
 		const { apply } = await import("./bot-notify-row.js");
 		apply(f.ctx as never);
 		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
-		f.emitFrame("private", "3187192488", "好");
+		f.emitFrame("private", OWNER_OPENID, "好");
 		expect(steered).toHaveLength(0);
 		expect(f.sent).toHaveLength(2); // 通知 + 总结
 		expect(f.sent[1]).toContain("会话");
 	});
 });
 
-/** 用户 m08493 定案：通知目标可配置多项（含群聊）。给一组路由写绑定表。 */
+/** 用户 m08493 定案：通知目标可配置多项（含群聊）。给一组路由写绑定表。
+ *  绑定的会话用 session-a：与下面 emitSession 的会话一致，回复才会命中窗口。 */
 function pointBindingsAtRoutes(routes: { kind: "private" | "group"; id: string }[]): void {
 	const home = mkdtempSync(join(tmpdir(), "as-one-notify-"));
 	notifyTemps.push(home);
@@ -274,7 +281,7 @@ function pointBindingsAtRoutes(routes: { kind: "private" | "group"; id: string }
 	writeFileSync(
 		file,
 		JSON.stringify({
-			bindings: routes.map((r) => ({ route: `${r.kind}:${r.id}`, session: "session-notify", mode: "chat" })),
+			bindings: routes.map((r) => ({ route: `${r.kind}:${r.id}`, session: "session-a", mode: "chat" })),
 		}),
 		"utf8",
 	);
@@ -283,13 +290,14 @@ function pointBindingsAtRoutes(routes: { kind: "private" | "group"; id: string }
 }
 
 describe("bot-notify 通知目标可配置（bot.notify.targets，用户 m08493：多项 + 群聊）", () => {
-	/** 记录通知目标的夹具（send 捕获 target 与正文；targets 可选覆盖配置）。 */
 	function notifyFixture(
 		targets?: { kind: "private" | "group"; id: string }[],
 		/** 绑定表指向的路由（默认与 targets 一致；传别的路由可造「无绑定」场景）。 */
 		bindAt?: { kind: "private" | "group"; id: string }[],
+		/** bot_setting 覆盖（如 bot.notify.openids 的 QQ号→openid 映射）。 */
+		settings: Record<string, string> = {},
 	) {
-		const routes = targets ?? [{ kind: "private", id: "3187192488" }];
+		const routes = targets ?? [{ kind: "private", id: OPENID_PRIVATE }];
 		pointBindingsAtRoutes(bindAt ?? routes); // sendOwner 的 bindings 门控放行这些路由
 		const listeners = new Map<string, ((...args: unknown[]) => void)[]>();
 		const sent: { target: unknown; text: string }[] = [];
@@ -305,7 +313,10 @@ describe("bot-notify 通知目标可配置（bot.notify.targets，用户 m08493�
 				isWakeupGloballyEnabled: () => true,
 				...(targets ? { notifyTargets: () => targets } : {}),
 			},
-			asOneCore: { subagentSessions: new Set<string>() },
+			asOneCore: {
+				subagentSessions: new Set<string>(),
+				runtime: { db: { botSetting: { get: (key: string) => ({ v: settings[key] ?? null }) } } },
+			},
 			agents: { get: () => ({ agent }) },
 		};
 		const disposers: (() => void)[] = [];
@@ -342,63 +353,223 @@ describe("bot-notify 通知目标可配置（bot.notify.targets，用户 m08493�
 		};
 	}
 
-	it("未配置 bot.notify.targets → 回落缺省号 3187192488（历史行为不变）", async () => {
-		const f = notifyFixture();
-		const { apply } = await import("./bot-notify-row.js");
-		apply(f.ctx as never);
-		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
-		expect(f.sent).toHaveLength(1);
-		expect(f.sent[0]!.target).toEqual({ kind: "private", id: "3187192488" });
-	});
-
-	it("配置 bot.notify.targets=10001 → 完成通知私聊 10001（不再写死 3187192488）", async () => {
-		const f = notifyFixture([{ kind: "private", id: "10001" }]);
-		const { apply } = await import("./bot-notify-row.js");
-		apply(f.ctx as never);
-		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
-		expect(f.sent).toHaveLength(1);
-		expect(f.sent[0]!.target).toEqual({ kind: "private", id: "10001" });
-	});
-
-	it("多目标（私聊 + 群聊）→ 逐个路由各发一条", async () => {
-		const f = notifyFixture([
-			{ kind: "private", id: "10001" },
-			{ kind: "group", id: "20002" },
-		]);
-		const { apply } = await import("./bot-notify-row.js");
-		apply(f.ctx as never);
-		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
-		expect(f.sent).toHaveLength(2);
-		expect(f.sent.map((s) => s.target)).toEqual([
-			{ kind: "private", id: "10001" },
-			{ kind: "group", id: "20002" },
-		]);
-	});
-
-	it("通知目标无绑定 → 静默不发（用户 2026-11-29 定案「没绑定就是静默」）", async () => {
-		const f = notifyFixture([{ kind: "private", id: "99999" }], [{ kind: "private", id: "3187192488" }]);
+	it("显式 [] → 不发通知（用户删空即静默，parseNotifyTargets 既有语义）", async () => {
+		const f = notifyFixture([]);
 		const { apply } = await import("./bot-notify-row.js");
 		apply(f.ctx as never);
 		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
 		expect(f.sent).toHaveLength(0);
 	});
 
-	it("等待窗口：回复须来自通知发出的路由，其他路由的回复被忽略", async () => {
+	it("openid 目标 → 完成通知私聊该 openid（用户 m11906：官方 bot 只认 openid）", async () => {
+		const f = notifyFixture([{ kind: "private", id: OPENID_PRIVATE }]);
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		expect(f.sent).toHaveLength(1);
+		expect(f.sent[0]!.target).toEqual({ kind: "private", id: OPENID_PRIVATE });
+	});
+
+	it("纯数字 QQ号无 openid 映射 → 跳过不发（不误发），只 warn 一次", async () => {
+		const warn = vi.fn();
+		const f = notifyFixture([{ kind: "private", id: "10001" }]);
+		f.ctx.logger.warn = warn;
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		expect(f.sent).toHaveLength(0);
+		expect(warn.mock.calls.filter((c) => String(c[0]).includes("缺少 openid 映射"))).toHaveLength(1);
+	});
+
+	it("纯数字 QQ号 + bot.notify.openids 映射 → 发到映射后的 openid", async () => {
+		const f = notifyFixture([{ kind: "private", id: "10001" }], undefined, {
+			"bot.notify.openids": JSON.stringify({ "10001": OPENID_PRIVATE }),
+		});
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		expect(f.sent).toHaveLength(1);
+		expect(f.sent[0]!.target).toEqual({ kind: "private", id: OPENID_PRIVATE });
+	});
+
+	it("多目标（私聊 + 群聊）→ 逐个路由各发一条", async () => {
 		const f = notifyFixture([
-			{ kind: "private", id: "10001" },
-			{ kind: "group", id: "20002" },
+			{ kind: "private", id: OPENID_PRIVATE },
+			{ kind: "group", id: OPENID_GROUP },
 		]);
 		const { apply } = await import("./bot-notify-row.js");
 		apply(f.ctx as never);
 		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
 		expect(f.sent).toHaveLength(2);
-		// 来自无关私聊 88888 的回复：窗口仍在，但不消费、不回总结。
-		f.emitFrame("private", "88888", "总结一下");
+		expect(f.sent.map((s) => s.target)).toEqual([
+			{ kind: "private", id: OPENID_PRIVATE },
+			{ kind: "group", id: OPENID_GROUP },
+		]);
+	});
+
+	it("目标与绑定表都为空时仍按目标发送（用户 m11906 定案：删掉绑定硬门槛）", async () => {
+		const f = notifyFixture([{ kind: "private", id: OPENID_OTHER }], []);
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		expect(f.sent).toHaveLength(1);
+		expect(f.sent[0]!.target).toEqual({ kind: "private", id: OPENID_OTHER });
+	});
+
+	it("等待窗口：回复须来自通知发出的路由，其他路由的回复被忽略", async () => {
+		const f = notifyFixture([
+			{ kind: "private", id: OPENID_PRIVATE },
+			{ kind: "group", id: OPENID_GROUP },
+		]);
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
 		expect(f.sent).toHaveLength(2);
-		// 来自通知路由（群 20002）的单字回复：消费窗口并回总结。
-		f.emitFrame("group", "20002", "好");
+		// 来自无关私聊的回复：窗口仍在，但不消费、不回总结。
+		f.emitFrame("private", "stranger-openid", "总结一下");
+		expect(f.sent).toHaveLength(2);
+		// 来自通知路由（群）的单字回复：消费窗口并回总结。
+		f.emitFrame("group", OPENID_GROUP, "好");
 		expect(f.sent).toHaveLength(3);
 		expect(f.sent[2]!.text).toContain("会话");
+	});
+});
+
+describe("bot-notify 反向控制：bindings 为空也能工作（用户 m11906，2026-12-01）", () => {
+	/** 无绑定的夹具：点一份空绑定表，通知照发（openid 目标），回复靠窗口内路由识别。 */
+	function unboundFixture(text = "助手最近的回复") {
+		const home = mkdtempSync(join(tmpdir(), "as-one-notify-"));
+		notifyTemps.push(home);
+		const file = join(home, "bot-bindings.json");
+		writeFileSync(file, JSON.stringify({ bindings: [] }), "utf8");
+		process.env.AS_ONE_BOT_BINDINGS = file;
+		invalidateBindingsCache();
+		const listeners = new Map<string, ((...args: unknown[]) => void)[]>();
+		const sent: { target: unknown; text: string }[] = [];
+		const steered: unknown[] = [];
+		const agent = {
+			inbox: { nextTurn: [], nextStep: [] },
+			steer: (m: unknown) => steered.push(m),
+			followup: () => {},
+		};
+		const services: Record<string, unknown> = {
+			asOneBotChannel: {
+				send: (target: unknown, t: string) => {
+					sent.push({ target, text: t });
+					return Promise.resolve();
+				},
+			},
+			// 目标来自配置本身；无绑定不再阻止通知（用户 m11906 定案）。
+			asOneBotConfig: {
+				isWakeupGloballyEnabled: () => true,
+				notifyTargets: () => [{ kind: "private" as const, id: OPENID_PRIVATE }],
+			},
+			asOneCore: { subagentSessions: new Set<string>() },
+			agents: { get: () => ({ agent }) },
+		};
+		const ctx = {
+			agents: services.agents,
+			get: (name: string): unknown => services[name],
+			on: (event: string, listener: (...args: unknown[]) => void): (() => void) => {
+				listeners.set(event, [...(listeners.get(event) ?? []), listener]);
+				return () => listeners.set(event, (listeners.get(event) ?? []).filter((fn) => fn !== listener));
+			},
+			effect: (fn: () => (() => void) | void): void => {
+				fn();
+			},
+			webServer: { register: () => () => {} },
+			logger: { warn: (): void => {}, info: (): void => {} },
+		};
+		return {
+			ctx,
+			sent,
+			steered,
+			emitSession(s: unknown, ev: unknown): void {
+				for (const fn of listeners.get("session/event") ?? []) fn(s, ev);
+			},
+			emitFrame(msgType: "private" | "group", targetId: string, userId: string, t: string): void {
+				for (const fn of listeners.get("asOne:bot-message") ?? []) {
+					fn({ messageType: msgType, targetId, userId, text: t, atBot: msgType === "group" });
+				}
+			},
+			/** 记录最近一条助手文本（回复「1」时回的应该是它）。 */
+			emitAssistant(): void {
+				for (const fn of listeners.get("session/event") ?? []) {
+					fn({ header: { id: "session-a" } }, {
+						type: "assistant/message",
+						data: { message: { content: [{ type: "text", text }] } },
+					});
+				}
+			},
+		};
+	}
+
+	it("无绑定：完成通知仍发出（不再被 hasActiveBinding 硬门槛挡掉）", async () => {
+		const f = unboundFixture();
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		expect(f.sent).toHaveLength(1);
+		expect(f.sent[0]!.text).toContain("✅ 会话完成");
+	});
+
+	it("无绑定：同路由回「1」→ 回最近助手文本；不投递会话", async () => {
+		const f = unboundFixture("这里是最近回复");
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitAssistant();
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		f.emitFrame("private", OPENID_PRIVATE, OPENID_PRIVATE, "1");
+		expect(f.steered).toHaveLength(0);
+		expect(f.sent).toHaveLength(2);
+		expect(f.sent[1]!.text).toContain("这里是最近回复");
+	});
+
+	it("无绑定：同路由回一段文字 → 投进会话（steer），带 id/role", async () => {
+		const f = unboundFixture();
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		f.emitFrame("private", OPENID_PRIVATE, OPENID_PRIVATE, "继续把这个做完");
+		expect(f.steered).toHaveLength(1);
+		const msg = f.steered[0] as { id?: unknown; role?: unknown; content?: unknown };
+		expect(typeof msg.id === "string" && msg.id !== "").toBe(true);
+		expect(msg.role).toBe("user");
+		expect(msg.content).toEqual([{ type: "text", text: "继续把这个做完" }]);
+	});
+
+	it("无绑定：别人（不同 openid）回复不消费窗口、不误投递", async () => {
+		const f = unboundFixture();
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		f.emitFrame("private", "stranger-openid", "stranger-openid", "1");
+		expect(f.sent).toHaveLength(1);
+		expect(f.steered).toHaveLength(0);
+		// 主人随后回复仍然有效（窗口没被路人消费）。
+		f.emitFrame("private", OPENID_PRIVATE, OPENID_PRIVATE, "1");
+		expect(f.sent).toHaveLength(2);
+	});
+
+	it("有显式绑定且指向别的会话 → 绑定表优先，不投递到通知会话", async () => {
+		const f = unboundFixture();
+		// 绑定 private:<openid> → session-other（与通知的 session-a 不同）。
+		const home = mkdtempSync(join(tmpdir(), "as-one-notify-"));
+		notifyTemps.push(home);
+		const file = join(home, "bot-bindings.json");
+		writeFileSync(
+			file,
+			JSON.stringify({ bindings: [{ route: `private:${OPENID_PRIVATE}`, session: "session-other", mode: "chat" }] }),
+			"utf8",
+		);
+		process.env.AS_ONE_BOT_BINDINGS = file;
+		invalidateBindingsCache();
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		f.emitFrame("private", OPENID_PRIVATE, OPENID_PRIVATE, "继续");
+		expect(f.steered).toHaveLength(0);
 	});
 });
 

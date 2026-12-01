@@ -73,6 +73,59 @@ export function resolvePanelBaseUrl(
 }
 
 /**
+ * 面板基址解析的宿主来源（用户 m11906 定案的「通知恢复」任务 §C 三档兜底）。
+ *
+ * 早期只读 `webApp.getAdvertisedUrl()` + DSH_WEB_URL；2026-12-01 实测 DSH 已重启、
+ * DSH_WEB_URL 也在，但坐标文件仍未生成 —— 说明挂载时 `ctx.webApp` 可能不存在。
+ * 这里把宿主来源收成一个纯函数：webApp → webServer.getOrigin()/地址 → env，
+ * 让 index.ts 的落盘逻辑可单测，也避免行文件之间互相 import。
+ */
+export function resolvePanelBaseUrlFromHost(host: {
+  webAppUrl?: string | null;
+  webServerOrigin?: (() => string | null | undefined) | string | null;
+  webServerAddress?: (() => { address?: string | null; port?: number | string | null } | null) | null;
+  env?: NodeJS.ProcessEnv;
+}): string | null {
+  const env = host.env ?? process.env;
+  // 第一档：`ctx.webApp.getAdvertisedUrl()`（DSH 桌面安装的 advertised origin）。
+  const fromWebApp = resolvePanelBaseUrl(host.webAppUrl, {
+    ...env,
+    // webApp 这一档不读 DSH_WEB_URL：否则会抢掉 webServer 档，三档兜底不可测。
+    DSH_WEB_URL: "",
+  } as NodeJS.ProcessEnv);
+  if (fromWebApp !== null) return fromWebApp;
+  // 第二档：`ctx.webServer.getOrigin()` / listen address（老宿主未必提供 webApp）。
+  const origin = typeof host.webServerOrigin === "function" ? host.webServerOrigin() : host.webServerOrigin;
+  const fromOrigin = resolvePanelBaseUrl(origin, {
+    ...env,
+    DSH_WEB_URL: "",
+  } as NodeJS.ProcessEnv);
+  if (fromOrigin !== null) return fromOrigin;
+  let address: string | null | undefined;
+  let port: number | string | null | undefined;
+  if (typeof host.webServerAddress === "function") {
+    try {
+      const info = host.webServerAddress();
+      address = info?.address ?? undefined;
+      port = info?.port ?? undefined;
+    } catch {
+      // 宿主地址查询抛错 → 当作没有，继续 env 档。
+    }
+  }
+  if (address && port !== undefined && port !== null && String(port) !== "") {
+    // IPv6 地址（:: / ::1）要加方括号，否则 new URL 解析失败。
+    const hostPart = address.includes(":") ? `[${address}]` : address;
+    const fromAddress = resolvePanelBaseUrl(`http://${hostPart}:${port}`, {
+      ...env,
+      DSH_WEB_URL: "",
+    } as NodeJS.ProcessEnv);
+    if (fromAddress !== null) return fromAddress;
+  }
+  // 第三档：DSH_WEB_URL（resolvePanelBaseUrl 内置兜底，这里传空串只走 env）。
+  return resolvePanelBaseUrl(undefined, env);
+}
+
+/**
  * 组装坐标对象（纯函数，便于单测）。
  * `updatedAt` 缺省用当前时间。
  */

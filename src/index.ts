@@ -39,7 +39,7 @@ import { rerouteSettingsFrom } from "./reroute.js";
 import {
   buildPanelRuntime,
   readBotApiToken,
-  resolvePanelBaseUrl,
+  resolvePanelBaseUrlFromHost,
   writePanelRuntimeIfChanged,
 } from "./panel-runtime.js";
 import { applyCompaction } from "./components/compaction/index.js";
@@ -262,9 +262,19 @@ export function apply(ctx: Context): void {
        * 地址拿不到 → baseUrl=null + warn（不猜端口），插件侧会回落自己的配置。
        */
       try {
-        const baseUrl = resolvePanelBaseUrl(
-          (ctx as unknown as { webApp?: { getAdvertisedUrl?: () => string | null } }).webApp?.getAdvertisedUrl?.(),
-        );
+        const host = ctx as unknown as {
+          webApp?: { getAdvertisedUrl?: () => string | null };
+          webServer?: {
+            getOrigin?: () => string | null;
+            address?: () => { address?: string | null; port?: number | string | null } | null;
+          };
+        };
+        const baseUrl = resolvePanelBaseUrlFromHost({
+          webAppUrl: host.webApp?.getAdvertisedUrl?.() ?? undefined,
+          webServerOrigin: host.webServer?.getOrigin?.bind(host.webServer),
+          webServerAddress: host.webServer?.address?.bind(host.webServer),
+          env: process.env,
+        });
         const coords = buildPanelRuntime({ baseUrl, token: readBotApiToken(runtime.getSetting) });
         const result = writePanelRuntimeIfChanged(coords, { logger: ctx.logger });
         if (baseUrl === null) {
