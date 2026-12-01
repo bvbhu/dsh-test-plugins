@@ -97,6 +97,10 @@ dsh plugin --profile <name> add github:bvbhu/dsh-test-plugins#dsh-as-one
 
 - （暂缓：人设/提示音/提示词等文件库的文档待功能定稿后统一编写。）
 
+### 出站图片压缩
+
+出站图片压缩依赖宿主 profile 内的 `jimp`；desktop profile 自带（1.6.1），web profile 默认没有，缺 jimp 时按 fail-open 原样发送，并在设置页「图片压缩」卡显示「压缩引擎不可用」。该项刻意为可选能力：jimp 本体 3.16 MB 未进 dependencies，也不会打进 `lib/`。
+
 ### SnowLuma / Yunzai 运行目录迁移
 
 - 一次性事件，记录在内部文档 `docs/runtimes-migration.md`（不写入公开文档）。
