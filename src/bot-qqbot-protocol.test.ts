@@ -20,12 +20,13 @@ import {
 } from "./bot-qqbot-protocol.js";
 
 describe("QQBOT_INTENTS（官方文档核对）", () => {
-  it("C2C 与群@消息同属 GROUP_AND_C2C_EVENT（1<<25）", () => {
+  it("C2C 与群@消息同属 GROUP_AND_C2C_EVENT（1<<25）；交互单独占 1<<26", () => {
     // 出处：https://bot.qq.com/wiki/develop/api-v2/dev-prepare/interface-framework/event-emit.html
     expect(QQBOT_INTENTS.C2C_MESSAGE_CREATE).toBe(1 << 25);
     expect(QQBOT_INTENTS.GROUP_AT_MESSAGE_CREATE).toBe(1 << 25);
-    // 位或后仍是 1<<25（同一 bit，不是 1<<26；1<<26 是 INTERACTION）
-    expect(QQBOT_SUBSCRIBE_INTENTS).toBe(1 << 25);
+    expect(QQBOT_INTENTS.INTERACTION_CREATE).toBe(1 << 26);
+    // 订阅值 = 消息位 | 交互位（用户 2026-12-01 定案：接入按钮交互）
+    expect(QQBOT_SUBSCRIBE_INTENTS).toBe((1 << 25) | (1 << 26));
   });
 });
 

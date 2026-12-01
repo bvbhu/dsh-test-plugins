@@ -140,6 +140,16 @@ export interface BindingPromptOptions {
 	settings?: (key: string) => string | undefined;
 	/** 人设文件目录（缺省 ~/.as-one/personas；文件库里的相对名落这里）。 */
 	personasDir?: string;
+	/**
+	 * 入站来源机器人（用户 2026-12-01 定案：聊天人设按来源 bot 选键）。
+	 * 缺省按 "dsh" 处理。
+	 */
+	bot?: "dsh" | "yunzai";
+	/**
+	 * 预解析的人设段落（「完整注入一次」由调用方按会话指纹控制）：
+	 * 提供时直接使用（空串 = 本次不注入），覆盖内部人设来源逻辑。
+	 */
+	personaSegmentOverride?: string;
 }
 
 /** 模式 → 设置页「模式说明」键（用户 2026-12-01 定案）。 */
@@ -147,9 +157,10 @@ export function modeDescKeyOf(mode: BotBindMode): string {
 	return `bot.mode.${mode}.desc`;
 }
 
-/** 模式 → 设置页「人设」键（聊天用 bot.mhy.persona；助理/超级助理按模式分列）。 */
-export function modePersonaKeyOf(mode: BotBindMode): string {
-	return mode === "chat" ? "bot.mhy.persona" : mode === "group-assistant" ? "bot.mode.assistant.persona" : "bot.mode.super.persona";
+/** 模式 → 设置页「人设」键（聊天按来源 bot 选键；助理/超级助理按模式分列）。 */
+export function modePersonaKeyOf(mode: BotBindMode, bot: "dsh" | "yunzai" = "dsh"): string {
+	if (mode === "chat") return bot === "yunzai" ? "bot.mhy.persona" : "bot.channel.qqbot.persona";
+	return mode === "group-assistant" ? "bot.mode.assistant.persona" : "bot.mode.super.persona";
 }
 
 /** 人设文件目录：调用方注入优先，缺省 <as-one 根目录>/personas。 */
@@ -169,7 +180,7 @@ export function modeDescTextOf(mode: BotBindMode, opts?: BindingPromptOptions): 
 
 /** 模式人设段落：文件名（含扩展名）→ 内容 → 【人设】段落；未配置/读不到 → 空串。 */
 export function modePersonaPrefixOf(mode: BotBindMode, opts?: BindingPromptOptions): string {
-	const name = String(opts?.settings?.(modePersonaKeyOf(mode)) ?? "").trim();
+	const name = String(opts?.settings?.(modePersonaKeyOf(mode, opts?.bot ?? "dsh")) ?? "").trim();
 	if (name === "") return "";
 	return personaPrefixOf(readPromptFile(resolveBindingPath(join(personasDirOf(opts), name))));
 }
@@ -198,9 +209,12 @@ export function bindingPromptPrefixOf(binding: BotBinding, opts?: BindingPromptO
 	const modeSegment = modeText !== "" ? `【模式说明】\n${modeText}\n\n` : "";
 	let personaSegment = "";
 	if (binding.personaPath === undefined) {
-		// 用户 2026-12-01 定案：先模式人设（bot.mhy.persona / bot.mode.*.persona），
-		// 未配置再回落全局默认（bot-persona 已返回「【人设】…」完整段落，不能二次包装）。
-		personaSegment = modePersonaPrefixOf(binding.mode, opts) || (opts?.globalPersonaPrefix?.() ?? "");
+		// 用户 2026-12-01 定案：「完整注入一次」由调用方按会话指纹控制，提供
+		// personaSegmentOverride 时直接采用（空串 = 本次不注入）；未提供才走内部来源。
+		personaSegment =
+			opts?.personaSegmentOverride !== undefined
+				? opts.personaSegmentOverride
+				: modePersonaPrefixOf(binding.mode, opts) || (opts?.globalPersonaPrefix?.() ?? "");
 	} else if (binding.personaPath !== "") {
 		personaSegment = personaPrefixOf(readPromptFile(resolveBindingPath(binding.personaPath)));
 	}

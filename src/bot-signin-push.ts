@@ -93,11 +93,22 @@ export function readYunzaiQqbotCredential(yunzaiDir: string): QqbotPushCredentia
   }
 }
 
-/** 解析凭据：bot_setting 的 token 优先（两段/六段皆可），其次 yunzai QQBot.yaml。 */
+/**
+ * 解析凭据（用户 2026-12-01 定案，三档优先级）：
+ * 1. `bot.mhy.qqbot.appId` + `bot.mhy.qqbot.secret`（设置页「机器人账号」卡填的，
+ *    拼成 `appId:secret` —— UI 新键，此前后端不读，用户填了不生效）；
+ * 2. `bot.mhy.qqbot.token`（手填 token，两段 `appId:secret` 或 yunzai 六段格式皆可）；
+ * 3. yunzai 目录 `config/QQBot.yaml` 的 token 首条目；
+ * 三步都空 → null（调用方 warn 一次「凭据未配置」，不猜）。
+ */
 export function resolvePushCredential(
   settingToken: string | undefined,
   yunzaiDir: string,
+  settings?: { appId?: string; secret?: string },
 ): QqbotPushCredential | null {
+  const appId = String(settings?.appId ?? "").trim();
+  const secret = String(settings?.secret ?? "").trim();
+  if (appId !== "" && secret !== "") return { appId, secret };
   const raw = String(settingToken ?? "").trim();
   if (raw !== "") {
     const parsed = parseTokenEntry(raw) ?? parseQqbotYamlToken(`token:\n  - ${raw}`);

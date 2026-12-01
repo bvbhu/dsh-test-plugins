@@ -1975,10 +1975,6 @@ body {
   border-color: var(--border);
   box-shadow: 0 1px 3px color-mix(in srgb, var(--shadow) 18%, transparent);
 }
-/* 更多展开区是第三层：在 binding-row 色面上再叠 surface-deep，与主编辑区分组。 */
-.settings-page .card.setting-card .binding-extra {
-  background: color-mix(in srgb, var(--surface-deep) 92%, var(--surface));
-}
 /* 重试卡的两个内层分组也叠一层，避免只有框线（m08493 时段配置卡参考）。 */
 .settings-page .card.setting-card .setting-group {
   padding: 10px 12px;
@@ -4704,60 +4700,6 @@ body {
   /* 卡中卡的第二层色面（m08493）：不只用框线，叠在 setting-card 的 surface 上。 */
   background: var(--surface-layer);
 }
-/* 顶部摘要条：左摘要（徽标 + 号码），右操作（模式徽标 + 删除/更多）。
-   操作区固定在本行，不与下方字段流式争位（用户反馈窄宽错位）。 */
-.binding-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-bottom: 10px;
-}
-.binding-head-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-.kind-badge {
-  flex: 0 0 auto;
-  font-size: 11px;
-  line-height: 18px;
-  padding: 0 8px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  color: var(--text-soft);
-  background: var(--surface-deep, #f2f4f7);
-}
-.kind-badge.is-group {
-  color: var(--accent);
-  border-color: var(--accent);
-}
-/* 长号码/长路由不溢出：省略号 + title 悬浮全路由（JSX 已给 title）。 */
-.binding-number {
-  font-family: var(--mono);
-  font-size: 13px;
-  color: var(--text);
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.binding-head-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: 0 0 auto;
-}
-.mode-badge {
-  font-size: 11px;
-  line-height: 18px;
-  padding: 0 8px;
-  border-radius: 999px;
-  color: var(--text-soft);
-  background: var(--surface-deep, #f2f4f7);
-}
 /* 卡片内按钮与输入/select 统一 32px 高（基础 .rowBtn 28px、.input 32px）。 */
 .binding-row .rowBtn {
   height: 32px;
@@ -4973,6 +4915,52 @@ body {
   font: inherit;
   line-height: 1.5;
   resize: vertical;
+}
+/* 机器人账号卡（2026-12-01 定案）：dsh / yunzai 两张子卡并排，窄屏自动一列。 */
+.robot-accounts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 12px;
+}
+.robot-account-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--surface-layer);
+  min-width: 0;
+}
+.robot-account-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.robot-account-head h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+/* 密钥行：输入框 + 显示/隐藏按钮同一行。 */
+.secret-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.secret-input-row > .input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+/* 会话绑定三列（目标 / 会话 / 模式）：宽屏一行三列，删除按钮落到行尾。 */
+.binding-row-3col .binding-field-grid {
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  align-items: end;
+}
+.binding-row-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 8px;
 }
 /* ── 设置页统一交互控件（2026-11-30 重新设计） ─────────────────────────
  * 所有 select / datalist / 输入型候选都使用同一套按钮 + portal 弹层：
@@ -5378,20 +5366,6 @@ body {
   .settings-popover { animation: none; }
   .settings-picker-spinner { animation-duration: 1600ms; }
   .settings-select-caret { transition: none; }
-}
-/* 「更多」折叠区：唤醒词 / 定时唤醒，独立浅背景面板 + 虚线边框，仅展开时出现，
-   收起时卡片保持紧凑（m08493 优化样式）。 */
-.binding-extra {
-  margin-top: 12px;
-  padding: 10px 12px;
-  border: 1px dashed var(--border);
-  border-radius: 6px;
-  background: var(--surface-deep, #f2f4f7);
-}
-.binding-extra-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-  gap: 10px 14px;
 }
 
 /* task-15：会话一键创建、绑定级人设/模式说明、文件库与 SL/Yunzai 迁移（2026-11-30）。 */

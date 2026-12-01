@@ -151,7 +151,7 @@ describe("apply：官方网关流程", () => {
 		const identify = JSON.parse(sock.sent[0]!);
 		expect(identify.op).toBe(2);
 		expect(identify.d.token).toBe("QQBot tok");
-		expect(identify.d.intents).toBe(1 << 25);
+		expect(identify.d.intents).toBe((1 << 25) | (1 << 26)); // 消息 + 交互（用户 2026-12-01 定案）
 		expect(identify.d.shard).toEqual([0, 1]);
 
 		sock.message({ op: 0, t: "READY", s: 1, d: { user: { id: "BOT9", username: "bot" } } });
@@ -205,6 +205,78 @@ describe("apply：官方网关流程", () => {
 	});
 });
 
+describe("能力拓展：listGroupMembers 的群号→openid 解析", () => {
+	/** 就绪的通道 + 可控 fetch。 */
+	async function readyChannel(settings: Record<string, string>) {
+		const { ctx, provided, warns, dispose } = fakeCtx({ ...CREDS, ...settings });
+		apply(ctx);
+		const channel = provided["asOneBotChannel"] as {
+			listGroupMembers(id: string): Promise<Array<{ id: string; name?: string }> | null>;
+		};
+		const sock = FakeSocket.instances[0]!;
+		sock.open();
+		sock.message({ op: 10, d: { heartbeat_interval: 45000 } });
+		// 等 Identify 真的发出去（access_token 已缓存），再切 fetch 的返回值，
+		// 否则后续调用的 mock 会被换 token 的请求先吃掉。
+		await vi.waitFor(() => expect(sock.sent.length).toBe(1));
+		sock.message({ op: 0, t: "READY", s: 1, d: { user: { id: "BOT" } } });
+		const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
+		fetchMock.mockClear();
+		return { channel, fetchMock, warns, dispose };
+	}
+
+	it("映射命中：用 group_openid 取成员（不是群号）", async () => {
+		const { channel, fetchMock, dispose } = await readyChannel({
+			"bot.channel.qqbot.groupMap": JSON.stringify({ "123456": "OPEN_GROUP" }),
+		});
+		fetchMock.mockResolvedValue({
+			ok: true,
+			status: 200,
+			text: async () => JSON.stringify({ members: [{ member_openid: "M1", username: "甲" }], next_cursor: "" }),
+		});
+		const members = await channel.listGroupMembers("123456");
+		expect(members).toEqual([{ id: "M1", name: "甲" }]);
+		const [url] = fetchMock.mock.calls[0] as [string];
+		expect(url).toBe("https://api.bot.qq.com/v2/groups/OPEN_GROUP/members");
+		dispose();
+	});
+
+	it("映射未命中（纯数字群号）→ null + warn 提示去配置，不发网络", async () => {
+		const { channel, fetchMock, warns, dispose } = await readyChannel({});
+		expect(await channel.listGroupMembers("123456")).toBeNull();
+		expect(fetchMock).not.toHaveBeenCalled();
+		expect(warns.some((w) => w.includes("groupMap"))).toBe(true);
+		dispose();
+	});
+
+	it("openid 形态直传：不需要映射", async () => {
+		const { channel, fetchMock, dispose } = await readyChannel({});
+		fetchMock.mockResolvedValue({
+			ok: true,
+			status: 200,
+			text: async () => JSON.stringify({ members: [{ member_openid: "M2" }], next_cursor: "" }),
+		});
+		expect(await channel.listGroupMembers("3E5D8A1F7B2C9E4D6A0F1B3C5D7E9F2A")).toEqual([{ id: "M2" }]);
+		const [url] = fetchMock.mock.calls[0] as [string];
+		expect(url).toContain("/v2/groups/3E5D8A1F7B2C9E4D6A0F1B3C5D7E9F2A/members");
+		dispose();
+	});
+
+	it("上游失败（无 11253 权限）→ null + warn 一次（不抛）", async () => {
+		const { channel, fetchMock, warns, dispose } = await readyChannel({
+			"bot.channel.qqbot.groupMap": JSON.stringify({ "123456": "OPEN_GROUP" }),
+		});
+		fetchMock.mockResolvedValue({
+			ok: false,
+			status: 403,
+			text: async () => JSON.stringify({ errcode: 11253, message: "应用无接口访问权限" }),
+		});
+		expect(await channel.listGroupMembers("123456")).toBeNull();
+		expect(warns.some((w) => w.includes("群成员列表不可用"))).toBe(true);
+		dispose();
+	});
+});
+
 describe("apply：send 与本地缓存上限", () => {
 	it("未就绪时 send 直接 resolve，且不发网络（fetch 只用于凭据缺失场景之外不触发）", async () => {
 		const { ctx, provided, dispose } = fakeCtx(CREDS);
@@ -246,7 +318,8 @@ describe("apply：send 与本地缓存上限", () => {
 		dispose();
 	});
 
-	it("本地见过缓存上限 500，LRU 淘汰最旧", async () => {		const { ctx, provided, dispose } = fakeCtx(CREDS);
+	it("本地见过缓存上限 500，LRU 淘汰最旧", async () => {
+		const { ctx, provided, dispose } = fakeCtx(CREDS);
 		apply(ctx);
 		const channel = provided["asOneBotChannel"] as {
 			listBotTargets(): Promise<{ friends: Array<{ id: string }> }>;
@@ -261,6 +334,95 @@ describe("apply：send 与本地缓存上限", () => {
 		expect(friends).toHaveLength(500);
 		expect(friends.some((f) => f.id === "U0")).toBe(false); // 最旧被淘汰
 		expect(friends.some((f) => f.id === "U500")).toBe(true); // 最新保留
+		dispose();
+	});
+});
+
+describe("能力拓展：sendWithButtons / sendCard / sendMarkdown 真的接进通道服务", () => {
+	/** 就绪通道 + 可控 fetch（等 Identify 发出后再清 mock）。 */
+	async function ready(settings: Record<string, string> = {}) {
+		const { ctx, provided, warns, dispose } = fakeCtx({ ...CREDS, ...settings });
+		apply(ctx);
+		const channel = provided["asOneBotChannel"] as {
+			sendWithButtons(
+				t: { kind: "private" | "group"; id: string },
+				text: string,
+				buttons: Array<{ id: string; label: string; data: string; style?: 0 | 1 }>,
+			): Promise<{ messageId?: string }>;
+			sendCard(
+				t: { kind: "private" | "group"; id: string },
+				card: { title: string; content: string; image?: string; link?: string; subtitle?: string },
+			): Promise<{ messageId?: string }>;
+			sendMarkdown(t: { kind: "private" | "group"; id: string }, text: string): Promise<{ messageId?: string }>;
+			send(t: { kind: "private" | "group"; id: string }, text: string): Promise<void>;
+		};
+		const sock = FakeSocket.instances[0]!;
+		sock.open();
+		sock.message({ op: 10, d: { heartbeat_interval: 45000 } });
+		await vi.waitFor(() => expect(sock.sent.length).toBe(1));
+		sock.message({ op: 0, t: "READY", s: 1, d: { user: { id: "BOT" } } });
+		const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
+		fetchMock.mockClear();
+		return { channel, fetchMock, warns, dispose };
+	}
+
+	it("sendWithButtons：msg_type=0 + content + keyboard（markdown 关）", async () => {
+		const { channel, fetchMock, dispose } = await ready({ "bot.channel.qqbot.markdown": "0" });
+		fetchMock.mockResolvedValue({ ok: true, status: 200, text: async () => JSON.stringify({ id: "m-btn" }) });
+		const r = await channel.sendWithButtons({ kind: "private", id: "U1" }, "选一个", [
+			{ id: "a", label: "新建", data: "/new", style: 1 },
+		]);
+		expect(r).toEqual({ messageId: "m-btn" });
+		const [url, init] = fetchMock.mock.calls[0] as [string, { headers: Record<string, string>; body: string }];
+		expect(url).toBe("https://api.bot.qq.com/v2/users/U1/messages");
+		const body = JSON.parse(init.body) as Record<string, unknown>;
+		expect(body).toMatchObject({ msg_type: 0, content: "选一个" });
+		const kb = body["keyboard"] as { content: { rows: Array<{ buttons: Array<Record<string, unknown>> }> } };
+		expect(kb.content.rows[0]!.buttons[0]).toMatchObject({
+			id: "a",
+			render_data: { label: "新建", style: 1 },
+			action: { type: 2, data: "/new" },
+		});
+		dispose();
+	});
+
+	it("sendWithButtons：markdown 开 → msg_type=2 挂 keyboard", async () => {
+		const { channel, fetchMock, dispose } = await ready();
+		fetchMock.mockResolvedValue({ ok: true, status: 200, text: async () => JSON.stringify({ id: "m-md" }) });
+		await channel.sendWithButtons({ kind: "group", id: "G1" }, "# 标题", [{ id: "b", label: "B", data: "/b" }]);
+		const body = JSON.parse((fetchMock.mock.calls[0] as [string, { body: string }])[1].body) as Record<string, unknown>;
+		expect(body).toMatchObject({ msg_type: 2, markdown: { content: "# 标题" } });
+		expect(body["keyboard"]).toBeTruthy();
+		dispose();
+	});
+
+	it("sendWithButtons：空按钮列表 → 抛错（不静默发成纯文本）", async () => {
+		const { channel, fetchMock, dispose } = await ready();
+		await expect(channel.sendWithButtons({ kind: "private", id: "U1" }, "x", [])).rejects.toThrow(/至少需要一个按钮/);
+		expect(fetchMock).not.toHaveBeenCalled();
+		dispose();
+	});
+
+	it("sendCard：msg_type=8 + card，返回 messageId", async () => {
+		const { channel, fetchMock, dispose } = await ready();
+		fetchMock.mockResolvedValue({ ok: true, status: 200, text: async () => JSON.stringify({ id: "m-card" }) });
+		const r = await channel.sendCard({ kind: "group", id: "G1" }, { title: "标题", content: "正文" });
+		expect(r).toEqual({ messageId: "m-card" });
+		const body = JSON.parse((fetchMock.mock.calls[0] as [string, { body: string }])[1].body) as Record<string, unknown>;
+		expect(body).toMatchObject({ msg_type: 8, card: { type: "image_text", title: "标题", content: "正文" } });
+		dispose();
+	});
+
+	it("撤回：DELETE 带 hidetip，且不抛", async () => {
+		const { channel, fetchMock, dispose } = await ready();
+		const withRecall = channel as unknown as {
+			recall(t: { kind: "private"; id: string }, id: string): Promise<void>;
+		};
+		fetchMock.mockResolvedValue({ ok: true, status: 200, text: async () => JSON.stringify({}) });
+		await expect(withRecall.recall({ kind: "private", id: "U1" }, "m1")).resolves.toBeUndefined();
+		const [url, init] = fetchMock.mock.calls[0] as [string, { method: string }];
+		expect(init.method).toBe("DELETE");
+		expect(url).toBe("https://api.bot.qq.com/v2/users/U1/messages/m1?hidetip=false");
 		dispose();
 	});
 });

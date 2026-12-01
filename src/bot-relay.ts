@@ -76,6 +76,11 @@ interface AgentLike {
 /** 聊天通道（channel.send 的窄投影）。 */
 export interface RelayChannel {
 	send(route: RelayRoute, text: string): Promise<void>;
+	/**
+	 * Markdown 发送（能力拓展，用户 2026-12-01 定案）：通道提供且开启时优先走它，
+	 * 失败由实现自己降级纯文本；缺失 → 回落 send（旧通道不受影响）。
+	 */
+	sendMarkdown?(route: RelayRoute, text: string): Promise<{ messageId?: string }>;
 }
 
 /** 日志窄接口。 */
@@ -299,7 +304,13 @@ export function createRelay(options: {
 				// 助理档（assistant）必须回复——兜底发会话输出，再投催复指令要求用工具。
 				const mode = bindingFor(loadBindings().bindings, `${route.kind}:${route.id}`)?.mode;
 				if (mode === "chat") return;
-				void Promise.resolve(channel.send(route, text)).catch((err: unknown) => {
+				// 能力拓展（用户 2026-12-01 定案）：通道提供 sendMarkdown 时优先走它
+				// （失败由通道实现自己降级纯文本）；缺失 → 原 send 行为不变。
+				const sending =
+					typeof channel.sendMarkdown === "function"
+						? channel.sendMarkdown(route, text).then(() => undefined)
+						: Promise.resolve(channel.send(route, text));
+				void sending.catch((err: unknown) => {
 					logger?.warn?.(`[as-one] bot relay reply failed (${sessionId}):`, err);
 				});
 				// 每条新消息只催一次（claimMessage 重置），避免催回复环。

@@ -513,6 +513,77 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
     kind: "str",
     label: "超级助理人设文件（空=不注入）",
   },
+  // ── 双机器人并存（docs/bot-settings-batch2-task.md「一」，2026-12-01）──
+  // dsh 机器人（原 SL，1906587396）凭据 + 聊天人设；yunzai 机器人（1905667918）
+  // 凭据。凭据只存 bot_setting / UI，绝不写死代码或测试。
+  {
+    key: "bot.channel.qqbot.appId",
+    def: "",
+    kind: "str",
+    label: "dsh 机器人 · AppID",
+  },
+  {
+    key: "bot.channel.qqbot.secret",
+    def: "",
+    kind: "str",
+    label: "dsh 机器人 · ClientSecret",
+  },
+  {
+    key: "bot.channel.qqbot.persona",
+    def: "deepseek-qq.md",
+    kind: "str",
+    label: "dsh 聊天人设（default: deepseek-qq.md）",
+  },
+  // 群号 → group_openid 映射（用户 2026-12-01 定案）：官方群成员接口只认
+  // group_openid，签到按群发成员名单时用它换算；查不到映射的群只发汇总。
+  {
+    key: "bot.channel.qqbot.groupMap",
+    def: "",
+    kind: "str",
+    label: "群号 → group_openid 映射（JSON）",
+  },
+  // Markdown 回复（用户 2026-12-01 定案）：关闭后一律纯文本；开启时上游拒绝
+  // Markdown 会自动降级为纯文本，不需要页面额外处理。
+  {
+    key: "bot.channel.qqbot.markdown",
+    def: "1",
+    kind: "bool",
+    label: "Markdown 回复",
+  },
+  {
+    key: "bot.mhy.qqbot.appId",
+    def: "",
+    kind: "str",
+    label: "yunzai 机器人 · AppID",
+  },
+  {
+    key: "bot.mhy.qqbot.secret",
+    def: "",
+    kind: "str",
+    label: "yunzai 机器人 · ClientSecret",
+  },
+  // 本地聊天接口令牌（用户 2026-12-01 定案）：yunzai 侧调 POST /as-one/api/bot/chat
+  // 时带请求头 x-as-one-bot-token；留空则只允许 127.0.0.1 回环调用。
+  {
+    key: "bot.api.token",
+    def: "",
+    kind: "str",
+    label: "本地聊天接口令牌（空=仅回环地址放行）",
+  },
+  // 助理/超级助理只提供「是否注入人设」开关（用户 2026-12-01 定案）；人设文件
+  // 仍由 bot.mode.*.persona 承载（可空），但 UI 不再提供选择下拉。
+  {
+    key: "bot.mode.assistant.personaInject",
+    def: "1",
+    kind: "bool",
+    label: "助理 · 注入人设",
+  },
+  {
+    key: "bot.mode.super.personaInject",
+    def: "1",
+    kind: "bool",
+    label: "超级助理 · 注入人设",
+  },
   // 通知目标改由 bot.notify.targets（私聊 / 群聊多目标，JSON 字符串）提供；
   // 旧 bot.owner.qq 与 bot.mhy.signin.ownerQQ 只做后端兼容，不在设置页再暴露（m08493）。
   {

@@ -55,17 +55,21 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).toContain(`botSpecsOf("bot.persona").map((s) => botField("bot.persona", s))`);
   });
 
-  it("会话绑定卡为卡片式布局（用户 m08493 优化样式，2026-11-30 重排）", () => {
-    // 顶部摘要条（私聊/群徽标 + 号码 + 模式徽标 + 删除/更多）+ 主编辑区栅格 +
-    // 「更多」浅背景面板；旧的 binding-main / binding-row-actions 流式结构已移除。
-    expect(panelTs).toContain('className="binding-head"');
-    expect(panelTs).toContain("kind-badge");
-    expect(panelTs).toContain("mode-badge");
+  it("会话绑定只留「目标 / 会话 / 模式」三列（用户 2026-12-01 定案）", () => {
+    // 摘要条、人设/模式说明选择器、唤醒词/定时折叠区全部移除；删除按钮落行尾。
+    expect(panelTs).toContain("binding-row-3col");
+    expect(panelTs).toContain('className="binding-field binding-mode-field"');
+    expect(panelTs).not.toContain('className="binding-head"');
+    expect(panelTs).not.toContain("kind-badge");
+    expect(panelTs).not.toContain("mode-badge");
+    expect(panelTs).not.toContain("binding-extra");
+    expect(panelTs).not.toContain("更多（唤醒词 / 定时）");
+    expect(panelTs).not.toContain("BotFileStatePicker");
     expect(css).toContain(".binding-field-grid {");
-    expect(css).toContain("grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));");
-    expect(css).toContain(".binding-extra {");
+    expect(css).toContain(".binding-row-3col .binding-field-grid {");
+    expect(css).toContain(".binding-row-actions {");
     expect(css).not.toMatch(/\.binding-main\s*\{/);
-    expect(css).not.toMatch(/\.binding-row-actions\s*\{/);
+    expect(css).not.toContain(".binding-extra {");
   });
 
   it("嵌套卡片叠加色层，表单控件使用实底（用户 m08493 视觉诉求）", () => {
@@ -102,9 +106,6 @@ describe("设置页长标签卡片布局类", () => {
 
   it("绑定与通知目标移除独立 Type，模式仅显示中文（用户 2026-11-30 定案）", () => {
     expect(panelTs).not.toContain("类型 / Type");
-    expect(panelTs).toContain('"chat" ? "聊天"');
-    expect(panelTs).toContain('"group-assistant" ? "助理"');
-    expect(panelTs).toContain('const modeLabel = props.row.mode === "chat" ? "聊天" : props.row.mode === "group-assistant" ? "助理" : "超级助理"');
     expect(panelTs).toContain('label: "聊天"');
     expect(panelTs).toContain('label: "助理"');
     expect(panelTs).toContain('label: "超级助理"');
@@ -114,8 +115,7 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).not.toContain('? "Chat"');
     expect(panelTs).not.toContain('? "Assistant"');
     expect(panelTs).not.toContain('? "Super Assistant"');
-    // 顶部徽标与候选图标仍在，TargetPicker 选择时继续写 private/group route。
-    expect(panelTs).toContain('kind === "group" ? "群聊" : "好友"');
+    // 目标选择继续写 private/group route；通知目标行三列布局保留。
     expect(panelTs).toContain("setKind(item.kind)");
     expect(panelTs).toContain('route: `${nextKind}:${id}`');
     expect(css).toContain("grid-template-columns: minmax(180px, 1fr) minmax(150px, 0.7fr) auto;");
@@ -199,6 +199,54 @@ describe("设置页长标签卡片布局类", () => {
     expect(css).toContain("@media (prefers-reduced-motion: reduce)");
     expect(css).toContain("var(--surface-input)");
     expect(css).toContain("var(--accent-soft)");
+  });
+
+  it("第二批：双机器人账号、按账号人设、助理/超级助理只留注入开关（2026-12-01）", () => {
+    // 机器人账号卡：dsh / yunzai 各一组 appId+secret；secret 为 password + 显示切换。
+    expect(panelTs).toContain('id="bot-accounts"');
+    expect(panelTs).toContain("dsh 机器人（助理）");
+    expect(panelTs).toContain("yunzai 机器人（聊天）");
+    expect(panelTs).toContain("secret-input-row");
+    expect(panelTs).toContain('type={show ? "text" : "password"}');
+    expect(panelTs).toContain("已配置");
+    expect(panelTs).toContain("未配置");
+    // 人设按账号：Yunzai 卡（cyrene）/ dsh 子卡（大肥鱼 deepseek-qq.md）。
+    expect(panelTs).toContain("聊天人设（default: cyrene）");
+    expect(panelTs).toContain("聊天人设（default: 大肥鱼 deepseek-qq.md）");
+    // 助理/超级助理只留「注入人设」开关，不再有选人设下拉。
+    expect(panelTs).toContain("bot.mode.assistant.personaInject");
+    expect(panelTs).toContain("bot.mode.super.personaInject");
+    expect(panelTs).not.toContain('botSelectRow("bot.mode", "bot.mode.assistant.persona"');
+    expect(panelTs).not.toContain('botSelectRow("bot.mode", "bot.mode.super.persona"');
+    // 键契约在 constants 登记（后端/UI 共用）。
+    const constants = readFileSync(join(here, "..", "panel", "constants.ts"), "utf8");
+    for (const key of [
+      "bot.channel.qqbot.appId",
+      "bot.channel.qqbot.secret",
+      "bot.channel.qqbot.persona",
+      "bot.mhy.qqbot.appId",
+      "bot.mhy.qqbot.secret",
+      "bot.mode.assistant.personaInject",
+      "bot.mode.super.personaInject",
+    ]) {
+      expect(constants).toContain(`key: "${key}"`);
+    }
+    // 保存按钮文案保持「保存本页设置」。
+    expect(panelTs).toContain("保存本页设置");
+    // 本地聊天接口令牌（用户 2026-12-01）：password 型、可空、标注 header 与回环默认。
+    expect(panelTs).toContain("bot.api.token");
+    expect(panelTs).toContain("x-as-one-bot-token");
+    expect(panelTs).toContain("只允许 127.0.0.1");
+    expect(constants).toContain('key: "bot.api.token"');
+    // 群号 → group_openid 映射（用户 2026-12-01）：dsh 子卡 JSON 输入 + 说明文案。
+    expect(panelTs).toContain("bot.channel.qqbot.groupMap");
+    expect(panelTs).toContain("group_openid");
+    expect(panelTs).toContain("签到只发汇总不列成员");
+    expect(constants).toContain('key: "bot.channel.qqbot.groupMap"');
+    // Markdown 回复开关（用户 2026-12-01）：bool 缺省开，文案说明自动降级。
+    expect(panelTs).toContain("bot.channel.qqbot.markdown");
+    expect(panelTs).toContain("会自动降级为纯文本");
+    expect(constants).toContain('key: "bot.channel.qqbot.markdown"');
   });
 
   it("Bot 卡新增会话创建、绑定级人设/模式说明与文件库（task-15）", () => {

@@ -54,6 +54,33 @@ describe("parseQqbotYamlToken / parseTokenEntry", () => {
     expect(resolvePushCredential("", dir)).toEqual({ appId: "111", secret: "B" });
     expect(resolvePushCredential(undefined, mkdtempSync(join(tmpdir(), "as-one-push3-")))).toBeNull();
   });
+
+  it("三档优先级（用户 2026-12-01 定案）：appId+secret > token > QQBot.yaml", () => {
+    const dir = mkdtempSync(join(tmpdir(), "as-one-push4-"));
+    mkdirSync(join(dir, "config"), { recursive: true });
+    writeFileSync(join(dir, "config", "QQBot.yaml"), "token:\n  - 1000:YAML_ID:YAML_TOK:YAML_SEC:1:0\n");
+
+    // 1) appId + secret 最高优先（设置页「机器人账号」卡填的两个键）
+    expect(resolvePushCredential("TOK_ID:TOK_SEC", dir, { appId: "1905667918", secret: "S3" })).toEqual({
+      appId: "1905667918",
+      secret: "S3",
+    });
+    // 2) 只有 token → 用它（覆盖 yaml）
+    expect(resolvePushCredential("TOK_ID:TOK_SEC", dir, { appId: "", secret: "" })).toEqual({
+      appId: "TOK_ID",
+      secret: "TOK_SEC",
+    });
+    // 3) 都空 → 回落 yunzai QQBot.yaml
+    expect(resolvePushCredential("", dir, {})).toEqual({ appId: "YAML_ID", secret: "YAML_SEC" });
+    // 半配（只填 appId 或只填 secret）不算数 → 继续往下走
+    expect(resolvePushCredential("TOK_ID:TOK_SEC", dir, { appId: "ONLY_ID" })).toEqual({
+      appId: "TOK_ID",
+      secret: "TOK_SEC",
+    });
+    expect(resolvePushCredential("", dir, { secret: "ONLY_SEC" })).toEqual({ appId: "YAML_ID", secret: "YAML_SEC" });
+    // 三步全空 → null（调用方 warn 不猜）
+    expect(resolvePushCredential(undefined, mkdtempSync(join(tmpdir(), "as-one-push5-")), {})).toBeNull();
+  });
 });
 
 describe("fetchAccessToken / pushSigninMessage", () => {

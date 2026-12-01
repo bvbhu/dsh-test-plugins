@@ -232,10 +232,13 @@ describe("会话引用解析", () => {
 });
 
 describe("模式说明 / 模式人设改读 bot_setting（用户 2026-12-01 定案）", () => {
-	it("键映射：desc 按模式；人设 chat→bot.mhy.persona、助理→assistant、超级助理→super", () => {
+	it("键映射：desc 按模式；聊天人设按来源 bot（dsh→bot.channel.qqbot.persona，yunzai→bot.mhy.persona）", () => {
 		expect(modeDescKeyOf("chat")).toBe("bot.mode.chat.desc");
 		expect(modeDescKeyOf("group-assistant")).toBe("bot.mode.group-assistant.desc");
-		expect(modePersonaKeyOf("chat")).toBe("bot.mhy.persona");
+		// 用户 2026-12-01 定案（batch2 §三.3）：聊天人设按入站来源 bot 决定键。
+		expect(modePersonaKeyOf("chat", "dsh")).toBe("bot.channel.qqbot.persona");
+		expect(modePersonaKeyOf("chat", "yunzai")).toBe("bot.mhy.persona");
+		expect(modePersonaKeyOf("chat")).toBe("bot.channel.qqbot.persona"); // 缺省 dsh
 		expect(modePersonaKeyOf("group-assistant")).toBe("bot.mode.assistant.persona");
 		expect(modePersonaKeyOf("personal-assistant")).toBe("bot.mode.super.persona");
 	});
@@ -265,7 +268,7 @@ describe("模式说明 / 模式人设改读 bot_setting（用户 2026-12-01 定�
 		mkdirSync(personas, { recursive: true });
 		writeFileSync(join(personas, "聊天.md"), "聊天人设", "utf8");
 		const settings = (key: string) =>
-			({ "bot.mode.chat.desc": "聊天说明", "bot.mhy.persona": "聊天.md" })[key as string];
+			({ "bot.mode.chat.desc": "聊天说明", "bot.channel.qqbot.persona": "聊天.md" })[key as string];
 		const binding = {
 			route: "private:1",
 			session: "s",
@@ -273,9 +276,15 @@ describe("模式说明 / 模式人设改读 bot_setting（用户 2026-12-01 定�
 			wakeWords: [],
 			schedule: null,
 		} as BotBinding;
-		const text = bindingPromptPrefixOf(binding, { settings, personasDir: personas });
+		// 来源 bot=dsh → 聊天人设键 bot.channel.qqbot.persona
+		const text = bindingPromptPrefixOf(binding, { settings, personasDir: personas, bot: "dsh" });
 		expect(text).toContain("【模式说明】\n聊天说明");
 		expect(text).toContain("【人设】\n聊天人设");
+
+		// personaSegmentOverride 优先（「完整注入一次」由调用方控制）
+		expect(bindingPromptPrefixOf(binding, { settings, personasDir: personas, bot: "dsh", personaSegmentOverride: "" })).toBe(
+			"【模式说明】\n聊天说明\n\n",
+		);
 
 		// 绑定级 personaPath="" 显式不注入 → 覆盖模式人设；modePromptPath="" 不注入模式段
 		const override = bindingPromptPrefixOf({ ...binding, personaPath: "", modePromptPath: "" }, { settings, personasDir: personas });

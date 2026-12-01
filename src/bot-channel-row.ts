@@ -32,14 +32,34 @@ import {
   buildHeartbeat,
   buildIdentify,
   parseAccessTokenResponse,
+  parseAttachments,
   parseGatewayEvent,
+  parseGroupMap,
+  parseGroupMembersResponse,
+  parseInteractionEvent,
+  parseSentMessageId,
   parseSendResponse,
+  parseUploadResponse,
+  resolveGroupOpenId,
+  QQBOT_BINARY_UPLOAD_LIMIT,
   QQBOT_ACCESS_TOKEN_URL,
   QQBOT_DEFAULT_HEARTBEAT_MS,
+  QQBOT_FILE_TYPE,
   QQBOT_GATEWAY_URL,
+  QQBOT_INTENTS,
+  QQBOT_SUBSCRIBE_INTENTS,
+  groupMembersUrl,
+  recallUrl,
   sendBody,
+  sendCardBody,
+  sendMarkdownBody,
+  sendMediaBody,
   sendUrl,
+  sendWithButtonsBody,
+  uploadMediaByBinaryBody,
+  uploadMediaUrl,
 } from "./bot-qqbot-protocol.js";
+import type { QqbotButton, QqbotMediaKind } from "./bot-qqbot-protocol.js";
 import type {
   AsOneBotChannelService,
   AsOneBotConfigService,
@@ -197,6 +217,91 @@ export function apply(ctx: Context): void {
       let ready = false;
       let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
       let heartbeatMs = QQBOT_DEFAULT_HEARTBEAT_MS;
+      /** 群成员接口不可用的 warn 只打一次（白名单能力，缺权限会一直失败）。 */
+      let membersWarned = false;
+      /** 群号→group_openid 映射缺失的 warn 只打一次（提示用户去配置）。 */
+      let groupMapWarned = false;
+      /**
+       * 群号 → group_openid 映射表（bot.channel.qqbot.groupMap）。
+       * 用户 2026-12-01 定案：官方群帧只给 group_openid、不给群号，无法自动反推，
+       * 由用户在设置页/DB 显式配置；每次读 bot_setting（改完下一条消息即生效）。
+       */
+      const groupMap = (): Record<string, string> => {
+        try {
+          return parseGroupMap(core.runtime.db.botSetting.get("bot.channel.qqbot.groupMap")?.v);
+        } catch {
+          return {};
+        }
+      };
+      /** Markdown 降级 warn 只打一次（同一原因重复刷屏没意义）。 */
+      let markdownWarned = false;
+      /** 已发出的消息 id → 发出时刻（撤回限 2 分钟，超过就不再尝试）。 */
+      const sentAt = new Map<string, number>();
+      /** 撤回窗口（官方 2 分钟；留 5 秒余量避免边界失败）。 */
+      const RECALL_WINDOW_MS = 115_000;
+      const rememberSent = (messageId: string): void => {
+        sentAt.set(messageId, Date.now());
+        // 顺手清掉已过撤回窗口的记账，防止无限增长。
+        const cutoff = Date.now() - RECALL_WINDOW_MS;
+        for (const [id, at] of sentAt) if (at < cutoff) sentAt.delete(id);
+      };
+      /** Markdown 开关（bot.channel.qqbot.markdown，缺省 1；'0' 关闭）。 */
+      const markdownEnabled = (): boolean => {
+        try {
+          return parseEnabledFlag(core.runtime.db.botSetting.get("bot.channel.qqbot.markdown")?.v, true);
+        } catch {
+          return true;
+        }
+      };
+
+      /**
+       * 本地字节 → 富媒体：走官方二进制直传（上限 5MB，见
+       * bot-qqbot-protocol.ts 的 QQBOT_BINARY_UPLOAD_LIMIT）。
+       *
+       * 用户 2026-12-01 定案：**>5MB 的分片上传暂不做** —— 超限如实报错、
+       * 不静默截断也不假装成功。后续要支持大文件时按官方四步补：
+       * upload_prepare（拿 upload_id + 各分片预签名 URL）→ 逐片 PUT →
+       * upload_part_finish → 带 upload_id 调 /files 合并拿 file_info。
+       */
+      const sendMediaFromBytes = async (
+        target: BotTarget,
+        kind: QqbotMediaKind,
+        bytes: Uint8Array,
+        fileName?: string,
+      ): Promise<{ messageId?: string }> => {
+        if (!ready || !socket || socket.readyState !== SOCKET_OPEN) {
+          warnOfflineOnce();
+          return {};
+        }
+        if (bytes.byteLength > QQBOT_BINARY_UPLOAD_LIMIT) {
+          throw new Error(
+            `QQ 官方机器人：二进制直传上限 5MB，当前 ${(bytes.byteLength / 1024 / 1024).toFixed(1)}MB（大文件需走分片上传，本实现未接）`,
+          );
+        }
+        const token = await ensureAccessToken();
+        const auth = {
+          Authorization: `QQBot ${token}`,
+          "X-Union-Appid": credential.appId,
+          "Content-Type": "application/json",
+        };
+        const name = fileName ?? (kind === "image" ? "image.png" : "file.bin");
+        const base64 = Buffer.from(bytes).toString("base64");
+        const uploaded = await fetchJson(uploadMediaUrl(target), {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify(uploadMediaByBinaryBody(name, QQBOT_FILE_TYPE[kind], base64)),
+        });
+        const { fileInfo } = parseUploadResponse(uploaded);
+        const resp = await fetchJson(sendUrl(target), {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify(sendMediaBody(fileInfo)),
+        });
+        parseSendResponse(resp);
+        const messageId = parseSentMessageId(resp);
+        if (messageId !== undefined) rememberSent(messageId);
+        return messageId !== undefined ? { messageId } : {};
+      };
 
       const warnOfflineOnce = () => {
         if (warnedOffline) return;
@@ -326,9 +431,15 @@ export function apply(ctx: Context): void {
         }
         // 其余 op=0 事件：消息就 emit，非消息（GUILD_* 等）忽略。
         const frame = parseGatewayEvent(obj);
-        if (!frame) return;
-        recordSeen(frame);
-        emitter.emit("asOne:bot-message", frame);
+        if (frame) {
+          recordSeen(frame);
+          emitter.emit("asOne:bot-message", frame);
+          return;
+        }
+        // 能力拓展（用户 2026-12-01 定案）：按钮交互 INTERACTION_CREATE → 单独事件，
+        // 与消息事件分开，避免下游把交互当用户发言。
+        const interaction = parseInteractionEvent(obj);
+        if (interaction) emitter.emit("asOne:bot-interaction", interaction);
       };
 
       const onClose = () => {
@@ -400,6 +511,194 @@ export function apply(ctx: Context): void {
             connected: ready && !!socket && socket.readyState === SOCKET_OPEN,
             qq: botId,
           };
+        },
+
+        // ---- 能力拓展（用户 2026-12-01 定案，docs/qqbot-capabilities-impl-task.md）----
+
+        /**
+         * 群成员列表（官方 `GET /v2/groups/{group_openid}/members`，每次最多 30 条，
+         * `next_cursor` 空串=末页）。本接口是**白名单能力**（无权限回 11253），
+         * 失败/无权限一律返回 null 并 warn 一次，不抛（下游降级为只发汇总）。
+         *
+         * groupId 可以是 QQ 群号（先查 `bot.channel.qqbot.groupMap` 显式映射）
+         * 或已是 group_openid（直传）；两者都不是 → null + warn（不猜）。
+         * 用户 2026-12-01 定案：官方群帧只给 group_openid、不给群号，无法自动反推。
+         */
+        async listGroupMembers(groupId: string): Promise<Array<{ id: string; name?: string }> | null> {
+          if (!ready || !socket || socket.readyState !== SOCKET_OPEN) {
+            warnOfflineOnce();
+            return null;
+          }
+          const openId = resolveGroupOpenId(groupId, groupMap());
+          if (openId === null) {
+            if (!groupMapWarned) {
+              groupMapWarned = true;
+              ctx.logger?.warn?.(
+                `[as-one] QQ 官方机器人：群 ${groupId} 需要 group_openid 才能取成员，` +
+                  "请在 bot.channel.qqbot.groupMap 配置 {\"<QQ群号>\":\"<group_openid>\"}",
+              );
+            }
+            return null;
+          }
+          try {
+            const token = await ensureAccessToken();
+            const out: Array<{ id: string; name?: string }> = [];
+            let cursor = "";
+            // 最多翻 20 页（600 人）防失控；官方单页上限 30。
+            for (let page = 0; page < 20; page += 1) {
+              const resp = await fetchJson(groupMembersUrl(openId, cursor), {
+                method: "GET",
+                headers: { Authorization: `QQBot ${token}`, "X-Union-Appid": credential.appId },
+              });
+              // 错误帧（如 11253 无接口权限）会在 body 里带 errcode；先按错误处理，
+              // 否则空 members 会被误当成「群里没人」。
+              parseSendResponse(resp);
+              const parsed = parseGroupMembersResponse(resp);
+              for (const m of parsed.members) {
+                out.push(m.name !== undefined ? { id: m.id, name: m.name } : { id: m.id });
+              }
+              if (parsed.nextCursor === "") break;
+              cursor = parsed.nextCursor;
+            }
+            return out;
+          } catch (err) {
+            if (!membersWarned) {
+              membersWarned = true;
+              ctx.logger?.warn?.(
+                `[as-one] QQ 官方机器人群成员列表不可用（通常是无 11253 白名单权限）：${
+                  err instanceof Error ? err.message : String(err)
+                }`,
+              );
+            }
+            return null;
+          }
+        },
+
+        /**
+         * Markdown 回复（官方 msg_type=2，`markdown.content`）。
+         * 2026/04/23 起单聊/群聊自定义 Markdown 全量开放，但仍可能受机器人权限影响，
+         * 失败自动降级为纯文本重发（用户 2026-12-01 定案）。
+         */
+        async sendMarkdown(target: BotTarget, text: string): Promise<{ messageId?: string }> {
+          if (!ready || !socket || socket.readyState !== SOCKET_OPEN) {
+            warnOfflineOnce();
+            return {};
+          }
+          if (!markdownEnabled()) {
+            await channel.send(target, text);
+            return {};
+          }
+          const token = await ensureAccessToken();
+          try {
+            const resp = await fetchJson(sendUrl(target), {
+              method: "POST",
+              headers: {
+                Authorization: `QQBot ${token}`,
+                "X-Union-Appid": credential.appId,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify(sendMarkdownBody(text)),
+            });
+            parseSendResponse(resp);
+            const messageId = parseSentMessageId(resp);
+            if (messageId !== undefined) rememberSent(messageId);
+            return messageId !== undefined ? { messageId } : {};
+          } catch (err) {
+            // 降级：Markdown 权限受限/格式被拒 → 纯文本重发（不重复 warn）。
+            ctx.logger?.warn?.(
+              `[as-one] QQ 官方机器人 Markdown 发送失败，降级纯文本：${
+                err instanceof Error ? err.message : String(err)
+              }`,
+            );
+            await channel.send(target, text);
+            return {};
+          }
+        },
+
+        /**
+         * 带内联键盘按钮的消息（用户 2026-12-01 定案 §4）：msg_type=0 + content + keyboard，
+         * 或 markdown 开启时挂 msg_type=2（官方 keyboard 结构见 buildKeyboard）。
+         * 与 sendMarkdown 不同：这里**失败不降级**（按钮语义降级就丢了），如实抛给调用方。
+         */
+        async sendWithButtons(
+          target: BotTarget,
+          text: string,
+          buttons: Array<{ id: string; label: string; data: string; style?: 0 | 1 }>,
+        ): Promise<{ messageId?: string }> {
+          if (!ready || !socket || socket.readyState !== SOCKET_OPEN) {
+            warnOfflineOnce();
+            return {};
+          }
+          if (buttons.length === 0) throw new Error("QQ 官方机器人：sendWithButtons 至少需要一个按钮");
+          const token = await ensureAccessToken();
+          const body = sendWithButtonsBody(text, buttons, { markdown: markdownEnabled() });
+          const resp = await fetchJson(sendUrl(target), {
+            method: "POST",
+            headers: {
+              Authorization: `QQBot ${token}`,
+              "X-Union-Appid": credential.appId,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify(body),
+          });
+          parseSendResponse(resp);
+          const messageId = parseSentMessageId(resp);
+          if (messageId !== undefined) rememberSent(messageId);
+          return messageId !== undefined ? { messageId } : {};
+        },
+
+        /**
+         * 图文卡片（用户 2026-12-01 定案 §5）：msg_type=8 + `card`（image_text）。
+         * 失败如实抛错（卡片没有纯文本等价物，不假装成功）。
+         */
+        async sendCard(
+          target: BotTarget,
+          card: { title: string; content: string; image?: string; link?: string; subtitle?: string },
+        ): Promise<{ messageId?: string }> {
+          if (!ready || !socket || socket.readyState !== SOCKET_OPEN) {
+            warnOfflineOnce();
+            return {};
+          }
+          const token = await ensureAccessToken();
+          const resp = await fetchJson(sendUrl(target), {
+            method: "POST",
+            headers: {
+              Authorization: `QQBot ${token}`,
+              "X-Union-Appid": credential.appId,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify(sendCardBody(card)),
+          });
+          parseSendResponse(resp);
+          const messageId = parseSentMessageId(resp);
+          if (messageId !== undefined) rememberSent(messageId);
+          return messageId !== undefined ? { messageId } : {};
+        },
+
+        /**
+         * 发图片：先 `POST /v2/{users|groups}/{openid}/files`（二进制直传）
+         * 拿 file_info，再 msg_type=7 发送。
+         * 用户 2026-12-01 定案：>5MB 的分片上传暂不做，超限如实抛错（见 sendMediaFromBytes）。
+         */
+        async sendImage(target: BotTarget, png: Uint8Array): Promise<{ messageId?: string }> {
+          return sendMediaFromBytes(target, "image", png);
+        },
+        async sendFile(target: BotTarget, name: string, bytes: Uint8Array): Promise<{ messageId?: string }> {
+          return sendMediaFromBytes(target, "file", bytes, name);
+        },
+        /** 撤回（官方限 2 分钟内；超时上游报错，这里如实抛）。 */
+        async recall(target: BotTarget, messageId: string): Promise<void> {
+          if (!ready || !socket || socket.readyState !== SOCKET_OPEN) {
+            warnOfflineOnce();
+            return;
+          }
+          const token = await ensureAccessToken();
+          const resp = await fetchJson(recallUrl(target, messageId), {
+            method: "DELETE",
+            headers: { Authorization: `QQBot ${token}`, "X-Union-Appid": credential.appId },
+          });
+          parseSendResponse(resp);
+          sentAt.delete(messageId);
         },
       };
 

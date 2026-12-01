@@ -1,5 +1,6 @@
 /**
  * 米游社签到通知内容（按接收者区分）单测 —— 用户 2026-12-01 定案。
+ * 能力拓展 §1：成员名单改为可异步（官方群成员接口）。
  */
 import { describe, expect, it } from "vitest";
 import {
@@ -64,8 +65,8 @@ describe("内容生成", () => {
 });
 
 describe("buildSigninDeliveries", () => {
-  it("主人 + 好友 + 群；去重主人；同伴汇总口径；warn 不猜", () => {
-    const { deliveries, warnings } = buildSigninDeliveries({
+  it("主人 + 好友 + 群；去重主人；同伴汇总口径；warn 不猜", async () => {
+    const { deliveries, warnings } = await buildSigninDeliveries({
       stamp: "T",
       entries,
       masterQQ: "1001",
@@ -85,8 +86,8 @@ describe("buildSigninDeliveries", () => {
     expect(warnings.some((w) => w.includes("20002") && w.includes("成员名单"))).toBe(true);
   });
 
-  it("有成员名单 → 按成员过滤，不 warn", () => {
-    const { deliveries, warnings } = buildSigninDeliveries({
+  it("有成员名单 → 按成员过滤，不 warn", async () => {
+    const { deliveries, warnings } = await buildSigninDeliveries({
       stamp: "T",
       entries,
       masterQQ: "",
@@ -95,6 +96,19 @@ describe("buildSigninDeliveries", () => {
     });
     expect(deliveries[0]!.text).toContain("QQ 1002");
     expect(deliveries[0]!.text).not.toContain("QQ 1001");
+    expect(warnings).toEqual([]);
+  });
+
+  it("异步成员名单（官方群成员接口）同样生效", async () => {
+    const { deliveries, warnings } = await buildSigninDeliveries({
+      stamp: "T",
+      entries,
+      masterQQ: "",
+      targets: [{ kind: "group", id: "G1" }],
+      membersOf: async (gid) => (gid === "G1" ? Promise.resolve(["1001"]) : null),
+    });
+    expect(deliveries[0]!.text).toContain("QQ 1001");
+    expect(deliveries[0]!.text).not.toContain("QQ 1002");
     expect(warnings).toEqual([]);
   });
 });

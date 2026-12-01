@@ -39,6 +39,8 @@
  *   bot.mhy.persona             聊天全局人设文件名（空=不注入；bot-chat 行消费）
  *   bot.mhy.workspace           聊天会话自动创建/维护的工作区（bot-chat 行消费）
  *   bot.mhy.qqbot.token         yunzai 官方机器人凭据（空则读 config/QQBot.yaml）
+ *   bot.mhy.qqbot.appId/secret  yunzai 官方机器人 appId/secret（设置页「机器人账号」卡，
+ *                               用户 2026-12-01 定案：最高优先，拼 appId:secret 使用）
  *
  * 运行期语义：配置在本行 apply 时解析一次（快照）。改 dir/port 需重启 DSH 生效。
  */
@@ -113,6 +115,9 @@ interface MhyConfig {
   chatWorkspace: string;
   /** yunzai 官方机器人 token（bot.mhy.qqbot.token；空则读 yunzai config/QQBot.yaml）。 */
   qqbotToken: string;
+  /** yunzai 官方机器人 appId/secret（设置页「机器人账号」卡；用户 2026-12-01 定案最高优先）。 */
+  qqbotAppId: string;
+  qqbotSecret: string;
 }
 
 /**
@@ -274,6 +279,8 @@ export async function resolveConfig(
     chatPersona: (readBotSetting(db, "bot.mhy.persona") ?? "").trim(),
     chatWorkspace: (readBotSetting(db, "bot.mhy.workspace") ?? "").trim(),
     qqbotToken: (readBotSetting(db, "bot.mhy.qqbot.token") ?? "").trim(),
+    qqbotAppId: (readBotSetting(db, "bot.mhy.qqbot.appId") ?? "").trim(),
+    qqbotSecret: (readBotSetting(db, "bot.mhy.qqbot.secret") ?? "").trim(),
   };
 }
 
@@ -573,12 +580,36 @@ export function apply(ctx: Context): void {
 
       if (cfg.signinEnabled) {
         /**
-         * 群成员名单数据源（用户 2026-12-01 定案 §三.2）：优先 yunzai 缓存
-         * （cache_group_member），当前实现拿不到 → null，该群只发签到汇总并 warn。
+         * 群成员名单数据源（用户 2026-12-01 定案 §三.2；能力拓展 §1 改为官方接口）：
+         * 优先用 asOneBotChannel.listGroupMembers（官方
+         * `GET /v2/groups/{group_openid}/members`，替代 yunzai LevelDB 依赖）；
+         * 接口不存在（旧通道）或无权限/失败 → null，该群只发签到汇总并 warn（不猜）。
+         *
+         * ⚠️ 口径提醒：官方接口按 **group_openid** 取成员，而通知目标里的群 id 是
+         * QQ 群号；两者不同源。这里按目标 id 直传（用户定案「先接上接口」），
+         * 若上游报错就按无权限降级 —— 不伪造映射。
          */
-        const membersOf = (_groupId: string): readonly string[] | null => null;
+        const membersOf = async (groupId: string): Promise<readonly string[] | null> => {
+          const channel = (ctx as unknown as { get(name: string): unknown }).get("asOneBotChannel") as
+            | { listGroupMembers?: (id: string) => Promise<Array<{ id: string; name?: string }> | null> }
+            | undefined;
+          if (typeof channel?.listGroupMembers !== "function") return null;
+          try {
+            const members = await channel.listGroupMembers(groupId);
+            if (members === null) return null;
+            return members.map((m) => m.id);
+          } catch (err) {
+            ctx.logger?.warn?.(
+              `[as-one] bot-mhy: 群 ${groupId} 成员列表获取异常：${err instanceof Error ? err.message : String(err)}`,
+            );
+            return null;
+          }
+        };
         /** 推送凭据：bot.mhy.qqbot.token 优先，其次 yunzai config/QQBot.yaml 首条目。 */
-        const credential = resolvePushCredential(cfg.qqbotToken, cfg.yunzaiDir);
+        const credential = resolvePushCredential(cfg.qqbotToken, cfg.yunzaiDir, {
+          appId: cfg.qqbotAppId,
+          secret: cfg.qqbotSecret,
+        });
         let pushCredentialWarned = false;
         const signin = async (): Promise<void> => {
           const res = await runSignScript(cfg.signinScript, cfg.yunzaiDir);
@@ -589,7 +620,7 @@ export function apply(ctx: Context): void {
           const file = readSignResult(cfg.yunzaiDir);
           const stamp = new Date().toLocaleString("sv-SE");
           const entries = normalizeSigninEntries(file?.results);
-          const { deliveries, warnings } = buildSigninDeliveries({
+          const { deliveries, warnings } = await buildSigninDeliveries({
             stamp,
             entries,
             masterQQ: cfg.masterQQ,

@@ -38,6 +38,22 @@ export interface AsOneBotFrame {
   /** OneBot 原始帧（下游需要细节时自取）。 */
   raw: unknown;
   /**
+   * 消息来源机器人（用户 2026-12-01 定案，双机器人并存）：
+   * - "dsh"：asOneBotChannel（bot.channel.qqbot.*，助理用）；
+   * - "yunzai"：yunzai 官方机器人经本地 HTTP 接口（POST /as-one/api/bot/chat）转入（聊天用）。
+   * 缺省按 "dsh" 处理（老帧无此字段）。
+   */
+  bot?: "dsh" | "yunzai";
+  /**
+   * 入站附件（用户 2026-12-01 定案，官方机器人能力拓展）：
+   * 官方 attachments[] 的投影（url / contentType / filename）；**只透传 URL 不自动下载**
+   * —— 腾讯 CDN 链接是临时的，落盘会过期失效且可能很大，由下游按需自取。
+   * 旧通道（OneBot 等）不产生该字段。
+   */
+  attachments?: Array<{ url: string; contentType?: string; filename?: string; kind?: string }>;
+  /** 该入站消息的官方消息 id（能力拓展：发送/撤回记账用；旧通道省略）。 */
+  messageId?: string;
+  /**
    * 引用回复的被引用消息 id（OneBot reply 段 data.id；没有引用回复时省略）。
    * bot-channel 行在 emit 前用它经 OneBot get_message 拉取被引用文本。
    */
@@ -88,6 +104,30 @@ export interface AsOneBotChannelService {
    * （name = group_remark || group_name 显示名；remark = group_remark；groupName = group_name）。
    */
   listBotTargets(): Promise<BotTargetsResult>;
+
+  // ---- 能力拓展（用户 2026-12-01 定案，docs/qqbot-capabilities-impl-task.md）----
+  // 全部可选：旧通道实现不提供时下游降级（不抛、不改既有语义）。
+  /** 群成员列表（官方 /v2/groups/{id}/members）；无权限/失败 → null + 调用方 warn。 */
+  listGroupMembers?(groupId: string): Promise<Array<{ id: string; name?: string }> | null>;
+  /** 发图片（PNG 等字节）：上传 file_info 后 msg_type=7。 */
+  sendImage?(target: BotTarget, png: Uint8Array): Promise<{ messageId?: string }>;
+  /** 发文件（任意字节 + 文件名）。 */
+  sendFile?(target: BotTarget, name: string, bytes: Uint8Array): Promise<{ messageId?: string }>;
+  /** 发 Markdown（msg_type=2）；实现里失败自动降级纯文本。 */
+  sendMarkdown?(target: BotTarget, text: string): Promise<{ messageId?: string }>;
+  /** 发带内联键盘按钮的消息。 */
+  sendWithButtons?(
+    target: BotTarget,
+    text: string,
+    buttons: Array<{ id: string; label: string; data: string; style?: 0 | 1 }>,
+  ): Promise<{ messageId?: string }>;
+  /** 发图文卡片（msg_type=8）。 */
+  sendCard?(
+    target: BotTarget,
+    card: { title: string; content: string; image?: string; link?: string; subtitle?: string },
+  ): Promise<{ messageId?: string }>;
+  /** 撤回一条自己发的消息（官方限 2 分钟内）。 */
+  recall?(target: BotTarget, messageId: string): Promise<void>;
 }
 
 /** SL 好友（OneBot get_friend_list 规范化）。 */

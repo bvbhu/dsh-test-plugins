@@ -124,19 +124,25 @@ export interface BuildSigninDeliveriesArgs {
   masterQQ: string;
   /** 通知目标（bot.mhy.notify.targets；与主人重复的私聊目标会去重）。 */
   targets: readonly { kind: "private" | "group"; id: string }[];
-  /** 群成员名单；不可得返回 null（该群只发汇总并记 warning）。 */
-  membersOf: (groupId: string) => readonly string[] | null;
+  /**
+   * 群成员名单；不可得返回 null（该群只发汇总并记 warning）。
+   * 能力拓展（用户 2026-12-01 定案 §1）：成员来自官方
+   * `GET /v2/groups/{group_openid}/members`，是异步的，故允许 Promise。
+   */
+  membersOf: (groupId: string) => readonly string[] | null | Promise<readonly string[] | null>;
 }
 
 /**
  * 按接收者生成待推送内容（用户 2026-12-01 定案 §三.2）：
  * 主人=全部名单；私聊好友=本人账号；群=群内成员账号（不可得→汇总+warn）。
  * 返回 deliveries 与 warnings（warnings 由调用方记 warn 日志，不猜数据）。
+ *
+ * 成员名单允许异步（官方群成员接口）—— 只有含群目标时才需要 await。
  */
-export function buildSigninDeliveries(a: BuildSigninDeliveriesArgs): {
+export async function buildSigninDeliveries(a: BuildSigninDeliveriesArgs): Promise<{
   deliveries: SigninDelivery[];
   warnings: string[];
-} {
+}> {
   const deliveries: SigninDelivery[] = [];
   const warnings: string[] = [];
   const masterId = String(a.masterQQ ?? "").trim();
@@ -152,7 +158,7 @@ export function buildSigninDeliveries(a: BuildSigninDeliveriesArgs): {
     if (seen.has(key)) continue;
     seen.add(key);
     if (target.kind === "group") {
-      const members = a.membersOf(id);
+      const members = await a.membersOf(id);
       const built = groupMessage(a.stamp, a.entries, members);
       if (!built.filtered) {
         warnings.push(`[as-one] bot-mhy: 群 ${id} 拿不到成员名单，只发签到汇总（不猜成员）`);

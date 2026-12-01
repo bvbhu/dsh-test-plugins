@@ -46,7 +46,6 @@ import { PopoverField } from "../components/PopoverField.js";
 import { PickerButton, SettingsSelect, SuggestionInput } from "../components/SettingsSelect.js";
 import {
   BotFileLibraryCard,
-  BotFileStatePicker,
   SessionCreateButton,
 } from "../components/BotBindingTools.js";
 import type {
@@ -1040,6 +1039,34 @@ function NotifyTargetsEditor(props: {
   );
 }
 
+/** 密钥输入框（password 型 + 可切换显示）—— 机器人账号卡专用，
+ *  用户 2026-12-01 定案：secret 不得明文常显，但允许临时查看/替换。 */
+function SecretInput(props: {
+  value: string;
+  busy?: boolean;
+  placeholder: string;
+  onChange: (value: string) => void;
+}): React.JSX.Element {
+  const [show, setShow] = React.useState(false);
+  return (
+    <span className="secret-input-row">
+      <input
+        className="input"
+        type={show ? "text" : "password"}
+        autoComplete="off"
+        spellCheck={false}
+        value={props.value}
+        disabled={props.busy}
+        placeholder={props.placeholder}
+        onChange={(ev) => props.onChange(ev.target.value)}
+      />
+      <button type="button" className="rowBtn" disabled={props.busy} onClick={() => setShow((v) => !v)}>
+        {show ? "隐藏" : "显示"}
+      </button>
+    </span>
+  );
+}
+
 /** 绑定行草稿：personaPath / modePromptPath 在绑定级独立保存，
  *  这里用 UI 局部别名避免并行开发时对 panel/** 的重复声明。 */
 type BindingDraftRow = BotBindingsRead["bindings"][number] & {
@@ -1047,52 +1074,22 @@ type BindingDraftRow = BotBindingsRead["bindings"][number] & {
   modePromptPath?: string;
 };
 
-/** 一条绑定卡片（用户 m08493 截图反馈「页面也重做/优化」「优化样式」，2026-11-30 重排）：
- *  顶部摘要条（私聊/群徽标 + 号码 + 中文模式徽标 + 删除/更多操作），下方主编辑区
- *  （合并目标 / 模式 / 会话 / 人设 / 模式说明）；类型由合并目标自动决定，静默也只在会话候选中选择。
- *  字段、默认值与保存语义不变（m04768 定案）；「更多」折叠区独立浅背景面板。 */
+/** 一条绑定（用户 2026-12-01 定案：表格只留「目标 / 会话 / 模式」三列）。
+ *  摘要条、人设/模式说明选择器、唤醒词/定时折叠区全部移除；删除按钮留在行尾。
+ *  被移除的字段仍随整表保存原样回写（后端真源不变），后续重做绑定区再谈。 */
 function BindingRow(props: {
   row: BindingDraftRow;
-  index: number;
   busy: boolean;
-  files: Record<BotFileKind, BotFileEntry[]>;
-  onUploadFile: (kind: BotFileKind, file: File) => Promise<{ ok: boolean; message?: string }>;
   onCreateSession: (result: { sessionId: string; bindSaved: boolean; error?: string }) => Promise<{ ok: boolean; message?: string }>;
   onBound: () => void;
   onPatch: (patch: Partial<BindingDraftRow>) => void;
   onRemove: () => void;
-  setScheduleEvery: (fn: (prev: Record<number, string>) => Record<number, string>) => void;
 }): React.JSX.Element {
-  const [more, setMore] = React.useState(false);
   const [createdMsg, setCreatedMsg] = React.useState("");
   const kind = props.row.route.startsWith("group:") ? "group" : "private";
   const number = kind === "group" ? props.row.route.slice(6) : props.row.route.slice(8);
-  const scheduleOn = props.row.schedule !== null;
-  const everyText = props.row.schedule ? formatScheduleEvery(props.row.schedule.everySeconds) : "30m";
-  const modeLabel = props.row.mode === "chat" ? "聊天" : props.row.mode === "group-assistant" ? "助理" : "超级助理";
   return (
-    <li className="binding-row" key={props.index}>
-      {/* 顶部摘要条：摘要与操作固定一行，操作区不再与字段流式争位（m08493 优化样式）。 */}
-      <div className="binding-head">
-        <div className="binding-head-title">
-          <span className={`kind-badge${kind === "group" ? " is-group" : ""}`}>
-            {kind === "group" ? "群聊" : "好友"}
-          </span>
-          <span className="binding-number" title={props.row.route}>
-            {number}
-          </span>
-        </div>
-        <div className="binding-head-actions">
-          <span className="mode-badge">{modeLabel}</span>
-          <button type="button" className="rowBtn danger" disabled={props.busy} onClick={props.onRemove}>
-            删除
-          </button>
-          <button type="button" className="rowBtn" disabled={props.busy} onClick={() => setMore((v) => !v)}>
-            {more ? "收起" : "更多（唤醒词 / 定时）"}
-          </button>
-        </div>
-      </div>
-      {/* 类型由目标选择决定：顶部徽标与候选类型标识已足够，不再保留独立 Type 字段。 */}
+    <li className="binding-row binding-row-3col">
       <div className="binding-field-grid">
         <TargetPicker
           initialKind={kind}
@@ -1100,20 +1097,6 @@ function BindingRow(props: {
           onChange={({ kind: nextKind, id }) => props.onPatch({ route: `${nextKind}:${id}` })}
           busy={props.busy}
         />
-        <div className="binding-field">
-          <span>模式 / Mode</span>
-          <SettingsSelect
-            label="模式 / Mode"
-            value={props.row.mode}
-            busy={props.busy}
-            options={[
-              { value: "chat", label: "聊天", shortLabel: "聊天", description: "普通对话，按唤醒词或定时触发" },
-              { value: "group-assistant", label: "助理", shortLabel: "助理", description: "群聊助理，不开放跨会话权限" },
-              { value: "personal-assistant", label: "超级助理", shortLabel: "超级助理", description: "私聊超级助理，开放跨会话权限" },
-            ]}
-            onChange={(mode) => props.onPatch({ mode: mode as "chat" | "group-assistant" | "personal-assistant" })}
-          />
-        </div>
         <SessionPicker
           value={props.row.session}
           busy={props.busy}
@@ -1140,110 +1123,28 @@ function BindingRow(props: {
             props.onPatch({ session });
           }}
         />
-        {createdMsg ? <div className="picker-status">{createdMsg}</div> : null}
-        <div className="binding-field">
-          <span>人设</span>
-          <BotFileStatePicker
-            kind="persona"
-            label="人设"
-            value={props.row.personaPath}
-            files={props.files.persona}
+        <div className="binding-field binding-mode-field">
+          <span>模式 / Mode</span>
+          <SettingsSelect
+            label="模式 / Mode"
+            value={props.row.mode}
             busy={props.busy}
-            onUploadFile={(file) => props.onUploadFile("persona", file)}
-            onChange={(personaPath) => props.onPatch({ personaPath })}
-          />
-        </div>
-        <div className="binding-field">
-          <span>模式说明</span>
-          <BotFileStatePicker
-            kind="prompt"
-            label="模式说明"
-            value={props.row.modePromptPath}
-            files={props.files.prompt}
-            busy={props.busy}
-            onUploadFile={(file) => props.onUploadFile("prompt", file)}
-            onChange={(modePromptPath) => props.onPatch({ modePromptPath })}
+            popoverClassName="bot-popover"
+            options={[
+              { value: "chat", label: "聊天", shortLabel: "聊天" },
+              { value: "group-assistant", label: "助理", shortLabel: "助理" },
+              { value: "personal-assistant", label: "超级助理", shortLabel: "超级助理" },
+            ]}
+            onChange={(mode) => props.onPatch({ mode: mode as "chat" | "group-assistant" | "personal-assistant" })}
           />
         </div>
       </div>
-      {more ? (
-        <div className="binding-extra">
-          <div className="binding-extra-grid">
-            {props.row.mode !== "personal-assistant" ? (
-              <label className="binding-field">
-                <span>唤醒词（逗号分隔）</span>
-                <input
-                  className="input"
-                  placeholder="爱莉, 爱莉希雅"
-                  value={props.row.wakeWords.join(", ")}
-                  disabled={props.busy}
-                  onChange={(ev) =>
-                    props.onPatch({
-                      wakeWords: ev.target.value.split(/[,，、]/).map((w) => w.trim()).filter(Boolean),
-                    })
-                  }
-                />
-              </label>
-            ) : null}
-            {props.row.mode === "chat" ? (
-              <>
-                <label className="binding-field">
-                  <span>定时唤醒</span>
-                  <label className="setting-check">
-                    <input
-                      type="checkbox"
-                      className="checkInput"
-                      checked={scheduleOn}
-                      disabled={props.busy}
-                      onChange={(ev) =>
-                        props.onPatch({
-                          schedule: ev.target.checked
-                            ? {
-                                everySeconds: 1800,
-                                prompt: "（定时唤醒）现在主动说一句话，像平常一样自然。",
-                              }
-                            : null,
-                        })
-                      }
-                    />
-                    {scheduleOn ? "已开启" : "关闭"}
-                  </label>
-                </label>
-                {scheduleOn ? (
-                  <>
-                    <label className="binding-field">
-                      <span>间隔</span>
-                      <input
-                        className="input"
-                        placeholder="30m"
-                        value={everyText}
-                        disabled={props.busy}
-                        onChange={(ev) => props.setScheduleEvery((d) => ({ ...d, [props.index]: ev.target.value }))}
-                      />
-                    </label>
-                    <label className="binding-field">
-                      <span>提示词</span>
-                      <input
-                        className="input"
-                        value={props.row.schedule?.prompt ?? ""}
-                        disabled={props.busy}
-                        onChange={(ev) =>
-                          props.onPatch({
-                            schedule: {
-                              everySeconds: props.row.schedule?.everySeconds ?? 1800,
-                              prompt: ev.target.value,
-                            },
-                          })
-                        }
-                      />
-                    </label>
-                  </>
-                ) : null}
-              </>
-            ) : null}
-          </div>
-        </div>
-      ) : null}
+      {createdMsg ? <div className="picker-status">{createdMsg}</div> : null}
+      <div className="binding-row-actions">
+        <button type="button" className="rowBtn danger" disabled={props.busy} onClick={props.onRemove}>
+          删除
+        </button>
+      </div>
     </li>
   );
 }
@@ -1400,6 +1301,29 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     );
   }
 
+  /** bot 密钥行（password + 切换显示 + 已配置状态）—— 机器人账号卡专用。 */
+  function botSecretField(section: string, key: string, placeholder: string): React.JSX.Element | null {
+    const spec = botSpec(key);
+    if (!spec) return null;
+    const value = botDraft[section]?.[key] ?? "";
+    const configured = value.trim() !== "";
+    return (
+      <React.Fragment key={key}>
+        <span className="k">
+          {spec.label} <span className={`pill${configured ? " ok" : ""}`}>{configured ? "已配置" : "未配置"}</span>
+        </span>
+        <span className="v">
+          <SecretInput
+            value={value}
+            busy={busy}
+            placeholder={placeholder}
+            onChange={(next) => setBotValue(section, spec, next)}
+          />
+        </span>
+      </React.Fragment>
+    );
+  }
+
   /** bot spec 按完整键取（Bot 页新增键不在默认 botField 列表里）。 */
   function botSpec(key: string): SettingSpec | undefined {
     return botData?.specs.find((spec) => !spec.hidden && spec.key === key);
@@ -1477,18 +1401,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
       return { ok: true };
     } catch (e) {
       const message = `导入失败:${errText(e)}`;
-      setBotFilesMsg(message);
-      return { ok: false, message };
-    }
-  }
-
-  /** 绑定行选择器已完成上传，这里只刷新库列表；不要再次导入导致同名拒绝。 */
-  async function refreshUploadedBotFile(kind: BotFileKind): Promise<{ ok: boolean; message?: string }> {
-    try {
-      await refreshBotFiles(kind);
-      return { ok: true };
-    } catch (e) {
-      const message = `刷新文件库失败:${errText(e)}`;
       setBotFilesMsg(message);
       return { ok: false, message };
     }
@@ -2552,29 +2464,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   }
 
   /**
-   * Qoder 手动到期卡 —— 用户 m05365 定案:手动到期时间直接配在调度优先级页
-   * (P2 段语境),不复用 Bot 页(Bot 页本来也不渲染 bot.qoder.* 字段)。
-   * 键仍是 bot_setting 的 `bot.qoder.manualExpiry`(后端 viewExpiresAt 读取),
-   * 读写走 botDraft / setBotValue,保存与 Bot 页共用 saveBot()。
-   */
-  function qoderManualExpiryCard(): React.JSX.Element | null {
-    const spec = botData?.specs.find((s) => !s.hidden && s.key === "bot.qoder.manualExpiry");
-    if (!spec) return null;
-    return (
-      <section key="qoder-manual-expiry" className="card setting-card" id="qoder-manual-expiry">
-        <div className="card-head">
-          <h2>Qoder 手动到期</h2>
-        </div>
-        <div className="kv-grid kv-wide-grid">{botField("bot.qoder", spec)}</div>
-        <p className="hint">
-          积分用尽后展示的到期时间（格式 YYYY-MM-DD，可留空）。暂时优先级：手动配置值 → 临时补丁
-          → 上游参考值（用户 m05404）。
-        </p>
-      </section>
-    );
-  }
-
-  /**
    * 冷却卡 —— 供应商级冷却覆盖 + 逻辑模型成员（冷却分钟），合成一张。
    *
    * 2026-11 用户定案:
@@ -2853,6 +2742,66 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
             {activeTab === "bot" ? (
               botData ? (
                 <div className="settings-body bot-settings">
+                  {/* 机器人账号（用户 2026-12-01 定案）：dsh / yunzai 双机器人凭据并存，
+                      各一组 appId+secret；secret 走 password + 显示切换 + 已配置状态。 */}
+                  <section id="bot-accounts" className="card setting-card">
+                    <div className="card-head"><h2>机器人账号</h2></div>
+                    <div className="robot-accounts">
+                      <div className="robot-account-card">
+                        <div className="robot-account-head">
+                          <h3>dsh 机器人（助理）</h3>
+                          <span className={`pill${(botDraft["bot.channel"]?.["bot.channel.qqbot.appId"] ?? "").trim() !== "" ? " ok" : ""}`}>
+                            {(botDraft["bot.channel"]?.["bot.channel.qqbot.appId"] ?? "").trim() !== "" ? "已配置" : "未配置"}
+                          </span>
+                        </div>
+                        <div className="kv-grid">
+                          {botSpec("bot.channel.qqbot.appId") ? botField("bot.channel", botSpec("bot.channel.qqbot.appId")!) : null}
+                          {botSecretField("bot.channel", "bot.channel.qqbot.secret", "粘贴 dsh 机器人 ClientSecret")}
+                          {botSelectRow("bot.channel", "bot.channel.qqbot.persona", "聊天人设（default: 大肥鱼 deepseek-qq.md）", "（不注入）", personaOptions())}
+                        </div>
+                        {/* 群号 → group_openid 映射（用户 2026-12-01 定案）：官方群成员接口
+                            只认 group_openid；查不到映射的群签到只发汇总不列成员。 */}
+                        <div className="card-subhead"><h3>群号映射</h3></div>
+                        <div className="kv-grid">
+                          {botSpec("bot.channel.qqbot.groupMap") ? botField("bot.channel", botSpec("bot.channel.qqbot.groupMap")!) : null}
+                        </div>
+                        <p className="hint">
+                          形如 <code>{'{"123456789":"A1B2C3D4..."}'}</code>；官方群成员接口按 group_openid
+                          取成员，群号查不到映射时签到只发汇总不列成员。
+                        </p>
+                        {/* Markdown 回复开关（用户 2026-12-01 定案）：关闭=一律纯文本；
+                            开启时上游拒绝 Markdown 会自动降级，页面不再另做提示。 */}
+                        <div className="kv-grid">
+                          {botSpec("bot.channel.qqbot.markdown") ? botField("bot.channel", botSpec("bot.channel.qqbot.markdown")!) : null}
+                        </div>
+                        <p className="hint">关闭后一律用纯文本发送；开启时若上游拒绝 Markdown 会自动降级为纯文本。</p>
+                        <p className="hint">dsh 机器人只服务助理/超级助理模式；凭据缺失时该通道不连接。</p>
+                      </div>
+                      <div className="robot-account-card">
+                        <div className="robot-account-head">
+                          <h3>yunzai 机器人（聊天）</h3>
+                          <span className={`pill${(botDraft["bot.mhy"]?.["bot.mhy.qqbot.appId"] ?? "").trim() !== "" ? " ok" : ""}`}>
+                            {(botDraft["bot.mhy"]?.["bot.mhy.qqbot.appId"] ?? "").trim() !== "" ? "已配置" : "未配置"}
+                          </span>
+                        </div>
+                        <div className="kv-grid">
+                          {botSpec("bot.mhy.qqbot.appId") ? botField("bot.mhy", botSpec("bot.mhy.qqbot.appId")!) : null}
+                          {botSecretField("bot.mhy", "bot.mhy.qqbot.secret", "粘贴 yunzai 机器人 ClientSecret")}
+                        </div>
+                        <p className="hint">yunzai 机器人只服务聊天模式；聊天人设在下方 Yunzai 卡。</p>
+                      </div>
+                    </div>
+                    {/* 本地聊天接口令牌（用户 2026-12-01 定案）：yunzai 侧调
+                        POST /as-one/api/bot/chat 时带 x-as-one-bot-token；留空只放行 127.0.0.1。 */}
+                    <div className="card-subhead"><h3>本地聊天接口</h3></div>
+                    <div className="kv-grid">
+                      {botSecretField("bot.api", "bot.api.token", "留空 = 只允许 127.0.0.1 调用")}
+                    </div>
+                    <p className="hint">
+                      填了之后 yunzai 侧调用 <code>/as-one/api/bot/chat</code> 需带请求头{" "}
+                      <code>x-as-one-bot-token</code>；不填则只允许 127.0.0.1 调用。
+                    </p>
+                  </section>
                   {/* Notification Targets：私聊 / 群聊多目标，bot.notify.targets 是唯一设置入口（m08493）。
                       旧单 QQ 键仅由后端兼容读取，不在这里显示或迁移。 */}
                   <section id="bot-notify" className="card setting-card">
@@ -2877,7 +2826,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                         .filter((s) => !["bot.mhy.master", "bot.mhy.persona", "bot.mhy.workspace", "bot.mhy.notify.targets"].includes(s.key))
                         .map((s) => botField("bot.mhy", s))}
                       {botSpec("bot.mhy.workspace") ? botField("bot.mhy", botSpec("bot.mhy.workspace")!) : null}
-                      {botSelectRow("bot.mhy", "bot.mhy.persona", "聊天人设文件", "（不注入）", personaOptions())}
+                      {botSelectRow("bot.mhy", "bot.mhy.persona", "聊天人设（default: cyrene）", "（不注入）", personaOptions())}
                     </div>
                     <div className="card-subhead"><h3>通知接收目标（人+群）</h3></div>
                     <NotifyTargetsEditor
@@ -2889,18 +2838,19 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                     {mhyNotifyTargetsMsg ? <p className="hint">{mhyNotifyTargetsMsg}</p> : null}
                     <p className="hint">签到通知使用这里的目标；留空（无目标）则继承上方全局目标，显式删除后不再继承。</p>
                   </section>
-                  {/* 模式说明：三种模式各一段说明文本；助理/超级助理各可选人设（用户 2026-12-01 定案）。
-                      聊天人设统一由 Yunzai 卡的「聊天人设文件」承担（bot.mhy.persona）。 */}
+                  {/* 模式说明（用户 2026-12-01 定案）：三种模式各一段说明；助理/超级助理只提供
+                      「注入人设」开关（bot.mode.*.personaInject），不再选人设文件；
+                      聊天人设按机器人账号各自配置（bot.channel.qqbot.persona / bot.mhy.persona）。 */}
                   <section id="bot-modes" className="card setting-card">
                     <div className="card-head"><h2>模式说明</h2></div>
                     <div className="kv-grid">
                       {botTextareaRow("bot.mode", "bot.mode.chat.desc", "聊天 · 说明")}
                       {botTextareaRow("bot.mode", "bot.mode.assistant.desc", "助理 · 说明")}
-                      {botSelectRow("bot.mode", "bot.mode.assistant.persona", "助理 · 人设", "（不选择）", personaOptions())}
+                      {botSpec("bot.mode.assistant.personaInject") ? botField("bot.mode", botSpec("bot.mode.assistant.personaInject")!) : null}
                       {botTextareaRow("bot.mode", "bot.mode.super.desc", "超级助理 · 说明")}
-                      {botSelectRow("bot.mode", "bot.mode.super.persona", "超级助理 · 人设", "（不选择）", personaOptions())}
+                      {botSpec("bot.mode.super.personaInject") ? botField("bot.mode", botSpec("bot.mode.super.personaInject")!) : null}
                     </div>
-                    <p className="hint">说明文本会作为该模式的提示段注入投递；人设为空表示不注入。</p>
+                    <p className="hint">说明文本会作为该模式的提示段注入投递；助理/超级助理只决定「是否注入人设」，聊天人设按机器人账号各自配置。</p>
                   </section>
                   {/* 提示音：总开关 + 事件→音效映射（用户 m04768 定案，bot_setting 键 bot.chime.*）
                       ⚠️ 本卡片标签带「（内置名或音频文件路径）」长说明，比常规标签长
@@ -2938,15 +2888,11 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                               <BindingRow
                                 key={i}
                                 row={row}
-                                index={i}
                                 busy={busy}
-                                files={botFiles}
-                                onUploadFile={(kind) => refreshUploadedBotFile(kind)}
                                 onCreateSession={(result) => bindCurrentBinding(result.sessionId, row.route)}
                                 onBound={() => setPendingBind(null)}
                                 onPatch={(patch) => patchBinding(i, patch)}
                                 onRemove={() => removeBinding(i)}
-                                setScheduleEvery={setScheduleEveryDraft}
                               />
                             ))}
                           </ul>

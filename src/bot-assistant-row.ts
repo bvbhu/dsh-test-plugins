@@ -16,6 +16,9 @@ import { bindingFor, bindingPromptPrefixOf, chatKeyOf, loadBindings, resolveSess
 import type { BotBinding, BotBindMode } from "./bot-bindings.js";
 import { createRelay } from "./bot-relay.js";
 import type { RelayAgents, RelayRoute } from "./bot-relay.js";
+import { createPersonaInjector, readPersonaFileFromDir } from "./bot-persona-inject.js";
+import { asOneHome } from "./bot-bindings.js";
+import { join } from "node:path";
 
 export const name = "@bvbhu/as-one/bot-assistant";
 // bot-persona 注入（用户 2026-11-30 定案：三档模式均可选注入人设 —— assistant
@@ -43,7 +46,10 @@ function incomingText(f: AsOneBotFrame): string {
 }
 
 /** bot_setting 读取器窄投影（用户 2026-12-01 定案：模式说明/人设改读 bot_setting）。 */
-type BotSettingDb = { get(key: string): { v?: string | null } | undefined };
+type BotSettingDb = {
+	get(key: string): { v?: string | null } | undefined;
+	set?(key: string, value: string): void;
+};
 
 /** 从宿主 core 服务取 bot_setting；缺失返回 undefined（读不到按未配置处理）。 */
 function botSettingOf(ctx: Context): BotSettingDb | undefined {
@@ -86,6 +92,28 @@ export function apply(ctx: Context): void {
 				return undefined;
 			}
 		};
+		/**
+		 * 人设「完整注入一次」（用户 2026-12-01 定案）：助理/超级助理受
+		 * bot.mode.*.personaInject 开关控制；按会话记录 sha1 指纹，换人设/文件变了才重注入。
+		 */
+		const personaInjector = createPersonaInjector({
+			settings,
+			setSetting: (key, value) => {
+				try {
+					botSetting?.set?.(key, value);
+				} catch {
+					/* 写失败不阻断投递 */
+				}
+			},
+			readPersonaFile: (name) => readPersonaFileFromDir(join(asOneHome(), "personas"), name),
+		});
+		/** 两段前缀（模式说明 + 一次注入的人设段）。 */
+		const promptPrefixFor = (binding: BotBinding, sessionId: string): string =>
+			bindingPromptPrefixOf(binding, {
+				globalPersonaPrefix,
+				settings,
+				personaSegmentOverride: personaInjector.segmentFor(sessionId, binding.mode, "dsh", binding.personaPath),
+			});
 
 		/** 未绑定 / 未解析 / 被跳过只记一次日志（避免每条消息刷屏）。 */
 		const logged = new Map<string, number>();
@@ -134,7 +162,7 @@ export function apply(ctx: Context): void {
 			const sessionId = sessionOf(binding);
 			if (sessionId === "") return;
 			const target: RelayRoute = { kind: f.messageType, id: f.targetId };
-			void relay.deliver(sessionId, target, bindingPromptPrefixOf(binding, { globalPersonaPrefix, settings }) + incomingText(f)).catch((err: unknown) => {
+			void relay.deliver(sessionId, target, promptPrefixFor(binding, sessionId) + incomingText(f)).catch((err: unknown) => {
 				ctx.logger?.warn?.(`[as-one] bot-assistant deliver failed (${sessionId}):`, err);
 			});
 		});

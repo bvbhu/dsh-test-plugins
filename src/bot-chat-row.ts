@@ -32,20 +32,40 @@ import {
 	isChatWakeMode,
 } from "./bot-bindings.js";
 import type { BotBinding } from "./bot-bindings.js";
-import { createRelay } from "./bot-relay.js";
+import { createRelay, assistantTextOf } from "./bot-relay.js";
 import type { RelayAgents, RelayRoute } from "./bot-relay.js";
 import { createAutoSessions } from "./bot-auto-session.js";
 import { createBotSessionViaHost } from "./bot-session-host.js";
 import type { HostSessionDeps } from "./bot-session-host.js";
+import {
+	chatPersonaKeyOf,
+	createPersonaInjector,
+	readPersonaFileFromDir,
+} from "./bot-persona-inject.js";
+import type { BotSource } from "./bot-persona-inject.js";
+import { chatFrameOf, checkBotChatAuth, parseBotChatRequest } from "./bot-chat-api.js";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { asOneHome } from "./bot-bindings.js";
 
 export const name = "@bvbhu/as-one/bot-chat";
-export const inject = ["asOneBotChannel", "asOneBotConfig", "asOneBotPersona", "agents"];
+// webServer：注册聊天 HTTP 接口（用户 2026-12-01 定案：yunzai 机器人聊天走本机接口）。
+export const inject = ["asOneBotChannel", "asOneBotConfig", "asOneBotPersona", "agents", "webServer"];
 
 /** 定时唤醒巡检间隔。 */
 const SCHEDULE_TICK_MS = 30_000;
 
+/** 聊天 HTTP 接口路径（yunzai 侧插件调用）。 */
+export const CHAT_API_PATH = "/as-one/api/bot/chat";
+
+/** 接口回复等待上限（毫秒）：会话回合超时返回空回复，不挂住 yunzai 侧请求。 */
+const CHAT_API_WAIT_MS = 120_000;
+
 /** bot_setting 读取器窄投影（用户 2026-12-01 定案：模式说明/人设改读 bot_setting）。 */
-type BotSettingDb = { get(key: string): { v?: string | null } | undefined };
+type BotSettingDb = {
+	get(key: string): { v?: string | null } | undefined;
+	set?(key: string, value: string): void;
+};
 
 /** 从宿主 core 服务取 bot_setting；缺失返回 undefined（读不到按未配置处理）。 */
 function botSettingOf(ctx: Context): BotSettingDb | undefined {
@@ -177,13 +197,41 @@ export function apply(ctx: Context): void {
 		/** 人设段落（启用且文件可读时非空；chat 档投递前拼接；assistant 档不消费本行）。 */
 		const personaPrefixOf = (): string => (persona?.personaPrefix() ?? "");
 
+		/** bot_setting 写入（记录人设指纹；缺 set 时退化为每次注入）。 */
+		const setSetting = (key: string, value: string): void => {
+			try {
+				botSetting?.set?.(key, value);
+			} catch {
+				/* 写失败不阻断投递 */
+			}
+		};
+
+		/**
+		 * 人设「完整注入一次」（用户 2026-12-01 定案）：按会话记录 sha1 指纹，
+		 * 未注入/指纹变化才前置完整人设；换人设或文件内容变了会重注入。
+		 */
+		const personasDir = join(asOneHome(), "personas");
+		const personaInjector = createPersonaInjector({
+			settings,
+			setSetting,
+			readPersonaFile: (name) => readPersonaFileFromDir(personasDir, name),
+		});
+
 		/**
 		 * 绑定级两段提示词（用户 2026-11-30 定案，2026-12-01 修订）：模式说明读
 		 * bot.mode.*.desc、人设读 bot.mhy.persona（聊天档）→ 未配置回落全局默认；
 		 * 绑定级 personaPath / modePromptPath 仍最高优先。
+		 * 人设段由 personaInjector 决定「注入一次」；聊天人设按来源 bot 选键。
 		 */
-		const promptPrefixOf = (binding: BotBinding): string =>
-			bindingPromptPrefixOf(binding, { globalPersonaPrefix: personaPrefixOf, settings });
+		const promptPrefixOf = (binding: BotBinding, sessionId: string, bot: BotSource): string => {
+			const personaSegment = personaInjector.segmentFor(sessionId, binding.mode, bot, binding.personaPath);
+			return bindingPromptPrefixOf(binding, {
+				globalPersonaPrefix: personaPrefixOf,
+				settings,
+				bot,
+				personaSegmentOverride: personaSegment,
+			});
+		};
 
 		/** 未绑定 / 未解析 / 被跳过只记一次日志（避免每条消息刷屏）。 */
 		const logged = new Map<string, number>();
@@ -213,6 +261,27 @@ export function apply(ctx: Context): void {
 		const wakeWordsOf = (binding: BotBinding): string[] =>
 			binding.wakeWords.length > 0 ? binding.wakeWords : DEFAULT_WAKE_WORDS;
 
+		/**
+		 * 解析投递目标会话（用户 2026-12-01 定案）：
+		 * - 配置了 bot.mhy.workspace → 按「bot + 聊天对象」自动建/维护会话
+		 *   （两个机器人会话缓存互相隔离，不串）；
+		 * - 未配置/自动建失败 → 退回绑定会话。
+		 * 返回 { sessionId, autoKey }（autoKey 非空表示走了自动会话）。
+		 */
+		const resolveDeliverSession = async (
+			binding: BotBinding,
+			f: AsOneBotFrame,
+			bot: BotSource,
+		): Promise<{ sessionId: string; autoKey: string }> => {
+			const target: RelayRoute = { kind: f.messageType, id: f.targetId };
+			if (autoSessions.enabled()) {
+				const autoKey = `${bot}:${chatKeyOf(target.kind, target.id)}`;
+				const auto = await autoSessions.sessionFor(autoKey);
+				if (auto !== "") return { sessionId: auto, autoKey };
+			}
+			return { sessionId: sessionOf(binding), autoKey: "" };
+		};
+
 		const offInbound = (ctx as unknown as {
 			on(event: string, listener: (payload: unknown) => void): () => void;
 		}).on("asOne:bot-message", (frame: unknown) => {
@@ -238,52 +307,188 @@ export function apply(ctx: Context): void {
 			if (!woken) return;
 
 			const target: RelayRoute = { kind: f.messageType, id: f.targetId };
-			const deliverText = promptPrefixOf(binding) + incomingText(f);
-			// 用户 2026-12-01 定案：配置了聊天工作区 → 按聊天对象自动建/维护会话；
-			// 投递失败（归档/删除/损坏）→ 丢弃缓存重建后重试一次。
-			if (autoSessions.enabled()) {
-				const autoKey = chatKeyOf(f.messageType, f.targetId);
-				void (async () => {
-					let sessionId = await autoSessions.sessionFor(autoKey);
-					if (sessionId === "") {
-						// 自动会话不可用（能力缺失/建失败）→ 退回绑定会话，别把消息吞掉。
-						sessionId = sessionOf(binding);
-						if (sessionId === "") return;
+			const bot: BotSource = f.bot === "yunzai" ? "yunzai" : "dsh";
+			void (async () => {
+				const { sessionId, autoKey } = await resolveDeliverSession(binding, f, bot);
+				if (sessionId === "") return;
+				const deliverText = promptPrefixOf(binding, sessionId, bot) + incomingText(f);
+				try {
+					await relay.deliver(sessionId, target, deliverText);
+				} catch (err) {
+					if (autoKey === "") {
+						ctx.logger?.warn?.(`[as-one] bot-chat deliver failed (${sessionId}):`, err);
+						return;
 					}
+					// 自动会话归档/删除/损坏 → 丢弃缓存重建后重试一次（用户 2026-12-01 定案）。
+					autoSessions.invalidate(autoKey);
+					ctx.logger?.warn?.(`[as-one] bot-chat 自动会话投递失败，重建后重试（${autoKey}）：`, err);
+					const retry = await autoSessions.sessionFor(autoKey);
+					if (retry === "") return;
+					const retryText = promptPrefixOf(binding, retry, bot) + incomingText(f);
 					try {
-						await relay.deliver(sessionId, target, deliverText);
-					} catch (err) {
-						autoSessions.invalidate(autoKey);
-						ctx.logger?.warn?.(`[as-one] bot-chat 自动会话投递失败，重建后重试（${autoKey}）：`, err);
-						const retry = await autoSessions.sessionFor(autoKey);
-						if (retry === "") return;
-						try {
-							await relay.deliver(retry, target, deliverText);
-						} catch (err2) {
-							ctx.logger?.warn?.(`[as-one] bot-chat deliver failed (${retry}):`, err2);
-						}
+						await relay.deliver(retry, target, retryText);
+					} catch (err2) {
+						ctx.logger?.warn?.(`[as-one] bot-chat deliver failed (${retry}):`, err2);
 					}
-				})();
-				return;
-			}
-
-			const sessionId = sessionOf(binding);
-			if (sessionId === "") return;
-			void relay.deliver(sessionId, target, deliverText).catch((err: unknown) => {
-				ctx.logger?.warn?.(`[as-one] bot-chat deliver failed (${sessionId}):`, err);
-			});
+				}
+			})();
 		});
 
 		/** 会话事件 → 中继记账（回答只发回由 QQ 投递触发的回合）。 */
 		const offEvent = (ctx as unknown as {
 			on(event: string, listener: (session: unknown, event: unknown) => void): () => void;
 		}).on("session/event", (session: unknown, event: unknown) => {
-			const ev = event as { type?: string };
+			const ev = event as { type?: string; data?: { reason?: { kind?: unknown } } };
 			if (!ev?.type) return;
 			const ref = session as { id?: unknown; header?: { id?: unknown } } | null | undefined;
 			const sessionId = typeof ref?.header?.id === "string" ? ref.header.id : typeof ref?.id === "string" ? ref.id : "";
 			if (sessionId === "") return;
 			relay.onSessionEvent(sessionId, ev);
+			// 聊天 HTTP 接口的回复捕获（用户 2026-12-01 定案：接口返回回复文本）。
+			const waiter = apiWaiters.get(sessionId);
+			if (waiter) {
+				if (ev.type === "assistant/message") {
+					const text = assistantTextOf(ev as never);
+					if (text.trim() !== "") waiter.texts.push(text);
+				} else if (ev.type === "turn/end") {
+					const kind = ev.data?.reason?.kind;
+					settleWaiter(sessionId, kind === undefined || kind === null || kind === "completed");
+				}
+			}
+		});
+
+		/**
+		 * 聊天 HTTP 接口（用户 2026-12-01 定案，batch2 §三.1）：yunzai 机器人聊天
+		 * 走本机接口，复用本行绑定/唤醒/自动会话逻辑；返回本回合回复文本。
+		 * 最小鉴权：仅回环地址 + 可选 `bot.api.token`。
+		 */
+		const apiWaiters = new Map<
+			string,
+			{ texts: string[]; resolve: (t: string) => void; timer: ReturnType<typeof setTimeout> }
+		>();
+		const settleWaiter = (sessionId: string, ok: boolean): void => {
+			const w = apiWaiters.get(sessionId);
+			if (!w) return;
+			apiWaiters.delete(sessionId);
+			clearTimeout(w.timer);
+			w.resolve(ok ? w.texts.join("") : "");
+		};
+		const waitReply = (sessionId: string, timeoutMs = CHAT_API_WAIT_MS): Promise<string> =>
+			new Promise((resolve) => {
+				const timer = setTimeout(() => {
+					apiWaiters.delete(sessionId);
+					resolve("");
+				}, timeoutMs);
+				timer.unref?.();
+				apiWaiters.set(sessionId, { texts: [], resolve, timer });
+			});
+
+		const webServer = (ctx as unknown as {
+			webServer?: {
+				register(route: { kind: "exact"; path: string; handler: (req: unknown, res: unknown) => void }): () => void;
+			};
+		}).webServer;
+		const handleChatApi = async (reqRaw: unknown, resRaw: unknown): Promise<void> => {
+			type Req = {
+				method?: string;
+				headers?: Record<string, unknown>;
+				socket?: { remoteAddress?: string };
+				on(event: string, cb: (chunk?: unknown) => void): void;
+			};
+			type Res = { writeHead(code: number, headers?: Record<string, string>): void; end(body?: string): void };
+			const req = reqRaw as Req;
+			const res = resRaw as Res;
+			const reply = (status: number, body: unknown): void => {
+				res.writeHead(status, { "Content-Type": "application/json" });
+				res.end(JSON.stringify(body));
+			};
+			const auth = checkBotChatAuth({
+				remoteAddress: req.socket?.remoteAddress,
+				tokenHeader: typeof req.headers?.["x-as-one-bot-token"] === "string" ? String(req.headers["x-as-one-bot-token"]) : undefined,
+				configuredToken: settings("bot.api.token") ?? "",
+			});
+			if (!auth.ok) {
+				reply(auth.status, { ok: false, error: auth.error });
+				return;
+			}
+			if (String(req.method ?? "").toUpperCase() !== "POST") {
+				reply(405, { ok: false, error: "只支持 POST" });
+				return;
+			}
+			const rawBody = await new Promise<string>((resolve) => {
+				let text = "";
+				let done = false;
+				const finish = (): void => {
+					if (done) return;
+					done = true;
+					resolve(text);
+				};
+				req.on("data", (chunk?: unknown) => {
+					if (typeof chunk === "string") text += chunk;
+					else if (chunk instanceof Uint8Array) text += Buffer.from(chunk).toString("utf8");
+					if (text.length > 64 * 1024) finish();
+				});
+				req.on("end", finish);
+				req.on("error", finish);
+			});
+			let parsed: unknown;
+			try {
+				parsed = JSON.parse(rawBody);
+			} catch {
+				reply(400, { ok: false, error: "请求体不是合法 JSON" });
+				return;
+			}
+			const body = parseBotChatRequest(parsed);
+			if (!body.ok) {
+				reply(400, { ok: false, error: body.error });
+				return;
+			}
+			const request = body.request;
+			const route = chatKeyOf(request.target.kind, request.target.id);
+			const { bindings } = loadBindings();
+			const binding = bindingFor(bindings, route);
+			if (binding && !isChatWakeMode(binding.mode)) {
+				reply(409, { ok: false, error: `路由 ${route} 不是聊天档（当前 ${binding.mode}），请走对应通道` });
+				return;
+			}
+			const botKey = `${request.bot}:${route}`;
+			let sessionId = "";
+			if (autoSessions.enabled()) sessionId = await autoSessions.sessionFor(botKey);
+			if (sessionId === "" && binding) sessionId = sessionOf(binding);
+			if (sessionId === "") {
+				reply(404, { ok: false, error: `路由 ${route} 未绑定会话且未配置聊天工作区（bot.mhy.workspace）` });
+				return;
+			}
+			const prefix = binding ? promptPrefixOf(binding, sessionId, request.bot) : "";
+			const frame = chatFrameOf(request);
+			const pendingReply = waitReply(sessionId);
+			const delivered = await relay.deliver(sessionId, { kind: request.target.kind, id: request.target.id }, prefix + incomingText(frame));
+			if (!delivered) {
+				settleWaiter(sessionId, false);
+				reply(502, { ok: false, error: "投递失败：会话不可用" });
+				return;
+			}
+			const replyText = await pendingReply;
+			if (replyText.trim() === "") {
+				reply(200, { ok: false, error: "会话本回合没有产生回复（超时或回合失败）" });
+				return;
+			}
+			reply(200, { ok: true, reply: replyText });
+		};
+		const disposeRoute = webServer?.register({
+			kind: "exact",
+			path: CHAT_API_PATH,
+			handler: (req, res) => {
+				void handleChatApi(req, res).catch((err: unknown) => {
+					ctx.logger?.warn?.("[as-one] bot-chat HTTP 接口异常:", err);
+					try {
+						(res as { writeHead(code: number, headers?: Record<string, string>): void; end(body?: string): void }).writeHead(500, {
+							"Content-Type": "application/json",
+						});
+						(res as { end(body?: string): void }).end(JSON.stringify({ ok: false, error: "内部错误" }));
+					} catch {}
+				});
+			},
 		});
 
 		/** 定时唤醒：内存里记每个路由上次触发时间（重启后从启动时刻起算）。 */
@@ -308,7 +513,7 @@ export function apply(ctx: Context): void {
 					if (sessionId === "") continue;
 					lastFired.set(binding.route, now);
 					void relay
-						.deliver(sessionId, target, promptPrefixOf(binding) + binding.schedule.prompt)
+						.deliver(sessionId, target, promptPrefixOf(binding, sessionId, "dsh") + binding.schedule.prompt)
 						.catch((err: unknown) => {
 							ctx.logger?.warn?.(`[as-one] bot-chat scheduled wake failed (${binding.route}):`, err);
 						});
@@ -323,6 +528,8 @@ export function apply(ctx: Context): void {
 			clearInterval(timer);
 			offInbound();
 			offEvent();
+			disposeRoute?.();
+			for (const sessionId of [...apiWaiters.keys()]) settleWaiter(sessionId, false);
 			relay.dispose();
 		};
 	}, "@bvbhu/as-one/bot-chat: bound chat sessions");

@@ -144,7 +144,7 @@ describe("bot_setting 读写", () => {
     expect([...setting.rows.keys()].some((k) => k.startsWith("bot."))).toBe(false);
   });
 
-  it("getBotSettings 按两段段名分组（bot.mhy / bot.mode / bot.notify / bot.persona / bot.chime）", async () => {
+  it("getBotSettings 按两段段名分组（bot.api / bot.channel / bot.mhy / bot.mode / bot.notify / bot.persona / bot.chime）", async () => {
     // 回归：段名曾按第一个点截断，全部落进 "bot"，而设置页按 bot.mhy 读值
     // → 所有 Bot 字段显示为空（用户 m01738 截图的空表单）。
     const botSetting = makeRepo({ "bot.mhy.yunzai.port": "2537" });
@@ -153,6 +153,8 @@ describe("bot_setting 读写", () => {
     const read = await dom.methods.getBotSettings();
 
     expect(Object.keys(read.sections).sort()).toEqual([
+      "bot.api",
+      "bot.channel",
       "bot.chime",
       "bot.mhy",
       "bot.mode",
