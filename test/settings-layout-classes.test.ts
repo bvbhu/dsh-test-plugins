@@ -32,7 +32,10 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).not.toContain(`className="kv-grid persona-grid"`);
     expect(panelTs).not.toContain(`id="bot-persona"`);
     // 人设能力仍由机器人账号卡（两个聊天人设下拉）+ 模式说明卡注入开关承担。
-    expect(panelTs).toContain("聊天人设（default: 大肥鱼 deepseek-qq.md）");
+    // dsh 子卡标签去掉了 default 括注（2026-12-01 标注 1：括注与下拉重叠），
+    // Yunzai 卡保持「聊天人设（default: cyrene）」不变。
+    expect(panelTs).toContain('botSelectRow("bot.channel", "bot.channel.qqbot.persona", "聊天人设"');
+    expect(panelTs).not.toContain("聊天人设（default: 大肥鱼 deepseek-qq.md）");
     expect(panelTs).toContain("聊天人设（default: cyrene）");
     expect(panelTs).toContain("bot.mode.assistant.personaInject");
   });
@@ -121,11 +124,13 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).not.toContain('? "Chat"');
     expect(panelTs).not.toContain('? "Assistant"');
     expect(panelTs).not.toContain('? "Super Assistant"');
-    // 目标选择继续写 private/group route；通知目标行三列布局保留。
+    // 目标选择继续写 private/group route；通知目标编辑器已下线（2026-12-01 标注 8/3），
+    // 这里改为断言旧布局类与组件都不再回归。
     expect(panelTs).toContain("setKind(item.kind)");
     expect(panelTs).toContain('route: `${nextKind}:${id}`');
-    expect(css).toContain("grid-template-columns: minmax(180px, 1fr) minmax(150px, 0.7fr) auto;");
-    expect(css).toMatch(/\.notify-target-row > \.rowBtn\.danger \{\s*grid-column: 3;/);
+    expect(css).not.toContain(".notify-target-row");
+    expect(css).not.toContain(".notify-target-toolbar");
+    expect(panelTs).not.toContain("NotifyTargetsEditor");
   });
 
   it("弹层用 document capture 关闭外点，并把完整锚点热区视为内部", () => {
@@ -171,11 +176,11 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).toContain('value: "chat"');
     expect(panelTs).toContain('value: "group-assistant"');
     expect(panelTs).toContain('value: "personal-assistant"');
-    expect(panelTs).toContain('id="bot-notify"');
-    expect(panelTs).toContain("Notification Targets");
-    // 2026-12-01 用户定案：Yunzai 卡重新引入「主人」语义（bot.mhy.master），
-    // 旧的 bot.owner.qq / ownerQQ 键仍不得回归。
-    expect(panelTs).toContain("主人");
+    // 全局通知卡与「主人 QQ」行已移除（2026-12-01 标注 8/1）：键仍在后端真源，
+    // 页面不再渲染；bot.owner.qq / ownerQQ 键也仍不得回归。
+    expect(panelTs).not.toContain('id="bot-notify"');
+    expect(panelTs).not.toContain("Notification Targets");
+    expect(panelTs).not.toContain('botSpec("bot.mhy.master")');
     expect(panelTs).not.toContain("群助理");
     expect(panelTs).not.toContain("个人助理");
     expect(panelTs).not.toContain('botSpecsOf("bot.owner")');
@@ -208,17 +213,21 @@ describe("设置页长标签卡片布局类", () => {
   });
 
   it("第二批：双机器人账号、按账号人设、助理/超级助理只留注入开关（2026-12-01）", () => {
-    // 机器人账号卡：dsh / yunzai 各一组 appId+secret；secret 为 password + 显示切换。
+    // 机器人账号卡：dsh / yunzai 各一组 appId+secret；secret 恒为 password（无「显示」按钮）。
     expect(panelTs).toContain('id="bot-accounts"');
-    expect(panelTs).toContain("dsh 机器人（助理）");
-    expect(panelTs).toContain("yunzai 机器人（聊天）");
-    expect(panelTs).toContain("secret-input-row");
-    expect(panelTs).toContain('type={show ? "text" : "password"}');
+    expect(panelTs).toContain("<h3>dsh 机器人</h3>");
+    expect(panelTs).toContain("<h3>yunzai 机器人</h3>");
+    expect(panelTs).not.toContain("dsh 机器人（助理）");
+    expect(panelTs).not.toContain("yunzai 机器人（聊天）");
+    expect(panelTs).toContain('type="password"');
+    expect(panelTs).not.toContain('type={show ? "text" : "password"}');
+    expect(panelTs).not.toContain("secret-input-row");
+    expect(panelTs).not.toContain('"隐藏"');
     expect(panelTs).toContain("已配置");
     expect(panelTs).toContain("未配置");
-    // 人设按账号：Yunzai 卡（cyrene）/ dsh 子卡（大肥鱼 deepseek-qq.md）。
+    // 人设按账号：dsh 子卡只留「聊天人设」；Yunzai 卡保留（default: cyrene）。
     expect(panelTs).toContain("聊天人设（default: cyrene）");
-    expect(panelTs).toContain("聊天人设（default: 大肥鱼 deepseek-qq.md）");
+    expect(panelTs).not.toContain("聊天人设（default: 大肥鱼 deepseek-qq.md）");
     // 助理/超级助理只留「注入人设」开关，不再有选人设下拉。
     expect(panelTs).toContain("bot.mode.assistant.personaInject");
     expect(panelTs).toContain("bot.mode.super.personaInject");
@@ -239,6 +248,14 @@ describe("设置页长标签卡片布局类", () => {
     }
     // 保存按钮文案保持「保存本页设置」。
     expect(panelTs).toContain("保存本页设置");
+    // 标签去重（2026-12-01 EditHere 标注 2/3/5）：机器人账号卡 H3 已写明 dsh / yunzai，
+    // 行标签不再带通道前缀；令牌标签缩为「令牌」，回环语义留在页面 hint 里。
+    expect(constants.match(/label: "AppID"/g)).toHaveLength(2);
+    expect(constants.match(/label: "ClientSecret"/g)).toHaveLength(2);
+    expect(constants).not.toContain("机器人 · AppID");
+    expect(constants).not.toContain("机器人 · ClientSecret");
+    expect(constants).toContain('label: "令牌"');
+    expect(constants).not.toContain('label: "本地聊天接口令牌');
     // 本地聊天接口令牌（用户 2026-12-01）：password 型、可空、标注 header 与回环默认。
     expect(panelTs).toContain("bot.api.token");
     expect(panelTs).toContain("x-as-one-bot-token");
@@ -249,9 +266,10 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).not.toContain("bot.channel.qqbot.groupMap");
     expect(panelTs).not.toContain("群号映射");
     expect(constants).not.toContain('key: "bot.channel.qqbot.groupMap"');
-    // Markdown 回复开关（用户 2026-12-01）：bool 缺省开，文案说明自动降级。
+    // Markdown 回复开关（用户 2026-12-01）：bool 缺省开；两条灰字说明已按标注 4 删除，
+    // 因此页面不再出现「会自动降级为纯文本」这类提示文案。
     expect(panelTs).toContain("bot.channel.qqbot.markdown");
-    expect(panelTs).toContain("会自动降级为纯文本");
+    expect(panelTs).not.toContain("会自动降级为纯文本");
     expect(constants).toContain('key: "bot.channel.qqbot.markdown"');
   });
 
@@ -308,6 +326,17 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).toContain("window.confirm");
     expect(botToolsTs).toContain("autoFocus");
     expect(css).toContain(".session-field.invalid .input");
+  });
+
+  it("模式说明三项默认文本（2026-12-01 第 2 张标注 4，原文照抄）", () => {
+    const constants = readFileSync(join(here, "..", "panel", "constants.ts"), "utf8");
+    for (const text of [
+      "聊天模式：只聊天，不动工具、不读写文件、不跑命令。一次回复就是一条 QQ 消息，会话结束前必须把要说的话回完；需要查资料请让用户切到助理模式。",
+      "助理模式：工具全开（读写文件、搜索、命令、网页、子代理），可以先干活再回。会话结束前必须回一条消息说明结果，否则用户会以为卡死。",
+      "超级助理模式：工具全开，可自主改文件、跑长任务。长任务先回一句「已开工」，结束前必须回最终结果。",
+    ]) {
+      expect(constants).toContain(`def: "${text}"`);
+    }
   });
 
   it("图片压缩（image 段）在设置页有渲染入口且能进 client 产物", () => {

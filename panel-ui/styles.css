@@ -4839,60 +4839,8 @@ body {
   width: 100%;
   background: var(--surface-input);
 }
-/* Notification Targets：目标选择已自动携带好友/群聊类型，不再单列 Type；
-   只保留目标与备注两列，删除按钮独立一列，窄屏自动折为两列/单列。 */
-.notify-target-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-.notify-target-row {
-  display: grid;
-  grid-template-columns: minmax(180px, 1fr) minmax(150px, 0.7fr) auto;
-  align-items: end;
-  gap: 10px 12px;
-  padding: 10px 12px;
-  border: 1px solid var(--border-soft);
-  border-radius: 8px;
-  background: var(--surface-layer);
-}
-.notify-target-row > .rowBtn {
-  height: 32px;
-}
-/* 目标 / 备注列都可能含 rowBtn；删除按钮必须落在最后一列，
-   不能与 TargetPicker 内部绝对定位的浏览按钮共用 grid-column:3。 */
-.notify-target-row > .rowBtn.danger {
-  grid-column: 3;
-}
-@media (max-width: 900px) {
-  .notify-target-row {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .notify-target-row > .rowBtn.danger {
-    grid-column: 2;
-    justify-self: end;
-  }
-}
-@media (max-width: 560px) {
-  .notify-target-row {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .notify-target-row > .rowBtn.danger {
-    grid-column: auto;
-    justify-self: stretch;
-  }
-}
-/* 通知目标编辑器工具行（全局 / Yunzai 两份共用，2026-12-01）。 */
-.notify-target-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 10px;
-}
+/* Notification Targets 编辑器已下线（用户 2026-12-01 EditHere 标注 8/3）：
+   全局卡与 Yunzai 子块连同 .notify-target-* 规则一起移除，目标改由 QQ `#绑定` 登记。 */
 /* 卡内小节标题（Yunzai 卡里的「通知接收目标（人+群）」）。 */
 .card-subhead {
   margin: 14px 0 8px;
@@ -4960,17 +4908,8 @@ body {
   font-size: 13px;
   font-weight: 600;
 }
-/* 密钥行：输入框 + 显示/隐藏按钮同一行。 */
-.secret-input-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-.secret-input-row > .input {
-  flex: 1 1 auto;
-  min-width: 0;
-}
+/* 密钥行：恒为 password 的单输入框，「显示/隐藏」按钮已按用户 2026-12-01 定案移除，
+   .secret-input-row 包装层随之删除（不再有任何明文回显路径）。 */
 /* 会话绑定三列（目标 / 会话 / 模式）：宽屏一行三列，删除按钮落到行尾。 */
 .binding-row-3col .binding-field-grid {
   grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));

@@ -513,19 +513,19 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
   // 模式说明文本：替换原提示词文件（prompts）逻辑，三种模式各自一段说明。
   {
     key: "bot.mode.chat.desc",
-    def: "",
+    def: "聊天模式：只聊天，不动工具、不读写文件、不跑命令。一次回复就是一条 QQ 消息，会话结束前必须把要说的话回完；需要查资料请让用户切到助理模式。",
     kind: "str",
     label: "模式说明 · 聊天",
   },
   {
     key: "bot.mode.assistant.desc",
-    def: "",
+    def: "助理模式：工具全开（读写文件、搜索、命令、网页、子代理），可以先干活再回。会话结束前必须回一条消息说明结果，否则用户会以为卡死。",
     kind: "str",
     label: "模式说明 · 助理",
   },
   {
     key: "bot.mode.super.desc",
-    def: "",
+    def: "超级助理模式：工具全开，可自主改文件、跑长任务。长任务先回一句「已开工」，结束前必须回最终结果。",
     kind: "str",
     label: "模式说明 · 超级助理",
   },
@@ -546,16 +546,18 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
   // dsh 机器人（原 SL，1906587396）凭据 + 聊天人设；yunzai 机器人（1905667918）
   // 凭据。凭据只存 bot_setting / UI，绝不写死代码或测试。
   {
+    // 行标签去重（用户 2026-12-01 EditHere 第 1 张标注 2/3）：机器人账号卡的 H3 已写明
+    // dsh / yunzai，标签再带通道前缀会挤压控件，这里只留字段名。
     key: "bot.channel.qqbot.appId",
     def: "",
     kind: "str",
-    label: "dsh 机器人 · AppID",
+    label: "AppID",
   },
   {
     key: "bot.channel.qqbot.secret",
     def: "",
     kind: "str",
-    label: "dsh 机器人 · ClientSecret",
+    label: "ClientSecret",
   },
   {
     key: "bot.channel.qqbot.persona",
@@ -579,13 +581,13 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
     key: "bot.mhy.qqbot.appId",
     def: "",
     kind: "str",
-    label: "yunzai 机器人 · AppID",
+    label: "AppID",
   },
   {
     key: "bot.mhy.qqbot.secret",
     def: "",
     kind: "str",
-    label: "yunzai 机器人 · ClientSecret",
+    label: "ClientSecret",
   },
   // 本地聊天接口令牌（用户 2026-12-01 定案）：yunzai 侧调 POST /as-one/api/bot/chat
   // 时带请求头 x-as-one-bot-token；留空则只允许 127.0.0.1 回环调用。
@@ -593,7 +595,9 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
     key: "bot.api.token",
     def: "",
     kind: "str",
-    label: "本地聊天接口令牌（空=仅回环地址放行）",
+    // 标签只留「令牌」：完整名「本地聊天接口令牌（空=仅回环地址放行）」长于 172px
+    // 标签列会压到输入框；回环语义写在页面 hint 里（用户 2026-12-01 标注 5）。
+    label: "令牌",
   },
   // 助理/超级助理只提供「是否注入人设」开关（用户 2026-12-01 定案）；人设文件
   // 仍由 bot.mode.*.persona 承载（可空），但 UI 不再提供选择下拉。

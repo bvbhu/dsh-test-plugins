@@ -402,23 +402,6 @@ function shortWorkspace(cwd: string): string {
   return seg && seg.trim() !== "" ? seg : cwd;
 }
 
-/** 与 loadBot 同款的容错解析：只保留 private/group 目标，供保存时比较。 */
-function parseNotifyTargetDraft(raw: string): Array<{ kind: "private" | "group"; id: string; remark: string }> | null {
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return null;
-    return parsed.flatMap((item): Array<{ kind: "private" | "group"; id: string; remark: string }> => {
-      if (item === null || typeof item !== "object") return [];
-      const row = item as Record<string, unknown>;
-      const kind = row.kind === "group" ? "group" : row.kind === "private" ? "private" : null;
-      if (kind === null) return [];
-      return [{ kind, id: String(row.id ?? "").trim(), remark: String(row.remark ?? "") }];
-    });
-  } catch {
-    return null;
-  }
-}
-
 /** SL 列表短缓存：同一页多个绑定/通知目标共用一次读取，避免打开 Bot 页时并发刷 SL。 */
 let botTargetsCache: { at: number; value: BotTargetList } | null = null;
 let botTargetsInflight: Promise<BotTargetList> | null = null;
@@ -977,99 +960,30 @@ function SessionPicker(props: {
   );
 }
 
-/** 通知接收目标编辑器（人+群）—— 全局 bot.notify.targets 与 Yunzai 独立的
- *  bot.mhy.notify.targets 共用同一套行（用户 2026-12-01 定案：复用现有组件）。 */
-function NotifyTargetsEditor(props: {
-  rows: Array<{ kind: "private" | "group"; id: string; remark: string }>;
-  onChange: React.Dispatch<React.SetStateAction<Array<{ kind: "private" | "group"; id: string; remark: string }>>>;
-  busy: boolean;
-  emptyHint: string;
-}): React.JSX.Element {
-  return (
-    <>
-      <div className="notify-target-toolbar">
-        <button
-          type="button"
-          className="rowBtn"
-          disabled={props.busy}
-          onClick={() => props.onChange((rows) => [...rows, { kind: "private", id: "", remark: "" }])}
-        >
-          ＋ 添加目标
-        </button>
-      </div>
-      {props.rows.length === 0 ? (
-        <div className="hint">{props.emptyHint}</div>
-      ) : (
-        <ul className="notify-target-list">
-          {props.rows.map((target, index) => (
-            <li key={index} className="notify-target-row">
-              <TargetPicker
-                initialKind={target.kind}
-                value={target.id}
-                busy={props.busy}
-                onChange={({ kind, id, remark }) =>
-                  props.onChange((rows) =>
-                    rows.map((row, i) =>
-                      i === index ? { ...row, kind, id, remark: id.trim() === "" ? row.remark : (remark ?? row.remark) } : row,
-                    ),
-                  )
-                }
-              />
-              <label className="binding-field">
-                <span>备注</span>
-                <input
-                  className="input"
-                  placeholder="可选，仅用于显示"
-                  value={target.remark}
-                  disabled={props.busy}
-                  onChange={(ev) =>
-                    props.onChange((rows) =>
-                      rows.map((row, i) => (i === index ? { ...row, remark: ev.target.value } : row)),
-                    )
-                  }
-                />
-              </label>
-              <button
-                type="button"
-                className="rowBtn danger"
-                disabled={props.busy}
-                onClick={() => props.onChange((rows) => rows.filter((_, i) => i !== index))}
-              >
-                删除
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
-    </>
-  );
-}
+/* 通知接收目标编辑器（人+群）已随全局/Yunzai 两张卡一起下线（用户 2026-12-01
+   EditHere 标注 8/3）。bot.notify.targets 与 bot.mhy.notify.targets 仍是后端真源，
+   改由 QQ `#绑定` 命令自动登记，页面不再有编辑入口。 */
 
-/** 密钥输入框（password 型 + 可切换显示）—— 机器人账号卡专用，
- *  用户 2026-12-01 定案：secret 不得明文常显，但允许临时查看/替换。 */
+/** 密钥输入框（恒为 password 型）—— 机器人账号卡专用。
+ *  用户 2026-12-01 定案（EditHere 标注 10/11）：移除「显示」按钮，页面不再有任何
+ *  明文回显路径；替换密钥直接覆盖输入框内容即可。 */
 function SecretInput(props: {
   value: string;
   busy?: boolean;
   placeholder: string;
   onChange: (value: string) => void;
 }): React.JSX.Element {
-  const [show, setShow] = React.useState(false);
   return (
-    <span className="secret-input-row">
-      <input
-        className="input"
-        type={show ? "text" : "password"}
-        autoComplete="off"
-        spellCheck={false}
-        value={props.value}
-        disabled={props.busy}
-        placeholder={props.placeholder}
-        onChange={(ev) => props.onChange(ev.target.value)}
-      />
-      <button type="button" className="rowBtn" disabled={props.busy} onClick={() => setShow((v) => !v)}>
-        {show ? "隐藏" : "显示"}
-      </button>
-    </span>
+    <input
+      className="input"
+      type="password"
+      autoComplete="off"
+      spellCheck={false}
+      value={props.value}
+      disabled={props.busy}
+      placeholder={props.placeholder}
+      onChange={(ev) => props.onChange(ev.target.value)}
+    />
   );
 }
 
@@ -1194,13 +1108,10 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   const [botFilesMsg, setBotFilesMsg] = React.useState("");
   /** 定时间隔的输入草稿：按行存人读文案（30m / 2h / 1d），保存时再解析成秒。 */
   const [scheduleEveryDraft, setScheduleEveryDraft] = React.useState<Record<number, string>>({});
-  /** Notification Targets 草稿：仅编辑 specs 暴露的 bot.notify.targets，旧单 QQ 键不在 UI 显示。 */
-  const [notifyTargets, setNotifyTargets] = React.useState<Array<{ kind: "private" | "group"; id: string; remark: string }>>([]);
-  const [notifyTargetsMsg, setNotifyTargetsMsg] = React.useState("");
-  /** Yunzai 独立通知目标（bot.mhy.notify.targets，2026-12-01 定案）：空数组=尊重删空，
-   *  缺键=回退全局目标；与全局编辑器同组件、独立草稿。 */
-  const [mhyNotifyTargets, setMhyNotifyTargets] = React.useState<Array<{ kind: "private" | "group"; id: string; remark: string }>>([]);
-  const [mhyNotifyTargetsMsg, setMhyNotifyTargetsMsg] = React.useState("");
+  // 通知接收目标编辑器已从设置页下线（用户 2026-12-01 EditHere 标注 8/3：全局卡
+  // 「整体移除」、Yunzai 子块「暂时移除，因为做不了」）。bot.notify.targets /
+  // bot.mhy.notify.targets 仍是后端真源，改由 QQ `#绑定` 命令自动登记，页面不再
+  // 提供入口，也不再提交这两个键。
 
   const [keyCopied, setKeyCopied] = React.useState(false);
 
@@ -1230,21 +1141,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
       setBotData(r);
       const next = cloneSections(r.sections);
       setBotDraft(next);
-      // 只展示用户配置的通知目标；旧键仅由后端兼容读取，不在 UI 迁移/显示（m08493）。
-      const raw = next["bot.notify"]?.["bot.notify.targets"] ?? "[]";
-      const parsedTargets = parseNotifyTargetDraft(raw);
-      setNotifyTargets(parsedTargets ?? []);
-      setNotifyTargetsMsg(
-        parsedTargets === null ? "现有 Notification Targets 不是合法目标数组；添加目标并保存后将重建。" : "",
-      );
-      // Yunzai 独立目标（bot.mhy.notify.targets）：缺键 → 空数组=继承全局，
-      // 这里只做回显，保存时才写；坏 JSON 按「需重建」提示。
-      const rawMhy = next["bot.mhy"]?.["bot.mhy.notify.targets"] ?? "[]";
-      const parsedMhy = parseNotifyTargetDraft(rawMhy);
-      setMhyNotifyTargets(parsedMhy ?? []);
-      setMhyNotifyTargetsMsg(
-        parsedMhy === null ? "现有 Yunzai 通知目标不是合法数组；添加目标并保存后将重建。" : "",
-      );
     } catch (e) {
       setErr(`读取 Bot 配置失败:${errText(e)}`);
     }
@@ -1307,8 +1203,10 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     );
   }
 
-  /** bot 密钥行（password + 切换显示 + 已配置状态）—— 机器人账号卡专用。 */
-  function botSecretField(section: string, key: string, placeholder: string): React.JSX.Element | null {
+  /** bot 密钥行（password + 已配置状态）—— 机器人账号卡专用。
+   *  `showStatus=false` 时只渲染标签与输入框（本地聊天接口令牌那一行，标注 5 后半句
+   *  要求删掉「已配置/未配置」灰字）。 */
+  function botSecretField(section: string, key: string, placeholder: string, showStatus = true): React.JSX.Element | null {
     const spec = botSpec(key);
     if (!spec) return null;
     const value = botDraft[section]?.[key] ?? "";
@@ -1316,7 +1214,8 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     return (
       <React.Fragment key={key}>
         <span className="k">
-          {spec.label} <span className={`pill${configured ? " ok" : ""}`}>{configured ? "已配置" : "未配置"}</span>
+          {spec.label}
+          {showStatus ? <span className={`pill${configured ? " ok" : ""}`}>{configured ? "已配置" : "未配置"}</span> : null}
         </span>
         <span className="v">
           <SecretInput
@@ -1625,46 +1524,12 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
         if (JSON.stringify(botDraft[section][key]) !== JSON.stringify(orig[key])) n++;
       }
     }
-    const originalTargets = botData.sections["bot.notify"]?.["bot.notify.targets"] ?? "[]";
-    const parsedOriginalTargets = parseNotifyTargetDraft(originalTargets);
-    if (parsedOriginalTargets === null || JSON.stringify(notifyTargets) !== JSON.stringify(parsedOriginalTargets)) n++;
-    const originalMhyTargets = botData.sections["bot.mhy"]?.["bot.mhy.notify.targets"] ?? "[]";
-    const parsedOriginalMhy = parseNotifyTargetDraft(originalMhyTargets);
-    if (parsedOriginalMhy === null || JSON.stringify(mhyNotifyTargets) !== JSON.stringify(parsedOriginalMhy)) n++;
     return n;
   }
 
   /** 保存 Bot 配置(独立端点,不碰 setting 表)。 */
   async function saveBot(): Promise<void> {
-    const invalidNotifyIndex = notifyTargets.findIndex((target) => target.id.trim() === "");
-    if (invalidNotifyIndex >= 0) {
-      setMsg(`通知目标第 ${invalidNotifyIndex + 1} 条未填写 ID`);
-      return;
-    }
-    const invalidMhyIndex = mhyNotifyTargets.findIndex((target) => target.id.trim() === "");
-    if (invalidMhyIndex >= 0) {
-      setMsg(`Yunzai 通知目标第 ${invalidMhyIndex + 1} 条未填写 ID`);
-      return;
-    }
     const payload = botChangedPayload();
-    // Notification Targets 用专用编辑器写同一 bot_setting 键，仍走原保存端点（m08493）。
-    const originalTargets = botData?.sections["bot.notify"]?.["bot.notify.targets"] ?? "[]";
-    const parsedOriginalTargets = parseNotifyTargetDraft(originalTargets);
-    if (parsedOriginalTargets === null || JSON.stringify(notifyTargets) !== JSON.stringify(parsedOriginalTargets)) {
-      payload["bot.notify"] = {
-        ...(payload["bot.notify"] ?? {}),
-        "bot.notify.targets": JSON.stringify(notifyTargets),
-      };
-    }
-    // Yunzai 独立目标（用户 2026-12-01）：与全局同编辑器；空数组=尊重删空（不回退）。
-    const originalMhyTargets = botData?.sections["bot.mhy"]?.["bot.mhy.notify.targets"] ?? "[]";
-    const parsedOriginalMhy = parseNotifyTargetDraft(originalMhyTargets);
-    if (parsedOriginalMhy === null || JSON.stringify(mhyNotifyTargets) !== JSON.stringify(parsedOriginalMhy)) {
-      payload["bot.mhy"] = {
-        ...(payload["bot.mhy"] ?? {}),
-        "bot.mhy.notify.targets": JSON.stringify(mhyNotifyTargets),
-      };
-    }
     if (Object.keys(payload).length === 0) {
       setMsg("没有 Bot 配置改动");
       return;
@@ -2786,7 +2651,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                     <div className="robot-accounts">
                       <div className="robot-account-card">
                         <div className="robot-account-head">
-                          <h3>dsh 机器人（助理）</h3>
+                          <h3>dsh 机器人</h3>
                           <span className={`pill${(botDraft["bot.channel"]?.["bot.channel.qqbot.appId"] ?? "").trim() !== "" ? " ok" : ""}`}>
                             {(botDraft["bot.channel"]?.["bot.channel.qqbot.appId"] ?? "").trim() !== "" ? "已配置" : "未配置"}
                           </span>
@@ -2794,21 +2659,20 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                         <div className="kv-grid">
                           {botSpec("bot.channel.qqbot.appId") ? botField("bot.channel", botSpec("bot.channel.qqbot.appId")!) : null}
                           {botSecretField("bot.channel", "bot.channel.qqbot.secret", "粘贴 dsh 机器人 ClientSecret")}
-                          {botSelectRow("bot.channel", "bot.channel.qqbot.persona", "聊天人设（default: 大肥鱼 deepseek-qq.md）", "（不注入）", personaOptions())}
+                          {botSelectRow("bot.channel", "bot.channel.qqbot.persona", "聊天人设", "（不注入）", personaOptions())}
                         </div>
                         {/* Markdown 回复开关（用户 2026-12-01 定案）：关闭=一律纯文本；
-                            开启时上游拒绝 Markdown 会自动降级，页面不再另做提示。
+                            开启时上游拒绝 Markdown 会自动降级，页面不再另做提示（标注 4 删掉
+                            了原两条灰字说明）。
                             群号 → group_openid 映射已改为通道行自动维护（收到群帧即登记
                             并持久化到 bot.channel.qqbot.groups），页面不再提供人工填写。 */}
                         <div className="kv-grid">
                           {botSpec("bot.channel.qqbot.markdown") ? botField("bot.channel", botSpec("bot.channel.qqbot.markdown")!) : null}
                         </div>
-                        <p className="hint">关闭后一律用纯文本发送；开启时若上游拒绝 Markdown 会自动降级为纯文本。</p>
-                        <p className="hint">dsh 机器人只服务助理/超级助理模式；凭据缺失时该通道不连接。</p>
                       </div>
                       <div className="robot-account-card">
                         <div className="robot-account-head">
-                          <h3>yunzai 机器人（聊天）</h3>
+                          <h3>yunzai 机器人</h3>
                           <span className={`pill${(botDraft["bot.mhy"]?.["bot.mhy.qqbot.appId"] ?? "").trim() !== "" ? " ok" : ""}`}>
                             {(botDraft["bot.mhy"]?.["bot.mhy.qqbot.appId"] ?? "").trim() !== "" ? "已配置" : "未配置"}
                           </span>
@@ -2817,55 +2681,45 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                           {botSpec("bot.mhy.qqbot.appId") ? botField("bot.mhy", botSpec("bot.mhy.qqbot.appId")!) : null}
                           {botSecretField("bot.mhy", "bot.mhy.qqbot.secret", "粘贴 yunzai 机器人 ClientSecret")}
                         </div>
-                        <p className="hint">yunzai 机器人只服务聊天模式；聊天人设在下方 Yunzai 卡。</p>
                       </div>
                     </div>
                     {/* 本地聊天接口令牌（用户 2026-12-01 定案）：yunzai 侧调
-                        POST /as-one/api/bot/chat 时带 x-as-one-bot-token；留空只放行 127.0.0.1。 */}
+                        POST /as-one/api/bot/chat 时带 x-as-one-bot-token；留空只放行 127.0.0.1。
+                        该行不显示「已配置/未配置」小字（标注 5）。 */}
                     <div className="card-subhead"><h3>本地聊天接口</h3></div>
                     <div className="kv-grid">
-                      {botSecretField("bot.api", "bot.api.token", "留空 = 只允许 127.0.0.1 调用")}
+                      {botSecretField("bot.api", "bot.api.token", "留空 = 只允许 127.0.0.1 调用", false)}
                     </div>
                     <p className="hint">
                       填了之后 yunzai 侧调用 <code>/as-one/api/bot/chat</code> 需带请求头{" "}
                       <code>x-as-one-bot-token</code>；不填则只允许 127.0.0.1 调用。
                     </p>
                   </section>
-                  {/* Notification Targets：私聊 / 群聊多目标，bot.notify.targets 是唯一设置入口（m08493）。
-                      旧单 QQ 键仅由后端兼容读取，不在这里显示或迁移。 */}
-                  <section id="bot-notify" className="card setting-card">
-                    <div className="card-head">
-                      <h2>全局通知接收目标</h2>
-                    </div>
-                    <NotifyTargetsEditor
-                      rows={notifyTargets}
-                      onChange={setNotifyTargets}
-                      busy={busy}
-                      emptyHint="未配置目标；缺省私聊 3187192488。"
-                    />
-                    {notifyTargetsMsg ? <p className="hint">{notifyTargetsMsg}</p> : null}
-                  </section>
-                  {/* Yunzai：托管 + 签到 + 主人 + 独立通知目标 + 聊天人设/工作区（用户 2026-12-01 定案，
-                      docs/bot-settings-page-impl.md「二」）。 */}
+                  {/* 全局通知接收目标卡已整体移除（用户 2026-12-01 EditHere 标注 8）：
+                      bot.notify.targets 仍由后端读取，改由 QQ `#绑定` 命令自动登记。 */}
+                  {/* Yunzai：托管 + 签到 + 聊天人设/工作区（用户 2026-12-01 定案，
+                      docs/bot-settings-page-impl.md「二」）。
+                      主人 QQ 行与「通知接收目标（人+群）」子块已按标注 1/3 移除；
+                      appId/secret 已在「机器人账号」卡出现，这里排除避免重复（标注 2）。 */}
                   <section id="bot-yunzai" className="card setting-card">
                     <div className="card-head"><h2>Yunzai</h2></div>
                     <div className="kv-grid">
-                      {botSpec("bot.mhy.master") ? botField("bot.mhy", botSpec("bot.mhy.master")!) : null}
                       {botSpecsOf("bot.mhy")
-                        .filter((s) => !["bot.mhy.master", "bot.mhy.persona", "bot.mhy.workspace", "bot.mhy.notify.targets"].includes(s.key))
+                        .filter(
+                          (s) =>
+                            ![
+                              "bot.mhy.master",
+                              "bot.mhy.persona",
+                              "bot.mhy.workspace",
+                              "bot.mhy.notify.targets",
+                              "bot.mhy.qqbot.appId",
+                              "bot.mhy.qqbot.secret",
+                            ].includes(s.key),
+                        )
                         .map((s) => botField("bot.mhy", s))}
                       {botSpec("bot.mhy.workspace") ? botField("bot.mhy", botSpec("bot.mhy.workspace")!) : null}
                       {botSelectRow("bot.mhy", "bot.mhy.persona", "聊天人设（default: cyrene）", "（不注入）", personaOptions())}
                     </div>
-                    <div className="card-subhead"><h3>通知接收目标（人+群）</h3></div>
-                    <NotifyTargetsEditor
-                      rows={mhyNotifyTargets}
-                      onChange={setMhyNotifyTargets}
-                      busy={busy}
-                      emptyHint="未配置 Yunzai 独立目标；缺省回退上方全局目标。"
-                    />
-                    {mhyNotifyTargetsMsg ? <p className="hint">{mhyNotifyTargetsMsg}</p> : null}
-                    <p className="hint">签到通知使用这里的目标；留空（无目标）则继承上方全局目标，显式删除后不再继承。</p>
                   </section>
                   {/* 模式说明（用户 2026-12-01 定案）：三种模式各一段说明；助理/超级助理只提供
                       「注入人设」开关（bot.mode.*.personaInject），不再选人设文件；
