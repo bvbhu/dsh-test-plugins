@@ -602,7 +602,11 @@ export function summarizeSignin(cwd: string, exitCode: number | null, tail: stri
 }
 
 /** 跑签到脚本：spawn node，cwd = app 目录（脚本按 process.cwd() 拼 import 路径）。 */
-function runSignScript(script: string, cwd: string): Promise<{ ok: boolean; summary: string }> {
+function runSignScript(
+  script: string,
+  cwd: string,
+  env?: Record<string, string>,
+): Promise<{ ok: boolean; summary: string }> {
   return new Promise((resolve) => {
     let out = "";
     let err = "";
@@ -610,6 +614,7 @@ function runSignScript(script: string, cwd: string): Promise<{ ok: boolean; summ
       cwd,
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
+      ...(env ? { env: { ...process.env, ...env } } : {}),
     });
     c.stdout?.on("data", (d: Buffer) => {
       out += d.toString();
@@ -668,7 +673,23 @@ export function apply(ctx: Context): void {
           String(readBotSetting(core.runtime.db.botSetting, OWNER_OPENID_SETTING_KEY) ?? "").trim();
         let ownerWarned = false;
         const signin = async (): Promise<void> => {
-          const res = await runSignScript(cfg.signinScript, cfg.yunzaiDir);
+          // 用户 2026-12-02 定案：签到按设置页名单（bot.mhy.signin.ltuids）过滤，
+          // 通过环境变量 AS_ONE_SIGNIN_LTUUIDS 注入 sign-all.mjs（batch5 §C3 已支持），
+          // 空名单 = 不签到（脚本侧 env 为空会回退 config.yaml 的 signQQList，故空名单时
+          // 不注入该变量，保持「名单为空 = 不签到」的既有口径）。
+          const rawLtuids = String(readBotSetting(core.runtime.db.botSetting, "bot.mhy.signin.ltuids") ?? "");
+          let ltuids: string[] = [];
+          try {
+            const parsed = JSON.parse(rawLtuids) as unknown;
+            if (Array.isArray(parsed)) ltuids = parsed.map((v) => String(v).trim()).filter(Boolean);
+          } catch {
+            ltuids = [];
+          }
+          const res = await runSignScript(
+            cfg.signinScript,
+            cfg.yunzaiDir,
+            ltuids.length > 0 ? { AS_ONE_SIGNIN_LTUUIDS: ltuids.join(",") } : undefined,
+          );
           // 自定义事件给 bot-notify 行消费（不参与认领）。
           ctx.emit("as-one:bot:mhy-signin", { ok: res.ok, summary: res.summary } satisfies BotMhySigninPayload);
 
