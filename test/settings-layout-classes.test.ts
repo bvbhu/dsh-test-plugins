@@ -26,14 +26,21 @@ const selectTs = readFileSync(join(here, "..", "panel-ui", "components", "Settin
 const botToolsTs = readFileSync(join(here, "..", "panel-ui", "components", "BotBindingTools.tsx"), "utf8");
 
 describe("设置页长标签卡片布局类", () => {
-  it("提示音卡与人设卡的 kv-grid 带专用类", () => {
+  it("提示音卡的 kv-grid 带专用类（人设卡已移除，2026-12-01 第三批）", () => {
     expect(panelTs).toContain(`className="kv-grid chime-grid"`);
-    expect(panelTs).toContain(`className="kv-grid persona-grid"`);
+    // 旧「人设」卡（persona-grid）已下线，设置页不再渲染该段。
+    expect(panelTs).not.toContain(`className="kv-grid persona-grid"`);
+    expect(panelTs).not.toContain(`id="bot-persona"`);
+    // 人设能力仍由机器人账号卡（两个聊天人设下拉）+ 模式说明卡注入开关承担。
+    expect(panelTs).toContain("聊天人设（default: 大肥鱼 deepseek-qq.md）");
+    expect(panelTs).toContain("聊天人设（default: cyrene）");
+    expect(panelTs).toContain("bot.mode.assistant.personaInject");
   });
 
   it("CSS 分数列布局：标签折行、控件列 min-width:0", () => {
-    expect(css).toContain(".settings-page .kv-grid.chime-grid,");
-    expect(css).toContain(".settings-page .kv-grid.persona-grid {");
+    expect(css).toContain(".settings-page .kv-grid.chime-grid {");
+    // 旧人设卡的 persona-grid 规则已随该卡移除。
+    expect(css).not.toContain(".persona-grid");
     expect(css).toContain("grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);");
     expect(css).toContain("white-space: normal;");
     expect(css).toContain("overflow-wrap: anywhere;");
@@ -50,9 +57,8 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).not.toContain("/as-one/persona");
     expect(panelTs).not.toContain("人设内容读取中");
     expect(css).not.toMatch(/\.persona-preview\s*\{/);
-    // 路径输入框仍保留（用户 m08320 确认）。
-    expect(panelTs).toContain(`id="bot-persona"`);
-    expect(panelTs).toContain(`botSpecsOf("bot.persona").map((s) => botField("bot.persona", s))`);
+    // 路径输入框已随旧「人设」卡移除（用户 2026-12-01 第三批定案）。
+    expect(panelTs).not.toContain(`botSpecsOf("bot.persona")`);
   });
 
   it("会话绑定只留「目标 / 会话 / 模式」三列（用户 2026-12-01 定案）", () => {
@@ -238,11 +244,11 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).toContain("x-as-one-bot-token");
     expect(panelTs).toContain("只允许 127.0.0.1");
     expect(constants).toContain('key: "bot.api.token"');
-    // 群号 → group_openid 映射（用户 2026-12-01）：dsh 子卡 JSON 输入 + 说明文案。
-    expect(panelTs).toContain("bot.channel.qqbot.groupMap");
-    expect(panelTs).toContain("group_openid");
-    expect(panelTs).toContain("签到只发汇总不列成员");
-    expect(constants).toContain('key: "bot.channel.qqbot.groupMap"');
+    // 群号 → group_openid 映射已改为通道行自动维护（用户 2026-12-01 第三批定案）：
+    // 设置页不再渲染人工填写入口，constants 也不再投影该键。
+    expect(panelTs).not.toContain("bot.channel.qqbot.groupMap");
+    expect(panelTs).not.toContain("群号映射");
+    expect(constants).not.toContain('key: "bot.channel.qqbot.groupMap"');
     // Markdown 回复开关（用户 2026-12-01）：bool 缺省开，文案说明自动降级。
     expect(panelTs).toContain("bot.channel.qqbot.markdown");
     expect(panelTs).toContain("会自动降级为纯文本");

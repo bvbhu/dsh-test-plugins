@@ -36,6 +36,12 @@ import {
   type CompactTriggerCompaction,
 } from "./compact-trigger.js";
 import { rerouteSettingsFrom } from "./reroute.js";
+import {
+  buildPanelRuntime,
+  readBotApiToken,
+  resolvePanelBaseUrl,
+  writePanelRuntimeIfChanged,
+} from "./panel-runtime.js";
 import { applyCompaction } from "./components/compaction/index.js";
 import { createCapacityView } from "./components/capacity.js";
 import { fallbackModelOf } from "./components/subagent-limit.js";
@@ -249,6 +255,29 @@ export function apply(ctx: Context): void {
       ctx.logger?.info?.(
         `[as-one] mounted ${panelRoutes.length} panel route(s)`,
       );
+
+      /**
+       * 面板运行坐标落盘（用户 2026-12-01 定案 batch3 §C1）：
+       * yunzai 侧的 asone-chat 插件跨进程，只能靠这个文件找到聊天接口。
+       * 地址拿不到 → baseUrl=null + warn（不猜端口），插件侧会回落自己的配置。
+       */
+      try {
+        const baseUrl = resolvePanelBaseUrl(
+          (ctx as unknown as { webApp?: { getAdvertisedUrl?: () => string | null } }).webApp?.getAdvertisedUrl?.(),
+        );
+        const coords = buildPanelRuntime({ baseUrl, token: readBotApiToken(runtime.getSetting) });
+        const result = writePanelRuntimeIfChanged(coords, { logger: ctx.logger });
+        if (baseUrl === null) {
+          ctx.logger?.warn?.(
+            "[as-one] 拿不到面板地址（webServer/webApp 未提供），panel-runtime.json 的 baseUrl 写为 null；" +
+              "yunzai 侧将回落自己的配置",
+          );
+        } else if (result.written) {
+          ctx.logger?.info?.(`[as-one] 面板运行坐标已写入：${baseUrl}`);
+        }
+      } catch (err) {
+        ctx.logger?.warn?.("[as-one] 面板运行坐标写入跳过:", err);
+      }
 
       return () => {
         // 逆注册顺序:压缩 → 面板路由（子 fiber 销毁时摘 adapter）。

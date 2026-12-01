@@ -59,18 +59,35 @@ interface FakeCtx {
 	provided: Record<string, unknown>;
 	emitted: unknown[];
 	warns: string[];
+	/** 可写 bot_setting 替身（读回行内写入的值，如群登记表）。 */
+	settings: Map<string, string>;
 	dispose: () => void;
 }
 
 /** 极简 Context 替身：core（bot_setting 读）+ effect/provide/emit/logger 捕获。 */
-function fakeCtx(settings: Record<string, string> = {}): FakeCtx {
+function fakeCtx(settings: Record<string, string> = {}, existingStore?: Map<string, string>): FakeCtx {
 	const provided: Record<string, unknown> = {};
 	const emitted: unknown[] = [];
 	const warns: string[] = [];
 	const disposers: Array<() => void> = [];
+	/**
+	 * 可写 bot_setting 替身（群登记表要读回自己写进去的值）。
+	 * 传 existingStore 可跨「重启」复用同一份持久化数据。
+	 */
+	const store = existingStore ?? new Map(Object.entries(settings));
 	const core = {
 		runtime: {
-			db: { botSetting: { get: (key: string) => ({ v: settings[key] ?? null }) } },
+			db: {
+				botSetting: {
+					get: (key: string) => (store.has(key) ? { v: store.get(key)! } : { v: null }),
+					set: (key: string, value: string) => {
+						store.set(key, value);
+					},
+					delete: (key: string) => {
+						store.delete(key);
+					},
+				},
+			},
 		},
 	};
 	const ctx = {
@@ -94,7 +111,7 @@ function fakeCtx(settings: Record<string, string> = {}): FakeCtx {
 			emitted.push({ event, payload });
 		},
 	} as unknown as Context;
-	return { ctx, provided, emitted, warns, dispose: () => disposers.splice(0).forEach((d) => d()) };
+	return { ctx, provided, emitted, warns, settings: store, dispose: () => disposers.splice(0).forEach((d) => d()) };
 }
 
 const CREDS = { "bot.channel.qqbot.appId": "123456", "bot.channel.qqbot.secret": "s3cret" };
@@ -205,15 +222,20 @@ describe("apply：官方网关流程", () => {
 	});
 });
 
-describe("能力拓展：listGroupMembers 的群号→openid 解析", () => {
-	/** 就绪的通道 + 可控 fetch。 */
-	async function readyChannel(settings: Record<string, string>) {
-		const { ctx, provided, warns, dispose } = fakeCtx({ ...CREDS, ...settings });
+describe("batch3 §A：listGroupMembers 用自动登记的 group_openid", () => {
+	const OPEN_A = "3E5D8A1F7B2C9E4D6A0F1B3C5D7E9F2A";
+
+	/** 就绪的通道 + 可控 fetch。`store` 透传可跨「重启」复用同一份 bot_setting。 */
+	async function readyChannel(settings: Record<string, string>, store?: Map<string, string>) {
+		// 复用持久化 store 时，凭据也要在里面（否则行会因缺凭据而不连接）。
+		if (store) for (const [k, v] of Object.entries({ ...CREDS, ...settings })) if (!store.has(k)) store.set(k, v);
+		const { ctx, provided, warns, dispose, settings: st } = fakeCtx({ ...CREDS, ...settings }, store);
 		apply(ctx);
 		const channel = provided["asOneBotChannel"] as {
 			listGroupMembers(id: string): Promise<Array<{ id: string; name?: string }> | null>;
 		};
-		const sock = FakeSocket.instances[0]!;
+		// 用**最新**建的 socket（同一测试里可能重建行，instances[0] 是上一轮的）。
+		const sock = FakeSocket.instances[FakeSocket.instances.length - 1]!;
 		sock.open();
 		sock.message({ op: 10, d: { heartbeat_interval: 45000 } });
 		// 等 Identify 真的发出去（access_token 已缓存），再切 fetch 的返回值，
@@ -222,56 +244,98 @@ describe("能力拓展：listGroupMembers 的群号→openid 解析", () => {
 		sock.message({ op: 0, t: "READY", s: 1, d: { user: { id: "BOT" } } });
 		const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
 		fetchMock.mockClear();
-		return { channel, fetchMock, warns, dispose };
+		return { channel, fetchMock, warns, dispose, sock, settings: st };
 	}
 
-	it("映射命中：用 group_openid 取成员（不是群号）", async () => {
-		const { channel, fetchMock, dispose } = await readyChannel({
-			"bot.channel.qqbot.groupMap": JSON.stringify({ "123456": "OPEN_GROUP" }),
+	it("群帧到达即自动登记，随后用该 openid 取成员", async () => {
+		const { channel, fetchMock, dispose, sock } = await readyChannel({});
+		// 一条 GROUP_AT 帧（官方群帧只给 group_openid）
+		sock.message({
+			op: 0,
+			t: "GROUP_AT_MESSAGE_CREATE",
+			s: 2,
+			d: { id: "m1", content: "hi", group_openid: OPEN_A, author: { member_openid: "U1" } },
 		});
 		fetchMock.mockResolvedValue({
 			ok: true,
 			status: 200,
 			text: async () => JSON.stringify({ members: [{ member_openid: "M1", username: "甲" }], next_cursor: "" }),
 		});
-		const members = await channel.listGroupMembers("123456");
-		expect(members).toEqual([{ id: "M1", name: "甲" }]);
+		expect(await channel.listGroupMembers(OPEN_A)).toEqual([{ id: "M1", name: "甲" }]);
 		const [url] = fetchMock.mock.calls[0] as [string];
-		expect(url).toBe("https://api.bot.qq.com/v2/groups/OPEN_GROUP/members");
+		expect(url).toBe(`https://api.bot.qq.com/v2/groups/${OPEN_A}/members`);
 		dispose();
 	});
 
-	it("映射未命中（纯数字群号）→ null + warn 提示去配置，不发网络", async () => {
+	it("登记结果持久化到 bot.channel.qqbot.groups（重启后仍可解析）", async () => {
+		const first = await readyChannel({});
+		first.sock.message({
+			op: 0,
+			t: "GROUP_AT_MESSAGE_CREATE",
+			s: 2,
+			d: { content: "hi", group_openid: OPEN_A, author: { member_openid: "U1" } },
+		});
+		await Promise.resolve();
+		const persisted = JSON.parse(String(first.settings.get("bot.channel.qqbot.groups") ?? "{}")) as Record<string, string>;
+		expect(persisted[OPEN_A]).toBeTypeOf("string"); // ISO 时间
+		first.dispose();
+
+		// 模拟重启：同一份 store 重新建行
+		const second = await readyChannel({}, first.settings);
+		second.fetchMock.mockResolvedValue({
+			ok: true,
+			status: 200,
+			text: async () => JSON.stringify({ members: [{ member_openid: "M9" }], next_cursor: "" }),
+		});
+		expect(await second.channel.listGroupMembers(OPEN_A)).toEqual([{ id: "M9" }]);
+		second.dispose();
+	});
+
+	it("纯数字群号未登记 → null + warn 提示「等该群 @ 机器人一次」，不发网络", async () => {
 		const { channel, fetchMock, warns, dispose } = await readyChannel({});
 		expect(await channel.listGroupMembers("123456")).toBeNull();
 		expect(fetchMock).not.toHaveBeenCalled();
-		expect(warns.some((w) => w.includes("groupMap"))).toBe(true);
+		expect(warns.some((w) => w.includes("等该群 @ 机器人一次即可自动登记"))).toBe(true);
 		dispose();
 	});
 
-	it("openid 形态直传：不需要映射", async () => {
+	it("openid 形态直传：不需要预先登记", async () => {
 		const { channel, fetchMock, dispose } = await readyChannel({});
 		fetchMock.mockResolvedValue({
 			ok: true,
 			status: 200,
 			text: async () => JSON.stringify({ members: [{ member_openid: "M2" }], next_cursor: "" }),
 		});
-		expect(await channel.listGroupMembers("3E5D8A1F7B2C9E4D6A0F1B3C5D7E9F2A")).toEqual([{ id: "M2" }]);
+		expect(await channel.listGroupMembers(OPEN_A)).toEqual([{ id: "M2" }]);
 		const [url] = fetchMock.mock.calls[0] as [string];
-		expect(url).toContain("/v2/groups/3E5D8A1F7B2C9E4D6A0F1B3C5D7E9F2A/members");
+		expect(url).toContain(`/v2/groups/${OPEN_A}/members`);
+		dispose();
+	});
+
+	it("旧 bot.channel.qqbot.groupMap 一次性迁移：值并入缓存，旧键被删除", async () => {
+		const { channel, fetchMock, dispose, settings } = await readyChannel({
+			"bot.channel.qqbot.groupMap": JSON.stringify({ "123456": OPEN_A }),
+		});
+		// 迁移后旧键被删除、新键有值
+		expect(settings.get("bot.channel.qqbot.groupMap")).toBeUndefined();
+		expect(settings.get("bot.channel.qqbot.groups")).toContain(OPEN_A);
+		fetchMock.mockResolvedValue({
+			ok: true,
+			status: 200,
+			text: async () => JSON.stringify({ members: [{ member_openid: "M3" }], next_cursor: "" }),
+		});
+		expect(await channel.listGroupMembers(OPEN_A)).toEqual([{ id: "M3" }]);
 		dispose();
 	});
 
 	it("上游失败（无 11253 权限）→ null + warn 一次（不抛）", async () => {
-		const { channel, fetchMock, warns, dispose } = await readyChannel({
-			"bot.channel.qqbot.groupMap": JSON.stringify({ "123456": "OPEN_GROUP" }),
-		});
+		const { channel, fetchMock, warns, dispose } = await readyChannel({});
 		fetchMock.mockResolvedValue({
 			ok: false,
 			status: 403,
 			text: async () => JSON.stringify({ errcode: 11253, message: "应用无接口访问权限" }),
 		});
-		expect(await channel.listGroupMembers("123456")).toBeNull();
+		expect(await channel.listGroupMembers(OPEN_A)).toBeNull();
 		expect(warns.some((w) => w.includes("群成员列表不可用"))).toBe(true);
 		dispose();
 	});

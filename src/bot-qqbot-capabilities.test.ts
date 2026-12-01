@@ -7,13 +7,11 @@ import {
   buildKeyboard,
   groupMembersUrl,
   parseAttachments,
-  parseGroupMap,
   parseGroupMembersResponse,
   parseInteractionEvent,
   parseSentMessageId,
   parseUploadResponse,
   recallUrl,
-  resolveGroupOpenId,
   sendCardBody,
   sendMarkdownBody,
   sendMediaBody,
@@ -24,43 +22,8 @@ import {
 } from "./bot-qqbot-protocol.js";
 import { parseGatewayEvent } from "./bot-qqbot-protocol.js";
 
-describe("群号 → group_openid 映射（用户 2026-12-01 定案）", () => {
-  it("parseGroupMap：合法 JSON 对象；坏 JSON / 数组 / 空值条目忽略", () => {
-    expect(parseGroupMap('{"123456":"OPEN_A","654321":"OPEN_B"}')).toEqual({
-      "123456": "OPEN_A",
-      "654321": "OPEN_B",
-    });
-    expect(parseGroupMap('{"123456":""}')).toEqual({}); // 空值丢弃
-    expect(parseGroupMap('{" 123 ":" OPEN "}')).toEqual({ "123": "OPEN" }); // trim
-    expect(parseGroupMap("not json")).toEqual({});
-    expect(parseGroupMap("[]")).toEqual({});
-    expect(parseGroupMap(undefined)).toEqual({});
-    expect(parseGroupMap("")).toEqual({});
-  });
-
-  it("resolveGroupOpenId：映射命中 → 用映射值", () => {
-    expect(resolveGroupOpenId("123456", { "123456": "OPEN_A" })).toBe("OPEN_A");
-    // 即使是 openid 形态，映射命中优先
-    expect(resolveGroupOpenId("ABC123", { ABC123: "OPEN_X" })).toBe("OPEN_X");
-  });
-
-  it("resolveGroupOpenId：未命中且是纯数字群号 → null（不猜）", () => {
-    expect(resolveGroupOpenId("123456", {})).toBeNull();
-    expect(resolveGroupOpenId("987654321012", { "123456": "OPEN_A" })).toBeNull();
-  });
-
-  it("resolveGroupOpenId：openid 形态直传（非纯数字 / 超长）", () => {
-    expect(resolveGroupOpenId("3E5D8A1F7B2C9E4D6A0F1B3C5D7E9F2A", {})).toBe("3E5D8A1F7B2C9E4D6A0F1B3C5D7E9F2A");
-    expect(resolveGroupOpenId("group-abc", {})).toBe("group-abc");
-    expect(resolveGroupOpenId("12345678901234567890", {})).toBe("12345678901234567890"); // 20 位纯数字按 openid
-    expect(resolveGroupOpenId("", {})).toBeNull();
-  });
-
-  it("端到端：resolveGroupOpenId 的结果用于 groupMembersUrl", () => {
-    const openId = resolveGroupOpenId("123456", { "123456": "OPEN_A" })!;
-    expect(groupMembersUrl(openId)).toBe("https://api.bot.qq.com/v2/groups/OPEN_A/members");
-  });
-});
+// 群号 → group_openid 的解析已迁到 bot-group-cache.ts（batch3 §A 改自动维护），
+// 对应单测见 src/bot-group-cache.test.ts。
 
 describe("群成员列表（官方 /v2/groups/{group_openid}/members）", () => {
   it("URL：cursor 空串不拼查询；非空编码", () => {

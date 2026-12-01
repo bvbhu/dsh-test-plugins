@@ -34,13 +34,11 @@ import {
   parseAccessTokenResponse,
   parseAttachments,
   parseGatewayEvent,
-  parseGroupMap,
   parseGroupMembersResponse,
   parseInteractionEvent,
   parseSentMessageId,
   parseSendResponse,
   parseUploadResponse,
-  resolveGroupOpenId,
   QQBOT_BINARY_UPLOAD_LIMIT,
   QQBOT_ACCESS_TOKEN_URL,
   QQBOT_DEFAULT_HEARTBEAT_MS,
@@ -60,6 +58,15 @@ import {
   uploadMediaUrl,
 } from "./bot-qqbot-protocol.js";
 import type { QqbotButton, QqbotMediaKind } from "./bot-qqbot-protocol.js";
+import {
+  GROUP_CACHE_KEY,
+  LEGACY_GROUP_MAP_KEY,
+  mergeLegacyGroupMap,
+  parseGroupCache,
+  parseLegacyGroupMap,
+  resolveGroupOpenId,
+  touchGroup,
+} from "./bot-group-cache.js";
 import type {
   AsOneBotChannelService,
   AsOneBotConfigService,
@@ -219,19 +226,82 @@ export function apply(ctx: Context): void {
       let heartbeatMs = QQBOT_DEFAULT_HEARTBEAT_MS;
       /** 群成员接口不可用的 warn 只打一次（白名单能力，缺权限会一直失败）。 */
       let membersWarned = false;
-      /** 群号→group_openid 映射缺失的 warn 只打一次（提示用户去配置）。 */
+      /** 群尚未登记的 warn 只打一次（提示等该群 @ 一次机器人）。 */
       let groupMapWarned = false;
       /**
-       * 群号 → group_openid 映射表（bot.channel.qqbot.groupMap）。
-       * 用户 2026-12-01 定案：官方群帧只给 group_openid、不给群号，无法自动反推，
-       * 由用户在设置页/DB 显式配置；每次读 bot_setting（改完下一条消息即生效）。
+       * 自动登记的群 openid 表（用户 2026-12-01 定案 batch3 §A：
+       * 「该功能应该自己维护而不是人工设定」）。
+       *
+       * 内存 + bot_setting 双层：内存给热路径，持久化保证**重启后仍能解析**。
+       * 键是 group_openid（不是 QQ 群号 —— 官方帧里根本没有群号）。
        */
-      const groupMap = (): Record<string, string> => {
+      let groupCache: Record<string, string> = {};
+      const botSetting = (): { get(key: string): { v?: string | null } | undefined; set?(k: string, v: string): void; delete?(k: string): void } | undefined =>
+        core.runtime.db.botSetting as unknown as
+          | { get(key: string): { v?: string | null } | undefined; set?(k: string, v: string): void; delete?(k: string): void }
+          | undefined;
+      const readSetting = (key: string): string | undefined => {
         try {
-          return parseGroupMap(core.runtime.db.botSetting.get("bot.channel.qqbot.groupMap")?.v);
+          return botSetting()?.get(key)?.v ?? undefined;
         } catch {
-          return {};
+          return undefined;
         }
+      };
+      const writeSetting = (key: string, value: string): void => {
+        try {
+          botSetting()?.set?.(key, value);
+        } catch {
+          /* 写失败不阻断（下一次帧再试） */
+        }
+      };
+      /** 落盘（失败只 warn 一次，不影响内存态）。 */
+      let groupCacheWriteWarned = false;
+      const persistGroupCache = (): void => {
+        try {
+          writeSetting(GROUP_CACHE_KEY, JSON.stringify(groupCache));
+        } catch (err) {
+          if (!groupCacheWriteWarned) {
+            groupCacheWriteWarned = true;
+            ctx.logger?.warn?.(
+              `[as-one] QQ 群登记表持久化失败（重启后需重新等群 @ 机器人）：${
+                err instanceof Error ? err.message : String(err)
+              }`,
+            );
+          }
+        }
+      };
+      /**
+       * 启动装载：先读自动登记表；再把旧人工映射表
+       * （`bot.channel.qqbot.groupMap`）**一次性**并入，随后删除旧键。
+       * 旧键只作迁移来源，不报错（用户定案 batch3 §A.5）。
+       */
+      const loadGroupCache = (): void => {
+        groupCache = parseGroupCache(readSetting(GROUP_CACHE_KEY));
+        const legacy = parseLegacyGroupMap(readSetting(LEGACY_GROUP_MAP_KEY));
+        if (Object.keys(legacy).length > 0) {
+          groupCache = mergeLegacyGroupMap(groupCache, legacy);
+          persistGroupCache();
+          try {
+            botSetting()?.delete?.(LEGACY_GROUP_MAP_KEY);
+          } catch {
+            /* 删不掉也无妨：下次启动再并一次是幂等的 */
+          }
+          ctx.logger?.info?.(
+            `[as-one] 已把旧群映射（bot.channel.qqbot.groupMap）并入自动登记表，旧键不再使用`,
+          );
+        }
+      };
+      loadGroupCache();
+      /**
+       * 登记一次群活跃（帧到达 / 成员接口成功时调用）。
+       * 只有 openid 形态才登记 —— 纯数字群号登记进来也无法用于官方接口。
+       */
+      const touchGroupCache = (openId: string): void => {
+        const id = String(openId ?? "").trim();
+        if (id === "") return;
+        const before = groupCache[id];
+        groupCache = touchGroup(groupCache, id);
+        if (groupCache[id] !== before) persistGroupCache();
       };
       /** Markdown 降级 warn 只打一次（同一原因重复刷屏没意义）。 */
       let markdownWarned = false;
@@ -371,6 +441,9 @@ export function apply(ctx: Context): void {
           if (oldest === undefined) break;
           seen.delete(oldest);
         }
+        // 用户 2026-12-01 定案 batch3 §A.2：群帧到达即自动登记 group_openid，
+        // 供 listGroupMembers 解析（不再需要用户手填映射表）。
+        if (frame.messageType === "group") touchGroupCache(frame.targetId);
       };
 
       const onOpen = () => {
@@ -520,26 +593,28 @@ export function apply(ctx: Context): void {
          * `next_cursor` 空串=末页）。本接口是**白名单能力**（无权限回 11253），
          * 失败/无权限一律返回 null 并 warn 一次，不抛（下游降级为只发汇总）。
          *
-         * groupId 可以是 QQ 群号（先查 `bot.channel.qqbot.groupMap` 显式映射）
-         * 或已是 group_openid（直传）；两者都不是 → null + warn（不猜）。
-         * 用户 2026-12-01 定案：官方群帧只给 group_openid、不给群号，无法自动反推。
+         * groupId 可以是自动登记表里的 group_openid，或本身已是 openid 形态（直传）；
+         * 纯数字群号且未登记 → null + warn（提示等该群 @ 一次机器人，**不猜**）。
+         * 用户 2026-12-01 定案 batch3 §A：映射改自动维护，不再读人工 JSON。
          */
         async listGroupMembers(groupId: string): Promise<Array<{ id: string; name?: string }> | null> {
           if (!ready || !socket || socket.readyState !== SOCKET_OPEN) {
             warnOfflineOnce();
             return null;
           }
-          const openId = resolveGroupOpenId(groupId, groupMap());
+          const openId = resolveGroupOpenId(groupId, groupCache);
           if (openId === null) {
             if (!groupMapWarned) {
               groupMapWarned = true;
               ctx.logger?.warn?.(
-                `[as-one] QQ 官方机器人：群 ${groupId} 需要 group_openid 才能取成员，` +
-                  "请在 bot.channel.qqbot.groupMap 配置 {\"<QQ群号>\":\"<group_openid>\"}",
+                `[as-one] QQ 官方机器人：群 ${groupId} 尚未登记 group_openid，无法取成员 —— ` +
+                  "等该群 @ 机器人一次即可自动登记（无需手工配置）",
               );
             }
             return null;
           }
+          // 解析成功即刷新活跃时间（也覆盖「直传 openid」的情形，等于顺手登记）。
+          touchGroupCache(openId);
           try {
             const token = await ensureAccessToken();
             const out: Array<{ id: string; name?: string }> = [];

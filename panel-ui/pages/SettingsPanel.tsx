@@ -2796,18 +2796,10 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                           {botSecretField("bot.channel", "bot.channel.qqbot.secret", "粘贴 dsh 机器人 ClientSecret")}
                           {botSelectRow("bot.channel", "bot.channel.qqbot.persona", "聊天人设（default: 大肥鱼 deepseek-qq.md）", "（不注入）", personaOptions())}
                         </div>
-                        {/* 群号 → group_openid 映射（用户 2026-12-01 定案）：官方群成员接口
-                            只认 group_openid；查不到映射的群签到只发汇总不列成员。 */}
-                        <div className="card-subhead"><h3>群号映射</h3></div>
-                        <div className="kv-grid">
-                          {botSpec("bot.channel.qqbot.groupMap") ? botField("bot.channel", botSpec("bot.channel.qqbot.groupMap")!) : null}
-                        </div>
-                        <p className="hint">
-                          形如 <code>{'{"123456789":"A1B2C3D4..."}'}</code>；官方群成员接口按 group_openid
-                          取成员，群号查不到映射时签到只发汇总不列成员。
-                        </p>
                         {/* Markdown 回复开关（用户 2026-12-01 定案）：关闭=一律纯文本；
-                            开启时上游拒绝 Markdown 会自动降级，页面不再另做提示。 */}
+                            开启时上游拒绝 Markdown 会自动降级，页面不再另做提示。
+                            群号 → group_openid 映射已改为通道行自动维护（收到群帧即登记
+                            并持久化到 bot.channel.qqbot.groups），页面不再提供人工填写。 */}
                         <div className="kv-grid">
                           {botSpec("bot.channel.qqbot.markdown") ? botField("bot.channel", botSpec("bot.channel.qqbot.markdown")!) : null}
                         </div>
@@ -2966,19 +2958,10 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                       <div className="hint">绑定表读取中…</div>
                     )}
                   </section>
-                  {/* 人设注入（用户 m05438 定案，m07761 简化为只留路径，
-                      m08677 明确不提供内容预览框）：内容存文件，路径空 = 不注入；
-                      chat 档投递前由 bot-persona 行拼人设段落。不在面板拉文件内容，
-                      避免多一份旁路真源（AGENTS.md:76「所有状态从 as-one.db 读写」）。
-                      ⚠️ 标签「人设 · 文件路径（空 = 不注入；相对路径按 ~/.as-one/ 解析）」
-                      很长，固定标签列 + nowrap 会横向溢出压右侧输入框（用户 m07743、
-                      m08298 报重叠），因此单独加 persona-grid 分数列布局（标签折行不叠字）。 */}
-                  <section id="bot-persona" className="card setting-card">
-                    <div className="card-head"><h2>人设</h2></div>
-                    <div className="kv-grid persona-grid">
-                      {botSpecsOf("bot.persona").map((s) => botField("bot.persona", s))}
-                    </div>
-                  </section>
+                  {/* 旧「人设」卡已移除（用户 2026-12-01 第三批定案，截图要求删除）：
+                      bot.persona.path 不再投影到设置页（后端仍读该键作历史兜底）。
+                      人设能力现由「机器人账号」卡的两个聊天人设下拉 +
+                      「模式说明」卡的助理/超级助理注入开关承担。 */}
                 </div>
               ) : null
             ) : null}

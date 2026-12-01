@@ -1939,28 +1939,26 @@ body {
 .settings-page .kv-grid .k {
   white-space: nowrap;
 }
-/* 提示音 / 人设卡片专属：标签带「（内置名或音频文件路径）」「（空 = 不注入；
- * 相对路径按 ~/.as-one/ 解析）」这类长说明，实测约 260-340px，远超常规 172px
- * 标签列，而 `.settings-page .kv-grid .k` 又是 `white-space: nowrap` —— 长标签
- * 不折行，会**横向溢出、压到右侧输入框**（用户 m07563 报提示音重叠；用户
- * m07743 报人设卡路径行重叠，同型问题）。
+/* 提示音卡专属：标签带「（内置名或音频文件路径）」这类长说明，实测约 260-340px，
+ * 远超常规 172px 标签列，而 `.settings-page .kv-grid .k` 又是 `white-space: nowrap`
+ * —— 长标签不折行，会**横向溢出、压到右侧输入框**（用户 m07563 报提示音重叠）。
  *
  * ⚠️ m08298/m08302 二次报障：上一版 `minmax(172px, max-content)` 在 963px
  * 页面仍压字 —— 标签列按内容撑开会挤占控件列。改成分数列：标签列最多占 1 份、
  * 控件列占 2 份，标签放不下就折行（white-space: normal + overflow-wrap:
- * anywhere），`minmax(0, …)` 保证两列都不低于 0、绝不横向溢出压控件。 */
-.settings-page .kv-grid.chime-grid,
-.settings-page .kv-grid.persona-grid {
+ * anywhere），`minmax(0, …)` 保证两列都不低于 0、绝不横向溢出压控件。
+ *
+ * 注：旧「人设」卡的分数列类已随该卡下线（用户 2026-12-01 第三批定案），
+ * 这里只保留提示音卡。 */
+.settings-page .kv-grid.chime-grid {
   grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
 }
-.settings-page .kv-grid.chime-grid .k,
-.settings-page .kv-grid.persona-grid .k {
+.settings-page .kv-grid.chime-grid .k {
   white-space: normal;
   overflow-wrap: anywhere;
   line-height: 1.4;
 }
-.settings-page .kv-grid.chime-grid .v,
-.settings-page .kv-grid.persona-grid .v {
+.settings-page .kv-grid.chime-grid .v {
   min-width: 0;
 }
 .settings-page .card.setting-card {

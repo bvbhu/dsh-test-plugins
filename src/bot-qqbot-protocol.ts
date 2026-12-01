@@ -228,53 +228,10 @@ export interface QqbotGroupMember {
 }
 
 /**
- * 群号 → group_openid 显式映射表（bot_setting `bot.channel.qqbot.groupMap`）。
- *
- * 为什么需要它（用户 2026-12-01 定案）：官方群成员接口按 **group_openid** 取，
- * 而签到通知目标里写的是 **QQ 群号**；官方群消息帧又只给 group_openid、不给群号，
- * 无法自动反推。所以由用户显式配置 `{"<QQ群号>":"<group_openid>"}`。
- *
- * 解析顺序（`resolveGroupOpenId`）：
- * 1. 映射表命中 → 用映射值；
- * 2. 入参本身像 openid（非纯数字 / 长度明显超过群号）→ 直传；
- * 3. 都不满足 → null（调用方 warn 一次并提示去配置映射，**不猜**）。
+ * 群 group_openid 的自动登记与解析已迁到 `bot-group-cache.ts`
+ * （用户 2026-12-01 定案 batch3 §A：改自动维护，删掉人工 JSON 映射）。
+ * 本文件只留纯协议职责。
  */
-export function parseGroupMap(raw: string | undefined | null): Record<string, string> {
-  const text = String(raw ?? "").trim();
-  if (text === "") return {};
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    return {};
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-    const key = String(k).trim();
-    const value = typeof v === "string" ? v.trim() : "";
-    if (key !== "" && value !== "") out[key] = value;
-  }
-  return out;
-}
-
-/**
- * 群号/openid → 官方 group_openid。
- * 见 parseGroupMap 的解析顺序说明；返回 null 表示「查不到，别猜」。
- */
-export function resolveGroupOpenId(
-  groupId: string,
-  groupMap: Readonly<Record<string, string>>,
-): string | null {
-  const id = String(groupId ?? "").trim();
-  if (id === "") return null;
-  const mapped = groupMap[id];
-  if (typeof mapped === "string" && mapped !== "") return mapped;
-  // 纯数字 = QQ 群号形态（群号通常 6–12 位数字），必须有映射才能用；
-  // 含字母/符号或长度 ≥ 20 视为 openid 形态，可直传。
-  const looksLikeOpenId = !/^\d+$/.test(id) || id.length >= 20;
-  return looksLikeOpenId ? id : null;
-}
 
 /** 解析群成员列表响应：{members, next_cursor} → 成员数组 + 下一页游标。 */
 export function parseGroupMembersResponse(resp: unknown): {
