@@ -39,6 +39,7 @@ import { minimaxSigninStatus } from "@as-one/core/src/connectors/minimax-signin.
 import { minimaxAccountFor } from "./minimax-renew.js";
 import { panelClaimedToday, panelTodayPoints } from "@as-one/core/src/connectors/minimax-wire.js";
 import { discoverTraeAccounts } from "@as-one/core/src/connectors/discover.js";
+import { WorkbuddyAtRestError, discoverWorkbuddyDesktopAccounts } from "@as-one/core/src/connectors/workbuddy-at-rest.js";
 import { credentialKey } from "@as-one/core/src/config/credentials.js";
 import type { Credential } from "@as-one/core/src/config/types.js";
 import { wallNow } from "@as-one/core/src/scheduler/engine.js";
@@ -1667,21 +1668,56 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
               : "未发现 Trae 本机登录态(已扫描 CLI token 与桌面版 storage.json;未登录或未安装)",
           };
         }
-        case "workbuddy":
-          return {
-            ok: true,
-            provider: pid,
-            found: false,
-            accounts: [],
-            // ⚠️ 2026-11-08 复核(WorkBuddy 重新显性化):这条路径**没有失效**,
-            // 它是「按设计找不到东西」—— WorkBuddy 没有可扫描的本机登录态
-            // (官方桌面端的令牌在加密存储里,公开项目也都没做离线解密)。
-            // 所以这里如实说明**怎么接入**,而不是假装扫了一圈没扫到。
-            message:
-              "WorkBuddy 没有可自动发现的本机登录态(官方客户端令牌在加密存储里,离线读不出)。" +
-              "请从 WorkBuddy 客户端导出访问令牌,在「渠道」页手动添加账号 —— " +
-              "凭据只写数据库,不存在可手改的凭据文件。",
-          };
+        case "workbuddy": {
+          // 2026-12-02 用户 m16475 定案:WorkBuddy 的登录态**能**从本机读到 ——
+          // 桌面端 auth 文件(`workbuddy-desktop.info`)里的 accessToken/
+          // refreshToken 是 AES-256-GCM 信封,信封的字段密钥只有 App 自己持有
+          // (构建期内置,非用户密钥)。所以这里用 `ELECTRON_RUN_AS_NODE` 调
+          // App 的原生绑定 `loggerGet()` 取回密钥,就地解密 —— 与
+          // `dingminhua/dsh-connect-workbuddy` 的 `src/at-rest.ts` 同一条路径。
+          // 密钥只活在进程内存(失败缓存 60s),不落盘、不回传前端。
+          // 旧实现恒 `found:false` 并让用户「从客户端导出令牌」,那是错的(当时
+          // 没找到解密路径),已按 m16475 作废。
+          try {
+            const list = discoverWorkbuddyDesktopAccounts();
+            return {
+              ok: true,
+              provider: pid,
+              found: list.length > 0,
+              accounts: list.map((a) => ({
+                username: a.username,
+                region: a.region,
+                hint: a.hint,
+                token: a.token,
+                source: a.source,
+                token_expires_at_ms: a.tokenExpiresAtMs ?? null,
+                extra: {
+                  // adopt 会整包写进 raw_json(adopt-fields.ts),refresh_token 另写
+                  // refresh_secret;到期时间由 adopt 从毫秒转秒。
+                  domain: a.domain ?? null,
+                  refresh_token: a.refreshToken ?? null,
+                  token_expires_at_ms: a.tokenExpiresAtMs ?? null,
+                  refresh_expires_at_ms: a.refreshExpiresAtMs ?? null,
+                  source: a.source,
+                },
+              })),
+              message: `发现 ${list.length} 个 WorkBuddy 本机登录态(桌面端 auth 文件,信封已解密)`,
+            };
+          } catch (err) {
+            if (err instanceof WorkbuddyAtRestError) {
+              // 缺文件/缺 App/密钥取不到/解密失败都按「没发现」返回,消息本身就是
+              // 下一步怎么做;不要把它抛成 500 让前端只剩一句 internal_error。
+              return { ok: true, provider: pid, found: false, accounts: [], message: err.message };
+            }
+            return {
+              ok: true,
+              provider: pid,
+              found: false,
+              accounts: [],
+              message: `扫描 WorkBuddy 登录态失败:${err instanceof Error ? err.message : String(err)}`,
+            };
+          }
+        }
         case "sensenova":
           return {
             ok: true,
