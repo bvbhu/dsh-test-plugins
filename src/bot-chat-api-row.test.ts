@@ -170,7 +170,7 @@ function run(settings: Record<string, string> = {}) {
     },
     rename: async (): Promise<void> => {},
   };
-  const workspaceRegistry = { list: () => [{ id: "ws1", title: "ws", path: "D:\\ws" }] };
+  const workspaceRegistry = { list: () => [{ id: "ws1", title: "ws", path: "D:\\ws" }, { id: "ws-dsh", title: "ws-dsh", path: "D:\\ws\\dsh" }, { id: "ws-yunzai", title: "ws-yunzai", path: "D:\\ws\\yunzai" }] };
   const { ctx, routes } = fakeCtx(
     {
       asOneBotChannel: { send: async (t: unknown, text: string) => sent.push({ t, text }), status: () => ({ connected: true, qq: null }) },

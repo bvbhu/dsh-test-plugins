@@ -18,8 +18,10 @@
  *     `methods.xxx`,因为域对象不再有 `this === panel` 的语义。
  */
 
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
+
+import { buildSigninAccounts, parseSigninLtuids } from "./bot-signin-accounts.js";
 
 import {
   cooldownDefaultsJson,
@@ -55,6 +57,7 @@ import type {
   BotSessionCreateArgs,
   BotSessionCreateResult,
   BotSettingsRead,
+  BotSigninAccountsRead,
   BotTargetList,
   BotWorkspaceEntry,
   DataDirInfo,
@@ -82,6 +85,13 @@ import type {
 } from "./types.js";
 import type { PanelContext } from "./context.js";
 import { settleImageEngineStatus, warmImageEngineStatus } from "./image-engine.js";
+
+/**
+ * yunzai 目录兜底值（与 src/bot-mhy-row.ts 的 DEFAULT_YUNZAI_DIR 同步）。
+ * 只用于「bot_setting 里 bot.mhy.yunzai.dir 为空时」找插件结果文件；真实目录以
+ * 设置为准（G 项修复后是 `~/.as-one/runtimes/yunzai/app`）。
+ */
+const DEFAULT_YUNZAI_DIR_FOR_PANEL = "D:\\projects\\bot\\yunzai-qqbot\\app";
 
 /** createPanel 传给总览域的两个闭包(其它域也要它们,所以留在 createPanel)。 */
 export interface OverviewDomainDeps {
@@ -144,6 +154,11 @@ export interface OverviewDomain {
     deleteBotFile(kind: "persona" | "audio" | "prompt", name: string): Promise<ApiResult>;
     /** 读取人设文本（编辑器回填；kind 传了就在该种类内查找，避免同名歧义）。 */
     readBotFileText(name: string, kind?: "persona" | "audio" | "prompt"): Promise<{ name: string; text: string } | null>;
+    /**
+     * 自动签到名单（用户 2026-12-01 定案 batch5 §C2）：ltuids 真源 + 最近一次结果里的
+     * 昵称/游戏 UID（只读展示，不触发上游请求）。
+     */
+    getBotSigninAccounts(): Promise<BotSigninAccountsRead>;
     getRequestLog(): Promise<RequestLogStatus>;
     setRequestLog(patch: { enabled?: boolean; content_mode?: RequestLogContentMode }): Promise<ApiResult>;
     getDataDir(): Promise<DataDirInfo>;
@@ -1564,6 +1579,37 @@ function validateSettingWrites(
     async readBotFileText(name: string, kind?: "persona" | "audio" | "prompt"): Promise<{ name: string; text: string } | null> {
       if (!ctx.botBindings) return null;
       return ctx.botBindings.readFileText(name, kind);
+    },
+
+    /**
+     * 自动签到名单（用户 2026-12-01 定案 batch5 §C2）：只读展示，不触发上游请求。
+     *
+     * 真源 `bot.mhy.signin.ltuids`（bot_setting，JSON 数组）；昵称/游戏 UID 从 yunzai
+     * 插件最近一次 `sign-all-last.json` 补（有则显示、无则不显示）。该文件在
+     * `<bot.mhy.yunzai.dir>/plugins/xiaoyao-cvs-plugin/data/` 下，读不到只回 error，
+     * ltuids 仍照常返回 —— 页面不能因为结果文件缺失就整块空白。
+     */
+    async getBotSigninAccounts(): Promise<BotSigninAccountsRead> {
+      const read = (key: string): string => {
+        try {
+          return String(ctx.db.botSetting.get(key)?.v ?? "").trim();
+        } catch {
+          return "";
+        }
+      };
+      const ltuids = parseSigninLtuids(read("bot.mhy.signin.ltuids"));
+      const yunzaiDir = read("bot.mhy.yunzai.dir") || DEFAULT_YUNZAI_DIR_FOR_PANEL;
+      const resultFile = join(yunzaiDir, "plugins", "xiaoyao-cvs-plugin", "data", "sign-all-last.json");
+      let raw: unknown = null;
+      let error: string | undefined;
+      try {
+        raw = JSON.parse(readFileSync(resultFile, "utf8")) as unknown;
+      } catch {
+        // 文件不存在 / 损坏：只记 error，名单照常展示。
+        error = "未读到最近一次的签到结果（sign-all-last.json）；只显示名单，不显示昵称与游戏 UID";
+      }
+      const built = buildSigninAccounts(ltuids, raw);
+      return error === undefined ? built : { ...built, error };
     },
 
     async getRequestLog(): Promise<RequestLogStatus> {

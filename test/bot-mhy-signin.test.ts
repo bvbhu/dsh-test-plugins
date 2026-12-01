@@ -52,14 +52,17 @@ describe("米游社签到通知口径（星穹铁道为准）", () => {
 		expect(res.summary).toContain("2 个通行证已签到");
 	});
 
-	it("星穹铁道也未绑定 → 仍失败，失败详情点名通行证", () => {
+	it("全部游戏均未绑定/失败 → 账号失败（batch5 §B3 口径：一个游戏成功即账号成功）", () => {
 		const data = structuredClone(REAL_SHAPE);
-		data.results[0].message = "**崩坏星穹铁道**\n签到: 未绑定崩坏星穹铁道信息\n";
+		// 把两个通行证的所有游戏都改成未绑定 → 整账号零成功 → 失败
+		data.results[0].message =
+			"**崩坏3**\n签到: 未绑定崩坏3信息\n**原神**\n签到: 未绑定原神信息\n**崩坏2**\n签到: 未绑定崩坏2信息\n**崩坏星穹铁道**\n签到: 未绑定崩坏星穹铁道信息\n";
+		data.results[1].message =
+			"**崩坏3**\n签到: 未绑定崩坏3信息\n**原神**\n签到: 未绑定原神信息\n**崩坏2**\n签到: 未绑定崩坏2信息\n**崩坏星穹铁道**\n签到: 未绑定崩坏星穹铁道信息\n";
 		const dir = writeResult(data);
 		const res = summarizeSignin(dir, 1, "");
 		expect(res.ok).toBe(false);
-		expect(res.summary).toContain("失败 1 个");
-		expect(res.summary).toContain("309046837");
+		expect(res.summary).toContain("失败 2 个");
 	});
 
 	it("results 缺失的残文件 → 退回文件自报口径", () => {

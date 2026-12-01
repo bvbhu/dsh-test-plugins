@@ -50,6 +50,7 @@ import type {
   BotFileEntry,
   BotFileKind,
   BotSettingsRead,
+  BotSigninAccountsRead,
   DeploymentItem,
   LogicalModelGroup,
   RequestLogContentMode,
@@ -418,11 +419,14 @@ type BindingDraftRow = BotBindingsRead["bindings"][number] & {
   modePromptPath?: string;
 };
 
-/** 一条绑定（用户 2026-12-01 批 2 定案：会话绑定**只读展示** + 每行「解除绑定」）。
- *  绑定关系由聊天指令（`#绑定` / `#解绑` / `#状态`）维护；页面只提供「展示 + 按路由解除」
- *  这一条写路径（用户 2026-12-01 追加需求 m06908），不再提供目标/会话/模式编辑入口、
- *  新建会话按钮或整表保存。 */
-function BindingRow(props: { row: BindingDraftRow; onUnbind: (row: BindingDraftRow) => void }): React.JSX.Element {
+/** 一条绑定：目标/会话只读，**模式可编辑**（用户 2026-12-01 定案 batch5 §E1）。
+ *  绑定关系本身由聊天指令（`#绑定` / `#解绑` / `#状态`）维护；页面能改的只有模式这一格，
+ *  改动先落草稿、点「保存绑定」才整表写回 bot-bindings.json（沿用既有保存路径）。 */
+function BindingRow(props: {
+  row: BindingDraftRow;
+  onUnbind: (row: BindingDraftRow) => void;
+  onModeChange: (row: BindingDraftRow, mode: BindingDraftRow["mode"]) => void;
+}): React.JSX.Element {
   const row = props.row;
   const kind = row.route.startsWith("group:") ? "group" : "private";
   const number = kind === "group" ? row.route.slice(6) : row.route.slice(8);
@@ -445,7 +449,17 @@ function BindingRow(props: { row: BindingDraftRow; onUnbind: (row: BindingDraftR
         </div>
         <div className="binding-readonly-cell">
           <span className="binding-readonly-label">模式</span>
-          <span className="binding-readonly-value">{modeLabel}</span>
+          <span className="binding-mode-select">
+            <SettingsSelect
+              label="模式"
+              value={row.mode}
+              busy={false}
+              popoverClassName="bot-popover"
+              emptyLabel={modeLabel}
+              options={BINDING_MODE_OPTIONS}
+              onChange={(next) => props.onModeChange(row, next as BindingDraftRow["mode"])}
+            />
+          </span>
         </div>
       </div>
       {/* 解除绑定只移除该 route 的绑定行，不动会话本身（用户 2026-12-01 追加需求 m06908）。 */}
@@ -454,6 +468,35 @@ function BindingRow(props: { row: BindingDraftRow; onUnbind: (row: BindingDraftR
       </button>
     </li>
   );
+}
+
+/** 绑定模式下拉键值（batch5 §E1：聊天/助理/超级助理）。 */
+const BINDING_MODE_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: "chat", label: "聊天" },
+  { value: "group-assistant", label: "助理" },
+  { value: "personal-assistant", label: "超级助理" },
+];
+
+/** 通知接收目标只读投影（batch5 §F）：解析 bot.notify.targets JSON，坏值按空列表。 */
+function parseNotifyTargetsDisplay(raw: string): Array<{ kind: "private" | "group"; id: string }> {
+  const text = String(raw ?? "").trim();
+  if (text === "") return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+  const out: Array<{ kind: "private" | "group"; id: string }> = [];
+  for (const item of parsed) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as { kind?: unknown; id?: unknown };
+    const id = typeof rec.id === "string" ? rec.id.trim() : typeof rec.id === "number" ? String(rec.id) : "";
+    if (id === "") continue;
+    out.push({ kind: rec.kind === "group" ? "group" : "private", id });
+  }
+  return out;
 }
 
 /** 说明首行摘要（模式说明卡片态用）：取第一行、去首尾空白，超 40 字省略。 */
@@ -518,6 +561,10 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   const [bindings, setBindings] = React.useState<BotBindingsRead | null>(null);
   const [bindingsDraft, setBindingsDraft] = React.useState<BindingDraftRow[]>([]);
   const [bindingsMsg, setBindingsMsg] = React.useState("");
+  // 自动签到名单展示（batch5 §C2）：真源 bot.mhy.signin.ltuids；昵称/游戏 UID 由
+  // 面板侧只读补（sign-all-last.json），拿不到就只显示名单。
+  const [signinAccounts, setSigninAccounts] = React.useState<BotSigninAccountsRead | null>(null);
+  const [signinMsg, setSigninMsg] = React.useState("");
   // 文件库（persona / audio / prompt），文件库卡共用。
   const [botFiles, setBotFiles] = React.useState<Record<BotFileKind, BotFileEntry[]>>({
     persona: [],
@@ -695,8 +742,33 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     }
   }
 
-  /** 文件库读取（单类型失败不阻塞其它类型；task-15 绑定选择器依赖）。 */
-  async function refreshBotFiles(kind: BotFileKind): Promise<void> {
+  /** 绑定模式改动只落草稿（batch5 §E1）：点「保存绑定」才整表写回。 */
+  function setBindingMode(row: BindingDraftRow, mode: BindingDraftRow["mode"]): void {
+    setBindingsDraft((rows) => rows.map((b) => (b.route === row.route ? { ...b, mode } : b)));
+  }
+
+  /** 整表写回绑定草稿（只暴露模式这一格的编辑；新增仍走 QQ `#绑定` 指令）。 */
+  async function saveBindingModes(): Promise<void> {
+    if (!bindings) {
+      setBindingsMsg("绑定表尚未读取，无法保存");
+      return;
+    }
+    const samples = bindings.bindings.length === 0;
+    if (samples) {
+      setBindingsMsg("暂无真实绑定（当前 4 行为界面示例），没有可保存的改动");
+      return;
+    }
+    try {
+      const r = await rendererApi.saveBotBindings(bindingsDraft);
+      if (!r.ok) throw new Error(r.message || "保存失败");
+      await loadBindings();
+      setBindingsMsg(r.message || "已保存绑定模式");
+    } catch (e) {
+      setBindingsMsg(`保存失败:${errText(e)}`);
+    }
+  }
+
+  /** 文件库读取（单类型失败不阻塞其它类型；task-15 绑定选择器依赖）。 */  async function refreshBotFiles(kind: BotFileKind): Promise<void> {
     try {
       const files = await rendererApi.listBotFiles(kind);
       setBotFiles((prev) => ({ ...prev, [kind]: files }));
@@ -711,6 +783,37 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
       refreshBotFiles("audio"),
       refreshBotFiles("prompt"),
     ]);
+  }
+
+  /** 自动签到名单读取（batch5 §C2；只读展示，失败只在卡内提示）。 */
+  async function loadSigninAccounts(): Promise<void> {
+    try {
+      const r = await rendererApi.getBotSigninAccounts();
+      setSigninAccounts(r);
+      setSigninMsg(r.error ?? "");
+    } catch (e) {
+      setSigninMsg(`读取自动签到名单失败:${errText(e)}`);
+    }
+  }
+
+  /** 解除主人绑定（batch5 §F）：confirm → bot.owner.openid 写空串 → 刷新。
+   *  不提供任何指令解绑入口（拿到手机的人发条消息就把所有权清掉，风险太高）。 */
+  async function unbindOwner(): Promise<void> {
+    if (
+      !window.confirm(
+        "解除主人绑定？\n解除后，下一位在私聊发「#绑定 <one_api_key>」的人将成为新主人；此操作不可撤销。",
+      )
+    ) {
+      return;
+    }
+    try {
+      const r = await rendererApi.saveBotSettings({ "bot.owner.openid": "" });
+      if (!r.ok) throw new Error(r.message || "解除失败");
+      await loadBot();
+      setMsg("已解除主人绑定");
+    } catch (e) {
+      setErr(`解除主人绑定失败:${errText(e)}`);
+    }
   }
 
   function readFileAsBase64(file: File): Promise<string> {
@@ -846,6 +949,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
         tabLoadedRef.current.bot = true;
         void loadBindings();
         void refreshAllBotFiles();
+        void loadSigninAccounts();
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1861,6 +1965,13 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   const codesField = specOf("retry.codes");
   const pinSecondsSpec = specOf("scheduler.pin_seconds");
 
+  /** 主人 openid（batch5 §F；bot.owner.openid，认主由 QQ 私聊 `#绑定` 写入）。 */
+  const ownerOpenId = (botDraft["bot.owner"]?.["bot.owner.openid"] ?? "").trim();
+  /** 通知接收目标只读投影（bot.notify.targets，JSON 数组）。 */
+  const notifyTargets = parseNotifyTargetsDisplay(botDraft["bot.notify"]?.["bot.notify.targets"] ?? "");
+  /** yunzai 进程状态行（batch5 §G；compact-fix 写入 bot.mhy.yunzai.status，空=不显示）。 */
+  const yunzaiStatus = (botDraft["bot.mhy"]?.["bot.mhy.yunzai.status"] ?? "").trim();
+
   // 退避曲线(随草稿实时重算,挂在 retry 卡内)
   const chartBlock = (
     <div className="ui-chart-wrap">
@@ -2072,6 +2183,49 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                       {botSecretField("bot.api", "bot.api.token", "留空 = 只允许 127.0.0.1 调用", false)}
                     </div>
                   </section>
+                  {/* 主人绑定（batch5 §F）：bot.owner.openid 读写都在 bot_setting；页面只显示
+                      当前主人 + 「解除主人绑定」一个写口（confirm → 写空串 → 刷新），
+                      同时只读列出 bot.notify.targets，方便判断「谁是主人、通知发到哪」。 */}
+                  <section id="bot-owner" className="card setting-card">
+                    <div className="card-head"><h2>主人绑定</h2></div>
+                    <div className="kv-grid">
+                      <span className="k">当前主人</span>
+                      <span className="v">
+                        <span className="bot-owner-value">
+                          <code className="setting-key">{ownerOpenId || "未绑定"}</code>
+                          <span className={`pill${ownerOpenId !== "" ? " ok" : ""}`}>
+                            {ownerOpenId !== "" ? "已绑定" : "未绑定"}
+                          </span>
+                        </span>
+                      </span>
+                      <span className="k">解除主人绑定</span>
+                      <span className="v">
+                        <button
+                          type="button"
+                          className="rowBtn danger"
+                          disabled={busy || ownerOpenId === ""}
+                          onClick={() => void unbindOwner()}
+                        >
+                          解除主人绑定
+                        </button>
+                      </span>
+                    </div>
+                    <p className="setting-card-intro">
+                      解绑后，下一位在私聊发 <code>#绑定 &lt;one_api_key&gt;</code> 的人即成为新主人（安全校验沿用既有认主流程）。
+                    </p>
+                    <div className="card-subhead"><h3>通知接收目标</h3></div>
+                    {notifyTargets.length > 0 ? (
+                      <ul className="bot-owner-targets">
+                        {notifyTargets.map((t, i) => (
+                          <li key={i}>
+                            {t.kind === "group" ? "群" : "私聊"} <code className="setting-key">{t.id}</code>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <div className="hint">暂无通知目标（bot.notify.targets 为空）。</div>
+                    )}
+                  </section>
                   {/* 全局通知接收目标卡已整体移除（用户 2026-12-01 EditHere 标注 8）：
                       bot.notify.targets 仍由后端读取，改由 QQ `#绑定` 命令自动登记。 */}
                   {/* Yunzai：托管 + 签到 + 聊天人设/工作区（用户 2026-12-01 定案，
@@ -2080,6 +2234,11 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                       appId/secret 已在「机器人账号」卡出现，这里排除避免重复（标注 2）。 */}
                   <section id="bot-yunzai" className="card setting-card">
                     <div className="card-head"><h2>Yunzai</h2></div>
+                    {/* 进程状态（batch5 §G）：compact-fix 在 supervisor 连续失败后写入
+                        bot.mhy.yunzai.status；页面只读展示，不提供编辑入口。 */}
+                    {yunzaiStatus !== "" ? (
+                      <p className="setting-card-intro bot-yunzai-status">进程：{yunzaiStatus}</p>
+                    ) : null}
                     <div className="kv-grid">
                       {botSpecsOf("bot.mhy")
                         .filter(
@@ -2094,10 +2253,11 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                               "bot.mhy.signin.enabled",
                               "bot.mhy.signin.time",
                               "bot.mhy.qqbot.markdown", // yunzai 通道无 markdown 发送能力，UI 不投影（批 4 摘除）
+                              "bot.mhy.signin.ltuids", // 只在下面的「自动签到名单」块里展示（batch5 §C2）
+                              "bot.mhy.yunzai.status", // 只在卡片顶部显示状态行（batch5 §G）
                             ].includes(s.key),
                         )
                         .map((s) => botField("bot.mhy", s))}
-                      {botSpec("bot.mhy.workspace") ? botField("bot.mhy", botSpec("bot.mhy.workspace")!) : null}
                       {/* 自动签到时间（批 3，round-004 标注 2）：原签到开关与时刻两项
                           在页面上合并为一项文本；enabled 由前端推导写回（有值=启用，
                           清空=关闭，time 保留）。键与后端不动。 */}
@@ -2118,6 +2278,35 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                         />
                       </span>
                     </div>
+                    {/* 自动签到名单（batch5 §C2）：按 ltuid 列账号；昵称与游戏 UID 由
+                        sign-all-last.json 最近一次结果补（有则显示、无则不显示，不额外请求
+                        米游社 API）。键 bot.mhy.signin.ltuids 是真源，空数组 = 不签到。 */}
+                    <div className="card-subhead"><h3>自动签到名单</h3></div>
+                    {signinAccounts === null ? (
+                      <div className="hint">自动签到名单读取中…</div>
+                    ) : (
+                      <div className="bot-signin-list">
+                        {signinAccounts.ltuids.length === 0 ? (
+                          <div className="hint">暂无自动签到账号（bot.mhy.signin.ltuids 为空 = 不签到）。</div>
+                        ) : (
+                          signinAccounts.accounts.map((acc) => (
+                            <div className="bot-signin-account" key={acc.ltuid}>
+                              <div className="bot-signin-account-name">
+                                米游社 {acc.ltuid}
+                                {acc.nick !== null && acc.nick !== "" ? `（${acc.nick}）` : ""}
+                                <span className="pill ok">✓ 自动签到</span>
+                              </div>
+                              {acc.games.length > 0 ? (
+                                <div className="bot-signin-account-games">
+                                  {acc.games.map((g) => `${g.game} ${g.uid}`).join(" / ")}
+                                </div>
+                              ) : null}
+                            </div>
+                          ))
+                        )}
+                        {signinMsg !== "" ? <div className="hint">{signinMsg}</div> : null}
+                      </div>
+                    )}
                   </section>
                   {/* 模式说明（用户 2026-12-01 定案；批 3 round-004 页 3 改为弹出面板）：
                       卡片态每模式一行（说明首行摘要 + 注入人设状态 + 编辑入口）；
@@ -2285,12 +2474,11 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                     onRename={(kind, oldName, newName) => void handleBotFileRename(kind, oldName, newName)}
                     onDelete={(kind, name) => void handleBotFileDelete(kind, name)}
                   />
-                  {/* 会话绑定：只读展示 + 每行「解除绑定」（用户 2026-12-01 批 2 EditHere round-003 页 6，
-                      追加需求 m06908：新增绑定仍只由聊天指令做，页面只恢复「按路由解除」一条写路径）。 */}
+                  {/* 会话绑定：目标/会话只读，模式可编辑（batch5 §E1）；每行仍可「解除绑定」。 */}
                   <section id="bot-bindings" className="card setting-card">
                     <div className="card-head"><h2>会话绑定</h2></div>
                     <p className="setting-card-intro">
-                      绑定关系由聊天指令维护：<code>#绑定 &lt;完整 session id&gt;</code> / <code>#状态</code>；此处可展示并解除绑定。
+                      绑定关系由聊天指令维护：<code>#绑定 &lt;完整 session id&gt;</code> / <code>#状态</code>；此处可改模式、解除绑定。
                     </p>
                     {bindings ? (
                       <div className="binding-editor">
@@ -2300,12 +2488,19 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                         {bindingsDraft.length > 0 ? (
                           <ul className="binding-list">
                             {bindingsDraft.map((row, i) => (
-                              <BindingRow key={i} row={row} onUnbind={(r) => void unbindBinding(r)} />
+                              <BindingRow key={i} row={row} onUnbind={(r) => void unbindBinding(r)} onModeChange={setBindingMode} />
                             ))}
                           </ul>
                         ) : (
                           <div className="hint">暂无绑定；用 QQ 聊天指令 <code>#绑定 &lt;session id&gt;</code> 建立。</div>
                         )}
+                        {bindings.bindings.length > 0 ? (
+                          <div className="binding-actions">
+                            <button type="button" className="primaryButton" disabled={busy} onClick={() => void saveBindingModes()}>
+                              保存绑定模式
+                            </button>
+                          </div>
+                        ) : null}
                         {bindingsMsg ? <span className="setting-savebar-msg" title={bindingsMsg}>{bindingsMsg}</span> : null}
                       </div>
                     ) : (

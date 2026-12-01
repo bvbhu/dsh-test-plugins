@@ -156,10 +156,12 @@ describe("bot_setting 读写", () => {
     expect(Object.keys(read.sections).sort()).toEqual([
       "bot.api",
       "bot.channel",
+      "bot.chat",
       "bot.chime",
       "bot.mhy",
       "bot.mode",
       "bot.notify",
+      "bot.owner",
     ]);
     // 每个值都能在「它所属的两段段名」下取回——这是 UI 的实际读取路径。
     expect(read.sections["bot.mhy"]?.["bot.mhy.yunzai.port"]).toBe("2537");

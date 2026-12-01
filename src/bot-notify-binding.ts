@@ -59,6 +59,48 @@ export function isBindingCredentialValid(
 	return diff === 0;
 }
 
+/**
+ * 群绑定确认请求的有效期（用户 2026-12-01 晚间定案 batch5 §A1：5 分钟）。
+ * 进程内 Map，不落库（短命状态）。
+ */
+export const GROUP_BIND_CONFIRM_TTL_MS = 300_000;
+
+/**
+ * 主人回复的「明确拒绝词」表（batch5 §A1 原表）：
+ * `拒绝 / 取消 / 否 / 不 / 不要 / 拒绝绑定 / cancel / no / reject`，
+ * 大小写不敏感、trim 后**全等**匹配任一项 —— 只有明确拒绝才不绑定，
+ * 其它任何回复都视为确认（用户定案）。
+ */
+const GROUP_BIND_REFUSAL_WORDS: ReadonlySet<string> = new Set([
+	"拒绝",
+	"取消",
+	"否",
+	"不",
+	"不要",
+	"拒绝绑定",
+	"cancel",
+	"no",
+	"reject",
+]);
+
+/** 主人回复是不是明确拒绝（trim + 小写后全等匹配）。 */
+export function isGroupBindRefusal(text: string): boolean {
+	return GROUP_BIND_REFUSAL_WORDS.has(String(text ?? "").trim().toLowerCase());
+}
+
+/**
+ * 群绑定确认请求文本（batch5 §A1 逐字）。
+ * 发给主人的私聊；主人回复本消息即视为确认。
+ */
+export function buildGroupBindConfirmText(groupOpenId: string, sessionId: string): string {
+	return [
+		"🔐 群绑定请求",
+		`群 openid：${groupOpenId}`,
+		`会话：${sessionId}`,
+		"请回复本消息确认绑定（回复任意内容，拒绝请回复「拒绝」）",
+	].join("\n");
+}
+
 /** 中文/ASCII 全半角空格与常见引号都归一，便于 `#绑定　会话` / `#绑定「标题」`。 */
 function normalizeArg(raw: string): string {
 	return String(raw ?? "")

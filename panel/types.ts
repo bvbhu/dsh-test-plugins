@@ -1221,6 +1221,25 @@ export interface BotBindingsRead {
   sessions?: Array<{ id: string; title: string; workspace: string }>;
 }
 
+/**
+ * 自动签到名单展示包（用户 2026-12-01 定案 batch5 §C2）。
+ *
+ * 真源是 `bot.mhy.signin.ltuids`；`sign-all-last.json` 只补昵称与游戏 UID
+ * （有则显示、无则不显示，不为展示额外请求米游社 API）。
+ */
+export interface BotSigninAccountsRead {
+  /** `bot.mhy.signin.ltuids` 解析出的名单（空数组 = 不签到）。 */
+  ltuids: string[];
+  /** 按 ltuids 顺序的展示信息（结果文件里没有的账号 nick/games 为空）。 */
+  accounts: Array<{ ltuid: string; nick: string | null; games: Array<{ game: string; uid: string }> }>;
+  /** 结果文件里的 time（最近一次签到时间；无文件为 null）。 */
+  resultTime: string | null;
+  /** 结果文件顶层 ok（无文件为 null）。 */
+  resultOk: boolean | null;
+  /** 结果文件读不到时的说明（ltuids 仍照常返回，不阻塞展示）。 */
+  error?: string;
+}
+
 /** SL 好友（OneBot get_friend_list 规范化；与 src BotTargetFriend 同契约）。 */
 export interface BotTargetFriendView {
   id: string;
@@ -1504,6 +1523,11 @@ export interface RendererApi {
   deleteBotFile(kind: "persona" | "audio" | "prompt", name: string): Promise<ApiResult>;
   /** 读取人设文本（编辑器回填用；kind 传了就在该种类内查找，避免同名歧义）。 */
   readBotFileText(name: string, kind?: "persona" | "audio" | "prompt"): Promise<{ name: string; text: string } | null>;
+  /**
+   * 自动签到名单（用户 2026-12-01 定案 batch5 §C2）：ltuids 真源 + yunzai 最近一次
+   * 结果里的昵称/游戏 UID（只读展示，不触发任何上游请求）。
+   */
+  getBotSigninAccounts(): Promise<BotSigninAccountsRead>;
   // 请求日志
   getRequestLog(): Promise<RequestLogStatus>;
   setRequestLog(patch: {

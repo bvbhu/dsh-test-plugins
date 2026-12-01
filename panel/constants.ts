@@ -483,6 +483,22 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
     kind: "str",
     label: "签到 · 时刻（HH:MM）",
   },
+  // 自动签到按 ck / ltuid 识别（用户 2026-12-01 定案 batch5 §C2）：JSON 数组字符串
+  // （形如 `["309046837","470965129"]`），空数组 = 不签到。旧白名单 signQQList 只作兼容回退。
+  {
+    key: "bot.mhy.signin.ltuids",
+    def: "[]",
+    kind: "json",
+    label: "自动签到账号（ltuid）",
+  },
+  // yunzai supervisor 的只读诊断（compact-fix 在 G 项写入）：页面只展示，不提供编辑入口。
+  // 形如「未运行（启动失败：Cannot find package 'log4js'）」，空 = 还没诊断出结果。
+  {
+    key: "bot.mhy.yunzai.status",
+    def: "",
+    kind: "str",
+    label: "进程状态",
+  },
   // ── Bot 设置页改造（docs/bot-settings-page-impl.md「一」，2026-12-01）──
   // Yunzai 卡：主人 / 独立通知目标 / 聊天人设 / 聊天工作区。后端 resolveConfig
   // 读这四键；notify.targets 空数组=尊重删空，缺键=回退全局 bot.notify.targets。
@@ -492,7 +508,14 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
     kind: "str",
     label: "主人 QQ",
   },
+  // 主人 openid（batch5 §F 主人绑定卡的数据源；认主时由 QQ 私聊 `#绑定` 写入，
+  // 设置页只做「解除绑定」这一个写口 —— 写空字符串即解除，下次认主重新写入）。
   {
+    key: "bot.owner.openid",
+    def: "",
+    kind: "str",
+    label: "主人 openid",
+  },  {
     key: "bot.mhy.notify.targets",
     def: "[]",
     kind: "json",
@@ -509,6 +532,15 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
     def: "",
     kind: "str",
     label: "聊天工作区（空=不自动建会话）",
+  },
+  // 聊天会话工作区（用户 2026-12-01 定案 batch5 §D1）：原 `bot.mhy.workspace` 是
+  // yunzai 专用，新键改成**所有机器人**的聊天会话工作区（自动建会话按 <根>/dsh、
+  // <根>/yunzai 分子目录）。旧键保留在后端兼容读（新键非空优先），设置页不再投影它。
+  {
+    key: "bot.chat.workspace",
+    def: "",
+    kind: "str",
+    label: "聊天会话工作区",
   },
   // 模式说明文本：替换原提示词文件（prompts）逻辑，三种模式各自一段说明。
   // 批 4（round-004 追加）换为用户给定版本，只补真实工具名（回复=deliver_message、

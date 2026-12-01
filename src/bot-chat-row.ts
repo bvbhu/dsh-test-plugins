@@ -35,6 +35,14 @@ import type { BotBinding } from "./bot-bindings.js";
 import { createRelay, assistantTextOf } from "./bot-relay.js";
 import type { RelayAgents, RelayRoute } from "./bot-relay.js";
 import { createAutoSessions } from "./bot-auto-session.js";
+import {
+	autoSessionTitleOf,
+	readAutoSessionsFile,
+	resolveChatWorkspace,
+	workspaceDirFor,
+	writeAutoSessionsFile,
+} from "./bot-chat-workspace.js";
+import type { ChatSessionBot } from "./bot-chat-workspace.js";
 import { createBotSessionViaHost } from "./bot-session-host.js";
 import type { HostSessionDeps } from "./bot-session-host.js";
 import {
@@ -184,13 +192,32 @@ export function apply(ctx: Context): void {
 			});
 		};
 		injectSessionDeps();
+		/**
+		 * batch5 §D/E3（用户 2026-12-01 晚间定案）：
+		 * - 工作区键改 `bot.chat.workspace`（旧 `bot.mhy.workspace` 兼容读）；
+		 * - 目录按消息来源机器人分 `<workspace>/dsh`、`<workspace>/yunzai`；
+		 * - 自动会话写 `~/.as-one/bot-auto-sessions.json`（不污染人工绑定表）；
+		 * - 标题按 §D2（群 `群(...)` / 私聊 `<昵称>(<QQ号>)`，拿不到就降级）。
+		 */
 		const autoSessions = createAutoSessions({
-			workspace: () => settings("bot.mhy.workspace") ?? "",
+			workspace: (bot) => workspaceDirFor(resolveChatWorkspace(settings), bot ?? "dsh"),
 			create: (a) =>
 				createBotSessionViaHost(
 					{ mode: "chat", location: { kind: "workspace", path: a.workspace }, title: a.title },
 					hostSessionDeps,
 				),
+			storage: {
+				load: () => readAutoSessionsFile(),
+				save: (entries) => writeAutoSessionsFile(entries),
+			},
+			titleFor: (key) => {
+				const raw = String(key ?? "");
+				const bot: ChatSessionBot = raw.startsWith("yunzai:") ? "yunzai" : "dsh";
+				const rest = raw.slice(raw.indexOf(":") + 1);
+				// 昵称：官方机器人没有私聊好友列表接口（不编造）；群成员昵称
+				// 需要时由调用方经 listGroupMembers 查（batch5 §D2）。
+				return autoSessionTitleOf(rest, { bot, nick: "" });
+			},
 			log: (message) => ctx.logger?.warn?.(message),
 		});
 
@@ -276,7 +303,7 @@ export function apply(ctx: Context): void {
 			const target: RelayRoute = { kind: f.messageType, id: f.targetId };
 			if (autoSessions.enabled()) {
 				const autoKey = `${bot}:${chatKeyOf(target.kind, target.id)}`;
-				const auto = await autoSessions.sessionFor(autoKey);
+				const auto = await autoSessions.sessionFor(autoKey, bot);
 				if (auto !== "") return { sessionId: auto, autoKey };
 			}
 			return { sessionId: sessionOf(binding), autoKey: "" };
@@ -290,10 +317,38 @@ export function apply(ctx: Context): void {
 			if (typeof f.text !== "string" || f.text.trim() === "") return;
 
 			const route = chatKeyOf(f.messageType, f.targetId);
+			const bot: BotSource = f.bot === "yunzai" ? "yunzai" : "dsh";
 			const { bindings } = loadBindings();
 			const binding = bindingFor(bindings, route);
 			if (!binding) {
-				logOnce(`unbound:${route}`, `[as-one] bot-chat: route ${route} 未绑定（~/.as-one/bot-bindings.json），消息丢弃`);
+				// batch5 §E3（用户 2026-12-01 定案）：无 binding 但配了聊天工作区 →
+				// 视为「聊天模式」，自动建会话（不写 bot-bindings.json，存
+				// ~/.as-one/bot-auto-sessions.json）。没配工作区 → 沿用旧语义丢弃。
+				if (!autoSessions.enabled()) {
+					logOnce(`unbound:${route}`, `[as-one] bot-chat: route ${route} 未绑定（~/.as-one/bot-bindings.json），消息丢弃`);
+					return;
+				}
+				if (f.messageType === "group" && !f.atBot) return; // 群聊仍需 @（聊天档口径）
+				void (async () => {
+					const target: RelayRoute = { kind: f.messageType, id: f.targetId };
+					const autoKey = `${bot}:${route}`;
+					const sessionId = await autoSessions.sessionFor(autoKey, bot);
+					if (sessionId === "") return;
+					try {
+						await relay.deliver(sessionId, target, incomingText(f));
+					} catch (err) {
+						// 自动会话归档/删除/损坏 → 丢弃缓存重建后重试一次。
+						autoSessions.invalidate(autoKey);
+						ctx.logger?.warn?.(`[as-one] bot-chat 自动会话投递失败，重建后重试（${autoKey}）：`, err);
+						const retry = await autoSessions.sessionFor(autoKey, bot);
+						if (retry === "") return;
+						try {
+							await relay.deliver(retry, target, incomingText(f));
+						} catch (err2) {
+							ctx.logger?.warn?.(`[as-one] bot-chat deliver failed (${retry}):`, err2);
+						}
+					}
+				})();
 				return;
 			}
 			if (!isChatWakeMode(binding.mode)) return; // 个人助理档 → bot-assistant 行
@@ -307,7 +362,6 @@ export function apply(ctx: Context): void {
 			if (!woken) return;
 
 			const target: RelayRoute = { kind: f.messageType, id: f.targetId };
-			const bot: BotSource = f.bot === "yunzai" ? "yunzai" : "dsh";
 			void (async () => {
 				const { sessionId, autoKey } = await resolveDeliverSession(binding, f, bot);
 				if (sessionId === "") return;
@@ -322,7 +376,7 @@ export function apply(ctx: Context): void {
 					// 自动会话归档/删除/损坏 → 丢弃缓存重建后重试一次（用户 2026-12-01 定案）。
 					autoSessions.invalidate(autoKey);
 					ctx.logger?.warn?.(`[as-one] bot-chat 自动会话投递失败，重建后重试（${autoKey}）：`, err);
-					const retry = await autoSessions.sessionFor(autoKey);
+					const retry = await autoSessions.sessionFor(autoKey, bot);
 					if (retry === "") return;
 					const retryText = promptPrefixOf(binding, retry, bot) + incomingText(f);
 					try {
@@ -453,10 +507,10 @@ export function apply(ctx: Context): void {
 			}
 			const botKey = `${request.bot}:${route}`;
 			let sessionId = "";
-			if (autoSessions.enabled()) sessionId = await autoSessions.sessionFor(botKey);
+			if (autoSessions.enabled()) sessionId = await autoSessions.sessionFor(botKey, request.bot);
 			if (sessionId === "" && binding) sessionId = sessionOf(binding);
 			if (sessionId === "") {
-				reply(404, { ok: false, error: `路由 ${route} 未绑定会话且未配置聊天工作区（bot.mhy.workspace）` });
+				reply(404, { ok: false, error: `路由 ${route} 未绑定会话且未配置聊天工作区（bot.chat.workspace）` });
 				return;
 			}
 			const prefix = binding ? promptPrefixOf(binding, sessionId, request.bot) : "";

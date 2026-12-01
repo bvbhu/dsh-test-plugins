@@ -23,6 +23,7 @@ import type {
   BotSessionCreateArgs,
   BotSessionCreateResult,
   BotSettingsRead,
+  BotSigninAccountsRead,
   BotTargetList,
   BotWorkspaceEntry,
   ChannelAccount,
@@ -72,6 +73,7 @@ export type {
   BotSessionCreateArgs,
   BotSessionCreateResult,
   BotSettingsRead,
+  BotSigninAccountsRead,
   BotTargetList,
   ChannelAccount,
   ChannelCheckin,
@@ -412,6 +414,10 @@ export function createPanelApi(): PanelRendererApi {
     },
     async readBotFileText(name: string, kind?: BotFileKind) {
       return call<BotFileText | null>("readBotFileText", name, kind);
+    },
+    /** 自动签到名单（batch5 §C2）：ltuids 真源 + 最近一次结果里的昵称/游戏 UID。 */
+    async getBotSigninAccounts() {
+      return call<BotSigninAccountsRead>("getBotSigninAccounts");
     },
     // 请求日志
     async getRequestLog() {

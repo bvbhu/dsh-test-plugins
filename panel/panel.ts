@@ -1117,6 +1117,8 @@ export function dispatchPanel(panel: Panel, method: string, args: unknown[]): Pr
     case "listBotWorkspaces": return panel.listBotWorkspaces();
     case "listBotFiles":
       return panel.listBotFiles((a[0] ?? "persona") as "persona" | "audio" | "prompt");
+    // 自动签到名单展示（batch5 §C2：只读，不触发上游请求）
+    case "getBotSigninAccounts": return panel.getBotSigninAccounts();
     case "importBotFile":
       return panel.importBotFile(
         (a[0] ?? "persona") as "persona" | "audio" | "prompt",

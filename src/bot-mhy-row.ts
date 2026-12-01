@@ -12,12 +12,13 @@
  *    `plugins/xiaoyao-cvs-plugin/sign-all.mjs`（cwd = app 目录，脚本按
  *    process.cwd() 拼 import 路径），跑完 emit `as-one:bot:mhy-signin`
  *    事件（payload {ok, summary}）给 bot-notify 行消费。
- *    用户 2026-12-01 定案（docs/bot-settings-page-impl.md §三.2/§三.3）：
- *    通知改按接收者区分内容（主人=全部账号名单、好友=本人账号、群=群内成员；
- *    成员名单不可得只发汇总 + warn），推送改走 **yunzai 官方机器人**
- *    （appid 1905667918，token 读 `bot.mhy.qqbot.token` 或 yunzai
- *    `config/QQBot.yaml` 首条目，换 access_token 后走官方 HTTP API），
- *    不再用 asOneBotChannel.send。
+ *    通知口径（用户 2026-12-01 晚间定案 batch5 §B1/B2/B3）：
+ *    - **只发主人**：`bot.owner.openid` 的私聊，走 **asOneBotChannel.send()**
+ *      （dsh 机器人通道）；不再用 `bot-signin-push.ts` 的 yunzai 凭据推送
+ *      （文件保留、不再调用），`bot.mhy.notify.targets` / `bot.notify.targets`
+ *      都不参与签到通知；
+ *    - 格式见 `bot-signin-notice.ts`（只列成功、全失败显示 ⚠️、账号间空行）；
+ *    - 统计口径：**一个游戏成功 = 该账号成功**（顶层 ok 同口径）。
  *
  * 跨行契约（只 import type，零运行时依赖其他行）：
  *   - 核心行 provide `asOneCore`（runtime.db.botSetting 读 `bot.mhy.*` 配置）。
@@ -30,17 +31,15 @@
  *   bot.mhy.yunzai.port         探测端口（缺省读 app/config/config/server.yaml，再缺省 2536）
  *   bot.mhy.yunzai.autoStart    缺省开（探测先行，pm2 在跑时不会双开）
  *   bot.mhy.yunzai.heartbeatMs  心跳间隔（缺省 60000，钳制 5s..1h）
+ *   bot.mhy.yunzai.status       只读状态（本行写，设置页展示；batch5 §G）
  *   bot.mhy.signin.enabled      签到开关（缺省 true）
  *   bot.mhy.signin.time         每天签到时刻 HH:MM（缺省 "00:02"）
- *   bot.mhy.signin.ownerQQ      签到直推目标（历史键，仅作兼容回退；用户 m08493
- *                               定案后以 bot.notify.targets / bot.notify.qq 为准）
+ *   bot.mhy.signin.ownerQQ      历史键（签到通知已改发主人 openid，不再使用）
  *   bot.mhy.master              主人 QQ（用户 2026-12-01；空回退 bot.owner.qq）
  *   bot.mhy.notify.targets      本行通知目标 JSON（空数组=尊重删空；缺键回退全局）
  *   bot.mhy.persona             聊天全局人设文件名（空=不注入；bot-chat 行消费）
- *   bot.mhy.workspace           聊天会话自动创建/维护的工作区（bot-chat 行消费）
- *   bot.mhy.qqbot.token         yunzai 官方机器人凭据（空则读 config/QQBot.yaml）
- *   bot.mhy.qqbot.appId/secret  yunzai 官方机器人 appId/secret（设置页「机器人账号」卡，
- *                               用户 2026-12-01 定案：最高优先，拼 appId:secret 使用）
+ *   bot.chat.workspace          聊天会话工作区（batch5 §D1 新键，旧 bot.mhy.workspace 兼容读）
+ *   bot.mhy.qqbot.token / appId / secret  历史 yunzai 官方机器人凭据（推送已停用，键保留）
  *
  * 运行期语义：配置在本行 apply 时解析一次（快照）。改 dir/port 需重启 DSH 生效。
  */
@@ -54,13 +53,9 @@ import type { ChildProcess } from "node:child_process";
 import { parseNotifyTargets, type NotifyTarget } from "./bot-channel-service.js";
 import type { AsOneCoreService } from "./core-service.js";
 import type { Context } from "./context-types.js";
-import { buildSigninDeliveries, normalizeSigninEntries } from "./bot-mhy-signin.js";
-import {
-	collectYunzaiOpenIds,
-	fetchAccessToken,
-	pushSigninMessage,
-	resolvePushCredential,
-} from "./bot-signin-push.js";
+import { OWNER_OPENID_SETTING_KEY } from "./bot-notify-binding.js";
+import { buildSigninAccounts, formatSigninNotice, signinOverallOk } from "./bot-signin-notice.js";
+import { resolveChatWorkspace } from "./bot-chat-workspace.js";
 
 export const name = "@bvbhu/as-one/bot-mhy";
 // inject 保持不动（用户 m00224 纠正：autoStart 报错是 Config schema 形状问题，
@@ -277,7 +272,8 @@ export async function resolveConfig(
       (readBotSetting(db, "bot.owner.qq") ?? "").trim() ||
       DEFAULT_OWNER_QQ,
     chatPersona: (readBotSetting(db, "bot.mhy.persona") ?? "").trim(),
-    chatWorkspace: (readBotSetting(db, "bot.mhy.workspace") ?? "").trim(),
+    // batch5 §D1：工作区新键 bot.chat.workspace，旧 bot.mhy.workspace 仅兼容读。
+    chatWorkspace: resolveChatWorkspace((key) => readBotSetting(db, key)),
     qqbotToken: (readBotSetting(db, "bot.mhy.qqbot.token") ?? "").trim(),
     qqbotAppId: (readBotSetting(db, "bot.mhy.qqbot.appId") ?? "").trim(),
     qqbotSecret: (readBotSetting(db, "bot.mhy.qqbot.secret") ?? "").trim(),
@@ -289,9 +285,25 @@ interface YunzaiSupervisor {
   stop(): void;
 }
 
+/**
+ * batch5 §G（用户 2026-12-01 晚间定案）：子进程 exit≠0 且**连续 3 次失败**时，
+ * 把最后 20 行 stderr 摘要写进 `logger.error`，并把只读状态写到
+ * `bot.mhy.yunzai.status`（设置页展示，形如
+ * `未运行（启动失败：Cannot find package 'log4js'）`）。
+ * 修复动作（改 dir / 搬 node_modules / pnpm install）由用户决定，本行不做。
+ */
+function stderrSummary(lines: readonly string[]): string {
+	// 优先挑「看得出原因」的那行（ERR_MODULE_NOT_FOUND / Cannot find / Error: …）。
+	const hit = lines.find((l) => /(?:ERR_[A-Z_]+|Cannot find|Error:|error:)/u.test(l));
+	const line = (hit ?? lines.filter(Boolean).slice(-1)[0] ?? "").trim();
+	const cleaned = line.replace(/^\[(?:warn|error|yunzai)\]\s*/u, "").trim();
+	return cleaned === "" ? "未知原因（无 stderr 输出）" : cleaned.slice(0, 200);
+}
+
 function startYunzaiSupervisor(
   ctx: Context,
   cfg: MhyConfig,
+  setStatus: (value: string) => void,
 ): YunzaiSupervisor {
   let child: ChildProcess | null = null;
   /** 本 supervisor 是否「拥有」这个进程：false = 外部实例（开发期 pm2），不接管。 */
@@ -299,6 +311,21 @@ function startYunzaiSupervisor(
   let portMisses = 0;
   let stopped = false;
   let timer: ReturnType<typeof setInterval> | null = null;
+  /** 连续启动失败次数（§G：达到 3 次才输出 stderr 摘要）。 */
+  let consecutiveFailures = 0;
+  /** 本轮 spawn 的最后 20 行 stderr（只保留尾部，防内存增长）。 */
+  let stderrTail: string[] = [];
+  /** 状态写去重（避免每次心跳都写库）。 */
+  let lastStatus = "";
+  const setStatusOnce = (value: string): void => {
+    if (value === lastStatus) return;
+    lastStatus = value;
+    try {
+      setStatus(value);
+    } catch {
+      /* 状态写失败不影响 supervisor */
+    }
+  };
 
   /** spawn（先再探一次端口，防止 pm2 实例刚起来的竞态双开）。 */
   const spawnChild = async (why: string): Promise<void> => {
@@ -318,17 +345,46 @@ function startYunzaiSupervisor(
       child = c;
       owns = true;
       portMisses = 0;
+      stderrTail = [];
       c.stdout?.on("data", (d: Buffer) => {
         ctx.logger?.debug?.(`[yunzai] ${d.toString().trim()}`);
       });
       c.stderr?.on("data", (d: Buffer) => {
-        ctx.logger?.warn?.(`[yunzai] ${d.toString().trim()}`);
+        const text = d.toString();
+        // §G：只留最后 20 行（跨 chunk 的行也保留，诊断够用）。
+        for (const line of text.split(/\r?\n/u)) {
+          const t = line.trim();
+          if (t === "") continue;
+          stderrTail.push(t);
+        }
+        if (stderrTail.length > 20) stderrTail = stderrTail.slice(-20);
+        ctx.logger?.warn?.(`[yunzai] ${text.trim()}`);
       });
       c.on("exit", (code, signal) => {
         ctx.logger?.warn?.(`[as-one] bot-mhy: yunzai exited code=${code} signal=${signal}`);
         child = null;
+        if (code === 0) {
+          consecutiveFailures = 0;
+          setStatusOnce("未运行（已退出）");
+          return;
+        }
+        consecutiveFailures += 1;
+        if (consecutiveFailures >= 3) {
+          const reason = stderrSummary(stderrTail);
+          ctx.logger?.error?.(
+            `[as-one] bot-mhy: yunzai 连续 ${consecutiveFailures} 次启动失败（exit=${code}），` +
+              `最后 stderr（最多 20 行）:\n${stderrTail.join("\n")}`,
+          );
+          setStatusOnce(`未运行（启动失败：${reason}）`);
+        } else {
+          ctx.logger?.warn?.(
+            `[as-one] bot-mhy: yunzai 启动失败第 ${consecutiveFailures} 次（exit=${code}），` +
+              `连续 3 次会输出 stderr 摘要`,
+          );
+        }
       });
       ctx.logger?.info?.(`[as-one] bot-mhy: yunzai spawned pid=${c.pid} (${why})`);
+      setStatusOnce("运行中");
     } catch (err) {
       ctx.logger?.warn?.(`[as-one] bot-mhy: yunzai spawn failed (${why}):`, err);
     }
@@ -349,6 +405,9 @@ function startYunzaiSupervisor(
     }
     if (await probePort(cfg.yunzaiPort)) {
       portMisses = 0;
+      // 端口通 = 真的在跑：计数清零，状态回到「运行中」。
+      consecutiveFailures = 0;
+      setStatusOnce("运行中");
       return;
     }
     portMisses += 1;
@@ -372,10 +431,12 @@ function startYunzaiSupervisor(
       ctx.logger?.info?.(
         `[as-one] bot-mhy: port ${cfg.yunzaiPort} already serving (dev pm2?), supervisor idle`,
       );
+      setStatusOnce("运行中（外部实例）");
       return;
     }
     if (!cfg.yunzaiAutoStart) {
       ctx.logger?.info?.("[as-one] bot-mhy: yunzai.autoStart off, not spawning");
+      setStatusOnce("未运行（自动启动已关闭）");
       return;
     }
     await spawnChild("initial");
@@ -422,6 +483,8 @@ interface SignResultEntry {
   status?: string;
   ok?: boolean;
   message?: string;
+  /** batch5 §C3 新增的结构化游戏结果（旧文件没有）。 */
+  games?: Array<{ game?: unknown; uid?: unknown; nick?: unknown; status?: unknown; text?: unknown }>;
 }
 
 interface SignFailureEntry {
@@ -485,11 +548,16 @@ export function summarizeSignin(cwd: string, exitCode: number | null, tail: stri
   }
   const results = Array.isArray(data.results) ? data.results : [];
 
-  // 通知口径（用户 2026-11-28 定案）：星穹铁道成功即视为该通行证签到成功，
-  // 不看崩坏3 —— 上游脚本按整条文本判 ok/failed，崩坏3「维护中」一段会把
-  // 整条拉成失败（2026-11-28 00:04 两通行证均因此误报失败），这里按星穹铁道段重判。
-  const entryOk = (r: SignResultEntry): boolean =>
-    (r && r.ok === true && r.status === "ok") || starRailSigned(String(r?.message ?? ""));
+  // 通知口径（用户 2026-11-28 定案 + batch5 §B3 改写）：
+  // **一个游戏签到成功 = 该账号签到成功**。优先用 C3 的结构化 games[] 判定；
+  // 旧文件没有 games[] 时回退「星穹铁道段成功」/ 文件自报 ok。
+  const entryOk = (r: SignResultEntry): boolean => {
+    const games = Array.isArray(r?.games) ? r.games : [];
+    if (games.length > 0) {
+      return games.some((g) => String(g?.status ?? "") === "success");
+    }
+    return (r && r.ok === true && r.status === "ok") || starRailSigned(String(r?.message ?? ""));
+  };
   let okCount: number;
   let failed: SignFailureEntry[];
   if (results.length > 0) {
@@ -507,9 +575,10 @@ export function summarizeSignin(cwd: string, exitCode: number | null, tail: stri
     failed = Array.isArray(data.failed) ? data.failed : [];
   }
 
-  // 只认「至少一个成功通行证 + 零失败」；脚本整体 exit 1（崩坏3 维护中）不再拉低结果。
-  const ok = results.length > 0 ? okCount > 0 && failed.length === 0 : data.ok === true && okCount > 0 && failed.length === 0;
-  if (ok) {
+  // batch5 §B3：**至少一个通行证有至少一个游戏签到成功**即 overall ok
+  // （不再要求「零失败」——一个号失败不该把其它号的成功也报成失败）。
+  const ok = results.length > 0 ? okCount > 0 : data.ok === true && okCount > 0;
+  if (ok && failed.length === 0) {
     return {
       ok: true,
       summary: `米游社签到完成（${stamp}）：${okCount} 个通行证已签到`,
@@ -520,6 +589,12 @@ export function summarizeSignin(cwd: string, exitCode: number | null, tail: stri
     .map((f) => `通行证${f.ltuid ?? "?"}(QQ ${f.qq ?? "?"})：${String(f.reason ?? "未说明原因").replace(/\s+/g, " ").slice(0, 120)}`)
     .join("；");
   const more = failed.length > 5 ? `；另有 ${failed.length - 5} 个失败` : "";
+  if (ok) {
+    return {
+      ok: true,
+      summary: `米游社签到完成（${stamp}）：成功 ${okCount} 个，失败 ${failed.length} 个${details ? `；${details}` : ""}${more}`,
+    };
+  }
   return {
     ok: false,
     summary: `米游社签到失败（${stamp}）：成功 ${okCount} 个，失败 ${failed.length} 个${details ? `；${details}` : ""}${more}${!details && tail ? `；${tail}` : ""}`,
@@ -569,113 +644,64 @@ export function apply(ctx: Context): void {
     ctx.logger?.warn?.("[as-one] core service unavailable, bot-mhy row skipped");
     return;
   }
-  // 用户 2026-12-01 定案：签到通知改走 yunzai 官方机器人（bot.mhy.qqbot.token /
-  // config/QQBot.yaml），不再用 asOneBotChannel.send，故本行不再依赖通道服务。
+  // 用户 2026-12-01 晚间定案 batch5 §B1：签到通知改由 **dsh 机器人**
+  // （asOneBotChannel）只发主人私聊；yunzai 凭据推送（bot-signin-push.ts）文件保留
+  // 但不再调用，`bot.mhy.notify.targets` / `bot.notify.targets` 都不参与签到通知。
 
   ctx.effect(
     async () => {
       const cfg = await resolveConfig(core.runtime.db.botSetting);
 
-      const yunzai = startYunzaiSupervisor(ctx, cfg);
+      // batch5 §G：给设置页的只读状态（键名按文档约定 bot.mhy.yunzai.status）。
+      const writeYunzaiStatus = (value: string): void => {
+        try {
+          core.runtime.db.botSetting?.set?.("bot.mhy.yunzai.status", value);
+        } catch {
+          /* 状态写失败不阻断 supervisor */
+        }
+      };
+      const yunzai = startYunzaiSupervisor(ctx, cfg, writeYunzaiStatus);
 
       if (cfg.signinEnabled) {
-        /**
-         * 群成员名单数据源（用户 2026-12-01 定案 §三.2；能力拓展 §1 改为官方接口）：
-         * 优先用 asOneBotChannel.listGroupMembers（官方
-         * `GET /v2/groups/{group_openid}/members`，替代 yunzai LevelDB 依赖）；
-         * 接口不存在（旧通道）或无权限/失败 → null，该群只发签到汇总并 warn（不猜）。
-         *
-         * ⚠️ 口径提醒：官方接口按 **group_openid** 取成员，而通知目标里的群 id 是
-         * QQ 群号；两者不同源。这里按目标 id 直传（用户定案「先接上接口」），
-         * 若上游报错就按无权限降级 —— 不伪造映射。
-         */
-        const membersOf = async (groupId: string): Promise<readonly string[] | null> => {
-          const channel = (ctx as unknown as { get(name: string): unknown }).get("asOneBotChannel") as
-            | { listGroupMembers?: (id: string) => Promise<Array<{ id: string; name?: string }> | null> }
-            | undefined;
-          if (typeof channel?.listGroupMembers !== "function") return null;
-          try {
-            const members = await channel.listGroupMembers(groupId);
-            if (members === null) return null;
-            return members.map((m) => m.id);
-          } catch (err) {
-            ctx.logger?.warn?.(
-              `[as-one] bot-mhy: 群 ${groupId} 成员列表获取异常：${err instanceof Error ? err.message : String(err)}`,
-            );
-            return null;
-          }
-        };
-        /** 推送凭据：bot.mhy.qqbot.token 优先，其次 yunzai config/QQBot.yaml 首条目。 */
-        const credential = resolvePushCredential(cfg.qqbotToken, cfg.yunzaiDir, {
-          appId: cfg.qqbotAppId,
-          secret: cfg.qqbotSecret,
-        });
-        let pushCredentialWarned = false;
+        /** 主人 openid（batch5 §B1：签到通知收件人只有主人一个）。 */
+        const ownerOpenId = (): string =>
+          String(readBotSetting(core.runtime.db.botSetting, OWNER_OPENID_SETTING_KEY) ?? "").trim();
+        let ownerWarned = false;
         const signin = async (): Promise<void> => {
           const res = await runSignScript(cfg.signinScript, cfg.yunzaiDir);
           // 自定义事件给 bot-notify 行消费（不参与认领）。
           ctx.emit("as-one:bot:mhy-signin", { ok: res.ok, summary: res.summary } satisfies BotMhySigninPayload);
 
-          // 按接收者区分内容（主人=全部名单；好友=本人；群=群成员；不可得→汇总+warn）。
           const file = readSignResult(cfg.yunzaiDir);
-          const stamp = new Date().toLocaleString("sv-SE");
-          const entries = normalizeSigninEntries(file?.results);
-          const { deliveries, warnings } = await buildSigninDeliveries({
-            stamp,
-            entries,
-            masterQQ: cfg.masterQQ,
-            targets: cfg.notifyTargets,
-            membersOf,
-          });
-          for (const w of warnings) ctx.logger?.warn?.(w);
-          if (!res.ok) ctx.logger?.warn?.(`[as-one] bot-mhy: ${res.summary}`);
+          const accounts = buildSigninAccounts(Array.isArray(file?.results) ? file.results : []);
+          const text = formatSigninNotice(accounts);
+          if (!signinOverallOk(accounts)) ctx.logger?.warn?.(`[as-one] bot-mhy: ${res.summary}`);
 
-          if (!credential) {
-            if (!pushCredentialWarned) {
-              pushCredentialWarned = true;
-              ctx.logger?.warn?.(
-                "[as-one] bot-mhy: 未配置 yunzai 官方机器人凭据（bot.mhy.qqbot.token / config/QQBot.yaml），签到通知不推送",
-              );
+          const owner = ownerOpenId();
+          if (owner === "") {
+            if (!ownerWarned) {
+              ownerWarned = true;
+              ctx.logger?.warn?.("[as-one] bot-mhy: 主人未绑定（bot.owner.openid 为空），签到通知不推送");
             }
             return;
           }
-          let accessToken: string;
+          const channel = (ctx as unknown as { get(name: string): unknown }).get("asOneBotChannel") as
+            | { send?: (target: { kind: "private" | "group"; id: string }, text: string) => Promise<void> }
+            | undefined;
+          if (typeof channel?.send !== "function") {
+            ctx.logger?.warn?.("[as-one] bot-mhy: 机器人通道不可用，签到通知不推送");
+            return;
+          }
           try {
-            accessToken = await fetchAccessToken(credential);
+            await channel.send({ kind: "private", id: owner }, text);
+            ctx.logger?.info?.(
+              `[as-one] bot-mhy: signin ${signinOverallOk(accounts) ? "ok" : "failed"} → 通知已发主人；${res.summary}`,
+            );
           } catch (err) {
             ctx.logger?.warn?.(
-              `[as-one] bot-mhy: 签到通知获取 access_token 失败：${err instanceof Error ? err.message : String(err)}`,
+              `[as-one] bot-mhy: 签到通知发送失败：${err instanceof Error ? err.message : String(err)}`,
             );
-            return;
           }
-          // openid 映射尽力从 yunzai sqlite 读；拿不到的目标跳过并 warn（不猜）。
-          // 与 bot-notify 保持一致（用户 2026-12-01 定案 D 节的 A.2）：非纯数字 id
-          // 本身就是 openid，直接使用；只有纯数字 QQ 号才需要查映射。
-          const openIds = collectYunzaiOpenIds(cfg.yunzaiDir);
-          for (const delivery of deliveries) {
-            const raw = String(delivery.id ?? "").trim();
-            const openId = /^\d+$/.test(raw) ? (openIds.get(raw) ?? "") : raw;
-            if (openId === "") {
-              ctx.logger?.warn?.(
-                `[as-one] bot-mhy: 拿不到 ${delivery.kind} ${delivery.id} 的 openid，签到通知跳过该目标`,
-              );
-              continue;
-            }
-            try {
-              await pushSigninMessage({
-                credential,
-                accessToken,
-                kind: delivery.kind,
-                openId,
-                text: delivery.text,
-              });
-            } catch (err) {
-              ctx.logger?.warn?.(
-                `[as-one] bot-mhy: 签到通知推送到 ${delivery.kind} ${delivery.id} 失败：${err instanceof Error ? err.message : String(err)}`,
-              );
-            }
-          }
-          ctx.logger?.info?.(`[as-one] bot-mhy: signin ${res.ok ? "ok" : "failed"} → ${res.summary}`);
         };
         scheduleDaily(signin, cfg.signinTime, ctx);
         ctx.logger?.info?.(`[as-one] bot-mhy: yunzai=${cfg.yunzaiDir} port=${cfg.yunzaiPort} heartbeat=${cfg.heartbeatMs}ms signin=${cfg.signinTime}`);

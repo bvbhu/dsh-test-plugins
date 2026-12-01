@@ -539,7 +539,7 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 			await vi.waitFor(() => expect(f.sent.length).toBe(1));
 			expect(f.sent[0]!.text).toContain("会话：session-aaa1111");
 			const bindings = JSON.parse(readFileSync(f.bindingsFile, "utf8")) as { bindings: Array<{ route: string; session: string }> };
-			expect(bindings.bindings).toEqual([{ route: "private:" + OPEN_USER, session: "session-aaa1111", mode: "chat", wakeWords: [], schedule: null }]);
+			expect(bindings.bindings).toEqual([{ route: "private:" + OPEN_USER, session: "session-aaa1111", mode: "personal-assistant", wakeWords: [], schedule: null }]);
 			f.dispose();
 		} finally {
 			if (prevHome === undefined) delete process.env.DSH_HOME;

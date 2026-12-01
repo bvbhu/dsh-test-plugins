@@ -91,8 +91,11 @@ import {
   parseNotifyTargets,
 } from "./bot-channel-service.js";
 import {
+  buildGroupBindConfirmText,
   frameRoute,
+  GROUP_BIND_CONFIRM_TTL_MS,
   isBindingCredentialValid,
+  isGroupBindRefusal,
   NOTIFY_OPENIDS_SETTING_KEY,
   OWNER_OPENID_SETTING_KEY,
   parseBindingCommand,
@@ -106,6 +109,7 @@ import {
   invalidateBindingsCache,
   parseBindings,
 } from "./bot-bindings.js";
+import type { BotBindMode } from "./bot-bindings.js";
 
 export const name = "as-one-bot-channel";
 export const inject = ["webServer", "asOneCore"];
@@ -360,7 +364,7 @@ export function apply(ctx: Context): void {
         const override = String(process.env[BINDINGS_ENV] ?? "").trim();
         return override !== "" ? override : join(asOneHome(process.env), "bot-bindings.json");
       };
-      const writeBindings = (routeKey: string, sessionId: string | null): void => {
+      const writeBindings = (routeKey: string, sessionId: string | null, mode: BotBindMode = "chat"): void => {
         try {
           const file = bindingsPath();
           let raw: unknown = {};
@@ -373,7 +377,10 @@ export function apply(ctx: Context): void {
             list.push({
               route: routeKey,
               session: sessionId,
-              mode: "chat",
+              // batch5 §E2（用户 2026-12-01 定案）：默认模式按绑定场景定，
+              // 不再硬编码 "chat"：主人私聊 → personal-assistant；
+              // 他人私聊 / 群（经主人确认）→ group-assistant。
+              mode,
               wakeWords: [],
               schedule: null,
             });
@@ -422,6 +429,50 @@ export function apply(ctx: Context): void {
         }
         return false;
       };
+      /**
+       * 待确认的群绑定请求（batch5 §A1）：进程内 Map（5 分钟短命，不落库）。
+       * 键 = group_openid；同一群重复发起会覆盖（旧定时器清掉）。
+       */
+      interface PendingGroupBind {
+        sessionId: string;
+        actorId: string;
+        expiresAt: number;
+        createdAt: number;
+        timer: ReturnType<typeof setTimeout>;
+      }
+      const pendingGroupBinds = new Map<string, PendingGroupBind>();
+      /**
+       * 主人私聊回复 → 确认/拒绝最近的群绑定请求（batch5 §A1）。
+       * 只要回复不是明确拒绝词就算确认（用户定案）；返回 true = 本帧已消费、不进 LLM。
+       */
+      const handleGroupBindConfirmation = (frame: AsOneBotFrame): boolean => {
+        if (frame.messageType !== "private") return false;
+        if (pendingGroupBinds.size === 0) return false;
+        const owner = ownerOpenId();
+        if (owner === "" || String(frame.userId ?? "") !== owner) return false;
+        const now = Date.now();
+        let pickedKey = "";
+        let picked: PendingGroupBind | null = null;
+        for (const [key, entry] of pendingGroupBinds) {
+          if (entry.expiresAt <= now) continue;
+          // 多条并行时确认**最新**那条（"回复这条消息"的语义）。
+          if (!picked || entry.createdAt > picked.createdAt) {
+            picked = entry;
+            pickedKey = key;
+          }
+        }
+        if (!picked) return false;
+        clearTimeout(picked.timer);
+        pendingGroupBinds.delete(pickedKey);
+        const groupRoute = { kind: "group" as const, id: pickedKey };
+        if (isGroupBindRefusal(String(frame.text ?? ""))) {
+          commandReply(groupRoute, "❌ 主人拒绝了群绑定请求");
+          return true;
+        }
+        writeBindings(chatKeyOf("group", pickedKey), picked.sessionId, "group-assistant");
+        commandReply(groupRoute, `✅ 主人已确认绑定；会话：${picked.sessionId}`);
+        return true;
+      };
       const handleBindingCommand = (frame: AsOneBotFrame): boolean => {
         const group = frame.messageType === "group";
         if (group && !frame.atBot) return false; // 群聊未 @ 不识别，避免误触
@@ -448,6 +499,55 @@ export function apply(ctx: Context): void {
             `📊 状态：通知 ${registered ? "已登记" : "未登记"}；会话 ${binding?.session || "无"}`,
           );
           return true;
+        }
+        // batch5 §A1（用户 2026-12-01 晚间定案）：群里 `#绑定` 不再校验发指令者是不是
+        // 主人（member_openid 与私聊 user_openid 不同源，无法判断），改为向主人私聊
+        // 推确认请求；主人回复非拒绝词才写入。已绑定的群拒绝再绑。
+        if (group && cmd.kind === "bind") {
+          if (parseBindingsSafe().some((b) => b.route === routeKey)) {
+            commandReply(route, "⛔ 该群已绑定会话，如需更换请在 DSH 设置页解绑");
+            return true;
+          }
+          if (cmd.sessionRef !== "") {
+            const ownerId = ownerOpenId();
+            if (ownerId === "") {
+              commandReply(route, "⚠️ 主人未绑定，无法发起群绑定确认（请先在私聊发 #绑定 <凭证> 认主）");
+              return true;
+            }
+            if (!exactSessionId(cmd.sessionRef)) {
+              commandReply(route, "⚠️ 未找到该完整 session id");
+              return true;
+            }
+            // 同群重复发起：旧请求作废（清定时器），只留最新一条。
+            const prev = pendingGroupBinds.get(id);
+            if (prev) clearTimeout(prev.timer);
+            const entry: PendingGroupBind = {
+              sessionId: cmd.sessionRef,
+              actorId,
+              expiresAt: Date.now() + GROUP_BIND_CONFIRM_TTL_MS,
+              createdAt: Date.now(),
+              timer: setTimeout(() => {
+                // 超时才回执（§A1.4）；已被确认/拒绝的请求不会走到这里。
+                const cur = pendingGroupBinds.get(id);
+                if (cur !== entry) return;
+                pendingGroupBinds.delete(id);
+                commandReply(
+                  { kind: "group", id },
+                  "⏰ 确认超时，绑定请求已失效，请重新发送 #绑定 <完整 session id>",
+                );
+              }, GROUP_BIND_CONFIRM_TTL_MS),
+            };
+            entry.timer.unref?.();
+            pendingGroupBinds.set(id, entry);
+            void Promise.resolve(
+              channel.send({ kind: "private", id: ownerId }, buildGroupBindConfirmText(id, cmd.sessionRef)),
+            ).catch((err: unknown) => {
+              ctx.logger?.warn?.("[as-one] 群绑定确认请求发送失败:", err);
+            });
+            commandReply(route, "⏳ 已向主人发送确认请求（5 分钟内有效）");
+            return true;
+          }
+          // 不带 session id 的群 `#绑定`：沿用旧语义（登记通知目标，需主人身份）。
         }
         const owner = ownerOpenId();
         // 本次是否刚完成首次认主：若认主参数就是凭证 key，不能把它当 session id 绑定。
@@ -500,7 +600,13 @@ export function apply(ctx: Context): void {
           commandReply(route, "⚠️ 未找到该完整 session id");
           return true;
         }
-        writeBindings(routeKey, cmd.sessionRef);
+        // batch5 §E2：默认模式按场景定（主人私聊 → 超级助理；他人/群 → 助理）。
+        const defaultMode: BotBindMode = group
+          ? "group-assistant"
+          : isOwner(actorId)
+            ? "personal-assistant"
+            : "group-assistant";
+        writeBindings(routeKey, cmd.sessionRef, defaultMode);
         commandReply(route, `✅ 已登记通知目标；会话：${cmd.sessionRef}`);
         return true;
       };
@@ -705,6 +811,8 @@ export function apply(ctx: Context): void {
         const frame = parseGatewayEvent(obj);
         if (frame) {
           recordSeen(frame);
+          // batch5 §A1：主人私聊回复 → 确认/拒绝群绑定请求（先于普通指令判断）。
+          if (handleGroupBindConfirmation(frame)) return;
           if (handleBindingCommand(frame)) return; // 指令命中：只回执，不进 LLM（用户 2026-12-01 定案 D）
           emitter.emit("asOne:bot-message", frame);
           return;
