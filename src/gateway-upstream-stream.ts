@@ -21,6 +21,17 @@ export interface ChunkMeta {
   completionId: string;
   created: number;
   model: string;
+  /**
+   * 拿到第一条**非空、非 `[DONE]` 的原始行**时回调一次(2026-12-01 用户报
+   * hyperai 200/0-0-0 后加的诊断位)。
+   *
+   * 上游 200 但零 chunk 时(假流式 / 中转吞内容),错误详情里带上这条原始行,
+   * 才能分辨「上游回了空 SSE」还是「中转把内容吃了」。行已去换行、截 200 字符,
+   * 只在错误详情里出现,**绝不**进日志 / 数据库。
+   *
+   * 可选字段:既有调用点不传即无此诊断,不改变任何既有行为。
+   */
+  onFirstRawLine?: (line: string) => void;
 }
 
 /**
@@ -163,7 +174,14 @@ export async function* iterUpstreamChunks(
   }
 
   // openai / sensenova:通用 SSE data 行(openai 也常发 data: 帧)。
+  let firstRawLineReported = false;
   for await (const line of rawLines(body)) {
+    // ⚠️ 诊断位(2026-12-01):第一条非空、非 [DONE] 的原始行交给调用方,
+    // 只在「上游 200 但零 chunk」的错误详情里用。空行 / [DONE] 都不是内容。
+    if (!firstRawLineReported && line.trim() !== "" && !isSseDoneLine(line)) {
+      firstRawLineReported = true;
+      meta.onFirstRawLine?.(line.replace(/\s+/g, " ").slice(0, 200));
+    }
     const obj = sseDataPayload(line);
     if (obj === null || typeof obj !== "object") continue;
     const raw = obj as Record<string, unknown>;

@@ -935,10 +935,12 @@ export async function* translateStream(
   for (const block of order) yield blockEndOf(block);
 
   const kind = finishKindOf(finishReason);
-  // 与参考实现同一判据:零块 + stop 就是「上游什么都没回」。宿主对这种流不会
-  // 报错(语法合法),但它会拼出一条空白的助手消息 —— 那是更难查的故障,
-  // 所以在这里以 EMPTY_RESPONSE 显式失败(该码在宿主默认退避名单里,会重试)。
-  if (order.length === 0 && kind === "stop") {
+  // 与参考实现同一判据:零块就是「上游什么都没回」。宿主对这种流不会报错
+  // (语法合法),但它会拼出一条空白的助手消息 —— 那是更难查的故障,所以在
+  // 这里以 EMPTY_RESPONSE 显式失败(该码在宿主默认退避名单里,会重试)。
+  // 2026-12-01 放宽:不再要求 kind === "stop"。零内容 + finish_reason:"length"
+  //(被上游截断到空)同样不可用 —— 判据只看「有没有任何内容块」。
+  if (order.length === 0) {
     throw new AsOneLlmError(`As One 未返回任何内容(${modelName})`, "EMPTY_RESPONSE");
   }
   if (usage) yield { type: "usage", usage };

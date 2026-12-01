@@ -806,6 +806,9 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
 
           let firstChunkEmitted = false;
           let ttftMs: number | null = null;
+          // 诊断位(2026-12-01):iterUpstreamChunks 回调的第一条原始行,
+          // 仅用于「上游 200 但零 chunk」的错误详情,不进日志 / 数据库。
+          let firstRawLine: string | undefined;
           // 本轮实际发出去的思考强度(m09081 + m09328 + m10437,两条闸):
           // ① 被上游拒过一次 → 不带(stripReasoningEffort);
           // ② 按当轮真实模型的**档位表**走统一钳制 —— 表里存的就是上游自己的
@@ -944,7 +947,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               throw await classifyResponse(res, connector);
             }
 
-          const chunkMeta = { completionId: completionIdOf(), created: createdOf(), model: req.model };
+          const chunkMeta = { completionId: completionIdOf(), created: createdOf(), model: req.model, onFirstRawLine: (line: string) => { firstRawLine = line; } };
           // ⚠️ 流式 token 统计:usage-only 尾块(include_usage 的载体)已被
           // iterUpstreamChunks 放行,yield 出来的最后一个 chunk 带着 usage。
           // 以前只给 complete() 传 token 三件套,流式请求的实时日志 token 恒为 0。
@@ -954,6 +957,21 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             if (ttftMs === null) ttftMs = performance.now() - t0;
             firstChunkEmitted = true;
             yield chunk;
+          }
+
+          // ⚠️ **上游 200 但零 chunk**(2026-12-01 用户报 hyperai/deepseek-v4.1-flash
+          // 200/4.3s — 0/0/0):假流式 / 中转吞内容时 for-await **正常结束**,
+          // 旧代码无条件 finish(ok:true) → 从不进 catch → 从不换档、从不冷却,
+          // 坏端点永远被当健康(面板日志实锤:adapter 层却看到 500「未返回任何内容」)。
+          // 必须在 notePromptUsage / router.finish **之前**抛:throw 落进既有 catch,
+          // noteFailure 记冷却 + failoverDecision 按 502(Upstream)换档。
+          if (!firstChunkEmitted) {
+            throw new UpstreamError(
+              UpstreamErrorKind.Upstream,
+              `上游 200 但未返回任何内容(${item.endpoint.provider}/${item.endpoint.model})` +
+                (firstRawLine === undefined ? "" : `；首个原始行: ${firstRawLine}`),
+              { statusCode: 502 },
+            );
           }
 
           // 🧮 **按上游口径校准估算**(2026-11-26):上游回显的 prompt_tokens 是
@@ -1496,6 +1514,27 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               // 放宽」时期的补丁(名字带 wb 的 provider 被套了 workbuddy 报文);
               // 判据收回 protocol 之后,条件恒真,已删。
               data = (await res.json()) as ChatCompletion;
+              // ⚠️ **非流式零内容判定**(2026-12-01,与 stream() 同口径):
+              // 上游 200 但 usage 缺失且 message 无内容/思考/工具调用 —— 按上游
+              // 故障抛,落进 catch 走 noteFailure + failoverDecision。
+              // **不**加在 else(SSE 聚合)分支:aggregateCompletion 对空流会合成
+              // content:null + stop 的「合法空答」,与真·空答无法区分,误伤正常
+              // 零输出。
+              const firstChoice = data?.choices?.[0];
+              const msg = firstChoice?.message as
+                | { content?: unknown; reasoning_content?: unknown; tool_calls?: unknown }
+                | undefined;
+              const hasAnyContent =
+                (typeof msg?.content === "string" && msg.content !== "") ||
+                (typeof msg?.reasoning_content === "string" && msg.reasoning_content !== "") ||
+                (Array.isArray(msg?.tool_calls) && msg.tool_calls.length > 0);
+              if (data?.usage == null && !hasAnyContent) {
+                throw new UpstreamError(
+                  UpstreamErrorKind.Upstream,
+                  `上游 200 但未返回任何内容(${item.endpoint.provider}/${item.endpoint.model})`,
+                  { statusCode: 502 },
+                );
+              }
             } else {
               // trae/workbuddy/sensenova 恒走 SSE(请求体已置 stream:true,
               // 因此:非流式在内部聚合同一条解析路径)。
