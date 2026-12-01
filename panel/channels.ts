@@ -596,10 +596,14 @@ export function createChannelsDomain(
     for (let i = 0; i < creds.length; i++) {
       const s = creds[i];
       const raw = s.raw ?? {};
+      // 2026-12-02:带上启用状态 —— 停用的死凭据(如被上游作废的旧 WorkBuddy 令牌)
+      // 还留在 vault 里,签到选择器要靠它把「代表账号」和批量目标避开。
+      const accCfg = ctx.registry.getAccount(`${pid}/${s.username}`);
       out.push({
         index: i,
         username: s.username,
         token: await ctx.vault.secret(pid, s.username),
+        enabled: accCfg !== null ? (ctx.accountOverlay.get(accCfg.credentialRef) ?? accCfg.enabled) : true,
         region: rawStrOf(raw, "region"),
         domain: rawStrOf(raw, "domain"),
         uid: rawStrOf(raw, "uid") ?? rawStrOf(raw, "user_id"),

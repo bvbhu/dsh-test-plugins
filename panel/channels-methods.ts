@@ -34,6 +34,7 @@ import {
   wbCheckinStatus,
 } from "@as-one/core/src/connectors/checkin.js";
 import { invalidateCheckinCache } from "./checkin-cache.js";
+import { claimTargetsOf, pickRepresentativeAccount } from "./checkin-select.js";
 import { codeartsIdeCheckin } from "@as-one/core/src/connectors/codearts-ide.js";
 import { minimaxSigninStatus } from "@as-one/core/src/connectors/minimax-signin.js";
 import { minimaxAccountFor } from "./minimax-renew.js";
@@ -75,6 +76,14 @@ export interface CheckinInputAccount {
 index: number;
 username: string;
 token: string | null;
+/**
+ * 该账号是否启用(账户配置 `enabled` + 面板覆盖)。
+ *
+ * 2026-12-02 加:停用账号(典型是被上游作废、用户重登后导入新账号的旧 WorkBuddy
+ * 令牌)仍留在 vault 里,`checkinAccountsOf` 按 vault 顺序列出。若选择逻辑不看启用
+ * 状态,「代表账号」会一直落在失效令牌上 → 面板长期 401,批量签到也天天打上游。
+ */
+enabled: boolean;
 region: string | null;
 domain: string | null;
 uid: string | null;
@@ -1059,10 +1068,17 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
       }
 
       // ⚠️ `_index` 给了就查**那一个账号**(2026-11-09:trae 概览改成逐账号查,
-      // 需要按账号索引取状态);没给则沿用「代表账号」语义(取序号最小的带令牌账号)
-      // —— 面板是逐账号表格,As One 的 ChannelCheckin 是单值,故取其一并诚实标注。
-      const acc =
-        _index === undefined ? withToken[0]! : withToken.find((a) => a.index === _index);
+      // 需要按账号索引取状态);没给则沿用「代表账号」语义。
+      // 2026-12-02:代表账号改成**启用优先** —— 停用的旧凭据(如被上游作废的
+      // WorkBuddy 令牌)不该长期把 401 挂到渠道头上,看着像渠道坏了。
+      const picked = pickRepresentativeAccount(withToken, _index);
+      if (picked.account === null) {
+        return flat({
+          supported: true,
+          reason: `${picked.reason}(该渠道共 ${accounts.length} 个凭据)`,
+        });
+      }
+      const acc = picked.account;
       if (acc === undefined) {
         return flat({
           supported: true,
@@ -1220,11 +1236,13 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
       if (accounts.length === 0) {
         return fail("该渠道没有凭据,无法签到");
       }
-      const targets =
-        _index === undefined ? accounts : accounts.filter((a) => a.index === _index);
-      if (_index !== undefined && targets.length === 0) {
-        return fail(`账号序号不存在: ${_index}(该渠道共 ${accounts.length} 个凭据)`);
+      // 2026-12-02:批量模式只跑**启用**账号 —— 停用的死凭据(被上游作废的旧令牌)
+      // 天天换回 401,既污染当日报告又白打上游;显式点名(index)时照办。
+      const picked = claimTargetsOf(accounts, _index);
+      if (picked.targets.length === 0) {
+        return fail(`${picked.reason}(该渠道共 ${accounts.length} 个凭据)`);
       }
+      const targets = picked.targets;
 
       // 逐账号独立(一个失败不遮蔽其余)。
       const rows: CheckinClaimRow[] = [];

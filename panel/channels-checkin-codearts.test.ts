@@ -49,6 +49,8 @@ function makeCtx(existingCheckin: Record<string, unknown> | null): {
 		},
 		registry: {
 			getProvider: () => ({ protocol: "codearts", baseUrl: null }),
+			// 2026-12-02:签到要读账号启用状态(停用账号不进批量签到),这里给「查不到配置」。
+			getAccount: () => null,
 		},
 		vault: {
 			list: async () => [{ provider: "codearts", username: "u", raw }],
