@@ -5421,6 +5421,70 @@ body {
 /* 模式说明卡（批 3，round-004 页 3「弹出面板」）：卡片态每模式一行 —— 模式名 +
    说明首行摘要（省略）+ 注入人设状态 + 右侧「编辑」入口；点编辑弹出 portal 面板
    编辑全文。沿用 .settings-popover.bot-popover 白底黑字，不新增弹层机制。 */
+/* ── 批 5（batch5）：模式下拉 / 主人绑定 / 自动签到名单 / yunzai 状态行 ── */
+
+/* 绑定行的模式格（§E1）：下拉比只读值窄一点，避免撑破三格栅格。 */
+.binding-mode-select {
+  display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
+}
+.binding-mode-select > .settings-select {
+  min-width: 120px;
+}
+
+/* 主人绑定卡（§F）：当前主人一行 = openid 码 + 已绑定/未绑定 pill；目标是只读列表。 */
+.bot-owner-value {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.bot-owner-value > .setting-key {
+  overflow-wrap: anywhere;
+}
+.bot-owner-targets {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* 自动签到名单（§C2）：账号一行 + 其下游戏 UID 一行。 */
+.bot-signin-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.bot-signin-account {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-layer, var(--surface));
+}
+.bot-signin-account-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  color: var(--text);
+}
+.bot-signin-account-games {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-soft, #5b6472);
+  overflow-wrap: anywhere;
+}
+
+/* yunzai 进程状态行（§G）：失败原因来自 supervisor，只读灰字。 */
+.bot-yunzai-status {
+  color: var(--text-soft, #5b6472);
+}
+
 .modes-list {
   display: flex;
   flex-direction: column;

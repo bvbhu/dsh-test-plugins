@@ -2189,6 +2189,9 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                     <div className="kv-grid">
                       {botSpec("bot.chat.workspace") ? botField("bot.chat", botSpec("bot.chat.workspace")!) : null}
                     </div>
+                    <p className="setting-card-intro">
+                      空 = 不自动建会话；填了根目录后，未绑定的聊天会按 <code>&lt;根&gt;/dsh</code>、<code>&lt;根&gt;/yunzai</code> 自动建会话。
+                    </p>
                   </section>
                   {/* 主人绑定（batch5 §F）：bot.owner.openid 读写都在 bot_setting；页面只显示
                       当前主人 + 「解除主人绑定」一个写口（confirm → 写空串 → 刷新），
@@ -2253,6 +2256,8 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                             ![
                               "bot.mhy.master",
                               "bot.mhy.persona",
+                              // 旧聊天工作区键（batch5 §D1）：只作后端兼容读（新键
+                              // bot.chat.workspace 非空优先），设置页不再投影它。
                               "bot.mhy.workspace",
                               "bot.mhy.notify.targets",
                               "bot.mhy.qqbot.appId",

@@ -475,6 +475,57 @@ describe("设置页长标签卡片布局类", () => {
     );
   });
 
+  it("批 5：绑定模式可编辑、主人绑定卡、签到名单、工作区键改名、yunzai 状态行", () => {
+    const constants = readFileSync(join(here, "..", "panel", "constants.ts"), "utf8");
+    // §E1：模式格是可编辑下拉（选项三档中文），目标/会话两格保持只读。
+    expect(panelTs).toContain("BINDING_MODE_OPTIONS");
+    expect(panelTs).toContain('{ value: "chat", label: "聊天" }');
+    expect(panelTs).toContain('{ value: "group-assistant", label: "助理" }');
+    expect(panelTs).toContain('{ value: "personal-assistant", label: "超级助理" }');
+    expect(panelTs).toContain("binding-mode-select");
+    expect(panelTs).toContain("function setBindingMode");
+    // 模式改动落草稿，点「保存绑定模式」才整表写回（沿用 saveBotBindings）。
+    expect(panelTs).toContain("function saveBindingModes");
+    expect(panelTs).toContain("保存绑定模式");
+    expect(panelTs).toContain("rendererApi.saveBotBindings(bindingsDraft)");
+    // 目标/会话两格仍是只读 span（没有输入框）。
+    expect(panelTs).toContain('className="binding-readonly-label">目标');
+    expect(panelTs).toContain('className="binding-readonly-label">会话');
+    // §F：主人绑定卡（读 bot.owner.openid、confirm 解除、只读列通知目标）。
+    expect(panelTs).toContain('id="bot-owner"');
+    expect(panelTs).toContain("bot.owner.openid");
+    expect(panelTs).toContain("解除主人绑定");
+    expect(panelTs).toContain("function unbindOwner");
+    expect(panelTs).toContain('rendererApi.saveBotSettings({ "bot.owner.openid": "" })');
+    expect(panelTs).toContain("parseNotifyTargetsDisplay");
+    expect(panelTs).toContain("通知接收目标");
+    // 未绑定时显示「未绑定」，不显示空串。
+    expect(panelTs).toContain('ownerOpenId || "未绑定"');
+    // §C2：自动签到名单展示（ltuids 真源 + 昵称/游戏 UID 只读补）。
+    expect(panelTs).toContain("getBotSigninAccounts");
+    expect(panelTs).toContain("自动签到名单");
+    expect(panelTs).toContain("bot-signin-account");
+    expect(panelTs).toContain("✓ 自动签到");
+    expect(constants).toContain('key: "bot.mhy.signin.ltuids"');
+    // §D1：新键 bot.chat.workspace 投影；旧键 bot.mhy.workspace 只作后端兼容读。
+    expect(panelTs).toContain('botSpec("bot.chat.workspace")');
+    expect(panelTs).toContain('botField("bot.chat", botSpec("bot.chat.workspace")!)');
+    expect(panelTs).not.toContain('botField("bot.mhy", botSpec("bot.mhy.workspace")!)');
+    expect(constants).toContain('key: "bot.chat.workspace"');
+    expect(constants).toContain('label: "聊天会话工作区"');
+    expect(constants).toContain('key: "bot.mhy.workspace"');
+    // §G：yunzai 状态行（读 bot.mhy.yunzai.status，空则不渲染）。
+    expect(panelTs).toContain("bot.mhy.yunzai.status");
+    expect(panelTs).toContain("bot-yunzai-status");
+    expect(panelTs).toContain('进程：{yunzaiStatus}');
+    expect(constants).toContain('key: "bot.mhy.yunzai.status"');
+    // 样式类齐备。
+    expect(css).toContain(".binding-mode-select");
+    expect(css).toContain(".bot-owner-targets");
+    expect(css).toContain(".bot-signin-account");
+    expect(css).toContain(".bot-yunzai-status");
+  });
+
   it("图片压缩（image 段）在设置页有渲染入口且能进 client 产物", () => {
     // panel/constants.ts 早已登记三键，但页面此前完全没有 image 段入口（死开关）。
     expect(panelTs).toContain("image: {");
