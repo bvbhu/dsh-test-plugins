@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   frameRoute,
+  isBindingCredentialValid,
   parseBindingCommand,
   parseStoredNotifyTargets,
   renderNotifyTargets,
@@ -21,6 +22,54 @@ describe("parseBindingCommand（用户 2026-12-01 12:03 定案 D）", () => {
   it("非指令帧返回 none（含普通文字与未知指令）", () => {
     expect(parseBindingCommand("111")).toEqual({ kind: "none" });
     expect(parseBindingCommand("#别的")).toEqual({ kind: "none" });
+  });
+
+  it("认主指令带 key / 带完整 session id（用户 2026-12-01 12:50 定案 ask A）", () => {
+    expect(parseBindingCommand("#绑定 sk-abc123")).toEqual({ kind: "bind", sessionRef: "sk-abc123" });
+    expect(parseBindingCommand("#绑定:sk-abc123")).toEqual({ kind: "bind", sessionRef: "sk-abc123" });
+    expect(parseBindingCommand("#绑定：sk-abc123")).toEqual({ kind: "bind", sessionRef: "sk-abc123" });
+    expect(parseBindingCommand("#bind sk-abc123")).toEqual({ kind: "bind", sessionRef: "sk-abc123" });
+    expect(parseBindingCommand("＃绑定　sk-abc123")).toEqual({ kind: "bind", sessionRef: "sk-abc123" });
+    expect(parseBindingCommand("#绑定 session-abcdef")).toEqual({ kind: "bind", sessionRef: "session-abcdef" });
+  });
+
+  it("无 # 前缀的 bind 写法一律 none：普通聊天不能被当成指令吞掉", () => {
+    expect(parseBindingCommand("bind sk-abc123")).toEqual({ kind: "none" });
+    expect(parseBindingCommand("bind:sk-abc123")).toEqual({ kind: "none" });
+    expect(parseBindingCommand("bind me a coffee")).toEqual({ kind: "none" });
+    expect(parseBindingCommand("bind 一下这个")).toEqual({ kind: "none" });
+    expect(parseBindingCommand("BIND sk-abc123")).toEqual({ kind: "none" });
+    expect(parseBindingCommand("unbind 一下")).toEqual({ kind: "none" });
+    expect(parseBindingCommand("status")).toEqual({ kind: "none" });
+  });
+});
+
+describe("isBindingCredentialValid（首次认主凭证，ask A）", () => {
+  it("env 未配置/空值一律 false，绝不无条件放行", () => {
+    expect(isBindingCredentialValid("anything", {})).toBe(false);
+    expect(isBindingCredentialValid("anything", { one_api_key: "  " })).toBe(false);
+    expect(isBindingCredentialValid("  ", { one_api_key: "sk-key" })).toBe(false);
+  });
+
+  it("trim 后精确匹配才 true；错误/前缀/大小写不一致都 false", () => {
+    const env = { one_api_key: "  sk-key-123  " };
+    expect(isBindingCredentialValid("  sk-key-123  ", env)).toBe(true);
+    expect(isBindingCredentialValid("sk-key-123", env)).toBe(true);
+    expect(isBindingCredentialValid("wrong", env)).toBe(false);
+    expect(isBindingCredentialValid("sk-key-12", env)).toBe(false);
+    expect(isBindingCredentialValid("SK-KEY-123", env)).toBe(false);
+  });
+
+  it("只设大写 ONE_API_KEY（网关既有名）也能通过；小写优先", () => {
+    expect(isBindingCredentialValid("sk-upper", { ONE_API_KEY: "sk-upper" })).toBe(true);
+    expect(isBindingCredentialValid("wrong", { ONE_API_KEY: "sk-upper" })).toBe(false);
+    // 两个都设时以小写（用户定案键名）为准。
+    expect(
+      isBindingCredentialValid("sk-lower", { one_api_key: "sk-lower", ONE_API_KEY: "sk-upper" }),
+    ).toBe(true);
+    expect(
+      isBindingCredentialValid("sk-upper", { one_api_key: "sk-lower", ONE_API_KEY: "sk-upper" }),
+    ).toBe(false);
   });
 });
 

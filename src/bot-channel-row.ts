@@ -24,7 +24,8 @@
  *   （不抛、不空转重连风暴）。
  */
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Context } from "./context-types.js";
 import type { AsOneCoreService } from "./core-service.js";
@@ -91,6 +92,7 @@ import {
 } from "./bot-channel-service.js";
 import {
   frameRoute,
+  isBindingCredentialValid,
   NOTIFY_OPENIDS_SETTING_KEY,
   OWNER_OPENID_SETTING_KEY,
   parseBindingCommand,
@@ -103,8 +105,6 @@ import {
   chatKeyOf,
   invalidateBindingsCache,
   parseBindings,
-  resolveSessionRef,
-  searchSessions,
 } from "./bot-bindings.js";
 
 export const name = "as-one-bot-channel";
@@ -328,8 +328,11 @@ export function apply(ctx: Context): void {
       /**
        * D 节指令绑定（用户 2026-12-01 12:03 定案，m12007 私聊截图 + lead m12026 要求）：
        * `#绑定 [会话]` / `#解绑` / `#状态`，私聊与群@ 都触发，命中后直接 channel.send
-       * 回执，不 emit `asOne:bot-message`（因此不走 LLM）。首次发指令者成为主人；
-       * 此后仅主人可绑定/解绑；不写 lastPrivate。
+       * 回执，不 emit `asOne:bot-message`（因此不走 LLM）。
+       * 安全加固（用户 2026-12-01 12:50 定案 ask A）：未认主时仅私聊 `#绑定 <key>`
+       * 且 key 匹配 `process.env.one_api_key` 才能认主；已认主后所有 bind/unbind
+       * 先校验发指令者 openid === 主人；会话绑定只接受完整 session id（不再模糊搜）。
+       * key 只读 env，不落库、不写文件、不进日志/回执；不写 lastPrivate。
        */
       const commandReply = (route: { kind: "private" | "group"; id: string }, text: string): void => {
         void Promise.resolve(channel.send(route, text)).catch((err: unknown) => {
@@ -390,6 +393,35 @@ export function apply(ctx: Context): void {
           return [];
         }
       };
+      /**
+       * 精确完整 session id 校验（用户 2026-12-01 12:50 定案 ask A）：
+       * 只接受 DSH `sessions` 目录里逐字存在的 id；标题/前缀一律拒绝，
+       * 不再用 searchSessions/resolveSessionRef 的模糊匹配。
+       * 与 bot-bindings.ts 的 session 索引同源（读 DSH_HOME/sessions 目录）。
+       */
+      const exactSessionId = (id: string): boolean => {
+        const want = String(id ?? "").trim();
+        if (want === "") return false;
+        const home = String(process.env.DSH_HOME ?? "").trim() || join(homedir(), ".dsh");
+        const sessionsDir = join(home, "sessions");
+        // 读根目录下所有 slug 子目录，逐字比对文件名（DSH 按工作区 slug 分目录）。
+        let slugs: string[] = [];
+        try {
+          slugs = readdirSync(sessionsDir);
+        } catch {
+          return false;
+        }
+        for (const slug of slugs) {
+          let entries: string[] = [];
+          try {
+            entries = readdirSync(join(sessionsDir, slug));
+          } catch {
+            continue;
+          }
+          if (entries.includes(want)) return true;
+        }
+        return false;
+      };
       const handleBindingCommand = (frame: AsOneBotFrame): boolean => {
         const group = frame.messageType === "group";
         if (group && !frame.atBot) return false; // 群聊未 @ 不识别，避免误触
@@ -417,21 +449,31 @@ export function apply(ctx: Context): void {
           );
           return true;
         }
-        // 首次绑定（未设主人 openid 且通知目标为空）→ 发指令者成为主人（D.3）。
         const owner = ownerOpenId();
+        // 本次是否刚完成首次认主：若认主参数就是凭证 key，不能把它当 session id 绑定。
+        let justClaimed = false;
         if (owner === "") {
+          // 安全加固（用户 2026-12-01 12:50 定案 ask A）：首次认主必须私聊发
+          // `#绑定 <one_api_key>`，key 来自 env 且不含 key 的明文回执/日志。
+          // 群里的 member_openid 与私聊 user_openid 不同源，仍只允许私聊认主。
+          if (group) {
+            commandReply(route, "⚠️ 请先在私聊里发 #绑定 <凭证> 认主（群里的成员标识与私聊 openid 不同源）");
+            return true;
+          }
           if (readNotifyTargetsRaw().length > 0) {
             // 主人没登记但已有通知目标：不悄悄换主人，按「仅主人可操作」处理。
             commandReply(route, "⛔ 仅主人可操作");
             return true;
           }
-          // 官方协议事实：群里的 member_openid 是**群内**标识，与私聊 user_openid
-          // 不同源；拿它当主人会绑不上私聊通知。因此首次认主必须在私聊完成。
-          if (group) {
-            commandReply(route, "⚠️ 请先在私聊里发 #绑定 认主（群里的成员标识与私聊 openid 不同源）");
+          if (cmd.kind !== "bind" || !isBindingCredentialValid(cmd.sessionRef, process.env)) {
+            if (String(process.env.one_api_key ?? "").trim() === "") {
+              ctx.logger?.warn?.("[as-one] 首次绑定被拒：one_api_key 未配置");
+            }
+            commandReply(route, "⛔ 凭证无效");
             return true;
           }
           writeSetting(OWNER_OPENID_SETTING_KEY, actorId);
+          justClaimed = true;
         } else if (!isOwner(actorId)) {
           commandReply(route, "⛔ 仅主人可操作");
           return true;
@@ -448,26 +490,18 @@ export function apply(ctx: Context): void {
           targets.push({ kind, id });
         }
         writeNotifyTargets(targets);
-        if (cmd.sessionRef === "") {
+        if (cmd.sessionRef === "" || justClaimed) {
+          // 首次认主指令里的参数是凭证，不是会话 id —— 只登记目标，不尝试绑定会话。
           commandReply(route, "✅ 已登记通知目标");
           return true;
         }
-        const hits = searchSessions(cmd.sessionRef);
-        if (hits.length > 1) {
-          const candidates = hits
-            .slice(0, 5)
-            .map((s) => `${s.id} ${s.title}`.trim())
-            .join(" / ");
-          commandReply(route, `⚠️ 会话标识匹配多个：${candidates}；请发更精确的 #绑定 [会话]`);
+        // 带参只接受精确完整 session id（标题/前缀一律拒），避免误绑到别的会话。
+        if (!exactSessionId(cmd.sessionRef)) {
+          commandReply(route, "⚠️ 未找到该完整 session id");
           return true;
         }
-        const sessionId = hits.length === 1 ? hits[0]!.id : resolveSessionRef(cmd.sessionRef);
-        if (sessionId === "") {
-          commandReply(route, "⚠️ 没找到该会话，请用会话 ID 前缀或标题再试");
-          return true;
-        }
-        writeBindings(routeKey, sessionId);
-        commandReply(route, `✅ 已登记通知目标；会话：${sessionId}`);
+        writeBindings(routeKey, cmd.sessionRef);
+        commandReply(route, `✅ 已登记通知目标；会话：${cmd.sessionRef}`);
         return true;
       };
       /** 已发出的消息 id → 发出时刻（撤回限 2 分钟，超过就不再尝试）。 */

@@ -33,6 +33,32 @@ export type BindingCommand =
 /** 老配置里的 QQ 号 → openid 映射（由主人手工写入 bot_setting，不猜）。 */
 export type NotifyOpenIdMap = Readonly<Record<string, string>>;
 
+/**
+ * 首次认主凭证校验（用户 2026-12-01 12:50 定案，ask A）。
+ *
+ * 凭证来自 `process.env.one_api_key`（与网关 apikey 同源），只读、不落库不写文件。
+ * 键名：用户定案写小写 `one_api_key`，这里兼容网关既有的大写 `ONE_API_KEY`
+ * —— Windows 环境变量大小写不敏感所以当前无碍，但 Linux/macOS 上两者是不同变量，
+ * 只设大写时若不兜底会永远「凭证无效」。
+ *
+ * 纯函数收窄边界：env 缺省/空值一律 false，绝不无条件放行；trim 后逐字符比较，
+ * 任一环节失败都只让调用方回「凭证无效」，不把 key 明文带进日志或回执。
+ */
+export function isBindingCredentialValid(
+	raw: string | null | undefined,
+	env: NodeJS.ProcessEnv = process.env,
+): boolean {
+	const expected = String(env.one_api_key ?? env.ONE_API_KEY ?? "").trim();
+	if (expected === "") return false;
+	const actual = String(raw ?? "").trim();
+	if (actual === "") return false;
+	// 长度不等直接 false；长度相等时逐字符比较（避免早退泄露前缀匹配信息）。
+	if (actual.length !== expected.length) return false;
+	let diff = 0;
+	for (let i = 0; i < actual.length; i++) diff |= actual.charCodeAt(i) ^ expected.charCodeAt(i);
+	return diff === 0;
+}
+
 /** 中文/ASCII 全半角空格与常见引号都归一，便于 `#绑定　会话` / `#绑定「标题」`。 */
 function normalizeArg(raw: string): string {
 	return String(raw ?? "")
@@ -42,8 +68,12 @@ function normalizeArg(raw: string): string {
 }
 
 /**
- * 解析指令：仅识别 `#` 前缀（兼容全角＃）；大小写不敏感；群聊由调用方要求 atBot。
- * `#绑定 [会话标识]` 不带标识也合法（只登记通知目标，不动会话绑定）。
+ * 解析指令：**必须**带 `#` 前缀（兼容全角＃）才返回非 none，大小写不敏感；
+ * 群聊由调用方要求 atBot。`#绑定 [会话标识]` 不带标识也合法（只登记通知目标）。
+ *
+ * 为什么强制 `#`：曾短暂兼容过无前缀的 `bind <key>`，结果 `/^bind.../` 会把
+ * 「bind me a coffee」这类普通聊天误判成指令，把正常对话吞掉（用户要求的就是
+ * 带前缀写法）。普通聊天一律走 none，照常进 LLM。
  */
 export function parseBindingCommand(text: string): BindingCommand {
 	const raw = normalizeArg(text);

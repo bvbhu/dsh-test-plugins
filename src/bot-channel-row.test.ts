@@ -137,6 +137,8 @@ afterEach(() => {
 	vi.clearAllMocks();
 	for (const dir of temps.splice(0)) rmSync(dir, { recursive: true, force: true });
 	delete process.env.AS_ONE_BOT_BINDINGS;
+	delete process.env.one_api_key;
+	delete process.env.ONE_API_KEY;
 	invalidateBindingsCache();
 });
 
@@ -351,10 +353,11 @@ describe("batch3 §A：listGroupMembers 用自动登记的 group_openid", () => 
 	});
 });
 
-describe("D 节指令绑定（用户 2026-12-01 12:03 定案：m12007 私聊 + lead m12026）", () => {
+describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12-01 12:50 定案 ask A）", () => {
 	const OPEN_USER = "USER-OPENID-AAA";
 	const OPEN_USER_B = "USER-OPENID-BBB";
 	const OPEN_GROUP = "GROUP-OPENID-GGG";
+	const API_KEY = "sk-test-key-998877";
 
 	/** 就绪通道 + 可写 setting + 临时绑定表 + 发送捕获。 */
 	async function ready(settings: Record<string, string> = {}) {
@@ -386,15 +389,41 @@ describe("D 节指令绑定（用户 2026-12-01 12:03 定案：m12007 私聊 + l
 		return { sock, sent, emitted, warns, store, bindingsFile, dispose };
 	}
 
-	it("私聊 #绑定 首次即成为主人，写 bot.owner.openid + bot.notify.targets，且不进 LLM", async () => {
+	it("未认主：私聊 #绑定 带正确 key → 成为主人并登记目标，不进 LLM；key 不进日志/回执", async () => {
+		process.env.one_api_key = API_KEY;
 		const f = await ready();
-		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "#绑定", author: { user_openid: OPEN_USER } } });
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: `#绑定 ${API_KEY}`, author: { user_openid: OPEN_USER } } });
 		await vi.waitFor(() => expect(f.sent.length).toBe(1));
 		expect(f.store.get("bot.owner.openid")).toBe(OPEN_USER);
 		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([{ kind: "private", id: OPEN_USER }]);
 		expect(f.sent[0]!.text).toContain("已登记通知目标");
-		// 指令不走 LLM：没有 emit asOne:bot-message
+		expect(f.sent[0]!.text).not.toContain(API_KEY);
+		expect(f.warns.join("\n")).not.toContain(API_KEY);
 		expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(0);
+		f.dispose();
+	});
+
+	it("未认主：错误 key → 凭证无效，不认主/不登记/不写 bindings", async () => {
+		process.env.one_api_key = API_KEY;
+		const f = await ready();
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "#绑定 wrong-key", author: { user_openid: OPEN_USER } } });
+		await vi.waitFor(() => expect(f.sent.length).toBe(1));
+		expect(f.sent[0]!.text).toContain("凭证无效");
+		expect(f.store.get("bot.owner.openid")).toBeUndefined();
+		expect(f.store.get("bot.notify.targets")).toBeUndefined();
+		expect(JSON.parse(readFileSync(f.bindingsFile, "utf8")).bindings).toEqual([]);
+		expect(f.sent[0]!.text).not.toContain("wrong-key");
+		f.dispose();
+	});
+
+	it("未认主：env 未配置 key → 拒绝认主并 warn「one_api_key 未配置」", async () => {
+		delete process.env.one_api_key;
+		const f = await ready();
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "#绑定 anything", author: { user_openid: OPEN_USER } } });
+		await vi.waitFor(() => expect(f.sent.length).toBe(1));
+		expect(f.sent[0]!.text).toContain("凭证无效");
+		expect(f.store.get("bot.owner.openid")).toBeUndefined();
+		expect(f.warns.some((w) => w.includes("one_api_key 未配置"))).toBe(true);
 		f.dispose();
 	});
 
@@ -403,6 +432,19 @@ describe("D 节指令绑定（用户 2026-12-01 12:03 定案：m12007 私聊 + l
 		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "111", author: { user_openid: OPEN_USER } } });
 		expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(1);
 		expect(f.sent).toHaveLength(0);
+		f.dispose();
+	});
+
+	it("普通聊天里的 bind 字样不被当指令（无 # 前缀），照常进 LLM", async () => {
+		process.env.one_api_key = API_KEY;
+		const f = await ready();
+		for (const text of ["bind me a coffee", "bind 一下这个", "bind:whatever", "unbind 一下"]) {
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: text, author: { user_openid: OPEN_USER } } });
+		}
+		// 四条都照常 emit 给下游（不被指令分支吞掉），且没有任何指令回执。
+		expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(4);
+		expect(f.sent).toHaveLength(0);
+		expect(f.store.get("bot.owner.openid")).toBeUndefined();
 		f.dispose();
 	});
 
@@ -467,22 +509,52 @@ describe("D 节指令绑定（用户 2026-12-01 12:03 定案：m12007 私聊 + l
 		f.dispose();
 	});
 
-	it("会话标识匹配多个 → 回候选列表，不写绑定", async () => {
+	it("非主人 #解绑 → 仅主人可操作且不做任何写操作", async () => {
+		const f = await ready({
+			"bot.owner.openid": OPEN_USER,
+			"bot.notify.targets": JSON.stringify([{ kind: "private", id: OPEN_USER }]),
+		});
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "#解绑", author: { user_openid: OPEN_USER_B } } });
+		await vi.waitFor(() => expect(f.sent.length).toBe(1));
+		expect(f.sent[0]!.text).toContain("仅主人可操作");
+		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([{ kind: "private", id: OPEN_USER }]);
+		f.dispose();
+	});
+
+	it("绑定会话：精确完整 session id 接受并写 bindings", async () => {
 		const dshHome = mkdtempSync(join(tmpdir(), "as-one-dsh-"));
 		temps.push(dshHome);
 		const prevHome = process.env.DSH_HOME;
 		process.env.DSH_HOME = dshHome;
-		// 两个标题相同的会话 → 多候选
 		mkdirSync(join(dshHome, "sessions", "--tmp--"), { recursive: true });
-		mkdirSync(join(dshHome, "storages", "session_projcache", "sessions"), { recursive: true });
-		for (const id of ["session-aaa1", "session-bbb2"]) {
-			writeFileSync(join(dshHome, "sessions", "--tmp--", id), "", "utf8");
-			writeFileSync(
-				join(dshHome, "storages", "session_projcache", "sessions", `${id}.json`),
-				JSON.stringify({ record: { rows: { title: "同名会话" } } }),
-				"utf8",
-			);
+		writeFileSync(join(dshHome, "sessions", "--tmp--", "session-aaa1111"), "", "utf8");
+		try {
+			const f = await ready({ "bot.owner.openid": OPEN_USER });
+			f.sock.message({
+				op: 0,
+				t: "C2C_MESSAGE_CREATE",
+				s: 2,
+				d: { content: "#绑定 session-aaa1111", author: { user_openid: OPEN_USER } },
+			});
+			await vi.waitFor(() => expect(f.sent.length).toBe(1));
+			expect(f.sent[0]!.text).toContain("会话：session-aaa1111");
+			const bindings = JSON.parse(readFileSync(f.bindingsFile, "utf8")) as { bindings: Array<{ route: string; session: string }> };
+			expect(bindings.bindings).toEqual([{ route: "private:" + OPEN_USER, session: "session-aaa1111", mode: "chat", wakeWords: [], schedule: null }]);
+			f.dispose();
+		} finally {
+			if (prevHome === undefined) delete process.env.DSH_HOME;
+			else process.env.DSH_HOME = prevHome;
 		}
+	});
+
+	it("绑定会话：标题/前缀等模糊标识一律拒，不写绑定", async () => {
+		const dshHome = mkdtempSync(join(tmpdir(), "as-one-dsh-"));
+		temps.push(dshHome);
+		const prevHome = process.env.DSH_HOME;
+		process.env.DSH_HOME = dshHome;
+		mkdirSync(join(dshHome, "sessions", "--tmp--"), { recursive: true });
+		writeFileSync(join(dshHome, "sessions", "--tmp--", "session-aaa1111"), "", "utf8");
+		writeFileSync(join(dshHome, "sessions", "--tmp--", "session-bbb2222"), "", "utf8");
 		try {
 			const f = await ready({ "bot.owner.openid": OPEN_USER });
 			f.sock.message({
@@ -492,31 +564,16 @@ describe("D 节指令绑定（用户 2026-12-01 12:03 定案：m12007 私聊 + l
 				d: { content: "#绑定 同名会话", author: { user_openid: OPEN_USER } },
 			});
 			await vi.waitFor(() => expect(f.sent.length).toBe(1));
-			expect(f.sent[0]!.text).toContain("匹配多个");
+			expect(f.sent[0]!.text).toContain("未找到该完整 session id");
 			const bindings = JSON.parse(readFileSync(f.bindingsFile, "utf8")) as { bindings: unknown[] };
 			expect(bindings.bindings).toEqual([]);
+			// 通知目标仍登记（D.2 语义：先登记目标）
+			expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([{ kind: "private", id: OPEN_USER }]);
 			f.dispose();
 		} finally {
 			if (prevHome === undefined) delete process.env.DSH_HOME;
 			else process.env.DSH_HOME = prevHome;
 		}
-	});
-
-	it("会话标识找不到 → 提示重试，不写绑定", async () => {
-		const f = await ready({ "bot.owner.openid": OPEN_USER });
-		f.sock.message({
-			op: 0,
-			t: "C2C_MESSAGE_CREATE",
-			s: 2,
-			d: { content: "#绑定 绝对不存在的会话名", author: { user_openid: OPEN_USER } },
-		});
-		await vi.waitFor(() => expect(f.sent.length).toBe(1));
-		expect(f.sent[0]!.text).toContain("没找到该会话");
-		// 通知目标仍已登记（D.2 语义：先登记目标）
-		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([{ kind: "private", id: OPEN_USER }]);
-		const bindings = JSON.parse(readFileSync(f.bindingsFile, "utf8")) as { bindings: unknown[] };
-		expect(bindings.bindings).toEqual([]);
-		f.dispose();
 	});
 });
 
