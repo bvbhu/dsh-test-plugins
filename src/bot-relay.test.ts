@@ -113,7 +113,7 @@ describe("bot-relay 兜底与催复指令（按档位）", () => {
 		expect(steered).toHaveLength(1);
 	});
 
-	it("聊天档：模型没调用工具就结束回合 → 可以不回复，什么都不发也不催复", async () => {
+	it("聊天档：模型没调用 deliver_message 就结束回合 → 不兜底回读全文，什么都不发也不催复", async () => {
 		const dir = mkTmp();
 		writeBindings(dir, [
 			{ route: `private:${PRIVATE_ID}`, session: SESSION, mode: "chat" },
@@ -125,7 +125,8 @@ describe("bot-relay 兜底与催复指令（按档位）", () => {
 		expect(ok).toBe(true);
 		await endTurn(relay, SESSION);
 
-		// 聊天档可以不回复：什么都不发，也不催复；steered 只有投递本身一条。
+		// 聊天档必须用 deliver_message 回复；未调用则什么都不发（不兜底回读全文），
+		// 也不催复——催复只对助理档有意义；steered 只有投递本身一条。
 		expect(sent).toHaveLength(0);
 		expect(steered).toHaveLength(1);
 	});

@@ -9,9 +9,9 @@
  * 调用（要挂生命周期钩子），guard 一次注册覆盖所有会话、按调用即时分支，改绑定
  * 档位后下一条工具调用即生效（loadBindings 按 mtime 热读）。
  *
- * 档位策略（用户 m08547 定案）：聊天档纯聊天，禁用 bot-session-tools 的五个
- * 跨会话工具；群助理档只做本群对话，仅禁用 send_to_session / read_session
- * （跨会话投递/读取仅「超级助理」可用）；个人助理档全放行。
+ * 档位策略（用户 m08547 定案）：聊天档禁用四个跨会话工具（deliver_message 放行：
+ * 聊天档必须用它回复消息，用户 2026-12-01 批 4 定案）；群助理档只做本群对话，仅禁用
+ * send_to_session / read_session（跨会话投递/读取仅「超级助理」可用）；个人助理档全放行。
  */
 import type { Context } from "./context-types.js";
 import { loadBindings, modeDisplayName, resolveSessionRef, type BotBindMode } from "./bot-bindings.js";
@@ -19,8 +19,8 @@ import { loadBindings, modeDisplayName, resolveSessionRef, type BotBindMode } fr
 export const name = "@bvbhu/as-one/bot-mode-policy";
 export const inject = ["tools"];
 
-/** 聊天档禁用的工具：bot-session-tools 注册的五个跨会话工具（纯聊天用不到）。 */
-const CHAT_DENY_TOOLS = ["search_sessions", "deliver_message", "send_to_session", "read_session", "qq_recent_history"] as const;
+/** 聊天档禁用的工具：bot-session-tools 的四个跨会话工具；deliver_message 放行（聊天档回复通道）。 */
+const CHAT_DENY_TOOLS = ["search_sessions", "send_to_session", "read_session", "qq_recent_history"] as const;
 
 /** 群助理档禁用的工具：跨会话投递/读取仅「超级助理」可用（用户 m08547 定案）。 */
 const GROUP_ASSISTANT_DENY_TOOLS = ["send_to_session", "read_session"] as const;

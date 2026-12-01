@@ -41,7 +41,7 @@ describe("bot-mode-policy 行：档位工具裁剪", () => {
 		expect(() => apply(ctx)).not.toThrow();
 	});
 
-	it("聊天档：禁用五个跨会话工具，其他工具放行", () => {
+	it("聊天档：禁用四个跨会话工具，deliver_message 放行（聊天档回复通道）", () => {
 		const file = fixture([{ route: "group:1", session: "session-chat", mode: "chat" }]);
 		const { ctx, guards } = fakeCtx();
 		apply(ctx);
@@ -49,6 +49,7 @@ describe("bot-mode-policy 行：档位工具裁剪", () => {
 		process.env.AS_ONE_BOT_BINDINGS = file;
 		expect(guards[0]!(execOf("session-chat", "search_sessions"))).toContain("不开放跨会话工具");
 		expect(guards[0]!(execOf("session-chat", "send_to_session"))).toContain("不开放跨会话工具");
+		expect(guards[0]!(execOf("session-chat", "deliver_message"))).toBeUndefined();
 		expect(guards[0]!(execOf("session-chat", "web_search"))).toBeUndefined();
 		delete process.env.AS_ONE_BOT_BINDINGS;
 	});

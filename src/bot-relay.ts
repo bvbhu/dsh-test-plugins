@@ -300,7 +300,7 @@ export function createRelay(options: {
 				if (!isCleanEnd(event.data?.reason)) return;
 				// 回复由 deliver_message 工具直发：工具已发过则不再兜底回读会话输出。
 				if (wasDelivered(sessionId)) return;
-				// 档位：聊天档（chat）可以不回复——没调用工具就什么都不发；
+				// 档位：聊天档（chat）必须用 deliver_message 回复——没调用就什么都不发（不兜底回读全文）；
 				// 助理档（assistant）必须回复——兜底发会话输出，再投催复指令要求用工具。
 				const mode = bindingFor(loadBindings().bindings, `${route.kind}:${route.id}`)?.mode;
 				if (mode === "chat") return;
