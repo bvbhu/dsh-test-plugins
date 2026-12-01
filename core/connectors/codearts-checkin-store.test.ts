@@ -110,4 +110,78 @@ describe("markCodeartsCheckin", () => {
     expect(rec.expire_at_ms).toBe(claimed + 86_400_000);
     expect(JSON.parse(String(stored)).checkin.expire_at_ms).toBe(claimed + 86_400_000);
   });
+
+  it("同日 already 覆盖不移动 claimed_at_ms / expire_at_ms（2026-12-02 根因修复）", () => {
+    // daily-banwatch 报告：already 分支把 claimed_at_ms 无条件覆盖成点击时刻，
+    // 上游 expireAt 为 null 时按「改写后 claimed + 24h」推 → 到期整体后移。
+    const claimed = 1_795_391_581_431;
+    const expire = claimed + 86_400_000;
+    let stored: string | null = JSON.stringify({
+      accessKey: "ak",
+      checkin: { claimed_at_ms: claimed, expire_at_ms: expire, credit: 100, day: "2026-11-23" },
+    });
+    const db = {
+      credential: {
+        get: () => ({ provider: "codearts", username: "u", raw_json: stored }),
+        update: (row: { raw_json: string }) => {
+          stored = row.raw_json;
+        },
+      },
+    } as never;
+    const rec = markCodeartsCheckin(db, "u", {
+      claimedAtMs: claimed + 3_600_000, // 点击时刻：晚于真实领取时刻一小时
+      expireAtMs: null, // 上游没给绝对值：旧代码会按改写后 claimed + 24h 推
+      credit: 100,
+      day: "2026-11-23",
+      already: true,
+    });
+    expect(rec.claimed_at_ms).toBe(claimed); // 保留真实领取时刻
+    expect(rec.expire_at_ms).toBe(expire); // 保留既有到期时刻
+    expect(JSON.parse(String(stored)).checkin).toEqual(rec);
+  });
+
+  it("already 但记录是昨天的 → 正常路径（新的一天，领取时刻前进）", () => {
+    let stored: string | null = JSON.stringify({
+      accessKey: "ak",
+      checkin: { claimed_at_ms: 1_700_000_000_000, expire_at_ms: 1_700_086_400_000, credit: 50, day: "2026-11-21" },
+    });
+    const db = {
+      credential: {
+        get: () => ({ provider: "codearts", username: "u", raw_json: stored }),
+        update: (row: { raw_json: string }) => {
+          stored = row.raw_json;
+        },
+      },
+    } as never;
+    const today = 1_795_391_581_431;
+    const rec = markCodeartsCheckin(db, "u", {
+      claimedAtMs: today,
+      credit: 100,
+      day: "2026-11-23",
+      already: true,
+    });
+    expect(rec.claimed_at_ms).toBe(today);
+    expect(rec.expire_at_ms).toBe(today + 86_400_000);
+  });
+
+  it("already 但当天还没有记录（首次落库）→ 正常路径", () => {
+    let stored: string | null = JSON.stringify({ accessKey: "ak" });
+    const db = {
+      credential: {
+        get: () => ({ provider: "codearts", username: "u", raw_json: stored }),
+        update: (row: { raw_json: string }) => {
+          stored = row.raw_json;
+        },
+      },
+    } as never;
+    const today = 1_795_391_581_431;
+    const rec = markCodeartsCheckin(db, "u", {
+      claimedAtMs: today,
+      credit: 100,
+      day: "2026-11-23",
+      already: true,
+    });
+    expect(rec.claimed_at_ms).toBe(today);
+    expect(rec.expire_at_ms).toBe(today + 86_400_000);
+  });
 });

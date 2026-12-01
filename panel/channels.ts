@@ -671,14 +671,17 @@ export function createChannelsDomain(
                 : "failed";
         // 2026-11 用户定案：签到成功后把领取时刻写进凭据 raw_json.checkin，
         // 供额度探针从**真实领取时刻**算 24h 积分到期（旧代码只能从查询时刻
-        // 粗估，误差可达一天）。already=今日已签也要刷新记录： claim 响应
-        // 带 expireAt 的绝对值，比「查到的那一刻 +24h」准。
+        // 粗估，误差可达一天）。already=今日已签也刷新记录，但**不移动**领取/
+        // 到期时刻（store 层 already 收口，2026-12-02 daily-banwatch 根因修复：
+        // 这里传的是点击时刻，无条件覆盖会把真实领取时刻改写成点击时刻，
+        // 上游 expireAt 为 null 时按改写后 claimed+24h 推 → 到期整体后移）。
         if (confirm && (status === "claimed" || status === "already")) {
           try {
             markCodeartsCheckin(ctx.db, acc.username, {
               claimedAtMs: Date.now(),
               expireAtMs: res.expireAt,
               credit: res.credit,
+              already: status === "already",
             });
           } catch (err) {
             // 记账失败不影响签到本身（积分已入账），只写日志。

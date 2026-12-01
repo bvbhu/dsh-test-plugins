@@ -97,6 +97,9 @@ export function readCodeartsCheckin(
  * @param username 凭据用户名（provider 恒为 codearts）
  * @param rec 本次签到信息；`expireAtMs` 传上游 claim 响应里的绝对值（毫秒/秒均可
  *            —— 用 1e11 阈值判断），没有则留空按 claimedAt + 24h 推。
+ * @param already 「今日已签」再报（面板 already 分支）：此时**不移动**
+ *                `claimed_at_ms` / `expire_at_ms`（保留既有值），只刷新
+ *                `credit` / `day`。
  */
 export function markCodeartsCheckin(
   db: AsOneDatabase,
@@ -106,21 +109,40 @@ export function markCodeartsCheckin(
     expireAtMs?: number | null;
     credit: number;
     day?: string;
+    already?: boolean;
   },
 ): CodeartsCheckinRecord {
   const row = db.credential.get("codearts", username);
   if (row === null || row === undefined) throw new Error(`codearts 凭据不存在: ${username}`);
   const raw = parseRaw(row.raw_json);
   const claimedAtMs = input.claimedAtMs ?? Date.now();
+  const day =
+    input.day ??
+    new Date(claimedAtMs).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+  // 方案 B（2026-12-02 daily-banwatch 报告根因修复）：already=今日已签时，
+  // 面板传的是**点击时刻**，无条件覆盖会把真实领取时刻改写成点击时刻，
+  // 上游 expireAt 为 null 时按「改写后 claimed + 24h」推 → 到期整体后移。
+  // 收口在这里：同日已有记录 → 保留既有 claimed/expire，只更新 credit/day。
+  // day 为空的老记录无法判断「同日」，同样保留（宁可日期陈旧，不可整体后移）。
+  const existing = readCodeartsCheckin(raw);
+  if (input.already === true && existing !== null && (existing.day === day || existing.day === "")) {
+    const rec: CodeartsCheckinRecord = {
+      claimed_at_ms: existing.claimed_at_ms,
+      expire_at_ms: existing.expire_at_ms,
+      credit: Math.max(0, Math.round(input.credit)),
+      day,
+    };
+    raw["checkin"] = rec;
+    db.credential.update({ provider: "codearts", username, raw_json: JSON.stringify(raw) });
+    return rec;
+  }
   // 上游 expireAt 可能是秒(10 位)或毫秒(13 位)；早于签到的过去时刻一律判废回退 24h。
   const expireAtMs = expireMsOf(input.expireAtMs ?? null, claimedAtMs);
   const rec: CodeartsCheckinRecord = {
     claimed_at_ms: claimedAtMs,
     expire_at_ms: expireAtMs,
     credit: Math.max(0, Math.round(input.credit)),
-    day:
-      input.day ??
-      new Date(claimedAtMs).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" }),
+    day,
   };
   raw["checkin"] = rec;
   db.credential.update({ provider: "codearts", username, raw_json: JSON.stringify(raw) });
