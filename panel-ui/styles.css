@@ -4697,6 +4697,18 @@ body {
   padding: 10px 12px;
   /* 卡中卡的第二层色面（m08493）：不只用框线，叠在 setting-card 的 surface 上。 */
   background: var(--surface-layer);
+  /* 只读行：左侧三格栅格占满，行尾「解除绑定」按钮靠右（用户 2026-12-01 追加需求 m06908）。 */
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.binding-row .binding-readonly-grid {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.binding-unbind {
+  flex: 0 0 auto;
 }
 /* 卡片内按钮与输入/select 统一 32px 高（基础 .rowBtn 28px、.input 32px）。 */
 .binding-row .rowBtn {
@@ -4756,14 +4768,6 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.session-field > .rowBtn:not(.session-create-trigger) {
-  position: absolute;
-  right: 4px;
-  top: 50%;
-  transform: translateY(-50%);
-  padding: 2px 8px;
-  font-size: 12px;
 }
 .session-field.invalid .input {
   border-color: var(--danger, #d33);
@@ -4910,15 +4914,34 @@ body {
 }
 /* 密钥行：恒为 password 的单输入框，「显示/隐藏」按钮已按用户 2026-12-01 定案移除，
    .secret-input-row 包装层随之删除（不再有任何明文回显路径）。 */
-/* 会话绑定三列（目标 / 会话 / 模式）：宽屏一行三列，删除按钮落到行尾。 */
-.binding-row-3col .binding-field-grid {
+/* 会话绑定只读展示（用户 2026-12-01 批 2）：目标 / 会话 / 模式三列，窄屏自动堆叠。
+   编辑入口（目标选择器、会话选择器、模式下拉、逐行删除）已全部移除。 */
+.binding-readonly-grid {
+  display: grid;
   grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
-  align-items: end;
+  gap: 8px 16px;
 }
-.binding-row-actions {
+.binding-readonly-cell {
   display: flex;
-  justify-content: flex-end;
-  margin-top: 8px;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.binding-readonly-label {
+  font-size: 11px;
+  color: var(--text-soft);
+}
+.binding-readonly-value {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  color: var(--text);
+}
+/* 会话 ID 很长，只读行里保持等宽字体便于核对。 */
+.binding-readonly-cell:nth-child(2) .binding-readonly-value {
+  font-family: var(--mono);
 }
 /* ── 设置页统一交互控件（2026-11-30 重新设计） ─────────────────────────
  * 所有 select / datalist / 输入型候选都使用同一套按钮 + portal 弹层：
@@ -5326,66 +5349,6 @@ body {
   .settings-select-caret { transition: none; }
 }
 
-/* task-15：会话一键创建、绑定级人设/模式说明、文件库与 SL/Yunzai 迁移（2026-11-30）。 */
-.session-field > .session-create-trigger {
-  align-self: flex-start;
-  margin-bottom: 2px;
-}
-.session-create-trigger {
-  flex: 0 0 auto;
-  padding: 5px 10px;
-  font-size: 12px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--surface, #fff);
-  color: var(--text, #111);
-  cursor: pointer;
-}
-.session-create-trigger:hover { background: var(--surface-deep, #f2f4f7); }
-.session-create-trigger:disabled { opacity: .55; cursor: not-allowed; }
-
-.bot-file-picker {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-.bot-file-picker-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  flex: 1 1 240px;
-}
-.bot-file-picker .picker-field {
-  flex: 1 1 180px;
-}
-.bot-file-picker .picker-field input {
-  width: 100%;
-  min-width: 0;
-}
-.bot-file-picker-file {
-  flex: 1 1 200px;
-  min-width: 0;
-}
-.bot-file-picker-file > .settings-select {
-  width: 100%;
-}
-.picker-field {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-.picker-field input {
-  min-width: 0;
-}
-.picker-status {
-  font-size: 12px;
-  color: var(--text-soft);
-}
-.picker-status.is-error { color: var(--danger, #c00); }
-
 /* ── Bot 设置页：白底黑字控件（用户 m11110 2026-12-01 截图定案） ───────────
  * 用户明确要求 Bot 设置页的所有下拉/弹层固定白底黑字，**不跟随深色主题变暗**；
  * 主选项黑色、次要说明深灰小字。弹层走 portal 挂在 body，祖先作用域够不到，
@@ -5457,6 +5420,37 @@ body {
 
 .bot-file-library-card {
   margin-top: 14px;
+}
+/* 文件库两栏（用户 2026-12-01 批 2 定案）：人设卡 / 提示音同时展示，窄屏自动一列。
+   原来的「类型」下拉已移除，两栏各自带标题、文件数与上传按钮。 */
+.bot-file-groups {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 16px;
+}
+.bot-file-group {
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-layer, var(--surface));
+}
+.bot-file-group-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.bot-file-group-head h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+.bot-file-group-count {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--text-soft);
 }
 .bot-file-library-toolbar {
   display: flex;

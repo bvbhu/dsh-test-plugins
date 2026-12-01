@@ -42,19 +42,13 @@ import {
 } from "./settings-rules";
 import type { CooldownRule, RuleGroups, TierRule, WindowProfileRow } from "./settings-rules";
 import { moveItemTo, insertIndexAt, outsideRect } from "../components/logical-model-dnd.js";
-import { PopoverField } from "../components/PopoverField.js";
-import { PickerButton, SettingsSelect, SuggestionInput } from "../components/SettingsSelect.js";
-import {
-  BotFileLibraryCard,
-  SessionCreateButton,
-} from "../components/BotBindingTools.js";
+import { SettingsSelect, SuggestionInput } from "../components/SettingsSelect.js";
+import { BotFileLibraryCard } from "../components/BotBindingTools.js";
 import type {
   BotBindingsRead,
-  BotBindingView,
   BotFileEntry,
   BotFileKind,
   BotSettingsRead,
-  BotTargetList,
   DeploymentItem,
   LogicalModelGroup,
   RequestLogContentMode,
@@ -388,577 +382,6 @@ function ProfileCard(props: {
   );
 }
 
-/** seconds → 人读文案（与后端 formatInterval 的口径一致）。 */
-function formatScheduleEvery(seconds: number): string {
-  if (seconds % 86400 === 0) return `${seconds / 86400}d`;
-  if (seconds % 3600 === 0) return `${seconds / 3600}h`;
-  if (seconds % 60 === 0) return `${seconds / 60}m`;
-  return `${seconds}s`;
-}
-
-/** 工作区路径 → 短名（末段；Windows 反斜杠与正斜杠都吃）。 */
-function shortWorkspace(cwd: string): string {
-  const seg = cwd.split(/[\\/]/).filter(Boolean).pop();
-  return seg && seg.trim() !== "" ? seg : cwd;
-}
-
-/** SL 列表短缓存：同一页多个绑定/通知目标共用一次读取，避免打开 Bot 页时并发刷 SL。 */
-let botTargetsCache: { at: number; value: BotTargetList } | null = null;
-let botTargetsInflight: Promise<BotTargetList> | null = null;
-async function readBotTargets(force = false): Promise<BotTargetList> {
-  if (!force && botTargetsCache && Date.now() - botTargetsCache.at < 5000) return botTargetsCache.value;
-  if (botTargetsInflight) return botTargetsInflight;
-  botTargetsInflight = rendererApi.listBotTargets()
-    .then((value) => {
-      botTargetsCache = { at: Date.now(), value };
-      return value;
-    })
-    .finally(() => {
-      botTargetsInflight = null;
-    });
-  return botTargetsInflight;
-}
-
-interface TargetChoice {
-  kind: "private" | "group";
-  id: string;
-  name: string;
-  remark: string;
-  originalName: string;
-}
-
-/** 目标显示统一「备注优先 → 原名称 → ID」（用户 2026-11-30 定案）。
- *  选中项无需保留 remark 做持久化：QQ 列表加载后从 id 实时解析显示。 */
-function targetLabel(choice: Pick<TargetChoice, "name" | "remark" | "originalName" | "id">): string {
-  return choice.remark.trim() || choice.name.trim() || choice.originalName.trim() || choice.id;
-}
-
-function targetChoices(targets: BotTargetList | null): TargetChoice[] {
-  if (targets === null) return [];
-  return [
-    ...targets.friends.map((item): TargetChoice => ({
-      kind: "private",
-      id: item.id,
-      name: item.name,
-      remark: item.remark,
-      originalName: item.nickname,
-    })),
-    ...targets.groups.map((item): TargetChoice => ({
-      kind: "group",
-      id: item.id,
-      name: item.name,
-      remark: item.remark,
-      originalName: item.groupName,
-    })),
-  ];
-}
-
-function findTargetChoice(targets: BotTargetList | null, kind: "private" | "group", id: string): TargetChoice | undefined {
-  const source: TargetChoice[] = targets === null ? [] : targetChoices(targets);
-  return source.find((item) => item.kind === kind && item.id === id);
-}
-
-/** 组合目标选择器（用户 2026-11-30 优化）：好友与群聊合并搜索/浏览，不再靠 Route 切换过滤。
- *  选中项同步 route/kind；备注显示在目标字段，原名称只在弹层辅助行出现；手填回退保留。 */
-function TargetPicker(props: {
-  value: string;
-  initialKind: "private" | "group";
-  onChange: (target: { kind: "private" | "group"; id: string; remark?: string }) => void;
-  busy: boolean;
-}): React.JSX.Element {
-  const [targets, setTargets] = React.useState<BotTargetList | null>(null);
-  const [loading, setLoading] = React.useState(false);
-  const [open, setOpen] = React.useState(false);
-  const [query, setQuery] = React.useState("");
-  const [kind, setKind] = React.useState<"private" | "group">(props.initialKind);
-  const [loadError, setLoadError] = React.useState("");
-  const [activeIndex, setActiveIndex] = React.useState(0);
-  const requestId = React.useRef(0);
-  const anchorRef = React.useRef<HTMLInputElement>(null);
-  const anchorContainerRef = React.useRef<HTMLDivElement>(null);
-  const searchRef = React.useRef<HTMLInputElement>(null);
-  const searchFocusRef = React.useRef(false);
-  const popoverId = React.useId();
-  const optionsId = `${popoverId}-options`;
-  const close = React.useCallback((): void => {
-    searchFocusRef.current = false;
-    setOpen(false);
-  }, []);
-
-  React.useEffect(() => setKind(props.initialKind), [props.initialKind]);
-
-  const load = React.useCallback(async (force = false): Promise<void> => {
-    const id = ++requestId.current;
-    setLoading(true);
-    setLoadError("");
-    try {
-      const value = await readBotTargets(force);
-      if (id === requestId.current) setTargets(value);
-    } catch (e) {
-      if (id === requestId.current) {
-        setLoadError(errText(e));
-        setTargets(null);
-      }
-    } finally {
-      if (id === requestId.current) setLoading(false);
-    }
-  }, []);
-
-  React.useEffect(() => {
-    void load();
-  }, [load]);
-
-  const items = React.useMemo(() => {
-    const source = targetChoices(targets);
-    const q = query.trim().toLowerCase();
-    if (q === "") return source;
-    return source.filter((item) =>
-      [item.id, item.name, item.remark, item.originalName, item.kind === "private" ? "好友" : "群聊"]
-        .some((text) => String(text).toLowerCase().includes(q)),
-    );
-  }, [query, targets]);
-
-  React.useEffect(() => setActiveIndex(0), [query]);
-  React.useLayoutEffect(() => {
-    if (open && searchFocusRef.current) {
-      const timer = window.setTimeout(() => searchRef.current?.focus(), 0);
-      return () => window.clearTimeout(timer);
-    }
-    if (!open) setQuery("");
-  }, [open]);
-
-  const selected = findTargetChoice(targets, kind, props.value);
-  const display = selected === undefined ? props.value : targetLabel(selected);
-  const choose = (item: TargetChoice): void => {
-    setKind(item.kind);
-    props.onChange({ kind: item.kind, id: item.id, remark: targetLabel(item) });
-    setQuery("");
-    close();
-    anchorRef.current?.focus();
-  };
-
-  return (
-    <div className="binding-field target-field">
-      <span>目标 / Target</span>
-      <div ref={anchorContainerRef} className="picker-input-shell">
-        <input
-          ref={anchorRef}
-          className="input"
-          role="combobox"
-          aria-label="目标 / Target"
-          aria-haspopup="listbox"
-          aria-expanded={open}
-          aria-controls={open ? optionsId : undefined}
-          aria-activedescendant={open && activeIndex >= 0 ? `${optionsId}-option-${activeIndex}` : undefined}
-          aria-autocomplete="list"
-          placeholder="搜索 QQ 备注 / 好友 / 群聊，或输入 ID"
-          value={display}
-          disabled={props.busy}
-          title={selected === undefined ? props.value : `${targetLabel(selected)} · ${selected.kind === "private" ? "好友" : "群聊"} · ${selected.id}`}
-          onFocus={() => {
-            // Escape/选择后会程序化把焦点还给输入框；本次渲染 open 仍为 true，不能因此重开。
-            if (open) return;
-            searchFocusRef.current = true;
-            setOpen(true);
-          }}
-          onBlur={() => {
-            // 仅把可视的 QQ 备注还原成 ID；没有列表命中时才保留用户手填。
-            if (selected !== undefined && display.trim() !== props.value) props.onChange({ kind, id: selected.id, remark: display });
-          }}
-          onChange={(event) => {
-            const raw = event.target.value;
-            if (selected !== undefined && raw === display) {
-              props.onChange({ kind, id: props.value, remark: display });
-              return;
-            }
-            props.onChange({ kind, id: raw });
-          }}
-          onKeyDown={(event) => {
-            if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-              event.preventDefault();
-              setOpen(true);
-              if (items.length > 0) {
-                searchFocusRef.current = false;
-                setActiveIndex(event.key === "ArrowDown" ? 0 : items.length - 1);
-              }
-            } else if (event.key === "Enter" && open && items[activeIndex] !== undefined) {
-              event.preventDefault();
-              choose(items[activeIndex]);
-            } else if (event.key === "Escape" && open) {
-              event.preventDefault();
-              close();
-            }
-          }}
-        />
-        <PickerButton
-          open={open}
-          loading={loading}
-          disabled={props.busy}
-          onClick={() => {
-            if (open) {
-              close();
-              return;
-            }
-            searchFocusRef.current = false;
-            setOpen(true);
-            void load(true);
-          }}
-        />
-      </div>
-      <PopoverField open={open} anchorRef={anchorRef} anchorContainerRef={anchorContainerRef} labelId={optionsId} ariaLabel="QQ 好友与群聊目标" onClose={close} className="settings-picker-popover" minWidth={340} maxHeight={360} presentation>
-        <div className="target-popover-search">
-          <input
-            ref={searchRef}
-            className="input"
-            role="combobox"
-            aria-label="搜索 QQ 备注、名称或 ID"
-            aria-haspopup="listbox"
-            aria-expanded="true"
-            aria-controls={optionsId}
-            aria-activedescendant={items[activeIndex] === undefined ? undefined : `${optionsId}-option-${activeIndex}`}
-            aria-autocomplete="list"
-            placeholder="搜索备注 / 好友 / 群聊 / ID"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-                event.preventDefault();
-                if (items.length === 0) return;
-                const next = event.key === "ArrowDown"
-                  ? (activeIndex + 1) % items.length
-                  : activeIndex <= 0 ? items.length - 1 : activeIndex - 1;
-                setActiveIndex(next);
-                searchRef.current?.focus();
-              } else if (event.key === "Enter" && items[activeIndex] !== undefined) {
-                event.preventDefault();
-                choose(items[activeIndex]);
-              }
-            }}
-          />
-          <span className="target-popover-count">{items.length} 个目标</span>
-        </div>
-        {loading && targets === null ? <div className="picker-status"><span className="settings-picker-spinner" aria-hidden="true" />正在读取 QQ 列表…</div> : null}
-        {loadError ? <div className="picker-status is-error">SL 列表读取失败：{loadError}；可继续手填 ID。</div> : null}
-        {!loadError && !targets?.connected ? <div className="picker-status">SL 未连接{targets?.error ? `：${targets.error}` : ""}；可继续手填 ID。</div> : null}
-        {!loading && !loadError && targets?.connected && items.length === 0 ? <div className="picker-status">{query ? "没有匹配的好友或群聊" : "QQ 列表为空"}（仍可手填 ID）</div> : null}
-        <div id={optionsId} className="settings-picker-options" role="listbox" aria-label="QQ 好友与群聊目标">
-          {items.map((item, index) => (
-            <div
-              key={`${item.kind}:${item.id}`}
-              id={`${popoverId}-options-option-${index}`}
-              role="option"
-              aria-selected={item.kind === kind && item.id === props.value}
-              tabIndex={-1}
-              className={`settings-select-option settings-target-option${index === activeIndex ? " is-active" : ""}${item.kind === kind && item.id === props.value ? " is-selected" : ""}`}
-              onPointerMove={() => setActiveIndex(index)}
-              onClick={() => choose(item)}
-            >
-              <span className={`target-kind-icon${item.kind === "group" ? " is-group" : ""}`} aria-hidden="true">
-                {item.kind === "private" ? "友" : "群"}
-              </span>
-              <span className="settings-select-option-main">
-                <span className="settings-select-option-label">{targetLabel(item)}</span>
-                <span className="settings-select-option-desc">
-                  {item.kind === "private" ? "好友" : "群聊"} · {item.id}
-                  {item.originalName && item.originalName !== targetLabel(item) ? ` · ${item.originalName}` : ""}
-                </span>
-              </span>
-              {item.kind === kind && item.id === props.value ? (
-                <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8 3 3 6-6" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>
-              ) : null}
-            </div>
-          ))}
-        </div>
-        <div className="picker-status target-popover-help">↑↓ 选择 · Enter 确认 · Esc 关闭；SL 不可用时可直接输入 ID</div>
-      </PopoverField>
-    </div>
-  );
-}
-
-interface SessionPickerResult {
-  id: string;
-  title: string;
-  workspace: string;
-}
-
-function sessionWorkspaceLabel(workspace: string): string {
-  const normalized = workspace.replace(/\\/g, "/").replace(/\/+$/, "");
-  const leaf = normalized.split("/").filter(Boolean).pop() ?? workspace;
-  return `${leaf || workspace}  ·  ${workspace}`;
-}
-
-/** 会话选择器（用户 2026-11-30 交互重设计）：弹层内按工作区分组，再按标题搜索。
- *  分组只是视图筛选，存储仍只提交完整 session id；空 session 始终表示静默。 */
-function SessionPicker(props: {
-  value: string;
-  onChange: (session: string) => void;
-  busy: boolean;
-  mode: "chat" | "group-assistant" | "personal-assistant";
-  binding: BotBindingView;
-  onCreateSession: (result: { sessionId: string; bindSaved: boolean; error?: string }) => Promise<{ ok: boolean; message?: string }>;
-}): React.JSX.Element {
-  const [results, setResults] = React.useState<SessionPickerResult[]>([]);
-  const [open, setOpen] = React.useState(false);
-  const [searched, setSearched] = React.useState(false);
-  const [loading, setLoading] = React.useState(false);
-  const [activeIndex, setActiveIndex] = React.useState(0);
-  const [query, setQuery] = React.useState("");
-  const [workspaceFilter, setWorkspaceFilter] = React.useState("");
-  const [activeWorkspace, setActiveWorkspace] = React.useState("");
-  const timer = React.useRef<number | undefined>(undefined);
-  const requestId = React.useRef(0);
-  const anchorRef = React.useRef<HTMLInputElement>(null);
-  const anchorContainerRef = React.useRef<HTMLDivElement>(null);
-  const searchRef = React.useRef<HTMLInputElement>(null);
-  const searchFocusRef = React.useRef(false);
-  const popoverId = React.useId();
-  const optionsId = `${popoverId}-options`;
-  const close = React.useCallback((): void => {
-    searchFocusRef.current = false;
-    setOpen(false);
-  }, []);
-
-  const search = React.useCallback(async (term: string): Promise<void> => {
-    const id = ++requestId.current;
-    setLoading(true);
-    try {
-      const hits = await rendererApi.searchBotSessions(term, 200);
-      if (id === requestId.current) setResults(hits);
-    } catch {
-      if (id === requestId.current) setResults([]);
-    } finally {
-      if (id === requestId.current) {
-        setLoading(false);
-        setSearched(true);
-      }
-    }
-  }, []);
-
-  // value 命中搜索结果（全等或前缀）→ 视为已解析；空值不标红。
-  const resolved = React.useMemo(() => {
-    const value = props.value.trim();
-    if (value === "") return null;
-    const hits = results.filter((hit) => hit.id === value || hit.id.startsWith(value));
-    return hits.length > 0 ? hits : null;
-  }, [props.value, results]);
-
-  // 输入仍提交原始值；只有从候选中选择才改为完整 id，保留 m04768 手填语义。
-  React.useEffect(() => {
-    if (timer.current !== undefined) window.clearTimeout(timer.current);
-    if (props.value.trim() === "") {
-      setResults([]);
-      setSearched(false);
-      return;
-    }
-    timer.current = window.setTimeout(() => void search(props.value), 300);
-    return () => {
-      if (timer.current !== undefined) window.clearTimeout(timer.current);
-    };
-  }, [props.value, search]);
-
-  const workspaces = React.useMemo(() => {
-    const counts = new Map<string, { workspace: string; count: number }>();
-    for (const hit of results) {
-      const entry = counts.get(hit.workspace) ?? { workspace: hit.workspace, count: 0 };
-      entry.count += 1;
-      counts.set(hit.workspace, entry);
-    }
-    return [...counts.values()].sort((a, b) => a.workspace.localeCompare(b.workspace, "zh-CN"));
-  }, [results]);
-
-  React.useEffect(() => {
-    if (workspaceFilter !== "" && !workspaces.some((entry) => entry.workspace === workspaceFilter)) setWorkspaceFilter("");
-  }, [workspaceFilter, workspaces]);
-
-  const options = React.useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const scope = workspaceFilter || activeWorkspace;
-    const selectedId = props.value.trim();
-    // 搜索时保留已选会话，避免用户只搜「反馈」却看不到当前已绑定的其他会话。
-    return results.filter((hit) => {
-      const matchesWorkspace = scope === "" || hit.workspace === scope;
-      const isSelected = selectedId !== "" && (hit.id === selectedId || hit.id.startsWith(selectedId));
-      const matchesQuery = q === "" || `${hit.id} ${hit.title} ${hit.workspace}`.toLowerCase().includes(q);
-      return matchesWorkspace && (matchesQuery || isSelected);
-    });
-  }, [activeWorkspace, props.value, query, results, workspaceFilter]);
-
-  React.useEffect(() => setActiveIndex(0), [query, results, workspaceFilter]);
-  React.useLayoutEffect(() => {
-    if (open) {
-      if (searchFocusRef.current) window.setTimeout(() => searchRef.current?.focus(), 0);
-      return;
-    }
-    setQuery("");
-  }, [open]);
-
-  const display = resolved ? `${shortWorkspace(resolved[0]!.workspace)} / ${resolved[0]!.title}` : props.value;
-  const choose = (hit: SessionPickerResult | null): void => {
-    props.onChange(hit?.id ?? "");
-    close();
-    anchorRef.current?.focus();
-  };
-  const browse = (): void => {
-    if (open) {
-      close();
-      return;
-    }
-    searchFocusRef.current = false;
-    setOpen(true);
-    void search("");
-  };
-  const optionId = (index: number): string => `${optionsId}-option-${index}`;
-
-  return (
-    <div className={`binding-field session-field${resolved === null && searched && props.value.trim() !== "" ? " invalid" : ""}`}>
-      <span>会话 / Session</span>
-      <SessionCreateButton mode={props.mode} binding={props.binding} busy={props.busy} onCreated={props.onCreateSession} />
-      <div ref={anchorContainerRef} className="picker-input-shell">
-        <input
-          ref={anchorRef}
-          className="input"
-          role="combobox"
-          aria-label="会话 / Session"
-          aria-haspopup="listbox"
-          aria-expanded={open}
-          aria-controls={open ? optionsId : undefined}
-          aria-activedescendant={open ? activeIndex === 0 ? `${optionsId}-silent` : optionId(activeIndex) : undefined}
-          aria-autocomplete="list"
-          placeholder="会话 ID / 前缀 / 标题，或点右侧浏览"
-          value={props.value.trim() === "" ? "不选择（静默）" : display}
-          disabled={props.busy}
-          title={resolved?.[0]?.id ?? props.value}
-          onFocus={() => {
-            // Escape/选择后会程序化把焦点还给输入框；本次渲染 open 仍为 true，不能因此重开。
-            if (open) return;
-            searchFocusRef.current = true;
-            setOpen(true);
-          }}
-          onChange={(event) => props.onChange(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-              event.preventDefault();
-              setOpen(true);
-              if (options.length > 0) {
-                searchFocusRef.current = false;
-                setActiveIndex(event.key === "ArrowDown" ? 0 : options.length);
-              }
-            } else if (event.key === "Enter" && open) {
-              event.preventDefault();
-              if (activeIndex === 0) choose(null);
-              else choose(options[activeIndex - 1]);
-            } else if (event.key === "Escape" && open) {
-              event.preventDefault();
-              close();
-            }
-          }}
-        />
-        <PickerButton open={open} loading={loading} disabled={props.busy} onClick={browse} />
-      </div>
-      <PopoverField open={open} anchorRef={anchorRef} anchorContainerRef={anchorContainerRef} labelId={optionsId} ariaLabel="会话候选" onClose={close} className="settings-session-popover" minWidth={420} maxHeight={360} presentation>
-        <div className="session-picker-toolbar">
-          <input
-            ref={searchRef}
-            className="input"
-            role="combobox"
-            aria-label="搜索会话标题或 ID"
-            aria-haspopup="listbox"
-            aria-expanded="true"
-            aria-controls={optionsId}
-            aria-activedescendant={activeIndex === 0 ? `${optionsId}-silent` : optionId(activeIndex)}
-            aria-autocomplete="list"
-            placeholder="搜索会话标题 / ID"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-                event.preventDefault();
-                if (options.length === 0) {
-                  setActiveIndex(0);
-                  return;
-                }
-                const next = event.key === "ArrowDown"
-                  ? (activeIndex + 1) % (options.length + 1)
-                  : activeIndex <= 0 ? options.length : activeIndex - 1;
-                setActiveIndex(next);
-                searchRef.current?.focus();
-              } else if (event.key === "Enter") {
-                event.preventDefault();
-                if (activeIndex === 0) choose(null);
-                else choose(options[activeIndex - 1]);
-              }
-            }}
-          />
-          <span className="target-popover-count">{options.length} 个会话</span>
-        </div>
-        <div className="session-workspace-filter" role="group" aria-label="按工作区筛选">
-          <button type="button" className={workspaceFilter === "" ? "is-active" : ""} onClick={() => { setWorkspaceFilter(""); setActiveWorkspace(""); }}>
-            全部 <span>{results.length}</span>
-          </button>
-          {workspaces.map((entry) => (
-            <button
-              key={entry.workspace}
-              type="button"
-              className={workspaceFilter === entry.workspace ? "is-active" : ""}
-              title={entry.workspace}
-              onClick={() => { setWorkspaceFilter(entry.workspace); setActiveWorkspace(entry.workspace); }}
-            >
-              {shortWorkspace(entry.workspace)} <span>{entry.count}</span>
-            </button>
-          ))}
-        </div>
-        {loading && results.length === 0 ? <div className="picker-status"><span className="settings-picker-spinner" aria-hidden="true" />正在读取会话…</div> : null}
-        <div id={optionsId} className="settings-picker-options" role="listbox" aria-label="会话候选">
-          <div
-            id={`${optionsId}-silent`}
-            role="option"
-            aria-selected={props.value.trim() === ""}
-            tabIndex={-1}
-            className={`settings-select-option settings-session-silent${props.value.trim() === "" ? " is-selected" : ""}`}
-            onPointerMove={() => setActiveIndex(0)}
-            onClick={() => choose(null)}
-          >
-            <span className="settings-select-option-main">
-              <span className="settings-select-option-label">不选择（静默）</span>
-              <span className="settings-select-option-desc">不路由任何消息 · 保存时写入空会话</span>
-            </span>
-            {props.value.trim() === "" ? (
-              <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8 3 3 6-6" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>
-            ) : null}
-          </div>
-          {options.map((hit, index) => {
-            const optionIndex = index + 1;
-            return (
-              <div
-                key={hit.id}
-                id={optionId(optionIndex)}
-                role="option"
-                aria-selected={hit.id === props.value}
-                tabIndex={-1}
-                className={`settings-select-option${optionIndex === activeIndex ? " is-active" : ""}${hit.id === props.value ? " is-selected" : ""}`}
-                onPointerMove={() => setActiveIndex(optionIndex)}
-                onClick={() => choose(hit)}
-              >
-                <span className="settings-select-option-main">
-                  <span className="settings-select-option-label">{hit.title}</span>
-                  <span className="settings-select-option-desc">{sessionWorkspaceLabel(hit.workspace)}</span>
-                  <span className="settings-session-id">{hit.id}</span>
-                </span>
-                {hit.id === props.value ? (
-                  <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8 3 3 6-6" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>
-                ) : null}
-              </div>
-            );
-          })}
-        </div>
-        {!loading && options.length === 0 ? <div className="picker-status">没有匹配会话；可更换工作区、清空搜索，或直接在上方输入 ID。</div> : null}
-        <div className="picker-status">↑↓ 选择 · Enter 确认 · Esc 关闭；工作区仅筛选展示，不改变存储值</div>
-      </PopoverField>
-      {props.value.trim() === "" ? <span className="hint">静默：此绑定不会路由消息。可从上方浏览选择具体会话。</span> : null}
-      {resolved === null && searched && props.value.trim() !== "" ? <span className="hint">未在会话索引中匹配到，仍可按原样保存</span> : null}
-    </div>
-  );
-}
 
 /* 通知接收目标编辑器（人+群）已随全局/Yunzai 两张卡一起下线（用户 2026-12-01
    EditHere 标注 8/3）。bot.notify.targets 与 bot.mhy.notify.targets 仍是后端真源，
@@ -994,77 +417,40 @@ type BindingDraftRow = BotBindingsRead["bindings"][number] & {
   modePromptPath?: string;
 };
 
-/** 一条绑定（用户 2026-12-01 定案：表格只留「目标 / 会话 / 模式」三列）。
- *  摘要条、人设/模式说明选择器、唤醒词/定时折叠区全部移除；删除按钮留在行尾。
- *  被移除的字段仍随整表保存原样回写（后端真源不变），后续重做绑定区再谈。 */
-function BindingRow(props: {
-  row: BindingDraftRow;
-  busy: boolean;
-  onCreateSession: (result: { sessionId: string; bindSaved: boolean; error?: string }) => Promise<{ ok: boolean; message?: string }>;
-  onBound: () => void;
-  onPatch: (patch: Partial<BindingDraftRow>) => void;
-  onRemove: () => void;
-}): React.JSX.Element {
-  const [createdMsg, setCreatedMsg] = React.useState("");
-  const kind = props.row.route.startsWith("group:") ? "group" : "private";
-  const number = kind === "group" ? props.row.route.slice(6) : props.row.route.slice(8);
+/** 一条绑定（用户 2026-12-01 批 2 定案：会话绑定**只读展示** + 每行「解除绑定」）。
+ *  绑定关系由聊天指令（`#绑定` / `#解绑` / `#状态`）维护；页面只提供「展示 + 按路由解除」
+ *  这一条写路径（用户 2026-12-01 追加需求 m06908），不再提供目标/会话/模式编辑入口、
+ *  新建会话按钮或整表保存。 */
+function BindingRow(props: { row: BindingDraftRow; onUnbind: (row: BindingDraftRow) => void }): React.JSX.Element {
+  const row = props.row;
+  const kind = row.route.startsWith("group:") ? "group" : "private";
+  const number = kind === "group" ? row.route.slice(6) : row.route.slice(8);
+  const modeLabel =
+    row.mode === "chat" ? "聊天" : row.mode === "group-assistant" ? "助理" : "超级助理";
   return (
-    <li className="binding-row binding-row-3col">
-      <div className="binding-field-grid">
-        <TargetPicker
-          initialKind={kind}
-          value={number}
-          onChange={({ kind: nextKind, id }) => props.onPatch({ route: `${nextKind}:${id}` })}
-          busy={props.busy}
-        />
-        <SessionPicker
-          value={props.row.session}
-          busy={props.busy}
-          mode={props.row.mode}
-          binding={props.row}
-          onCreateSession={async (result) => {
-            if (!result.bindSaved) {
-              const retry = await props.onCreateSession(result);
-              if (retry.ok) {
-                props.onBound();
-                props.onPatch({ session: result.sessionId });
-                setCreatedMsg(retry.message || `已创建并绑定：${result.sessionId}`);
-              }
-              return retry;
-            }
-            // 服务端已写回当前 route；本地草稿必须同步真实 ID，否则随后整表保存会用旧 session 覆盖。
-            props.onBound();
-            props.onPatch({ session: result.sessionId });
-            setCreatedMsg(`已创建并绑定：${result.sessionId}`);
-            return { ok: true };
-          }}
-          onChange={(session) => {
-            setCreatedMsg("");
-            props.onPatch({ session });
-          }}
-        />
-        <div className="binding-field binding-mode-field">
-          <span>模式 / Mode</span>
-          <SettingsSelect
-            label="模式 / Mode"
-            value={props.row.mode}
-            busy={props.busy}
-            popoverClassName="bot-popover"
-            options={[
-              { value: "chat", label: "聊天", shortLabel: "聊天" },
-              { value: "group-assistant", label: "助理", shortLabel: "助理" },
-              { value: "personal-assistant", label: "超级助理", shortLabel: "超级助理" },
-            ]}
-            onChange={(mode) => props.onPatch({ mode: mode as "chat" | "group-assistant" | "personal-assistant" })}
-          />
+    <li className="binding-row binding-row-readonly">
+      <div className="binding-readonly-grid">
+        <div className="binding-readonly-cell">
+          <span className="binding-readonly-label">目标</span>
+          <span className="binding-readonly-value" title={row.route}>
+            {kind === "group" ? "群聊" : "好友"} {number}
+          </span>
+        </div>
+        <div className="binding-readonly-cell">
+          <span className="binding-readonly-label">会话</span>
+          <span className="binding-readonly-value" title={row.session}>
+            {row.session.trim() === "" ? "（静默，不路由）" : row.session}
+          </span>
+        </div>
+        <div className="binding-readonly-cell">
+          <span className="binding-readonly-label">模式</span>
+          <span className="binding-readonly-value">{modeLabel}</span>
         </div>
       </div>
-      {createdMsg ? <div className="picker-status">{createdMsg}</div> : null}
-      <div className="binding-row-actions">
-        <button type="button" className="rowBtn danger" disabled={props.busy} onClick={props.onRemove}>
-          删除
-        </button>
-      </div>
+      {/* 解除绑定只移除该 route 的绑定行，不动会话本身（用户 2026-12-01 追加需求 m06908）。 */}
+      <button type="button" className="rowBtn danger binding-unbind" onClick={() => props.onUnbind(row)}>
+        解除绑定
+      </button>
     </li>
   );
 }
@@ -1093,21 +479,18 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   const [reqLog, setReqLog] = React.useState<RequestLogStatus | null>(null);
   const [logMsg, setLogMsg] = React.useState("");
 
-  // 会话绑定表（bot-bindings.json 唯一真源,面板只做编辑入口；2026-11-29 定案）
+  // 会话绑定表（bot-bindings.json 唯一真源）。用户 2026-12-01 批 2 定案：页面改只读，
+  // 绑定关系由聊天指令维护；这里只读取 + 展示，不再有草稿编辑与整表写回。
   const [bindings, setBindings] = React.useState<BotBindingsRead | null>(null);
   const [bindingsDraft, setBindingsDraft] = React.useState<BindingDraftRow[]>([]);
   const [bindingsMsg, setBindingsMsg] = React.useState("");
-  /** 一键创建会话成功但绑定保存失败时，保留真实 sessionId 供重试绑定（不造假会话）。 */
-  const [pendingBind, setPendingBind] = React.useState<{ sessionId: string; route: string } | null>(null);
-  // 文件库（persona / audio / prompt），绑定行选择器与文件库卡共用。
+  // 文件库（persona / audio / prompt），文件库卡共用。
   const [botFiles, setBotFiles] = React.useState<Record<BotFileKind, BotFileEntry[]>>({
     persona: [],
     audio: [],
     prompt: [],
   });
   const [botFilesMsg, setBotFilesMsg] = React.useState("");
-  /** 定时间隔的输入草稿：按行存人读文案（30m / 2h / 1d），保存时再解析成秒。 */
-  const [scheduleEveryDraft, setScheduleEveryDraft] = React.useState<Record<number, string>>({});
   // 通知接收目标编辑器已从设置页下线（用户 2026-12-01 EditHere 标注 8/3：全局卡
   // 「整体移除」、Yunzai 子块「暂时移除，因为做不了」）。bot.notify.targets /
   // bot.mhy.notify.targets 仍是后端真源，改由 QQ `#绑定` 命令自动登记，页面不再
@@ -1234,23 +617,20 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     return botData?.specs.find((spec) => !spec.hidden && spec.key === key);
   }
 
+  /** 绑定表读取（只读展示；失败只在卡内提示）。用户 2026-12-01 批 2 定案：
+   *  4 条 UI 测试草稿保留（绑定区仍要先能看到行长什么样），但它们只进本地草稿、
+   *  页面已无保存入口，因此不会再落盘。 */
   async function loadBindings(): Promise<void> {
     try {
       const r = await rendererApi.getBotBindings();
       setBindings(r);
       if (r.bindings.length > 0) {
         setBindingsDraft(r.bindings.map((b) => ({ ...b, wakeWords: [...b.wakeWords] }) as BindingDraftRow));
-        setScheduleEveryDraft(
-          Object.fromEntries(
-            r.bindings.flatMap((b, i) =>
-              b.schedule ? [[i, formatScheduleEvery(b.schedule.everySeconds)]] : [],
-            ),
-          ),
-        );
+        setBindingsMsg("");
         return;
       }
       // 用户 2026-12-01 定案：绑定区重做前先填 3–4 条测试数据供查看。
-      // 只进 UI 草稿（未写 bot-bindings.json），不点保存就不会落盘；绑定区结构不动。
+      // 只进 UI 草稿（未写 bot-bindings.json）；页面已只读，不会再保存。
       const samples: BindingDraftRow[] = [
         { route: "private:10001", session: "", mode: "chat", wakeWords: [], schedule: null },
         { route: "group:20002", session: "", mode: "chat", wakeWords: [], schedule: null },
@@ -1258,10 +638,28 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
         { route: "group:20004", session: "", mode: "group-assistant", wakeWords: [], schedule: null },
       ];
       setBindingsDraft(samples);
-      setScheduleEveryDraft({});
-      setBindingsMsg("已填入 4 条测试绑定（仅 UI 草稿，未写入 bot-bindings.json；看完可删除或直接放弃改动）。");
+      setBindingsMsg("以下为 4 条测试绑定（仅界面示例，未写入 bot-bindings.json）。");
     } catch (e) {
       setBindingsMsg(`读取绑定表失败:${errText(e)}`);
+    }
+  }
+
+  /** 解除绑定（用户 2026-12-01 追加需求 m06908）：按 route 移除该行后整表写回
+   *  bot-bindings.json（服务端复用 normalizeBinding 校验）。这是页面恢复的唯一写路径；
+   *  新增绑定仍只由 QQ `#绑定` 指令做，页面侧的行级增改入口一律不恢复。
+   *  会话本身不删除，仅解除「路由 → 会话」的映射。 */
+  async function unbindBinding(row: BindingDraftRow): Promise<void> {
+    if (!window.confirm(`解除绑定「${row.route}」？\n该路由将不再路由任何消息（会话本身不会被删除）。`)) return;
+    const next = bindingsDraft.filter((b) => b.route !== row.route);
+    setBindingsDraft(next);
+    try {
+      const r = await rendererApi.saveBotBindings(next);
+      if (!r.ok) throw new Error(r.message || "解除失败");
+      await loadBindings();
+      setBindingsMsg(`已解除「${row.route}」`);
+    } catch (e) {
+      await loadBindings();
+      setBindingsMsg(`解除失败:${errText(e)}`);
     }
   }
 
@@ -1354,76 +752,10 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     }
   }
 
-  /** 一键创建会话后只提交当前 route 的绑定；其它 dirty 行不回写（lead 定案）。
-   *  失败保留真实 sessionId + route，提示并允许重试，不把创建与全表保存耦合。 */
-  async function bindCurrentBinding(sessionId: string, route: string): Promise<{ ok: boolean; message?: string }> {
-    setBindingsMsg("");
-    setBusy(true);
-    try {
-      const draftRow = bindingsDraft.find((row) => row.route === route);
-      if (draftRow === undefined) {
-        const message = "当前绑定行已不存在，无法自动绑定";
-        setBindingsMsg(message);
-        return { ok: false, message };
-      }
-      const r = await rendererApi.bindBotSession({ sessionId, binding: draftRow, route });
-      if (!r.ok) throw new Error(r.message || "保存失败");
-      setPendingBind(null);
-      // 只更新当前行真实 ID，保留其它未保存草稿；不整表重载覆盖用户正在编辑的内容。
-      setBindingsDraft((rows) => rows.map((row) => (row.route === route ? { ...row, session: sessionId } : row)));
-      setBindingsMsg(r.message || "会话已创建并绑定");
-      return { ok: true };
-    } catch (e) {
-      setPendingBind({ sessionId, route });
-      const message = `会话已创建，但当前绑定保存失败：${errText(e)}（可点「重试绑定」）`;
-      setBindingsMsg(message);
-      return { ok: false, message };
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  /** 定时间隔文案 → 秒（90s / 30m / 2h / 1d，最小 30s，非法回退 1800）。 */
-  function parseScheduleEvery(text: string): number {
-    const m = /^(\d+(?:\.\d+)?)\s*(s|m|h|d)?$/i.exec(String(text ?? "").trim());
-    if (!m) return 1800;
-    const unit = (m[2] ?? "s").toLowerCase();
-    const factor = unit === "m" ? 60 : unit === "h" ? 3600 : unit === "d" ? 86400 : 1;
-    return Math.max(30, Math.round(Number(m[1]) * factor));
-  }
-
-  /** 整份写回绑定表（走服务端 normalizeBinding 校验，成功后重新载入）。 */
-  async function saveBindings(): Promise<void> {
-    setBusy(true);
-    setBindingsMsg("");
-    try {
-      // 定时间隔输入按人读文案存草稿；写回前统一转成服务端 {every,prompt} 形状。
-      const payload = bindingsDraft.map((row, index) => ({
-        route: row.route,
-        session: row.session,
-        mode: row.mode,
-        wakeWords: row.wakeWords,
-        // personaPath/modePromptPath：undefined=继承默认，""=不注入，非空=库文件/自定义路径。
-        personaPath: row.personaPath,
-        modePromptPath: row.modePromptPath,
-        ...(row.schedule
-          ? {
-              schedule: {
-                every: scheduleEveryDraft[index] ?? formatScheduleEvery(row.schedule.everySeconds),
-                prompt: row.schedule.prompt,
-              },
-            }
-          : {}),
-      }));
-      const r = await rendererApi.saveBotBindings(payload);
-      setBindingsMsg(r.message || (r.ok ? "已保存" : "保存失败"));
-      if (r.ok) await loadBindings();
-    } catch (e) {
-      setBindingsMsg(`保存绑定表失败:${errText(e)}`);
-    } finally {
-      setBusy(false);
-    }
-  }
+  /* 一键创建会话 / 绑定级重试 / 整表保存 三条写路径已随会话绑定只读化移除
+     （用户 2026-12-01 批 2，EditHere round-003 页 6）。恢复的唯一写路径是
+     unbindBinding（用户 2026-12-01 追加需求 m06908）：按 route 解除单行绑定。
+     `bot-bindings.json` 的读写后端保持不动。 */
 
   async function loadReqLog(): Promise<void> {
     try {
@@ -1769,22 +1101,8 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     );
   }
 
-  /* ── 会话绑定编辑辅助（bot-bindings.json 唯一真源；2026-11-29 定案） ── */
-
-  function patchBinding(index: number, patch: Partial<BindingDraftRow>): void {
-    setBindingsDraft((rows) => rows.map((row, i) => (i === index ? { ...row, ...patch } : row)));
-  }
-
-  function addBinding(): void {
-    setBindingsDraft((rows) => [
-      ...rows,
-      { route: "private:", session: "", mode: "chat", wakeWords: [], schedule: null },
-    ]);
-  }
-
-  function removeBinding(index: number): void {
-    setBindingsDraft((rows) => rows.filter((_, i) => i !== index));
-  }
+  /* 会话绑定编辑辅助（patch / add / remove 三条写路径）已随绑定只读化
+     移除（用户 2026-12-01 批 2）：绑定关系由 `#绑定` / `#解绑` 指令维护。 */
 
   /** 字段行:复用全站 `.kv-grid`(左 140px 标签 / 右控件),紧凑整齐。 */
   function field(section: string, spec: SettingSpec, wide = false): React.JSX.Element {
@@ -2690,10 +2008,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                     <div className="kv-grid">
                       {botSecretField("bot.api", "bot.api.token", "留空 = 只允许 127.0.0.1 调用", false)}
                     </div>
-                    <p className="hint">
-                      填了之后 yunzai 侧调用 <code>/as-one/api/bot/chat</code> 需带请求头{" "}
-                      <code>x-as-one-bot-token</code>；不填则只允许 127.0.0.1 调用。
-                    </p>
                   </section>
                   {/* 全局通知接收目标卡已整体移除（用户 2026-12-01 EditHere 标注 8）：
                       bot.notify.targets 仍由后端读取，改由 QQ `#绑定` 命令自动登记。 */}
@@ -2733,7 +2047,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                       {botTextareaRow("bot.mode", "bot.mode.super.desc", "超级助理 · 说明")}
                       {botSpec("bot.mode.super.personaInject") ? botField("bot.mode", botSpec("bot.mode.super.personaInject")!) : null}
                     </div>
-                    <p className="hint">说明文本会作为该模式的提示段注入投递；助理/超级助理只决定「是否注入人设」，聊天人设按机器人账号各自配置。</p>
                   </section>
                   {/* 提示音：总开关 + 事件→音效映射（用户 m04768 定案，bot_setting 键 bot.chime.*）
                       ⚠️ 本卡片标签带「（内置名或音频文件路径）」长说明，比常规标签长
@@ -2757,9 +2070,13 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                     onRename={(kind, oldName, newName) => void handleBotFileRename(kind, oldName, newName)}
                     onDelete={(kind, name) => void handleBotFileDelete(kind, name)}
                   />
-                  {/* 会话绑定：bot-bindings.json 为唯一真源，面板编辑后整份写回。 */}
+                  {/* 会话绑定：只读展示 + 每行「解除绑定」（用户 2026-12-01 批 2 EditHere round-003 页 6，
+                      追加需求 m06908：新增绑定仍只由聊天指令做，页面只恢复「按路由解除」一条写路径）。 */}
                   <section id="bot-bindings" className="card setting-card">
                     <div className="card-head"><h2>会话绑定</h2></div>
+                    <p className="setting-card-intro">
+                      绑定关系由聊天指令维护：<code>#绑定 &lt;完整 session id&gt;</code> / <code>#状态</code>；此处可展示并解除绑定。
+                    </p>
                     {bindings ? (
                       <div className="binding-editor">
                         {bindings.errors.length > 0 ? (
@@ -2768,45 +2085,13 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                         {bindingsDraft.length > 0 ? (
                           <ul className="binding-list">
                             {bindingsDraft.map((row, i) => (
-                              <BindingRow
-                                key={i}
-                                row={row}
-                                busy={busy}
-                                onCreateSession={(result) => bindCurrentBinding(result.sessionId, row.route)}
-                                onBound={() => setPendingBind(null)}
-                                onPatch={(patch) => patchBinding(i, patch)}
-                                onRemove={() => removeBinding(i)}
-                              />
+                              <BindingRow key={i} row={row} onUnbind={(r) => void unbindBinding(r)} />
                             ))}
                           </ul>
                         ) : (
-                          <div className="hint">暂无绑定。添加后私聊 / 群聊才会路由到 DSH 会话。</div>
+                          <div className="hint">暂无绑定；用 QQ 聊天指令 <code>#绑定 &lt;session id&gt;</code> 建立。</div>
                         )}
-                        <div className="binding-actions">
-                          <button type="button" className="secondaryButton" disabled={busy} onClick={addBinding}>
-                            添加绑定
-                          </button>
-                          <button
-                            type="button"
-                            className="primaryButton"
-                            disabled={busy || bindingsDraft.length === 0}
-                            onClick={() => void saveBindings()}
-                          >
-                            保存绑定表
-                          </button>
-                          {pendingBind ? (
-                            <button
-                              type="button"
-                              className="secondaryButton"
-                              disabled={busy}
-                              title={`重试绑定真实会话 ${pendingBind.sessionId}`}
-                              onClick={() => { void bindCurrentBinding(pendingBind.sessionId, pendingBind.route); }}
-                            >
-                              重试绑定
-                            </button>
-                          ) : null}
-                          {bindingsMsg ? <span className="setting-savebar-msg" title={bindingsMsg}>{bindingsMsg}</span> : null}
-                        </div>
+                        {bindingsMsg ? <span className="setting-savebar-msg" title={bindingsMsg}>{bindingsMsg}</span> : null}
                       </div>
                     ) : (
                       <div className="hint">绑定表读取中…</div>

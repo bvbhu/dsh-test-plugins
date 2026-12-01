@@ -64,21 +64,59 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).not.toContain(`botSpecsOf("bot.persona")`);
   });
 
-  it("会话绑定只留「目标 / 会话 / 模式」三列（用户 2026-12-01 定案）", () => {
-    // 摘要条、人设/模式说明选择器、唤醒词/定时折叠区全部移除；删除按钮落行尾。
-    expect(panelTs).toContain("binding-row-3col");
-    expect(panelTs).toContain('className="binding-field binding-mode-field"');
-    expect(panelTs).not.toContain('className="binding-head"');
-    expect(panelTs).not.toContain("kind-badge");
-    expect(panelTs).not.toContain("mode-badge");
-    expect(panelTs).not.toContain("binding-extra");
-    expect(panelTs).not.toContain("更多（唤醒词 / 定时）");
-    expect(panelTs).not.toContain("BotFileStatePicker");
-    expect(css).toContain(".binding-field-grid {");
-    expect(css).toContain(".binding-row-3col .binding-field-grid {");
-    expect(css).toContain(".binding-row-actions {");
-    expect(css).not.toMatch(/\.binding-main\s*\{/);
-    expect(css).not.toContain(".binding-extra {");
+  it("会话绑定只读展示 + 行尾「解除绑定」（用户 2026-12-01 批 2/追加 m06908）", () => {
+    // 保留表格与读取/错误展示；编辑入口全部下线，改由聊天指令维护。
+    expect(panelTs).toContain("binding-row-readonly");
+    expect(panelTs).toContain("binding-readonly-grid");
+    expect(panelTs).toContain("rendererApi.getBotBindings()");
+    expect(panelTs).toContain("bindings.errors.length > 0");
+    // 顶部指令说明必须存在，明确「此处只读、可解除」。
+    expect(panelTs).toContain("绑定关系由聊天指令维护");
+    expect(panelTs).toContain("#绑定 &lt;完整 session id&gt;");
+    expect(panelTs).toContain("#状态");
+    // 追加需求：恢复的唯一写路径是「解除绑定」——按 route 移除该行并整表写回。
+    expect(panelTs).toContain("解除绑定");
+    expect(panelTs).toContain("binding-unbind");
+    expect(panelTs).toContain("function unbindBinding");
+    expect(panelTs).toContain("rendererApi.saveBotBindings");
+    expect(panelTs).toContain("window.confirm");
+    expect(panelTs).toContain("bindingsMsg");
+    // 其它编辑入口一个都不能回来。
+    for (const gone of [
+      "添加绑定",
+      "保存绑定表",
+      "重试绑定",
+      "saveBindings",
+      "addBinding",
+      "removeBinding",
+      "patchBinding",
+      "bindCurrentBinding",
+      "pendingBind",
+      "rendererApi.bindBotSession",
+    ]) {
+      expect(panelTs, gone).not.toContain(gone);
+    }
+    // 旧三列编辑布局与行尾删除按钮的样式随之移除；解除按钮用新类。
+    expect(css).not.toContain(".binding-row-3col");
+    expect(css).not.toContain(".binding-row-actions");
+    expect(css).toContain(".binding-readonly-grid {");
+    expect(css).toContain(".binding-readonly-value {");
+    expect(css).toContain(".binding-unbind");
+    // 4 条 UI 测试草稿逻辑按要求保留（只进本地草稿，页面已无保存入口）。
+    expect(panelTs).toContain("private:10001");
+    expect(panelTs).toContain("group:20004");
+  });
+
+  it("会话绑定只读行仍如实展示目标 / 会话 / 模式（静默态照旧可见）", () => {
+    expect(panelTs).toContain('className="binding-readonly-label">目标');
+    expect(panelTs).toContain('className="binding-readonly-label">会话');
+    expect(panelTs).toContain('className="binding-readonly-label">模式');
+    expect(panelTs).toContain("（静默，不路由）");
+    // 模式仍只用中文展示，不出现英文短标签。
+    expect(panelTs).toContain('row.mode === "chat" ? "聊天"');
+    expect(panelTs).toContain('"group-assistant" ? "助理" : "超级助理"');
+    expect(panelTs).not.toContain("Chat");
+    expect(panelTs).not.toContain("Super Assistant");
   });
 
   it("嵌套卡片叠加色层，表单控件使用实底（用户 m08493 视觉诉求）", () => {
@@ -91,46 +129,42 @@ describe("设置页长标签卡片布局类", () => {
     expect(css).toMatch(/\.binding-field > \.input,[\s\S]*?background: var\(--surface-input\)/);
   });
 
-  it("会话绑定接入合并目标列表，静默只在会话候选中选择（用户 2026-11-30 定案）", () => {
-    // 好友与群聊同列搜索/选择，选中项自动同步 route/kind；备注优先、ID 可见。
-    expect(panelTs).toContain("rendererApi.listBotTargets()");
-    expect(panelTs).toContain("function targetChoices");
-    expect(panelTs).toContain("...targets.friends.map");
-    expect(panelTs).toContain("...targets.groups.map");
-    expect(panelTs).toContain("choice.remark.trim() || choice.name.trim()");
-    expect(panelTs).toContain('props.onChange(hit?.id ?? "")');
-    expect(panelTs).toContain("不选择（静默）");
-    expect(panelTs).toContain('value={props.value.trim() === "" ? "不选择（静默）" : display}');
-    expect(panelTs).toContain("不路由任何消息 · 保存时写入空会话");
-    expect(panelTs).toContain('session-workspace-filter');
-    expect(panelTs).toContain('item.kind === "private" ? "好友" : "群聊"');
-    expect(panelTs).toContain("全部 <span>{results.length}</span>");
-    expect(panelTs).not.toContain("不绑定（静默）");
-    expect(panelTs).not.toContain("session-unbound");
-    expect(panelTs).not.toContain("binding-session-status");
-    expect(panelTs).not.toContain("解除绑定");
+  it("目标/会话选择器随绑定只读化下线，旧交互不再回归（2026-11-30 → 2026-12-01 批 2）", () => {
+    // 组合目标选择器与会话选择器只服务绑定编辑行；页面只读后一并移除。
+    for (const gone of [
+      "function TargetPicker",
+      "function SessionPicker",
+      "TargetPicker",
+      "SessionPicker",
+      "rendererApi.listBotTargets()",
+      "rendererApi.searchBotSessions",
+      "targetChoices",
+      "sessionWorkspaceLabel",
+      "不选择（静默）",
+      "session-workspace-filter",
+      "不路由任何消息 · 保存时写入空会话",
+    ]) {
+      expect(panelTs, gone).not.toContain(gone);
+    }
+    // 旧样式类不得残留（避免 CSS 里留下无主规则）。
     expect(css).not.toContain(".session-unbound");
     expect(css).not.toContain(".binding-session-status");
+    expect(panelTs).not.toContain("不绑定（静默）");
   });
 
   it("绑定与通知目标移除独立 Type，模式仅显示中文（用户 2026-11-30 定案）", () => {
     expect(panelTs).not.toContain("类型 / Type");
-    expect(panelTs).toContain('label: "聊天"');
-    expect(panelTs).toContain('label: "助理"');
-    expect(panelTs).toContain('label: "超级助理"');
-    expect(panelTs).not.toContain('label: "Chat"');
-    expect(panelTs).not.toContain('label: "Assistant"');
-    expect(panelTs).not.toContain('label: "Super Assistant"');
-    expect(panelTs).not.toContain('? "Chat"');
-    expect(panelTs).not.toContain('? "Assistant"');
-    expect(panelTs).not.toContain('? "Super Assistant"');
-    // 目标选择继续写 private/group route；通知目标编辑器已下线（2026-12-01 标注 8/3），
-    // 这里改为断言旧布局类与组件都不再回归。
-    expect(panelTs).toContain("setKind(item.kind)");
-    expect(panelTs).toContain('route: `${nextKind}:${id}`');
+    // 通知目标编辑器已下线（2026-12-01 标注 8/3），其布局类不得回归。
     expect(css).not.toContain(".notify-target-row");
     expect(css).not.toContain(".notify-target-toolbar");
     expect(panelTs).not.toContain("NotifyTargetsEditor");
+    // 绑定只读行里的模式文案只用中文。
+    expect(panelTs).toContain('"聊天"');
+    expect(panelTs).toContain('"助理"');
+    expect(panelTs).toContain('"超级助理"');
+    expect(panelTs).not.toContain('label: "Chat"');
+    expect(panelTs).not.toContain('label: "Assistant"');
+    expect(panelTs).not.toContain('label: "Super Assistant"');
   });
 
   it("弹层用 document capture 关闭外点，并把完整锚点热区视为内部", () => {
@@ -141,41 +175,40 @@ describe("设置页长标签卡片布局类", () => {
     expect(popoverTs).toContain("anchorContainerRef?.current?.contains(target) === true");
     expect(popoverTs).toContain("onPointerDown");
     expect(popoverTs).toContain("onClose()");
-    // 三类控件都把整个 input/button 容器交给弹层，点自身浏览按钮只走 toggle。
-    expect(panelTs.match(/anchorContainerRef=\{anchorContainerRef\}/g)).toHaveLength(2);
+    // 设置页只剩 SettingsSelect / SuggestionInput 两类弹层控件（TargetPicker、SessionPicker
+    // 已随绑定只读化移除），它们都把整个 input/button 容器交给弹层，点自身浏览按钮只走 toggle。
     expect(selectTs.match(/anchorContainerRef=\{anchorContainerRef\}/g)).toHaveLength(2);
     expect(selectTs).toContain("ref={anchorContainerRef}");
-    expect(panelTs).toContain("ref={anchorContainerRef}");
-    expect(panelTs.match(/if \(open\) return;\s*searchFocusRef\.current = true;/g)).toHaveLength(2);
     // 外点关闭不依赖宿主是否阻止冒泡；键盘关闭仍保留 Escape/Tab。
     expect(popoverTs).toContain('if (event.key === "Escape")');
     expect(popoverTs).toContain('event.key === "Tab"');
   });
 
-  it("目标与会话搜索保持 DOM 焦点，用 activedescendant 导航（2026-11-30 复核修复）", () => {
+  it("下拉/候选弹层保持 DOM 焦点，用 activedescendant 导航（2026-11-30 复核修复）", () => {
     // 不可聚焦 option 不能靠 .focus() 换项；方向键只更新 activeIndex，Enter 再提交。
-    const pickerSections = ["function TargetPicker", "function SessionPicker"].map((name) => {
-      const start = panelTs.indexOf(name);
-      return panelTs.slice(start, panelTs.indexOf("\nfunction ", start + name.length));
-    });
-    for (const picker of pickerSections) {
-      expect(picker).toContain('role="combobox"');
-      expect(picker).toContain("aria-activedescendant");
-      expect(picker).toContain("setActiveIndex(next)");
-      expect(picker).toContain("searchRef.current?.focus()");
-      expect(picker).toContain('tabIndex={-1}');
-      expect(picker).not.toMatch(/getElementById\([^\n]+\)\?\.focus\(\)/);
+    // 该契约现在由 SettingsSelect / SuggestionInput 承担（绑定行选择器已下线）。
+    for (const fnName of ["function SettingsSelect", "function SuggestionInput"]) {
+      const start = selectTs.indexOf(fnName);
+      expect(start, fnName).toBeGreaterThan(-1);
+      const nextFn = selectTs.indexOf("\nexport function ", start + fnName.length);
+      const slice = selectTs.slice(start, nextFn > -1 ? nextFn : undefined);
+      expect(slice, fnName).toContain('role="combobox"');
+      expect(slice, fnName).toContain("aria-activedescendant");
+      expect(slice, fnName).toContain("tabIndex={-1}");
+      expect(slice, fnName).not.toMatch(/getElementById\([^\n]+\)\?\.focus\(\)/);
     }
-    expect(pickerSections[0]).toContain('aria-controls={open ? optionsId : undefined}');
-    expect(pickerSections[0]).toContain('role="listbox" aria-label="QQ 好友与群聊目标"');
-    expect(pickerSections[1]).toContain('`${optionsId}-silent`');
-    expect(pickerSections[1]).toContain("if (activeIndex === 0) choose(null)");
+    expect(selectTs).toContain("searchRef.current?.focus()");
+    // 绑定页里已没有目标/会话搜索框，旧实现整体消失。
+    expect(panelTs).not.toContain("aria-activedescendant");
+    expect(panelTs).not.toContain("searchRef.current?.focus()");
   });
 
   it("模式与通知目标统一新语义，旧主人/owner 文案不再出现（m08493）", () => {
-    expect(panelTs).toContain('value: "chat"');
-    expect(panelTs).toContain('value: "group-assistant"');
-    expect(panelTs).toContain('value: "personal-assistant"');
+    // 模式徽标继续用中文（形状从可编辑行变成只读展示）。
+    expect(panelTs).toContain('row.mode === "chat" ? "聊天"');
+    expect(panelTs).toContain('row.mode === "group-assistant" ? "助理"');
+    // personal-assistant 的中文标签保持「超级助理」（modeLabel 常量）。
+    expect(panelTs).toContain('"超级助理"');
     // 全局通知卡与「主人 QQ」行已移除（2026-12-01 标注 8/1）：键仍在后端真源，
     // 页面不再渲染；bot.owner.qq / ownerQQ 键也仍不得回归。
     expect(panelTs).not.toContain('id="bot-notify"');
@@ -195,7 +228,6 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).not.toMatch(/<select\s/);
     expect(panelTs).toContain("SettingsSelect");
     expect(panelTs).toContain("SuggestionInput");
-    expect(panelTs).toContain("PopoverField");
     expect(panelTs).toContain("SETTINGS_CARD_INTRO");
   });
 
@@ -273,56 +305,87 @@ describe("设置页长标签卡片布局类", () => {
     expect(constants).toContain('key: "bot.channel.qqbot.markdown"');
   });
 
-  it("Bot 卡新增会话创建、绑定级人设/模式说明与文件库（task-15）", () => {
-    // 一键创建：真实 sessionId，失败不绑定，自动绑定只提交当前 route。
-    expect(panelTs).toContain("SessionCreateButton");
-    expect(botToolsTs).toContain("createAndBindBotSession");
-    expect(panelTs).toContain("bindBotSession");
-    expect(botToolsTs).toContain("listBotWorkspaces");
-    expect(panelTs).toContain("bindCurrentBinding");
-    expect(panelTs).toContain("personaPath");
-    expect(panelTs).toContain("modePromptPath");
-    expect(panelTs).toContain("重试绑定");
-    expect(panelTs).toContain("pendingBind");
-    // 文件库接入（迁移卡已随 SnowLuma 彻底移除，用户 m11110）。
+  it("Bot 文件库两栏化，绑定侧死代码整体移除（task-15 → 2026-12-01 批 2 + m06939）", () => {
+    // 文件库仍走同一数据层（persona / audio 两栏展示；prompt 保留契约不展示）。
     expect(panelTs).toContain("BotFileLibraryCard");
     expect(panelTs).toContain("listBotFiles");
-    expect(botToolsTs).toContain("importBotFile");
+    // 上传导线仍由页面接到 rendererApi.importBotFile（组件只收 onUpload 回调）。
+    expect(panelTs).toContain("importBotFile");
     expect(panelTs).toContain("renameBotFile");
     expect(panelTs).toContain("deleteBotFile");
-    // 内置模式说明只存稳定键，不把长提示词正文带进绑定。
-    expect(botToolsTs).toContain("mode:chat");
-    expect(botToolsTs).toContain("mode:group-assistant");
-    expect(botToolsTs).toContain("mode:personal-assistant");
-    expect(botToolsTs).toContain("不会存长正文");
+    // 绑定行的人设/模式说明四态选择器与一键新建会话：组件本体已删（无人引用）。
+    expect(panelTs).not.toContain("BotFileStatePicker");
+    expect(panelTs).not.toContain("personaPath: row.personaPath");
+    expect(panelTs).not.toContain("modePromptPath: row.modePromptPath");
+    expect(panelTs).not.toContain("SessionCreateButton");
+    expect(panelTs).not.toContain("createAndBindBotSession");
+    expect(panelTs).not.toContain("listBotWorkspaces");
+    expect(botToolsTs).not.toContain("SessionCreateButton");
+    expect(botToolsTs).not.toContain("BotFileStatePicker");
+    expect(botToolsTs).not.toContain("createAndBindBotSession");
+    expect(botToolsTs).not.toContain("listBotWorkspaces");
+    expect(botToolsTs).not.toContain('role="dialog"');
+    expect(botToolsTs).not.toContain("closeOnTab={false}");
     // 本轮无原生目录选择器；来源目录用文本输入 + workspace 候选。
     expect(botToolsTs).not.toContain("showDirectoryPicker");
     expect(botToolsTs).not.toContain("webkitdirectory");
-    expect(css).toContain(".session-create-trigger");
-    expect(css).toContain(".bot-file-picker");
+    // 只服务已删组件的样式类一并移除；文件库卡样式保留。
+    expect(css).not.toContain(".session-create-trigger");
+    expect(css).not.toContain(".bot-file-picker");
     expect(css).toContain(".bot-file-library-card");
   });
 
-  it("task-20：创建成功同步当前行、弹层 dialog/Tab、375 文件行与四态回显", () => {
-    // bindSaved=true 必须把真实 sessionId 写回本地草稿，避免后续整表保存旧值覆盖。
-    expect(panelTs).toContain("props.onPatch({ session: result.sessionId })");
-    expect(panelTs).toContain("已创建并绑定");
-    // 新建弹层是表单，不能继续用 listbox 语义或按 Tab 即关闭。
-    expect(botToolsTs).toContain('role="dialog"');
-    expect(botToolsTs).toContain("closeOnTab={false}");
-    expect(botToolsTs).toContain('aria-haspopup="dialog"');
-    expect(botToolsTs).toContain("aria-expanded={open}");
+  it("文件库拆两组并左右排（用户 2026-12-01 批 2，页 5）", () => {
+    // 标题改为「人设卡 / 提示音」，两栏同时显示。
+    expect(botToolsTs).toContain("<h2>人设卡 / 提示音</h2>");
+    expect(botToolsTs).not.toContain("人设 / 提示音文件库");
+    expect(botToolsTs).toContain('title: "人设卡"');
+    expect(botToolsTs).toContain('title: "提示音"');
+    expect(botToolsTs).toContain("function BotFileGroupColumn");
+    // 类别切换下拉、右上角「N 个文件」pill、「同名不覆盖」灰字全部移除。
+    expect(botToolsTs).not.toContain("文件类型");
+    expect(botToolsTs).not.toContain("个文件");
+    expect(botToolsTs).not.toContain("同名不覆盖");
+    expect(botToolsTs).not.toContain("setTab(");
+    // 目录说明保留，两栏各带上传按钮。
+    expect(botToolsTs).toContain("库目录：");
+    expect(botToolsTs).toContain('uploadLabel: "上传人设"');
+    expect(botToolsTs).toContain('uploadLabel: "上传音频"');
+    // 响应式两栏：minmax(320px, 1fr)，窄屏自动一列。
+    expect(css).toMatch(/\.bot-file-groups \{[^}]*grid-template-columns:\s*repeat\(auto-fit, minmax\(320px, 1fr\)\)/s);
+    expect(css).toContain(".bot-file-group {");
+    expect(css).toContain(".bot-file-group-head {");
+  });
+
+  it("文件库不再有类型下拉与计数 pill，两栏各自计数（2026-12-01 批 2 回归）", () => {
+    expect(botToolsTs).toContain("bot-file-group-count");
+    expect(botToolsTs).toMatch(/bot-file-group-count">\{props\.files\.length\} 个/);
+    // 上传按钮跟随各自栏（在 BotFileGroupColumn 内），不再全局一个。
+    const columnStart = botToolsTs.indexOf("function BotFileGroupColumn");
+    const column = botToolsTs.slice(columnStart);
+    expect(column).toContain("props.group.uploadLabel");
+    expect(column).toContain("props.group.accept");
+  });
+
+  it("task-20：弹层契约保留在 PopoverField，绑定侧死代码不再回归", () => {
+    // 绑定行本身已只读；一键建会话弹层与四态选择器组件已整体删除（m06939），
+    // 设置页与 BotBindingTools 都不再出现这些入口/文案。
+    expect(panelTs).not.toContain("props.onPatch({ session: result.sessionId })");
+    expect(panelTs).not.toContain("已创建并绑定");
+    expect(botToolsTs).not.toContain('role="dialog"');
+    expect(botToolsTs).not.toContain("closeOnTab={false}");
+    expect(botToolsTs).not.toContain('aria-haspopup="dialog"');
+    expect(botToolsTs).not.toContain("state === \"builtin\"");
+    expect(botToolsTs).not.toContain("库文件态必须已选具体文件");
+    expect(botToolsTs).not.toContain("未选择前不会保存");
+    expect(botToolsTs).not.toContain("空自定义路径不提交");
+    // 弹层控件契约仍在 PopoverField（SettingsSelect/SuggestionInput 复用）。
     expect(popoverTs).toContain('role?: "listbox" | "dialog"');
     expect(popoverTs).toContain("closeOnTab = true");
     // 375px 文件行不得被长文件名撑出横向溢出。
     expect(css).toContain("grid-template-columns: minmax(0, 1fr);");
     expect(css).toMatch(/\.bot-file-row\s*\{[^}]*min-width:\s*0;/s);
-    // mode:* 内置键回显为“内置模式”，库文件空选择不保存 undefined。
-    expect(botToolsTs).toContain('state === "builtin"');
-    expect(botToolsTs).toContain("库文件态必须已选具体文件");
-    expect(botToolsTs).toContain("未选择前不会保存");
-    expect(botToolsTs).toContain("空自定义路径不提交");
-    // 不静默丢弃未保存草稿：删除确认、重命名聚焦、invalid 命中嵌套输入。
+    // 解除绑定走 window.confirm；文件库重命名仍聚焦输入框。
     expect(panelTs).toContain("window.confirm");
     expect(botToolsTs).toContain("autoFocus");
     expect(css).toContain(".session-field.invalid .input");
