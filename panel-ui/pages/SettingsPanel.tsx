@@ -2182,6 +2182,13 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                     <div className="kv-grid">
                       {botSecretField("bot.api", "bot.api.token", "留空 = 只允许 127.0.0.1 调用", false)}
                     </div>
+                    {/* 聊天会话工作区（batch5 §D1）：新键 bot.chat.workspace 是所有机器人的
+                        聊天会话根目录（自动建会话按 <根>/dsh、<根>/yunzai 分子目录）；旧键
+                        bot.mhy.workspace 只在后端兼容读（新键非空优先），设置页不再投影。 */}
+                    <div className="card-subhead"><h3>聊天会话</h3></div>
+                    <div className="kv-grid">
+                      {botSpec("bot.chat.workspace") ? botField("bot.chat", botSpec("bot.chat.workspace")!) : null}
+                    </div>
                   </section>
                   {/* 主人绑定（batch5 §F）：bot.owner.openid 读写都在 bot_setting；页面只显示
                       当前主人 + 「解除主人绑定」一个写口（confirm → 写空串 → 刷新），
