@@ -212,7 +212,16 @@ export interface ChannelsDomain {
       extra?: Record<string, unknown>,
     ): Promise<ApiResult>;
   };
+  /**
+   * 自动刷新 tick（用户 2026-12-02 定案：refresh 应该自动进行）。
+   * panel.ts 用 setInterval 周期调用；内部单飞、失败只记日志。
+   */
+  autoRefreshTick: () => Promise<void>;
 }
+
+/** 错误转文案（panel.ts 里的 errTextOf 同款，渠道域自持一份避免跨域依赖）。 */
+const errTextOf = (err: unknown): string =>
+  err instanceof Error ? err.message : String(err);
 
 // ⚠️ 2026-11-18 重构：运行期额度快照的**存储与投影**已统一到
 // `@as-one/core/src/datahub`（`quotaHub`）。这里不再持有模块级 Map ——
@@ -1010,6 +1019,10 @@ export function createChannelsDomain(
    *  手动刷新无冷却窗口(不做节流),「避免连点」由这里承担。 */
   const refreshInFlight = new Map<string, Promise<ApiResult>>();
 
+  /** 自动刷新 tick 的单飞表(与手动刷新分开:键格式不同、结果类型不同,
+   *  混用会互相顶掉对方的 in-flight 记账)。 */
+  const autoRefreshInFlight = new Map<string, Promise<RefreshAccountRow>>();
+
   /** 渠道凭据行(vault.list 顺序 = 按 provider,username 排序;index 与
    *  channelAccountsOf / getChannelAccounts 一致,渲染层可按行号指定账户)。 */
   const refreshAccountsOf = async (pid: string): Promise<Array<{ index: number; cred: Credential }>> => {
@@ -1169,6 +1182,59 @@ export function createChannelsDomain(
     };
   };
 
+  /**
+   * 自动刷新 tick（用户 2026-12-02 定案：refresh 应该自动进行）。
+   *
+   * 之前 refresh 只在面板手动触发（refresh_run），凭据到期/被上游作废后
+   * 要等人点按钮 —— WB 401 就是这么来的。tick 周期性扫描支持刷新的渠道
+   * （trae/workbuddy/minimax），对「到期前 REFRESH_MARGIN_S 内或已过期」
+   * 的账号自动执行 refreshOne（confirm=true），单飞去重、失败只记日志不抛。
+   */
+  const autoRefreshTick = async (): Promise<void> => {
+    for (const p of ctx.registry.listProviders()) {
+      const pid = p.id;
+      if (!refreshSupported(pid)) continue;
+      let accounts: Array<{ index: number; cred: Credential }>;
+      try {
+        accounts = await refreshAccountsOf(pid);
+      } catch (err) {
+        console.warn(`[as-one] channels: auto-refresh scan ${pid} failed: ${errTextOf(err)}`);
+        continue;
+      }
+      for (const { index, cred } of accounts) {
+        // 到期判据与 refreshRowBase 同源（needs_refresh）；无 refreshSecret 的
+        // 账号自动刷新救不了（refreshOne 会 skipped），跳过省一次 vault.get。
+        if (!cred.refreshSecret) continue;
+        const base = refreshRowBase(index, cred);
+        if (!base.needs_refresh) continue;
+        const key = `${pid}:${index}`;
+        const inflight = autoRefreshInFlight.get(key);
+        if (inflight) {
+          try {
+            await inflight;
+          } catch {
+            /* 单飞结果已记账，这里只等它结束 */
+          }
+          continue;
+        }
+        const p = refreshOne(pid, index, cred, true).catch((err) => ({
+          ...refreshRowBase(index, cred),
+          status: "failed" as const,
+          message: `自动刷新异常:${errTextOf(err)}`,
+        }));
+        autoRefreshInFlight.set(key, p);
+        try {
+          const r = await p;
+          const done = r.status === "refreshed" || r.status === "refreshed_unsaved";
+          console.info(
+            `[as-one] channels: auto-refresh ${pid}/${index} → ${done ? "已刷新" : r.message ?? r.status}`,
+          );
+        } finally {
+          if (autoRefreshInFlight.get(key) === p) autoRefreshInFlight.delete(key);
+        }
+      }
+    }
+  };
 
   return {
     accountsWithKeySync,
@@ -1216,5 +1282,6 @@ export function createChannelsDomain(
       safeExists,
       serializeReasoningEfforts,
     }),
+    autoRefreshTick,
   };
 }

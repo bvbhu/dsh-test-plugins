@@ -57,15 +57,15 @@ describe("parseSigninMessage（B2 解析规则）", () => {
 	});
 });
 
-describe("formatSigninNotice（B2 逐字格式）", () => {
-	it("只列成功游戏；账号之间空一行；失败游戏不显示", () => {
+describe("formatSigninNotice（2026-12-02 用户调整格式）", () => {
+	it("账号头只写 ltuid；每行 = 游戏名 游戏昵称 ✅ 状态（UID 不展示）；星穹铁道显示为「星铁」", () => {
 		const accounts = buildSigninAccounts([{ ltuid: "309046837", message: MSG_OK }]);
 		expect(formatSigninNotice(accounts)).toBe(
 			[
-				"米游社 309046837（石英的石英块）",
-				"  原神 290815432  ✅ 签到成功",
-				"  崩坏2 61189684  ✅ 签到成功",
-				"  崩坏星穹铁道 112024883  ✅ 已签到",
+				"米游社 309046837",
+				"  原神 石英的石英块  ✅ 签到成功",
+				"  崩坏2 石英的石英块  ✅ 签到成功",
+				"  星铁 石英的石英块  ✅ 已签到",
 			].join("\n"),
 		);
 	});
@@ -74,7 +74,7 @@ describe("formatSigninNotice（B2 逐字格式）", () => {
 		const accounts = buildSigninAccounts([
 			{ ltuid: "99999999", message: "**原神**\n某用户-1：签到失败\n" },
 		]);
-		expect(formatSigninNotice(accounts)).toBe("米游社 99999999（某用户）\n ⚠️ 签到失败");
+		expect(formatSigninNotice(accounts)).toBe("米游社 99999999\n ⚠️ 签到失败");
 	});
 
 	it("多账号之间空一行；未绑定账号不产生任何行（全未绑定 → ⚠️ 失败）", () => {
@@ -85,7 +85,7 @@ describe("formatSigninNotice（B2 逐字格式）", () => {
 		]);
 		const text = formatSigninNotice(accounts);
 		expect(text.split("\n\n")).toHaveLength(3);
-		expect(text).toContain("米游社 470965129（孤星）\n  崩坏星穹铁道 173892370  ✅ 今日已签到");
+		expect(text).toContain("米游社 470965129\n  星铁 孤星  ✅ 今日已签到");
 		expect(text).toContain("米游社 11111111\n ⚠️ 签到失败");
 		// 未绑定条目不出现在通知里
 		expect(text).not.toContain("未绑定");
@@ -103,7 +103,7 @@ describe("formatSigninNotice（B2 逐字格式）", () => {
 			},
 		]);
 		expect(accounts[0]!.ok).toBe(true);
-		expect(formatSigninNotice(accounts)).toBe("米游社 309046837（石英的石英块）\n  原神 290815432  ✅ 签到成功");
+		expect(formatSigninNotice(accounts)).toBe("米游社 309046837\n  原神 石英的石英块  ✅ 签到成功");
 	});
 });
 

@@ -18,7 +18,7 @@
  *     `methods.xxx`,因为域对象不再有 `this === panel` 的语义。
  */
 
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { buildSigninAccounts, parseSigninLtuids } from "./bot-signin-accounts.js";
@@ -93,6 +93,22 @@ import { settleImageEngineStatus, warmImageEngineStatus } from "./image-engine.j
  */
 const DEFAULT_YUNZAI_DIR_FOR_PANEL = "D:\\projects\\bot\\yunzai-qqbot\\app";
 
+/**
+ * 读签到名单数据文件（用户 2026-12-02 定案：文件式白名单，插件更新不覆盖）。
+ * 返回 null 表示文件缺失/损坏（调用方回退 bot_setting 迁移源）。
+ */
+function readSigninLtuidsFromFile(yunzaiDir: string): string[] | null {
+  const file = join(yunzaiDir, "plugins", "xiaoyao-cvs-plugin", "data", "signin-ltuids.json");
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as unknown;
+    const arr = Array.isArray(parsed) ? parsed : parsed && Array.isArray((parsed as { ltuids?: unknown[] }).ltuids) ? (parsed as { ltuids: unknown[] }).ltuids : [];
+    const ltuids = arr.map((v) => String(v).trim()).filter(Boolean);
+    return ltuids.length > 0 ? ltuids : null;
+  } catch {
+    return null;
+  }
+}
+
 /** createPanel 传给总览域的两个闭包(其它域也要它们,所以留在 createPanel)。 */
 export interface OverviewDomainDeps {
   /** 注册表投影(provider → Map<"provider/model", ModelView>),两处用到。 */
@@ -159,6 +175,12 @@ export interface OverviewDomain {
      * 昵称/游戏 UID（只读展示，不触发上游请求）。
      */
     getBotSigninAccounts(): Promise<BotSigninAccountsRead>;
+    /**
+     * 保存自动签到名单（用户 2026-12-02 定案）：写数据文件
+     * `<yunzaiDir>/plugins/xiaoyao-cvs-plugin/data/signin-ltuids.json`（JSON 数组，
+     * 插件更新不覆盖、耐久），供 sign-all.mjs 直接读取；不再经 bot_setting/env。
+     */
+    saveSigninLtuids(ltuids: string[]): Promise<ApiResult>;
     getRequestLog(): Promise<RequestLogStatus>;
     setRequestLog(patch: { enabled?: boolean; content_mode?: RequestLogContentMode }): Promise<ApiResult>;
     getDataDir(): Promise<DataDirInfo>;
@@ -1597,9 +1619,11 @@ function validateSettingWrites(
           return "";
         }
       };
-      const ltuids = parseSigninLtuids(read("bot.mhy.signin.ltuids"));
       const yunzaiDir = read("bot.mhy.yunzai.dir") || DEFAULT_YUNZAI_DIR_FOR_PANEL;
       const resultFile = join(yunzaiDir, "plugins", "xiaoyao-cvs-plugin", "data", "sign-all-last.json");
+      // 名单真源（用户 2026-12-02 定案）：数据文件优先；文件缺失时回退 bot_setting
+      // （迁移期兼容，旧配置不丢）。
+      const ltuids = readSigninLtuidsFromFile(yunzaiDir) ?? parseSigninLtuids(read("bot.mhy.signin.ltuids"));
       let raw: unknown = null;
       let error: string | undefined;
       try {
@@ -1610,6 +1634,20 @@ function validateSettingWrites(
       }
       const built = buildSigninAccounts(ltuids, raw);
       return error === undefined ? built : { ...built, error };
+    },
+
+    async saveSigninLtuids(ltuids: string[]): Promise<ApiResult> {
+      const yunzaiDir = String(ctx.db.botSetting.get("bot.mhy.yunzai.dir")?.v ?? "").trim()
+        || DEFAULT_YUNZAI_DIR_FOR_PANEL;
+      const file = join(yunzaiDir, "plugins", "xiaoyao-cvs-plugin", "data", "signin-ltuids.json");
+      try {
+        const dir = join(yunzaiDir, "plugins", "xiaoyao-cvs-plugin", "data");
+        if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+        writeFileSync(file, JSON.stringify(ltuids, null, 2), "utf8");
+        return { ok: true, message: `签到名单已保存（${ltuids.length} 个账号）` };
+      } catch (err) {
+        return { ok: false, message: `签到名单保存失败：${err instanceof Error ? err.message : String(err)}` };
+      }
     },
 
     async getRequestLog(): Promise<RequestLogStatus> {

@@ -255,6 +255,15 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
     },
   });
 
+  // 自动刷新 tick（用户 2026-12-02 定案：refresh 应该自动进行）：每 10 分钟扫一遍
+  // 支持刷新的渠道（trae/workbuddy/minimax），到期前 5 分钟内的凭据自动换新，
+  // 不用等人在面板点「刷新」。启动先跑一轮；失败只打日志（tick 自身已吞异常）。
+  const AUTO_REFRESH_TICK_MS = 10 * 60 * 1000;
+  void chd.autoRefreshTick().catch(() => {});
+  setInterval(() => {
+    void chd.autoRefreshTick().catch(() => {});
+  }, AUTO_REFRESH_TICK_MS);
+
   const snn = createSensenovaDomain(ctx, {
     lastStatsDay,
     realModelMap,
@@ -1119,6 +1128,9 @@ export function dispatchPanel(panel: Panel, method: string, args: unknown[]): Pr
       return panel.listBotFiles((a[0] ?? "persona") as "persona" | "audio" | "prompt");
     // 自动签到名单展示（batch5 §C2：只读，不触发上游请求）
     case "getBotSigninAccounts": return panel.getBotSigninAccounts();
+    // 自动签到名单保存（用户 2026-12-02 定案：写数据文件，sign-all.mjs 直接读）
+    case "saveSigninLtuids":
+      return panel.saveSigninLtuids((a[0] ?? []) as string[]);
     case "importBotFile":
       return panel.importBotFile(
         (a[0] ?? "persona") as "persona" | "audio" | "prompt",

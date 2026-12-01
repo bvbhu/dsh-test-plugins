@@ -1528,6 +1528,12 @@ export interface RendererApi {
    * 结果里的昵称/游戏 UID（只读展示，不触发任何上游请求）。
    */
   getBotSigninAccounts(): Promise<BotSigninAccountsRead>;
+  /**
+   * 保存自动签到名单（用户 2026-12-02 定案）：写数据文件
+   * `<yunzaiDir>/plugins/xiaoyao-cvs-plugin/data/signin-ltuids.json`（插件更新不覆盖，
+   * sign-all.mjs 直接读取；不再经 bot_setting / 环境变量）。
+   */
+  saveSigninLtuids(ltuids: string[]): Promise<ApiResult>;
   // 请求日志
   getRequestLog(): Promise<RequestLogStatus>;
   setRequestLog(patch: {

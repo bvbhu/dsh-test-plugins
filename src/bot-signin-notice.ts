@@ -1,11 +1,13 @@
 /**
- * 米游社签到通知内容（用户 2026-12-01 晚间定案 batch5 §B2/B3）—— 纯函数。
+ * 米游社签到通知内容（用户 2026-12-01 晚间定案 batch5 §B2/B3；2026-12-02 调整格式）—— 纯函数。
  *
  * 数据源：`sign-all-last.json` 的 `results[]`。优先读 C3 新增的结构化
  * `games[]`（game/uid/nick/status/text）；旧文件没有 `games[]` 时回退解析
  * `message` 文本（`**原神**` 段 + `昵称-UID：状态` 行）。
  *
  * 展示口径（用户给定样例，逐字照做）：
+ * - 账号头只写 `米游社 ltuid`（昵称不再放账号头，昵称属于游戏条目）；
+ * - 每行 = `游戏名 游戏昵称 ✅ 状态`，游戏名按 {@link SIGNIN_GAME_DISPLAY} 缩短；
  * - 只列**签到成功**的游戏；账号下所有游戏都失败才显示 `⚠️ 签到失败`；
  * - 账号之间空一行；
  * - `未绑定` 既不算成功也不算失败，不显示；
@@ -25,7 +27,7 @@ export interface SigninGame {
 /** 一个通行证（账号）的签到结果。 */
 export interface SigninAccount {
 	ltuid: string;
-	/** 账号昵称：优先取成功条目的昵称（B2 规则），没有则取任一有昵称的条目。 */
+	/** 账号昵称：优先取成功条目的昵称（B2 规则）；新格式不再展示在账号头。 */
 	nick: string;
 	games: SigninGame[];
 	/** B3 口径：一个游戏成功即该账号成功。 */
@@ -44,6 +46,14 @@ export interface SigninResultLike {
 const SUCCESS_RE = /签到成功|已签到/u;
 const FAILED_RE = /维护中|失败|错误/u;
 const UNBOUND_RE = /未绑定/u;
+
+/** 通知里显示的游戏名（用户 2026-12-02 定案：星穹铁道显示为「星铁」，其余照原文）。 */
+const SIGNIN_GAME_DISPLAY: Record<string, string> = { 崩坏星穹铁道: "星铁" };
+
+/** 通知里的游戏显示名；未登记的照原文。 */
+export function signinGameDisplayName(game: string): string {
+	return SIGNIN_GAME_DISPLAY[game] ?? game;
+}
 
 /** 判定一行状态文本。顺序：未绑定 → 成功 → 失败 → 未知按失败。 */
 export function classifySigninStatus(text: string): SigninGame["status"] {
@@ -114,7 +124,7 @@ export function toSigninAccount(entry: SigninResultLike): SigninAccount {
 }
 
 /**
- * 生成通知文本（B2 样例逐字）。
+ * 生成通知文本（2026-12-02 用户调整格式，逐字照做）。
  *
  * 空数组 → 返回 `米游社签到：没有签到记录`（调用方一般不会走到）。
  */
@@ -122,13 +132,13 @@ export function formatSigninNotice(accounts: readonly SigninAccount[]): string {
 	if (accounts.length === 0) return "米游社签到：没有签到记录";
 	const blocks: string[] = [];
 	for (const acct of accounts) {
-		const head = acct.nick !== "" ? `米游社 ${acct.ltuid}（${acct.nick}）` : `米游社 ${acct.ltuid}`;
-		const lines: string[] = [head];
+		const lines: string[] = [`米游社 ${acct.ltuid}`];
 		const success = acct.games.filter((g) => g.status === "success");
 		if (success.length > 0) {
 			for (const g of success) {
-				const parts = [g.game, g.uid].filter((s) => s !== "").join(" ");
-				lines.push(`  ${parts}  ✅ ${signinStatusLabel(g.text)}`.replace(/\s+$/u, ""));
+				const game = signinGameDisplayName(g.game);
+				const nick = g.nick !== "" ? ` ${g.nick}` : "";
+				lines.push(`  ${game}${nick}  ✅ ${signinStatusLabel(g.text)}`.replace(/\s+$/u, ""));
 			}
 		} else {
 			lines.push(" ⚠️ 签到失败");

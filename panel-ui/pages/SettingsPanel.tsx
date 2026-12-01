@@ -565,6 +565,8 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   // 面板侧只读补（sign-all-last.json），拿不到就只显示名单。
   const [signinAccounts, setSigninAccounts] = React.useState<BotSigninAccountsRead | null>(null);
   const [signinMsg, setSigninMsg] = React.useState("");
+  /** 新增 ltuid 输入框（用户 2026-12-02 定案：名单改为数据文件 + 面板可编辑）。 */
+  const [signinDraft, setSigninDraft] = React.useState("");
   // 文件库（persona / audio / prompt），文件库卡共用。
   const [botFiles, setBotFiles] = React.useState<Record<BotFileKind, BotFileEntry[]>>({
     persona: [],
@@ -794,6 +796,39 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     } catch (e) {
       setSigninMsg(`读取自动签到名单失败:${errText(e)}`);
     }
+  }
+
+  /** 保存自动签到名单（用户 2026-12-02 定案：写数据文件，sign-all.mjs 直接读）。 */
+  async function saveSigninLtuids(): Promise<void> {
+    const ltuids = signinAccounts ? signinAccounts.ltuids : [];
+    try {
+      const r = await rendererApi.saveSigninLtuids(ltuids);
+      if (!r.ok) throw new Error(r.message || "保存失败");
+      setSigninMsg(r.message ?? "");
+      await loadSigninAccounts();
+    } catch (e) {
+      setSigninMsg(`保存自动签到名单失败:${errText(e)}`);
+    }
+  }
+
+  /** 移除一个 ltuid（本地先改，保存才落盘）。 */
+  function removeSigninLtuid(ltuid: string): void {
+    if (!signinAccounts) return;
+    setSigninAccounts({ ...signinAccounts, ltuids: signinAccounts.ltuids.filter((l) => l !== ltuid) });
+  }
+
+  /** 新增 ltuid（逗号/空白分隔，去重；保存才落盘）。 */
+  function addSigninLtuids(): void {
+    if (!signinAccounts) return;
+    const next = String(signinDraft || "")
+      .split(/[,\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (next.length === 0) return;
+    const set = new Set(signinAccounts.ltuids);
+    next.forEach((l) => set.add(l));
+    setSigninAccounts({ ...signinAccounts, ltuids: Array.from(set) });
+    setSigninDraft("");
   }
 
   /** 解除主人绑定（batch5 §F）：confirm → bot.owner.openid 写空串 → 刷新。
@@ -2290,16 +2325,40 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                         />
                       </span>
                     </div>
-                    {/* 自动签到名单（batch5 §C2）：按 ltuid 列账号；昵称与游戏 UID 由
-                        sign-all-last.json 最近一次结果补（有则显示、无则不显示，不额外请求
-                        米游社 API）。键 bot.mhy.signin.ltuids 是真源，空数组 = 不签到。 */}
+                    {/* 自动签到名单（用户 2026-12-02 定案）：按 ltuid 编辑名单；
+                        真源是数据文件 data/signin-ltuids.json（设置面板写、sign-all.mjs
+                        直接读，插件更新不覆盖）；昵称与游戏 UID 由 sign-all-last.json
+                        最近一次结果补（有则显示、无则不显示，不额外请求米游社 API）。 */}
                     <div className="card-subhead"><h3>自动签到名单</h3></div>
                     {signinAccounts === null ? (
                       <div className="hint">自动签到名单读取中…</div>
                     ) : (
                       <div className="bot-signin-list">
+                        <div className="fieldRow">
+                          <input
+                            className="field"
+                            type="text"
+                            placeholder="输入 ltuid（可逗号分隔多个）"
+                            value={signinDraft}
+                            onChange={(e) => setSigninDraft(e.target.value)}
+                          />
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={addSigninLtuids}
+                          >
+                            添加
+                          </button>
+                          <button
+                            type="button"
+                            className="btn primary"
+                            onClick={saveSigninLtuids}
+                          >
+                            保存名单
+                          </button>
+                        </div>
                         {signinAccounts.ltuids.length === 0 ? (
-                          <div className="hint">暂无自动签到账号（bot.mhy.signin.ltuids 为空 = 不签到）。</div>
+                          <div className="hint">暂无自动签到账号（空名单 = 不签到）。</div>
                         ) : (
                           signinAccounts.accounts.map((acc) => (
                             <div className="bot-signin-account" key={acc.ltuid}>
@@ -2307,6 +2366,13 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                                 米游社 {acc.ltuid}
                                 {acc.nick !== null && acc.nick !== "" ? `（${acc.nick}）` : ""}
                                 <span className="pill ok">✓ 自动签到</span>
+                                <button
+                                  type="button"
+                                  className="btn ghost"
+                                  onClick={() => removeSigninLtuid(acc.ltuid)}
+                                >
+                                  移除
+                                </button>
                               </div>
                               {acc.games.length > 0 ? (
                                 <div className="bot-signin-account-games">

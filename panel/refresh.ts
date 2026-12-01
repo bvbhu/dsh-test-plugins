@@ -22,7 +22,7 @@ import {
 // ── 凭据自动刷新(旧实现只读参照)──────────────────────────
 
 /** 支持凭据自动刷新的渠道(REFRESH_PROVIDERS,另含 As One 新增的 minimax)。 */
-const REFRESH_PROVIDERS = ["trae", "workbuddy", "minimax"] as const;
+export const REFRESH_PROVIDERS = ["trae", "workbuddy", "minimax"] as const;
 /** 到期判定余量(秒)(REFRESH_MARGIN_S = 300.0)。 */
 export const REFRESH_MARGIN_S = 300;
 /** 刷新请求超时(毫秒;上游 timeout=20.0)。 */

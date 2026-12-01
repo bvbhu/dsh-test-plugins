@@ -47,7 +47,8 @@
 import { spawn, spawnSync } from "node:child_process";
 import { connect as netConnect } from "node:net";
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ChildProcess } from "node:child_process";
 
 import { parseNotifyTargets, type NotifyTarget } from "./bot-channel-service.js";
@@ -673,23 +674,28 @@ export function apply(ctx: Context): void {
           String(readBotSetting(core.runtime.db.botSetting, OWNER_OPENID_SETTING_KEY) ?? "").trim();
         let ownerWarned = false;
         const signin = async (): Promise<void> => {
-          // 用户 2026-12-02 定案：签到按设置页名单（bot.mhy.signin.ltuids）过滤，
-          // 通过环境变量 AS_ONE_SIGNIN_LTUUIDS 注入 sign-all.mjs（batch5 §C3 已支持），
-          // 空名单 = 不签到（脚本侧 env 为空会回退 config.yaml 的 signQQList，故空名单时
-          // 不注入该变量，保持「名单为空 = 不签到」的既有口径）。
-          const rawLtuids = String(readBotSetting(core.runtime.db.botSetting, "bot.mhy.signin.ltuids") ?? "");
-          let ltuids: string[] = [];
+          // 签到名单真源是数据文件（用户 2026-12-02 定案）：设置面板写
+          // `<yunzaiDir>/plugins/xiaoyao-cvs-plugin/data/signin-ltuids.json`，
+          // sign-all.mjs 直接读该文件（不再经环境变量注入）。
+          // 插件更新会覆盖 sign-all.mjs → 每次签到前自检，丢了自动重打补丁（幂等）。
           try {
-            const parsed = JSON.parse(rawLtuids) as unknown;
-            if (Array.isArray(parsed)) ltuids = parsed.map((v) => String(v).trim()).filter(Boolean);
+            spawnSync(
+              process.execPath,
+              [
+                join(
+                  dirname(fileURLToPath(import.meta.url)),
+                  "..",
+                  "scripts",
+                  "ensure-sign-all-patch.mjs",
+                ),
+                cfg.yunzaiDir,
+              ],
+              { cwd: join(dirname(fileURLToPath(import.meta.url)), ".."), windowsHide: true, timeout: 15_000 },
+            );
           } catch {
-            ltuids = [];
+            /* 自检失败不阻断签到（退化为 config.yaml signQQList 口径） */
           }
-          const res = await runSignScript(
-            cfg.signinScript,
-            cfg.yunzaiDir,
-            ltuids.length > 0 ? { AS_ONE_SIGNIN_LTUUIDS: ltuids.join(",") } : undefined,
-          );
+          const res = await runSignScript(cfg.signinScript, cfg.yunzaiDir);
           // 自定义事件给 bot-notify 行消费（不参与认领）。
           ctx.emit("as-one:bot:mhy-signin", { ok: res.ok, summary: res.summary } satisfies BotMhySigninPayload);
 

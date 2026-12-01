@@ -419,6 +419,10 @@ export function createPanelApi(): PanelRendererApi {
     async getBotSigninAccounts() {
       return call<BotSigninAccountsRead>("getBotSigninAccounts");
     },
+    /** 自动签到名单保存（用户 2026-12-02 定案：写数据文件，sign-all.mjs 直接读）。 */
+    async saveSigninLtuids(ltuids: string[]) {
+      return call<ApiResult>("saveSigninLtuids", ltuids);
+    },
     // 请求日志
     async getRequestLog() {
       return call<RequestLogStatus>("getRequestLog");
