@@ -5418,6 +5418,73 @@ body {
   color: #333;
 }
 
+/* 模式说明卡（批 3，round-004 页 3「弹出面板」）：卡片态每模式一行 —— 模式名 +
+   说明首行摘要（省略）+ 注入人设状态 + 右侧「编辑」入口；点编辑弹出 portal 面板
+   编辑全文。沿用 .settings-popover.bot-popover 白底黑字，不新增弹层机制。 */
+.modes-list {
+  display: flex;
+  flex-direction: column;
+}
+.modes-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+}
+.modes-row:last-child {
+  border-bottom: none;
+}
+.modes-name {
+  flex: 0 0 72px;
+  font-weight: 600;
+}
+.modes-summary {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--text-soft, #5b6472);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.modes-placeholder {
+  color: var(--text-faint, #98a2b3);
+}
+.modes-inject {
+  flex: 0 0 auto;
+  font-size: 12px;
+  color: var(--text-soft, #5b6472);
+}
+.modes-edit {
+  flex: 0 0 auto;
+}
+.modes-popover {
+  min-width: 560px;
+}
+.modes-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.modes-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.modes-field > span {
+  font-size: 12px;
+  color: var(--text-soft, #5b6472);
+}
+.modes-field .input {
+  resize: vertical;
+}
+.modes-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
 .bot-file-library-card {
   margin-top: 14px;
 }

@@ -43,6 +43,7 @@ import {
 import type { CooldownRule, RuleGroups, TierRule, WindowProfileRow } from "./settings-rules";
 import { moveItemTo, insertIndexAt, outsideRect } from "../components/logical-model-dnd.js";
 import { SettingsSelect, SuggestionInput } from "../components/SettingsSelect.js";
+import { PopoverField } from "../components/PopoverField.js";
 import { BotFileLibraryCard } from "../components/BotBindingTools.js";
 import type {
   BotBindingsRead,
@@ -455,6 +456,39 @@ function BindingRow(props: { row: BindingDraftRow; onUnbind: (row: BindingDraftR
   );
 }
 
+/** 说明首行摘要（模式说明卡片态用）：取第一行、去首尾空白，超 40 字省略。 */
+function firstLineSummary(s: string): string {
+  const line = s.trim().split("\n")[0]?.trim() ?? "";
+  if (line.length > 40) return `${line.slice(0, 40)}…`;
+  return line;
+}
+
+/** 模式说明卡的一行（批 3，round-004 页 3「弹出面板」）：模式名 + 说明首行摘要
+ *  + 注入人设状态 + 右侧「编辑」入口；点编辑弹出 portal 面板编辑全文。 */
+function ModeRow(props: {
+  name: string;
+  desc: string;
+  injectOn: boolean | null;
+  onEdit: (ref: React.RefObject<HTMLButtonElement>) => void;
+}): React.JSX.Element {
+  const anchorRef = React.useRef<HTMLButtonElement>(null);
+  const summary = firstLineSummary(props.desc);
+  return (
+    <div className="modes-row">
+      <span className="modes-name">{props.name}</span>
+      <span className="modes-summary">
+        {summary ? summary : <span className="modes-placeholder">未填写</span>}
+      </span>
+      <span className="modes-inject">
+        {props.injectOn === null ? "—" : props.injectOn ? "注入人设：开" : "注入人设：关"}
+      </span>
+      <button type="button" className="rowBtn modes-edit" ref={anchorRef} onClick={() => props.onEdit(anchorRef)}>
+        编辑
+      </button>
+    </div>
+  );
+}
+
 export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.Element {
   const [data, setData] = React.useState<SettingsRead | null>(null);
   const [draft, setDraft] = React.useState<Record<string, Record<string, string>>>({});
@@ -495,6 +529,16 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   // 「整体移除」、Yunzai 子块「暂时移除，因为做不了」）。bot.notify.targets /
   // bot.mhy.notify.targets 仍是后端真源，改由 QQ `#绑定` 命令自动登记，页面不再
   // 提供入口，也不再提交这两个键。
+  // 模式说明编辑面板（批 3，round-004 页 3「能否设计为弹出面板」）：卡片态每模式一行，
+  // 点「编辑」弹出 portal 面板；edit 为 null 即收起。保存才写回 botDraft，取消丢弃。
+  const [modeEdit, setModeEdit] = React.useState<null | {
+    anchor: React.RefObject<HTMLButtonElement>;
+    chat: string;
+    assistant: string;
+    super: string;
+    assistantInject: boolean;
+    superInject: boolean;
+  }>(null);
 
   const [keyCopied, setKeyCopied] = React.useState(false);
 
@@ -566,24 +610,12 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     );
   }
 
-  /** bot 多行说明行（模式说明文本）。 */
-  function botTextareaRow(section: string, key: string, label: string): React.JSX.Element {
-    const value = botDraft[section]?.[key] ?? "";
-    return (
-      <React.Fragment key={key}>
-        <span className="k">{label}</span>
-        <span className="v">
-          <textarea
-            className="input bot-mode-desc"
-            rows={3}
-            value={value}
-            disabled={busy}
-            title={label}
-            onChange={(ev) => setBotValue(section, { key, kind: "str", label } as SettingSpec, ev.target.value)}
-          />
-        </span>
-      </React.Fragment>
-    );
+  /** 自动签到时间显示值（批 3 合并两项，round-004 标注 2）：启用时取 signin.time，
+   *  关闭时空串 —— 页面只暴露一个文本项，enabled 由保存时前端推导写回。 */
+  function signinTimeDisplay(d: Record<string, Record<string, string>>): string {
+    const enabled = d["bot.mhy"]?.["bot.mhy.signin.enabled"];
+    const time = d["bot.mhy"]?.["bot.mhy.signin.time"] ?? "";
+    return enabled === "true" || enabled === "1" ? time : "";
   }
 
   /** bot 密钥行（password + 已配置状态）—— 机器人账号卡专用。
@@ -844,6 +876,23 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
         }
       }
     }
+    // 自动签到时间（批 3，round-004 标注 2）：页面只暴露一个文本项，enabled/time
+    // 两项由前端推导写回 —— 有值 = time=<值> + enabled="1"；清空 = 只写 enabled="0"
+    //（time 保留在库里，不删键）。显示值与初始值不同才提交。
+    const mhyOrig = botData.sections["bot.mhy"] ?? {};
+    const origEnabled = mhyOrig["bot.mhy.signin.enabled"] ?? "1";
+    const origDisplay =
+      origEnabled === "true" || origEnabled === "1" ? mhyOrig["bot.mhy.signin.time"] ?? "" : "";
+    const display = signinTimeDisplay(botDraft);
+    if (display !== origDisplay) {
+      (out["bot.mhy"] ??= {});
+      if (display === "") {
+        out["bot.mhy"]["bot.mhy.signin.enabled"] = "0";
+      } else {
+        out["bot.mhy"]["bot.mhy.signin.time"] = display;
+        out["bot.mhy"]["bot.mhy.signin.enabled"] = "1";
+      }
+    }
     return out;
   }
 
@@ -861,6 +910,13 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
 
   /** 保存 Bot 配置(独立端点,不碰 setting 表)。 */
   async function saveBot(): Promise<void> {
+    // 自动签到时间（批 3，round-004 标注 2）：非空必须是 HH:MM（24 小时制），
+    // 非法直接拒绝提交，避免把坏值写进 bot_setting。
+    const signinDisplay = signinTimeDisplay(botDraft);
+    if (signinDisplay !== "" && !/^([01]\d|2[0-3]):[0-5]\d$/.test(signinDisplay)) {
+      setErr("自动签到时间必须是 HH:MM（24 小时制，00:00–23:59）");
+      return;
+    }
     const payload = botChangedPayload();
     if (Object.keys(payload).length === 0) {
       setMsg("没有 Bot 配置改动");
@@ -1998,6 +2054,13 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                         <div className="kv-grid">
                           {botSpec("bot.mhy.qqbot.appId") ? botField("bot.mhy", botSpec("bot.mhy.qqbot.appId")!) : null}
                           {botSecretField("bot.mhy", "bot.mhy.qqbot.secret", "粘贴 yunzai 机器人 ClientSecret")}
+                          {/* 批 4（round-004 标注「复制」）：dsh 卡那两行原样保留，
+                              这里复制人设下拉但键指向 yunzai 自己的键。
+                              Markdown 回复开关已摘掉（用户 2026-12-01 定案「先摘掉，以后再做」）：
+                              yunzai 通道当前没有 markdown 发送能力（唯一出站路径是
+                              bot-signin-push.ts 的 { msg_type: 0, content } 纯文本），
+                              留着开关点了没反应比没有更误导；键 bot.mhy.qqbot.markdown 保留作预留。 */}
+                          {botSelectRow("bot.mhy", "bot.mhy.persona", "聊天人设", "（不注入）", personaOptions())}
                         </div>
                       </div>
                     </div>
@@ -2028,25 +2091,177 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                               "bot.mhy.notify.targets",
                               "bot.mhy.qqbot.appId",
                               "bot.mhy.qqbot.secret",
+                              "bot.mhy.signin.enabled",
+                              "bot.mhy.signin.time",
+                              "bot.mhy.qqbot.markdown", // yunzai 通道无 markdown 发送能力，UI 不投影（批 4 摘除）
                             ].includes(s.key),
                         )
                         .map((s) => botField("bot.mhy", s))}
                       {botSpec("bot.mhy.workspace") ? botField("bot.mhy", botSpec("bot.mhy.workspace")!) : null}
-                      {botSelectRow("bot.mhy", "bot.mhy.persona", "聊天人设（default: cyrene）", "（不注入）", personaOptions())}
+                      {/* 自动签到时间（批 3，round-004 标注 2）：原签到开关与时刻两项
+                          在页面上合并为一项文本；enabled 由前端推导写回（有值=启用，
+                          清空=关闭，time 保留）。键与后端不动。 */}
+                      <span className="k">自动签到时间</span>
+                      <span className="v">
+                        <input
+                          className="input"
+                          type="text"
+                          inputMode="numeric"
+                          placeholder="HH:MM，留空=关闭自动签到"
+                          value={signinTimeDisplay(botDraft)}
+                          disabled={busy}
+                          onChange={(ev) => {
+                            const next = ev.target.value;
+                            setBotValue("bot.mhy", { key: "bot.mhy.signin.time", kind: "str", label: "自动签到时间" } as SettingSpec, next);
+                            setBotValue("bot.mhy", { key: "bot.mhy.signin.enabled", kind: "bool", label: "自动签到时间" } as SettingSpec, next !== "");
+                          }}
+                        />
+                      </span>
                     </div>
                   </section>
-                  {/* 模式说明（用户 2026-12-01 定案）：三种模式各一段说明；助理/超级助理只提供
-                      「注入人设」开关（bot.mode.*.personaInject），不再选人设文件；
-                      聊天人设按机器人账号各自配置（bot.channel.qqbot.persona / bot.mhy.persona）。 */}
+                  {/* 模式说明（用户 2026-12-01 定案；批 3 round-004 页 3 改为弹出面板）：
+                      卡片态每模式一行（说明首行摘要 + 注入人设状态 + 编辑入口）；
+                      点「编辑」弹出 portal 面板编辑全文与注入开关，保存才写回。 */}
                   <section id="bot-modes" className="card setting-card">
                     <div className="card-head"><h2>模式说明</h2></div>
-                    <div className="kv-grid">
-                      {botTextareaRow("bot.mode", "bot.mode.chat.desc", "聊天 · 说明")}
-                      {botTextareaRow("bot.mode", "bot.mode.assistant.desc", "助理 · 说明")}
-                      {botSpec("bot.mode.assistant.personaInject") ? botField("bot.mode", botSpec("bot.mode.assistant.personaInject")!) : null}
-                      {botTextareaRow("bot.mode", "bot.mode.super.desc", "超级助理 · 说明")}
-                      {botSpec("bot.mode.super.personaInject") ? botField("bot.mode", botSpec("bot.mode.super.personaInject")!) : null}
+                    <div className="modes-list">
+                      <ModeRow
+                        name="聊天"
+                        desc={botDraft["bot.mode"]?.["bot.mode.chat.desc"] ?? ""}
+                        injectOn={null}
+                        onEdit={(ref) =>
+                          setModeEdit({
+                            anchor: ref,
+                            chat: botDraft["bot.mode"]?.["bot.mode.chat.desc"] ?? "",
+                            assistant: botDraft["bot.mode"]?.["bot.mode.assistant.desc"] ?? "",
+                            super: botDraft["bot.mode"]?.["bot.mode.super.desc"] ?? "",
+                            assistantInject: botDraft["bot.mode"]?.["bot.mode.assistant.personaInject"] === "true",
+                            superInject: botDraft["bot.mode"]?.["bot.mode.super.personaInject"] === "true",
+                          })
+                        }
+                      />
+                      <ModeRow
+                        name="助理"
+                        desc={botDraft["bot.mode"]?.["bot.mode.assistant.desc"] ?? ""}
+                        injectOn={botDraft["bot.mode"]?.["bot.mode.assistant.personaInject"] === "true"}
+                        onEdit={(ref) =>
+                          setModeEdit({
+                            anchor: ref,
+                            chat: botDraft["bot.mode"]?.["bot.mode.chat.desc"] ?? "",
+                            assistant: botDraft["bot.mode"]?.["bot.mode.assistant.desc"] ?? "",
+                            super: botDraft["bot.mode"]?.["bot.mode.super.desc"] ?? "",
+                            assistantInject: botDraft["bot.mode"]?.["bot.mode.assistant.personaInject"] === "true",
+                            superInject: botDraft["bot.mode"]?.["bot.mode.super.personaInject"] === "true",
+                          })
+                        }
+                      />
+                      <ModeRow
+                        name="超级助理"
+                        desc={botDraft["bot.mode"]?.["bot.mode.super.desc"] ?? ""}
+                        injectOn={botDraft["bot.mode"]?.["bot.mode.super.personaInject"] === "true"}
+                        onEdit={(ref) =>
+                          setModeEdit({
+                            anchor: ref,
+                            chat: botDraft["bot.mode"]?.["bot.mode.chat.desc"] ?? "",
+                            assistant: botDraft["bot.mode"]?.["bot.mode.assistant.desc"] ?? "",
+                            super: botDraft["bot.mode"]?.["bot.mode.super.desc"] ?? "",
+                            assistantInject: botDraft["bot.mode"]?.["bot.mode.assistant.personaInject"] === "true",
+                            superInject: botDraft["bot.mode"]?.["bot.mode.super.personaInject"] === "true",
+                          })
+                        }
+                      />
                     </div>
+                    {modeEdit ? (
+                      <PopoverField
+                        open
+                        anchorRef={modeEdit.anchor}
+                        labelId="modes-edit-label"
+                        ariaLabel="编辑模式说明"
+                        role="dialog"
+                        closeOnTab={false}
+                        onClose={() => setModeEdit(null)}
+                        className="bot-popover modes-popover"
+                        minWidth={560}
+                        maxHeight={480}
+                      >
+                        <div className="modes-form">
+                          <label className="modes-field">
+                            <span>聊天 · 说明（{modeEdit.chat.length} 字）</span>
+                            <textarea
+                              className="input"
+                              rows={5}
+                              value={modeEdit.chat}
+                              onChange={(ev) =>
+                                setModeEdit((e) => (e ? { ...e, chat: ev.target.value } : e))
+                              }
+                            />
+                          </label>
+                          <label className="modes-field">
+                            <span>助理 · 说明（{modeEdit.assistant.length} 字）</span>
+                            <textarea
+                              className="input"
+                              rows={5}
+                              value={modeEdit.assistant}
+                              onChange={(ev) =>
+                                setModeEdit((e) => (e ? { ...e, assistant: ev.target.value } : e))
+                              }
+                            />
+                          </label>
+                          <label className="modes-field">
+                            <span>超级助理 · 说明（{modeEdit.super.length} 字）</span>
+                            <textarea
+                              className="input"
+                              rows={5}
+                              value={modeEdit.super}
+                              onChange={(ev) =>
+                                setModeEdit((e) => (e ? { ...e, super: ev.target.value } : e))
+                              }
+                            />
+                          </label>
+                          <label className="setting-check">
+                            <input
+                              type="checkbox"
+                              className="checkInput"
+                              checked={modeEdit.assistantInject}
+                              onChange={(ev) =>
+                                setModeEdit((e) => (e ? { ...e, assistantInject: ev.target.checked } : e))
+                              }
+                            />
+                            助理 · 注入人设
+                          </label>
+                          <label className="setting-check">
+                            <input
+                              type="checkbox"
+                              className="checkInput"
+                              checked={modeEdit.superInject}
+                              onChange={(ev) =>
+                                setModeEdit((e) => (e ? { ...e, superInject: ev.target.checked } : e))
+                              }
+                            />
+                            超级助理 · 注入人设
+                          </label>
+                          <div className="modes-actions">
+                            <button type="button" className="rowBtn" onClick={() => setModeEdit(null)}>
+                              取消
+                            </button>
+                            <button
+                              type="button"
+                              className="primaryButton"
+                              onClick={() => {
+                                setBotValue("bot.mode", { key: "bot.mode.chat.desc", kind: "str", label: "聊天 · 说明" } as SettingSpec, modeEdit.chat);
+                                setBotValue("bot.mode", { key: "bot.mode.assistant.desc", kind: "str", label: "助理 · 说明" } as SettingSpec, modeEdit.assistant);
+                                setBotValue("bot.mode", { key: "bot.mode.super.desc", kind: "str", label: "超级助理 · 说明" } as SettingSpec, modeEdit.super);
+                                setBotValue("bot.mode", { key: "bot.mode.assistant.personaInject", kind: "bool", label: "助理 · 注入人设" } as SettingSpec, modeEdit.assistantInject);
+                                setBotValue("bot.mode", { key: "bot.mode.super.personaInject", kind: "bool", label: "超级助理 · 注入人设" } as SettingSpec, modeEdit.superInject);
+                                setModeEdit(null);
+                              }}
+                            >
+                              保存
+                            </button>
+                          </div>
+                        </div>
+                      </PopoverField>
+                    ) : null}
                   </section>
                   {/* 提示音：总开关 + 事件→音效映射（用户 m04768 定案，bot_setting 键 bot.chime.*）
                       ⚠️ 本卡片标签带「（内置名或音频文件路径）」长说明，比常规标签长

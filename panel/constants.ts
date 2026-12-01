@@ -447,13 +447,13 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
     key: "bot.mhy.yunzai.dir",
     def: "D:\\projects\\bot\\yunzai-qqbot\\app",
     kind: "str",
-    label: "Yunzai · 目录",
+    label: "目录",
   },
   {
     key: "bot.mhy.yunzai.port",
     def: "2536",
     kind: "int",
-    label: "Yunzai · 端口",
+    label: "端口",
     min: 1,
     max: 65535,
   },
@@ -461,13 +461,13 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
     key: "bot.mhy.yunzai.autoStart",
     def: "1",
     kind: "bool",
-    label: "Yunzai · 自启动",
+    label: "自启动",
   },
   {
     key: "bot.mhy.yunzai.heartbeatMs",
     def: "60000",
     kind: "int",
-    label: "Yunzai · 心跳间隔（毫秒）",
+    label: "心跳间隔（毫秒）",
     min: 5000,
     max: 3600000,
   },
@@ -511,21 +511,23 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
     label: "聊天工作区（空=不自动建会话）",
   },
   // 模式说明文本：替换原提示词文件（prompts）逻辑，三种模式各自一段说明。
+  // 批 4（round-004 追加）换为用户给定版本，只补真实工具名（回复=deliver_message、
+  // 联网搜索=web_search；超级助理段点名 send_to_session，用户 2026-12-01 确认）。
   {
     key: "bot.mode.chat.desc",
-    def: "聊天模式：只聊天，不动工具、不读写文件、不跑命令。一次回复就是一条 QQ 消息，会话结束前必须把要说的话回完；需要查资料请让用户切到助理模式。",
+    def: "纯聊天，除联网搜索（web_search）和回复消息（deliver_message）的工具都被禁用，调用 deliver_message 发送你的回复，然后结束会话。",
     kind: "str",
     label: "模式说明 · 聊天",
   },
   {
     key: "bot.mode.assistant.desc",
-    def: "助理模式：工具全开（读写文件、搜索、命令、网页、子代理），可以先干活再回。会话结束前必须回一条消息说明结果，否则用户会以为卡死。",
+    def: "你是工作在 DeepSeek Harness 中的，通过QQ交流的助手，你可以使用绝大部分工具完成用户给你的任务，会话结束前，调用 deliver_message 向用户简要汇报成果。",
     kind: "str",
     label: "模式说明 · 助理",
   },
   {
     key: "bot.mode.super.desc",
-    def: "超级助理模式：工具全开，可自主改文件、跑长任务。长任务先回一句「已开工」，结束前必须回最终结果。",
+    def: "你是工作在 DeepSeek Harness 中的，通过QQ交流的秘书，你拥有所有工具的权限，但是你不需要使用他们，你的任务只是调用 send_to_session 将用户消息转发给合适的DeepSeek Harness 会话，如果你不能确定应该转交给哪个会话，可以询问用户，完成转发后就可以调用 deliver_message 汇报然后结束对话。",
     kind: "str",
     label: "模式说明 · 超级助理",
   },
@@ -588,6 +590,16 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
     def: "",
     kind: "str",
     label: "ClientSecret",
+  },
+  // Markdown 回复（yunzai 机器人，批 4 曾复制自 dsh 通道口径）：用户 2026-12-01 定案：
+  // yunzai 通道当前无 markdown 发送能力（唯一出站路径是 bot-signin-push.ts 的
+  // { msg_type: 0, content } 纯文本，无 markdown 载荷分支），UI 暂不投影，键留作预留。
+  // 留着开关但点了没反应比没有更误导；接线需后端另开任务（可复用 sendMarkdownBody）。
+  {
+    key: "bot.mhy.qqbot.markdown",
+    def: "1",
+    kind: "bool",
+    label: "Markdown 回复",
   },
   // 本地聊天接口令牌（用户 2026-12-01 定案）：yunzai 侧调 POST /as-one/api/bot/chat
   // 时带请求头 x-as-one-bot-token；留空则只允许 127.0.0.1 回环调用。

@@ -32,11 +32,11 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).not.toContain(`className="kv-grid persona-grid"`);
     expect(panelTs).not.toContain(`id="bot-persona"`);
     // 人设能力仍由机器人账号卡（两个聊天人设下拉）+ 模式说明卡注入开关承担。
-    // dsh 子卡标签去掉了 default 括注（2026-12-01 标注 1：括注与下拉重叠），
-    // Yunzai 卡保持「聊天人设（default: cyrene）」不变。
+    // dsh 子卡标签去掉了 default 括注（2026-12-01 标注 1：括注与下拉重叠）；
+    // Yunzai 卡的人设下拉已按批 3（round-004 页 2 标注 3）移除，bot.mhy.persona 键保留在后端。
     expect(panelTs).toContain('botSelectRow("bot.channel", "bot.channel.qqbot.persona", "聊天人设"');
     expect(panelTs).not.toContain("聊天人设（default: 大肥鱼 deepseek-qq.md）");
-    expect(panelTs).toContain("聊天人设（default: cyrene）");
+    expect(panelTs).not.toContain("聊天人设（default: cyrene）");
     expect(panelTs).toContain("bot.mode.assistant.personaInject");
   });
 
@@ -257,8 +257,8 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).not.toContain('"隐藏"');
     expect(panelTs).toContain("已配置");
     expect(panelTs).toContain("未配置");
-    // 人设按账号：dsh 子卡只留「聊天人设」；Yunzai 卡保留（default: cyrene）。
-    expect(panelTs).toContain("聊天人设（default: cyrene）");
+    // 人设按账号：dsh 子卡只留「聊天人设」；Yunzai 卡人设下拉已按批 3 移除（键保留）。
+    expect(panelTs).not.toContain("聊天人设（default: cyrene）");
     expect(panelTs).not.toContain("聊天人设（default: 大肥鱼 deepseek-qq.md）");
     // 助理/超级助理只留「注入人设」开关，不再有选人设下拉。
     expect(panelTs).toContain("bot.mode.assistant.personaInject");
@@ -303,6 +303,49 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).toContain("bot.channel.qqbot.markdown");
     expect(panelTs).not.toContain("会自动降级为纯文本");
     expect(constants).toContain('key: "bot.channel.qqbot.markdown"');
+  });
+
+  it("第三批：Yunzai 标签去前缀、签到两项合并为一项、模式说明改弹出面板（round-004）", () => {
+    // 1) Yunzai 卡四个标签去掉「Yunzai ·」前缀（constants 投影，页面随之显示）。
+    const constants = readFileSync(join(here, "..", "panel", "constants.ts"), "utf8");
+    for (const gone of ["Yunzai · 目录", "Yunzai · 端口", "Yunzai · 自启动", "Yunzai · 心跳间隔（毫秒）"]) {
+      expect(constants, gone).not.toContain(gone);
+    }
+    for (const label of ["目录", "端口", "自启动", "心跳间隔（毫秒）"]) {
+      expect(constants).toContain(`label: "${label}"`);
+    }
+    // 2) 签到两项在页面上合并为「自动签到时间」一个文本项；enabled 由前端推导写回。
+    expect(panelTs).toContain("自动签到时间");
+    expect(panelTs).toContain('key: "bot.mhy.signin.time"');
+    expect(panelTs).toContain('key: "bot.mhy.signin.enabled"');
+    expect(panelTs).not.toContain("签到 · 启用");
+    expect(panelTs).not.toContain("签到 · 时刻");
+    // 显示值推导：启用取 signin.time、关闭空串（signinTimeDisplay）。
+    expect(panelTs).toContain("function signinTimeDisplay");
+    // HH:MM 校验：合法通过 / 非法拒绝提交 / 清空=关闭自动签到（只写 enabled=0，time 保留）。
+    expect(panelTs).toContain("^([01]\\d|2[0-3]):[0-5]\\d$");
+    expect(panelTs).toContain("自动签到时间必须是 HH:MM（24 小时制，00:00–23:59）");
+    expect(panelTs).toContain('out["bot.mhy"]["bot.mhy.signin.enabled"] = "0"');
+    expect(panelTs).toContain('out["bot.mhy"]["bot.mhy.signin.enabled"] = "1"');
+    // 键与后端不动（constants 仍登记两个键）。
+    expect(constants).toContain('key: "bot.mhy.signin.enabled"');
+    expect(constants).toContain('key: "bot.mhy.signin.time"');
+    // 3) Yunzai 卡不再有人设下拉；bot.mhy.persona 键保留在后端。
+    expect(panelTs).not.toContain("聊天人设（default: cyrene）");
+    expect(constants).toContain('key: "bot.mhy.persona"');
+    // 4) 模式说明卡：卡片态每模式一行（摘要省略 + 注入人设状态 + 编辑入口），
+    //    点编辑弹出 portal 面板（复用 PopoverField，不引新依赖）。
+    expect(panelTs).toContain('className="modes-list"');
+    expect(panelTs).toContain('className="rowBtn modes-edit"');
+    expect(panelTs).toContain("onClick={() => props.onEdit(anchorRef)}");
+    expect(panelTs).toContain("未填写");
+    expect(panelTs).toContain("注入人设：开");
+    expect(panelTs).toContain(".length} 字）");
+    expect(panelTs).toContain('className="bot-popover modes-popover"');
+    expect(panelTs).toContain("function ModeRow");
+    expect(css).toContain(".modes-row {");
+    expect(css).toContain(".modes-popover {");
+    expect(css).toContain(".modes-actions {");
   });
 
   it("Bot 文件库两栏化，绑定侧死代码整体移除（task-15 → 2026-12-01 批 2 + m06939）", () => {
@@ -391,15 +434,45 @@ describe("设置页长标签卡片布局类", () => {
     expect(css).toContain(".session-field.invalid .input");
   });
 
-  it("模式说明三项默认文本（2026-12-01 第 2 张标注 4，原文照抄）", () => {
+  it("模式说明三项默认文本（批 4 round-004 用户给定文案，逐字照抄）", () => {
     const constants = readFileSync(join(here, "..", "panel", "constants.ts"), "utf8");
     for (const text of [
-      "聊天模式：只聊天，不动工具、不读写文件、不跑命令。一次回复就是一条 QQ 消息，会话结束前必须把要说的话回完；需要查资料请让用户切到助理模式。",
-      "助理模式：工具全开（读写文件、搜索、命令、网页、子代理），可以先干活再回。会话结束前必须回一条消息说明结果，否则用户会以为卡死。",
-      "超级助理模式：工具全开，可自主改文件、跑长任务。长任务先回一句「已开工」，结束前必须回最终结果。",
+      "纯聊天，除联网搜索（web_search）和回复消息（deliver_message）的工具都被禁用，调用 deliver_message 发送你的回复，然后结束会话。",
+      "你是工作在 DeepSeek Harness 中的，通过QQ交流的助手，你可以使用绝大部分工具完成用户给你的任务，会话结束前，调用 deliver_message 向用户简要汇报成果。",
+      "你是工作在 DeepSeek Harness 中的，通过QQ交流的秘书，你拥有所有工具的权限，但是你不需要使用他们，你的任务只是调用 send_to_session 将用户消息转发给合适的DeepSeek Harness 会话，如果你不能确定应该转交给哪个会话，可以询问用户，完成转发后就可以调用 deliver_message 汇报然后结束对话。",
     ]) {
       expect(constants).toContain(`def: "${text}"`);
     }
+    // 旧版三段说明整体替换，不再残留。
+    for (const gone of [
+      "聊天模式：只聊天，不动工具",
+      "助理模式：工具全开（读写文件",
+      "超级助理模式：工具全开，可自主改文件",
+    ]) {
+      expect(constants).not.toContain(gone);
+    }
+  });
+
+  it("yunzai 卡摘掉 Markdown 回复开关、dsh 卡保留；键留作预留（批 4 收尾）", () => {
+    // yunzai 卡只复制人设下拉；Markdown 回复开关已摘掉（用户 2026-12-01 定案：
+    // yunzai 通道当前无 markdown 发送能力，留开关点了没反应比没有更误导）。
+    expect(panelTs).toContain('botSelectRow("bot.mhy", "bot.mhy.persona", "聊天人设", "（不注入）", personaOptions())');
+    expect(panelTs).not.toContain('botSpec("bot.mhy.qqbot.markdown")');
+    expect(panelTs).not.toContain('botField("bot.mhy", botSpec("bot.mhy.qqbot.markdown")!)');
+    // dsh 卡「Markdown 回复」开关原样保留。
+    expect(panelTs).toContain('botSpec("bot.channel.qqbot.markdown")');
+    expect(panelTs).toContain('botField("bot.channel", botSpec("bot.channel.qqbot.markdown")!)');
+    // botSpecsOf("bot.mhy") 的 filter 排除它，防止在别处被自动渲染。
+    expect(panelTs).toContain('"bot.mhy.qqbot.markdown"');
+    // 键定义保留作预留（常量注释写明理由）。
+    const constants = readFileSync(join(here, "..", "panel", "constants.ts"), "utf8");
+    expect(constants).toContain('key: "bot.mhy.qqbot.markdown"');
+    expect(constants).toContain('UI 暂不投影，键留作预留');
+    // 聊天档 deliver_message 已放行（聊天档回复通道）。
+    expect(readFileSync(join(here, "..", "src", "bot-mode-policy-row.ts"), "utf8")).not.toContain('"deliver_message"');
+    expect(readFileSync(join(here, "..", "src", "bot-mode-policy-row.ts"), "utf8")).toContain(
+      'CHAT_DENY_TOOLS = ["search_sessions", "send_to_session", "read_session", "qq_recent_history"]',
+    );
   });
 
   it("图片压缩（image 段）在设置页有渲染入口且能进 client 产物", () => {
