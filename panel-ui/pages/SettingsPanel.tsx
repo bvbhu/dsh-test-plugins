@@ -88,6 +88,11 @@ const SECTION_TITLES: Record<string, { title: string }> = {
   ui: {
     title: "界面",
   },
+  // 出站图片压缩（用户 2026-12-01 定案，src/image-compress.ts）：三项在
+  // panel/constants.ts 已登记，但页面此前完全没有渲染入口（段联合类型缺 image）。
+  image: {
+    title: "图片压缩",
+  },
 };
 
 /**
@@ -129,6 +134,7 @@ const SETTINGS_CARD_INTRO: Record<string, string> = {
   external_refresh: "控制外部数据多久刷新一次，避免请求过于频繁。",
   retry: "决定请求失败后的重试力度与退避节奏；下方曲线随草稿实时变化。",
   ui: "调整列表与历史记录的显示容量。",
+  image: "出站图片超限时先压缩再发送；预算保持字节单位，6 MiB ≈ 6291456 字节。",
 };
 
 
@@ -2531,8 +2537,10 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
    */
   const ROUTE_KEYS = ["route.compact", "route.vision", "route.session_title"] as const;
 
-  /** 单张设置卡(外部数据刷新 / 重试策略 / 界面)。 */
-  function sectionCard(section: "gateway" | "external_refresh" | "retry" | "ui"): React.JSX.Element | null {
+  /** 单张设置卡(外部数据刷新 / 重试策略 / 界面 / 图片压缩)。 */
+  function sectionCard(
+    section: "gateway" | "external_refresh" | "retry" | "ui" | "image",
+  ): React.JSX.Element | null {
     const specs = specsOf(section);
     if (specs.length === 0) return null;
     const meta = SECTION_TITLES[section];
@@ -2557,6 +2565,34 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
             <div className="kv-grid">{field("retry", codesField, true)}</div>
           ) : null}
           {chartBlock}
+        </div>
+      );
+    } else if (section === "image") {
+      // 图片压缩：字节值手算不友好，输入框右侧给等值 MiB 提示（存储单位不动）；
+      // 引擎状态来自 getSettings().image_engine（后端探测 jimp，缓存 + 超时）。
+      const engine = data?.image_engine ?? null;
+      body = (
+        <div className="setting-groups">
+          <div className="kv-grid">
+            {specs.map((s) => (
+              <React.Fragment key={s.key}>{field("image", s)}</React.Fragment>
+            ))}
+          </div>
+          <p className="hint">
+            总量预算单位是字节：<code>6291456</code> ≈ 6 MiB，<code>8388608</code> ≈ 8 MiB（bili 直送闸门）。
+          </p>
+          {/* 运行时状态（用户 2026-12-01 定案）：宿主没给 jimp 时要当场可见，
+              否则「压缩开着但没生效」只存在于日志里。
+              用专用类而不是 .pill —— .pill 是 inline-block + nowrap，长中文会溢出。 */}
+          {engine === null ? null : engine.available ? (
+            <p className="image-engine-status is-ok" title={engine.engine ?? ""}>
+              压缩引擎：可用（jimp）
+            </p>
+          ) : (
+            <p className="image-engine-status is-warn" title={engine.error ?? ""}>
+              压缩引擎不可用（当前宿主未提供 jimp），出站图片将原样发送
+            </p>
+          )}
         </div>
       );
     } else {
@@ -2672,11 +2708,12 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                 {miscSchedCard()}
               </>
             ) : null}
-            {/* 策略:怎么请求(重试+退避 / 冷却) */}
+            {/* 策略:怎么请求(重试+退避 / 冷却 / 出站图片压缩) */}
             {activeTab === "policy" ? (
               <>
                 {sectionCard("retry")}
                 {cooldownCard()}
+                {sectionCard("image")}
               </>
             ) : null}
             {/* 其他:原先的「集成 / 界面 / 系统」零散项合并到此 */}

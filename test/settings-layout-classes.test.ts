@@ -303,4 +303,32 @@ describe("设置页长标签卡片布局类", () => {
     expect(botToolsTs).toContain("autoFocus");
     expect(css).toContain(".session-field.invalid .input");
   });
+
+  it("图片压缩（image 段）在设置页有渲染入口且能进 client 产物", () => {
+    // panel/constants.ts 早已登记三键，但页面此前完全没有 image 段入口（死开关）。
+    expect(panelTs).toContain("image: {");
+    expect(panelTs).toContain('title: "图片压缩"');
+    expect(panelTs).toMatch(/section:\s*"gateway" \| "external_refresh" \| "retry" \| "ui" \| "image"/);
+    expect(panelTs).toContain('sectionCard("image")');
+    // 三键的段名推导：sectionOf 按键名前缀 → 三键都落进 image 段。
+    const constants = readFileSync(join(here, "..", "panel", "constants.ts"), "utf8");
+    for (const key of ["image.compress.codearts", "image.compress.maxDim", "image.compress.maxTotalBytes"]) {
+      expect(constants).toContain(`key: "${key}"`);
+    }
+    // 字节单位不改存储，只在卡内补 MiB 换算提示。
+    expect(panelTs).toContain("≈ 6 MiB");
+    // 运行时引擎状态（用户 2026-12-01 定案）：后端探测 jimp，页面分两态显示。
+    expect(panelTs).toContain("image_engine");
+    expect(panelTs).toContain("压缩引擎：可用（jimp）");
+    expect(panelTs).toContain("压缩引擎不可用（当前宿主未提供 jimp），出站图片将原样发送");
+    expect(panelTs).toContain("image-engine-status");
+    expect(css).toContain(".image-engine-status.is-warn");
+    // client 产物可见性：DSH 面板外壳 import { App } from "@as-one/panel-ui"，
+    // panel-ui/index.ts 再导出 SettingsPage → SettingsPanel，链条缺一环页面就看不到。
+    const panelHostTs = readFileSync(join(here, "..", "src", "client", "panel.tsx"), "utf8");
+    const panelIndexTs = readFileSync(join(here, "..", "panel-ui", "index.ts"), "utf8");
+    expect(panelHostTs).toContain("from \"@as-one/panel-ui\"");
+    expect(panelIndexTs).toContain("./pages/SettingsPage");
+    expect(panelIndexTs).toContain("./pages/SettingsPanel");
+  });
 });

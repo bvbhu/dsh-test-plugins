@@ -81,6 +81,7 @@ import type {
   UsageTotals,
 } from "./types.js";
 import type { PanelContext } from "./context.js";
+import { settleImageEngineStatus, warmImageEngineStatus } from "./image-engine.js";
 
 /** createPanel 传给总览域的两个闭包(其它域也要它们,所以留在 createPanel)。 */
 export interface OverviewDomainDeps {
@@ -150,6 +151,10 @@ export interface OverviewDomain {
 }
 
 export function createOverviewDomain(ctx: PanelContext, deps: OverviewDomainDeps): OverviewDomain {
+  // 图片压缩引擎预热（用户 2026-12-01 定案）：面板域一创建就后台探一次，
+  // 用户真打开设置页时通常已有读数；预热不 await、失败按不可用。
+  warmImageEngineStatus();
+
   interface RowAgg {
     tokens: number;
     requests: number;
@@ -1369,6 +1374,11 @@ function validateSettingWrites(
         specs,
         master_key: masterKey,
         master_key_note: masterKey ? null : "未设置 ONE_API_KEY:当前无鉴权",
+        // 图片压缩引擎状态（用户 2026-12-01 定案）：宿主没给 jimp 时页面必须
+        // 显示「不可用，图片将原样发送」，否则这个降级只存在于日志里。
+        // 有界等待（缺省 300ms）+ 进程级缓存：探测没赶上就先不返回状态，
+        // 后台继续跑，下次打开设置页即可看到 —— 绝不拖慢首屏。
+        image_engine: await settleImageEngineStatus(),
       };
     },
 

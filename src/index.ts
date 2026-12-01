@@ -140,6 +140,9 @@ export function apply(ctx: Context): void {
             // 服务缺失时 adapter 如实降级(丢图片块),文本请求照常。
             // 现读 setting 表:面板保存后下一个请求就换车道。
             reroutes: () => rerouteSettingsFrom(runtime.getSetting),
+            // 出站图片压缩（用户 2026-12-01 定案）：现读 setting 表，
+            // 按 image.compress.<channel> 决定是否压（codearts 缺省开）。
+            imageCompressSettings: (key) => runtime.getSetting(key),
             // 只对**已创建的子代理会话**返回替代模型；创建期并发拦截不在此路径。
             subagentFallback: (sessionId, model) => {
               if (sessionId === undefined || !core.subagentSessions.has(sessionId)) return undefined;

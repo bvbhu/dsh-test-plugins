@@ -361,6 +361,35 @@ export const SETTING_FIELDS: SettingFieldSpec[] = [
     kind: "str",
     label: "会话标题",
   },
+  // ── 出站图片压缩（用户 2026-12-01 定案，src/image-compress.ts）─────────
+  // bili 渠道有 8 MiB 直送闸门；as-one 不做图片折叠/占位，改为出站前把
+  // PNG/BMP/WebP 转成更小的 JPEG。开关按渠道：`image.compress.<channel>`，
+  // 代码侧缺省仅 codearts 开启，其它渠道缺省关闭。
+  {
+    // 键由 src/image-compress.ts 的 channelEnabled 读取（值 '0' 关闭）。
+    key: "image.compress.codearts",
+    def: "1",
+    kind: "bool",
+    label: "CodeArts 出站图片压缩（PNG→JPEG）",
+  },
+  {
+    // 最长边上限；缺省 1568（主流视觉模型推荐值）。
+    key: "image.compress.maxDim",
+    def: "1568",
+    kind: "int",
+    label: "图片压缩最长边",
+    min: 64,
+    max: 8192,
+  },
+  {
+    // 单请求图片总量预算；缺省 6 MiB（低于 bili 8 MiB 闸门，留余量）。
+    key: "image.compress.maxTotalBytes",
+    def: "6291456",
+    kind: "int",
+    label: "图片总量预算（字节）",
+    min: 4096,
+    max: 268435456,
+  },
   // ── 子代理模型 ────────────────────────────────────────────────────────
   // 值为 as-one 逻辑模型名（也可直接写 `provider/model`）。
   // 默认模型只在**创建期**、调用方没显式指定模型时注入；并发拦截语义不变。

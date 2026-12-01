@@ -1128,6 +1128,21 @@ export interface SettingsRead {
   specs: SettingSpec[];
   master_key?: string | null;
   master_key_note?: string | null;
+  /**
+   * 出站图片压缩的引擎状态（用户 2026-12-01 定案）。
+   *
+   * 只读、探测失败/超时一律按「不可用」：设置页要能告诉用户「压缩开着但宿主
+   * 没提供 jimp，图片会原样发送」，否则这个降级永远只在日志里可见。
+   * 探测有超时（1.5s）与进程级缓存，不会拖慢设置页首屏。
+   */
+  image_engine?: ImageEngineStatus | null;
+}
+
+/** 图片压缩引擎状态（与 panel/image-engine.ts 的 ImageEngineStatus 同形）。 */
+export interface ImageEngineStatus {
+  available: boolean;
+  engine: "jimp" | null;
+  error: string | null;
 }
 
 /**

@@ -40,6 +40,8 @@ import type { AsOneRuntime } from "./setup.js";
 import { buildMergePrompt, cleanDigest, joinDigests, needsMerge, planCompactChunks } from "./compact-chunk.js";
 import { estimateMessagesTokens } from "./gateway-upstream-context.js";
 import { rerouteModel, type RerouteSettings } from "./reroute.js";
+import { compressRequestImages, imageCompressConfigFrom } from "./image-compress.js";
+import type { ImageCodec } from "./image-compress.js";
 import type {
   DshAttachmentService,
   DshCatalogModelInfo,
@@ -703,6 +705,45 @@ export function toWireBlocks(options: DshGenerateOptions): BlockRequest {
 }
 
 /**
+ * `GenerateOptions` → 上游请求（**异步版**：先把内联图片压小再转）。
+ *
+ * 用户 2026-12-01 定案：bili 渠道有 8 MiB 直送闸门、而 as-one 不做图片折叠/占位，
+ * 所以在请求出站前把 PNG/BMP/WebP 转成更小的 JPEG（细节见 src/image-compress.ts）。
+ * **同步版 `toUpstreamRequestFromOptions` 保持原样**（测试与其它路径仍在用），
+ * 异步包装只在真正发请求的那两处调用。
+ *
+ * fail-open：压缩模块任何异常都不会阻断请求（内部已 try 兜底）。
+ */
+export async function toUpstreamRequestFromOptionsAsync(
+  options: DshGenerateOptions,
+  compress?: {
+    channel?: string;
+    getSetting?: (key: string) => string | null | undefined;
+    logger?: { info?(message: string): void; warn?(message: string): void };
+    /** 测试注入编码器（生产走动态 import jimp；null = 明确禁用）。 */
+    codec?: ImageCodec | null;
+    maxDim?: number;
+    maxTotalBytes?: number;
+  },
+): Promise<UpstreamRequest> {
+  const request = toUpstreamRequestFromOptions(options);
+  if (compress?.channel === undefined) return request;
+  try {
+    await compressRequestImages(request, {
+      channel: compress.channel,
+      getSetting: compress.getSetting,
+      logger: compress.logger,
+      codec: compress.codec,
+      maxDim: compress.maxDim,
+      maxTotalBytes: compress.maxTotalBytes,
+    });
+  } catch {
+    // 兜底：压缩层已 try 过，这里再护一层，确保请求照常发出。
+  }
+  return request;
+}
+
+/**
  * `GenerateOptions` → 上游请求。
  *
  * ⚠️ `max_tokens` 与 `maxTokensClient` 都要给:前者是本轮发往上游的预算,
@@ -1058,6 +1099,39 @@ export interface AsOneLlmAdapterOptions {
    * 真等刷新，之后 `needsRefresh()` 无效才重刷，其余直接返回）。
    */
   warmup?: { wait(): Promise<unknown> };
+  /**
+   * 出站图片压缩用的设置读取口（用户 2026-12-01 定案）。
+   * 缺省 undefined = 不压缩（保持旧行为）；装配层传 `setting` 表读口后，
+   * 按 `image.compress.<channel>` 决定是否压（codearts 缺省开）。
+   */
+  imageCompressSettings?: (key: string) => string | null;
+}
+
+/**
+ * 出站图片压缩的参数袋（**纯函数导出以便单测**，见 `imageCompressArgs`）。
+ *
+ * 关键点（build-verify 2026-12-01 复核的 B 缺陷）：`maxDim` / `maxTotalBytes`
+ * 必须从设置表现读后透传，否则两个设置项在设置页能填、后端永远用缺省值。
+ */
+export function imageCompressArgsOf(
+  settings: ((key: string) => string | null | undefined) | undefined,
+  channel: string,
+): {
+  channel?: string;
+  getSetting?: (key: string) => string | null | undefined;
+  logger?: { info?(message: string): void; warn?(message: string): void };
+  maxDim?: number;
+  maxTotalBytes?: number;
+} {
+  if (settings === undefined) return {}; // 未注入设置口 = 不压缩（旧行为）
+  const config = imageCompressConfigFrom(settings);
+  return {
+    channel,
+    getSetting: settings,
+    logger: console,
+    maxDim: config.maxDim,
+    maxTotalBytes: config.maxTotalBytes,
+  };
 }
 
 /**
@@ -1080,6 +1154,8 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
   private readonly reroutes: () => RerouteSettings;
   private readonly subagentFallback: ((sessionId: string | undefined, model: string) => string | undefined) | undefined;
   private readonly warmup: { wait(): Promise<unknown> } | undefined;
+  /** 出站图片压缩的设置读取口（undefined = 不压缩，保持旧行为）。 */
+  private readonly imageCompressSettings: ((key: string) => string | null) | undefined;
 
   constructor(
     private readonly rt: Pick<AsOneRuntime, "listModels" | "resolveModelEntry" | "resolveUpstream" | "onRequestDone">,
@@ -1091,6 +1167,33 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
     this.reroutes = opts.reroutes ?? (() => ({}));
     this.subagentFallback = opts.subagentFallback;
     this.warmup = opts.warmup;
+    this.imageCompressSettings = opts.imageCompressSettings;
+  }
+
+  /**
+   * 模型 → 渠道名（供 `image.compress.<channel>` 判定）。
+   *
+   * ModelEntry 对真实模型的 `owned_by` 就是 provider 名（见 panel/modelcatalog.ts
+   * 的 `owned_by: provider`）；逻辑模型的 `owned_by` 是 "as-one"，不含渠道信息，
+   * 此时回落 adapter 自己的 provider（as-one）—— 逻辑模型的实际落点是运行时
+   * 选路的结果，压缩按「逻辑模型启用的渠道开关」无法判定，故不做特殊处理。
+   */
+  private channelOf(model: string): string {
+    try {
+      const entry = this.rt.resolveModelEntry?.(model);
+      const owner = typeof entry?.owned_by === "string" ? entry.owned_by.trim() : "";
+      return owner !== "" && owner !== "as-one" ? owner : this.provider;
+    } catch {
+      return this.provider;
+    }
+  }
+
+  /**
+   * 出站图片压缩的注入参数（未注入设置口 → `{}` = 不压缩）。
+   * 具体透传口径见 {@link imageCompressArgsOf}。
+   */
+  private imageCompressArgs(model: string): ReturnType<typeof imageCompressArgsOf> {
+    return imageCompressArgsOf(this.imageCompressSettings, this.channelOf(model));
   }
 
   /**
@@ -1551,14 +1654,22 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
     const sessionId = rerouted
       ? `${options.sessionId ?? "anon"}:${String(options.purpose)}`
       : options.sessionId;
-    let request = toUpstreamRequestFromOptions({
-      ...options,
-      model,
-      messages: resolvedMessages,
-      provider: this.provider,
-      sessionId,
-      tools: rerouted ? undefined : options.tools,
-    });
+    let request = await toUpstreamRequestFromOptionsAsync(
+      {
+        ...options,
+        model,
+        messages: resolvedMessages,
+        provider: this.provider,
+        sessionId,
+        tools: rerouted ? undefined : options.tools,
+      },
+      {
+        // 出站图片压缩（用户 2026-12-01 定案）：渠道 = 该模型的真实 provider
+        // （ModelEntry.owned_by 对真实模型就是渠道名）；未注入设置口 = 不压。
+        ...this.imageCompressArgs(model),
+        logger: console,
+      },
+    );
     // ⚠️ 不要把 purpose 写进 `extra`:`extra` 除 session_id 外会整体透传进上游
     // 报文体,多一个未知字段就可能被上游 400(见 types.ts 的 extra 说明)。
     if (options.purpose === "compaction") {
@@ -1623,14 +1734,21 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
                 triedFallback = true;
                 model = fallback;
                 upstream = fallbackUpstream;
-                request = toUpstreamRequestFromOptions({
-                  ...options,
-                  model,
-                  messages: resolvedMessages,
-                  provider: this.provider,
-                  sessionId,
-                  tools: rerouted ? undefined : options.tools,
-                });
+                request = await toUpstreamRequestFromOptionsAsync(
+                  {
+                    ...options,
+                    model,
+                    messages: resolvedMessages,
+                    provider: this.provider,
+                    sessionId,
+                    tools: rerouted ? undefined : options.tools,
+                  },
+                  {
+                    // 兜底重试同样压缩（同一批图，压完缓存命中，代价很小）。
+                    ...this.imageCompressArgs(model),
+                    logger: console,
+                  },
+                );
                 firstChunkMs = undefined;
                 continue;
               }

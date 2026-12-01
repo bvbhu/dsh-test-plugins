@@ -4916,6 +4916,27 @@ body {
   line-height: 1.5;
   resize: vertical;
 }
+/* 图片压缩卡里的运行时引擎状态（用户 2026-12-01 定案）：正常=绿、不可用=黄；
+   长中文要能折行，所以不用 inline-block/nowrap 的 .pill。 */
+.image-engine-status {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 8px 0 0;
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.image-engine-status.is-ok {
+  background: var(--surface-ok);
+  color: var(--ok);
+}
+.image-engine-status.is-warn {
+  background: var(--surface-warn);
+  color: var(--warn);
+}
 /* 机器人账号卡（2026-12-01 定案）：dsh / yunzai 两张子卡并排，窄屏自动一列。 */
 .robot-accounts {
   display: grid;

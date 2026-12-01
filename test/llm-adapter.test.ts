@@ -38,6 +38,8 @@ import {
   toChatMessages,
   toLlmError,
   toUpstreamRequestFromOptions,
+  toUpstreamRequestFromOptionsAsync,
+  imageCompressArgsOf,
   toWireBlocks,
   translateStream,
 } from "../src/llm-adapter.js";
@@ -851,6 +853,116 @@ describe("toUpstreamRequestFromOptions", () => {
     expect(req.tools).toEqual([
       { type: "function", function: { name: "read", description: "读", parameters: { type: "object" } } },
     ]);
+  });
+});
+
+describe("toUpstreamRequestFromOptionsAsync（出站图片压缩，用户 2026-12-01 定案）", () => {
+  const pngUrl = `data:image/png;base64,${Buffer.alloc(20_000, 7).toString("base64")}`;
+  const withImage = {
+    provider: AS_ONE_PROVIDER,
+    model: "auto",
+    messages: [
+      { role: "user", content: [{ type: "text", text: "看图" }, { type: "image_url", image_url: { url: pngUrl } }] },
+    ],
+  } as unknown as DshGenerateOptions;
+
+  const imageUrlOf = (req: { messages: Array<{ content?: unknown }> }): string =>
+    (req.messages[0]!.content as Array<{ type: string; image_url?: { url: string } }>).find(
+      (p) => p.type === "image_url",
+    )!.image_url!.url;
+
+  it("未传 compress（无 channel）→ 与同步版完全一致，不压", async () => {
+    const sync = toUpstreamRequestFromOptions(withImage);
+    const async_ = await toUpstreamRequestFromOptionsAsync(withImage);
+    expect(async_.messages).toEqual(sync.messages);
+  });
+
+  it("渠道开关关闭 → 图片原样（codearts 之外缺省关）", async () => {
+    const req = await toUpstreamRequestFromOptionsAsync(withImage, {
+      channel: "trae",
+      getSetting: () => null,
+    });
+    expect(imageUrlOf(req)).toBe(pngUrl);
+  });
+
+  it("渠道开关开启 + 注入编码器 → 换成 JPEG data URL", async () => {
+    const codec = {
+      async transcodeToJpeg(bytes: Uint8Array) {
+        // 省 80%：远高于 20% 阈值
+        return { bytes: new Uint8Array(Math.max(1, Math.floor(bytes.byteLength * 0.2))), width: 10, height: 10 };
+      },
+    };
+    const req = await toUpstreamRequestFromOptionsAsync(withImage, {
+      channel: "codearts",
+      getSetting: () => null,
+      codec,
+      logger: { warn: () => {}, info: () => {} },
+    });
+    const url = imageUrlOf(req);
+    expect(url.startsWith("data:image/jpeg;base64,")).toBe(true);
+    expect(Buffer.from(url.split(",")[1]!, "base64").byteLength).toBeLessThan(20_000);
+  });
+
+  it("maxDim / maxTotalBytes 透传到压缩层（B 缺陷回归）", async () => {
+    const seen: Array<{ maxDim: number; budget?: number }> = [];
+    const codec = {
+      async transcodeToJpeg(bytes: Uint8Array, mime: string, o: { maxDim: number; quality: number }) {
+        seen.push({ maxDim: o.maxDim });
+        return { bytes: new Uint8Array(Math.max(1, Math.floor(bytes.byteLength * 0.2))), width: 10, height: 10 };
+      },
+    };
+    await toUpstreamRequestFromOptionsAsync(withImage, {
+      channel: "codearts",
+      getSetting: (k) => (k === "image.compress.maxDim" ? "512" : null),
+      codec,
+      maxDim: 512, // 与设置表一致（装配层用 imageCompressConfigFrom 现读）
+      logger: { warn: () => {}, info: () => {} },
+    });
+    expect(seen[0]!.maxDim).toBe(512);
+  });
+
+  it("imageCompressArgsOf：从设置表现读 maxDim / maxTotalBytes（B 缺陷根因）", () => {
+    const settings = (k: string): string | null =>
+      ({ "image.compress.maxDim": "1024", "image.compress.maxTotalBytes": "2097152" })[k] ?? null;
+    const args = imageCompressArgsOf(settings, "codearts");
+    expect(args.channel).toBe("codearts");
+    expect(args.maxDim).toBe(1024);
+    expect(args.maxTotalBytes).toBe(2097152);
+    // logger 用全局 console（同一对象引用）→ 「jimp 不可用」的进程内去重才成立。
+    expect(args.logger).toBe(console);
+    // 缺省：1568 / 6 MiB
+    const defaults = imageCompressArgsOf(() => null, "codearts");
+    expect(defaults.maxDim).toBe(1568);
+    expect(defaults.maxTotalBytes).toBe(6 * 1024 * 1024);
+    // 未注入设置口 → {} = 不压缩（channel 缺失即不压）
+    expect(imageCompressArgsOf(undefined, "codearts")).toEqual({});
+  });
+
+  it("编码器缺失（codec:null）→ fail-open，图片原样", async () => {
+    const req = await toUpstreamRequestFromOptionsAsync(withImage, {
+      channel: "codearts",
+      getSetting: () => null,
+      codec: null,
+      logger: { warn: () => {}, info: () => {} },
+    });
+    expect(imageUrlOf(req)).toBe(pngUrl);
+  });
+
+  it("压缩层抛错也绝不影响请求（fail-open）", async () => {
+    // 注入一个必定抛错的编码器 —— 请求仍必须照常返回（图片原样）。
+    const throwingCodec = {
+      async transcodeToJpeg() {
+        throw new Error("codec boom");
+      },
+    };
+    const req = await toUpstreamRequestFromOptionsAsync(withImage, {
+      channel: "codearts",
+      getSetting: () => "1",
+      codec: throwingCodec,
+      logger: { warn: () => {}, info: () => {} },
+    });
+    expect(req.messages).toHaveLength(1);
+    expect(imageUrlOf(req)).toBe(pngUrl); // 单图层面 fail-open，原样保留
   });
 });
 
