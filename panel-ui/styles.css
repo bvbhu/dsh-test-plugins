@@ -5094,6 +5094,32 @@ body {
   white-space: normal;
   overflow-wrap: anywhere;
 }
+/* 候选项试听按钮（▶/⏸）；播放中高亮。 */
+.settings-suggestion-preview {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  margin-left: 6px;
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  background: var(--surface-input);
+  color: var(--text-soft);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+.settings-suggestion-preview:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.settings-suggestion-preview.is-playing {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
 .settings-picker-popover {
   max-height: min(420px, calc(100vh - 24px));
 }
@@ -5577,6 +5603,52 @@ body {
   justify-content: flex-end;
   gap: 8px;
   margin-top: 4px;
+  flex: 0 0 auto;
+}
+/* 任务 A（lead m09058）：弹层内容区独立滚动（80vh 上限由 PopoverField maxHeight 给定），
+   按钮区在滚动区外，任何滚动位置都可见。 */
+.modes-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.modes-checks {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+/* 任务 B（lead m09058）：绑定行 value 行（文本 + 复制按钮）与次要 id。 */
+.binding-readonly-value-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.binding-readonly-secondary {
+  font-size: 11px;
+  color: var(--text-soft, #5b6472);
+  overflow-wrap: anywhere;
+}
+.copy-btn {
+  flex: 0 0 auto;
+  font-size: 11px;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-layer, var(--surface));
+  color: var(--text-soft, #5b6472);
+  cursor: pointer;
+}
+.copy-btn:hover {
+  color: var(--text);
+  border-color: var(--accent, var(--border));
+}
+.copy-btn.is-copied {
+  color: var(--ok, #2e9e5b);
+  border-color: var(--ok, #2e9e5b);
 }
 
 .bot-file-library-card {
@@ -5697,6 +5769,44 @@ body {
     flex: 1 1 100%;
   }
   .bot-file-rename {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* 图片留存卡（用户 2026-12-02 定案）：两个数字输入并列排布，窄视口自动堆叠；
+ * 复用 .card/.setting-card/.input/.setting-card-intro，只有布局是新的。 */
+.bot-settings .media-keep-cols {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 16px;
+}
+.bot-settings .media-keep-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.bot-settings .media-keep-item > .k {
+  flex: 0 0 auto;
+  min-width: 96px;
+}
+.bot-settings .media-keep-control {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.bot-settings .media-keep-control .input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.bot-settings .media-keep-unit {
+  color: var(--text-soft, #8a93a3);
+  font-size: 12px;
+  white-space: nowrap;
+}
+@media (max-width: 640px) {
+  .bot-settings .media-keep-cols {
     grid-template-columns: 1fr;
   }
 }

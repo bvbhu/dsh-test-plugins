@@ -165,6 +165,37 @@ export interface SuggestionOption {
   label: string;
 }
 
+/**
+ * 候选值 → 可播放 URL 的解析（与服务端 chimeSoundOf 同口径，见 src/bot-notify-row.ts:502-514）：
+ * 内置音名 → /as-one/chime/sounds/<file>；http(s) URL 直接用；~/绝对路径交给服务端
+ * /as-one/chime/external 代播（expandHome 在服务端做，客户端只编码原文）；
+ * none/空/其它无法识别的值 → null（不出试听按钮）。
+ * ⚠️ 内置名→文件名映射与服务端 BUILTIN_SOUNDS（src/bot-notify-row.ts:71-79）同源，
+ * 服务端增删内置音时需同步此处。
+ */
+const BUILTIN_PREVIEW_SOUNDS: Record<string, string> = {
+  done: "chime-done.mp3",
+  question: "chime-question.mp3",
+  error: "chime-error.mp3",
+  bubble: "bubble-chime.wav",
+  ringtone: "turn-music-ringtone.mp3",
+  "notify-turn": "sound-notify-turn.wav",
+  "notify-intervention": "sound-notify-intervention.wav",
+};
+
+export function previewUrlOf(value: string): string | null {
+  const raw = value.trim();
+  if (raw === "") return null;
+  if (/^https?:\/\//i.test(raw)) return raw;
+  const builtin = BUILTIN_PREVIEW_SOUNDS[raw.toLowerCase()];
+  if (builtin !== undefined) return `/as-one/chime/sounds/${builtin}`;
+  // 绝对路径（含 ~ 开头与 Windows 盘符）：服务端 external 路由代播。
+  if (raw.startsWith("/") || raw.startsWith("~") || /^[a-zA-Z]:[\\/]/.test(raw)) {
+    return `/as-one/chime/external?path=${encodeURIComponent(raw)}`;
+  }
+  return null;
+}
+
 /** 可手填候选输入：取代原生 datalist。关闭态显示完整候选名，点击后进入编辑并允许任意
  *  路径；箭头/↓ 打开可搜索 portal 列表。存储始终使用 option.value（如 done），显示使用
  *  option.label（如「完成音 (opencode bip-bop)」，不会把显示文案写回配置。 */
@@ -192,6 +223,47 @@ export function SuggestionInput(props: {
   const optionsId = `${popoverId}-options`;
   const disabled = props.disabled === true || props.busy === true;
   const close = React.useCallback((): void => setOpen(false), []);
+  const [playingValue, setPlayingValue] = React.useState<string | null>(null);
+  const [previewError, setPreviewError] = React.useState<string | null>(null);
+  /** 全局单 audio（模块级懒建）：多个字段弹窗共用，保证同时只允许一个在播。 */
+  const previewAudioRef = React.useRef<HTMLAudioElement | null>(null);
+  const stopPreview = React.useCallback((): void => {
+    const audio = previewAudioRef.current;
+    if (audio !== null) {
+      audio.pause();
+      audio.removeAttribute("src");
+      audio.load();
+    }
+    previewAudioRef.current = null;
+    setPlayingValue(null);
+  }, []);
+  const togglePreview = React.useCallback((option: SuggestionOption): void => {
+    const url = previewUrlOf(option.value);
+    if (url === null) return;
+    stopPreview();
+    setPreviewError(null);
+    const audio = new Audio(url);
+    previewAudioRef.current = audio;
+    setPlayingValue(option.value);
+    const settle = (): void => {
+      if (previewAudioRef.current === audio) previewAudioRef.current = null;
+      setPlayingValue((current) => (current === option.value ? null : current));
+    };
+    audio.addEventListener("ended", settle);
+    audio.addEventListener("error", () => {
+      settle();
+      setPreviewError(`无法试听: ${option.label}`);
+    });
+    void audio.play().catch((error: unknown) => {
+      settle();
+      setPreviewError(`无法试听: ${error instanceof Error ? error.message : String(error)}`);
+    });
+  }, [stopPreview]);
+  // 离开弹窗（Esc/遮罩/切换字段）一律停播并把 src 置空；组件卸载同样兜底。
+  React.useEffect(() => {
+    if (!open) stopPreview();
+  }, [open, stopPreview]);
+  React.useEffect(() => () => stopPreview(), [stopPreview]);
   const selectedOption = props.suggestions.find((option) => option.value === props.value);
   const selectedIndex = props.suggestions.findIndex((option) => option.value === props.value);
   const display = selectedOption?.label ?? props.value;
@@ -365,11 +437,35 @@ export function SuggestionInput(props: {
                 {option.label !== option.value ? <span className="settings-select-option-desc">{option.value}</span> : null}
               </span>
               {option.value === props.value ? <span className="settings-suggestion-current">当前</span> : null}
+              {previewUrlOf(option.value) === null ? null : (
+                <button
+                  type="button"
+                  className={`settings-suggestion-preview${playingValue === option.value ? " is-playing" : ""}`}
+                  aria-label={`试听 ${option.label}`}
+                  aria-pressed={playingValue === option.value}
+                  title={playingValue === option.value ? "停止试听" : "试听"}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    togglePreview(option);
+                  }}
+                  onKeyDown={(event) => {
+                    // Space 触发试听且不冒泡（preventDefault 后不会触发原生 click，避免双触发与滚动）。
+                    if (event.key === " ") {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      togglePreview(option);
+                    }
+                  }}
+                >
+                  {playingValue === option.value ? "⏸" : "▶"}
+                </button>
+              )}
             </div>
           ))}
         </div>
         {filtered.length === 0 ? <div className="picker-status">没有匹配项；关闭弹层后点击输入框即可输入或粘贴任意路径。</div> : null}
         <div className="picker-status">↑↓ 选择 · Enter 填入 · Esc 关闭；点击字段可编辑任意路径</div>
+        {previewError === null ? null : <div className="picker-status is-error">{previewError}</div>}
       </PopoverField>
     </span>
   );

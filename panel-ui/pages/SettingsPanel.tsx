@@ -42,6 +42,7 @@ import {
 } from "./settings-rules";
 import type { CooldownRule, RuleGroups, TierRule, WindowProfileRow } from "./settings-rules";
 import { moveItemTo, insertIndexAt, outsideRect } from "../components/logical-model-dnd.js";
+import { sanitizeBoundedInt, BOT_SETTING_FIELDS } from "../../panel/constants.js";
 import { SettingsSelect, SuggestionInput } from "../components/SettingsSelect.js";
 import { PopoverField } from "../components/PopoverField.js";
 import { BotFileLibraryCard } from "../components/BotBindingTools.js";
@@ -426,12 +427,20 @@ type BindingDraftRow = BotBindingsRead["bindings"][number] & {
  *  改动先落草稿、点「保存绑定」才整表写回 bot-bindings.json（沿用既有保存路径）。 */
 function BindingRow(props: {
   row: BindingDraftRow;
+  /** 会话标题（任务 B）：由 loadSessionTitles 经 searchBotSessions 补全，取不到为空串。 */
+  sessionTitle?: string;
   onUnbind: (row: BindingDraftRow) => void;
   onModeChange: (row: BindingDraftRow, mode: BindingDraftRow["mode"]) => void;
+  onCopyError?: (message: string) => void;
 }): React.JSX.Element {
   const row = props.row;
   const kind = row.route.startsWith("group:") ? "group" : "private";
-  const number = kind === "group" ? row.route.slice(6) : row.route.slice(8);
+  // 任务 B（lead m09058）：目标列只显示「好友/群聊 + id 后 6 位」，完整 route 放 title。
+  const shortRoute = row.route.slice(-6);
+  const session = row.session.trim();
+  // 长 id 收敛为前 8 位 + …；完整值放 title 属性，复制按钮复制原值。
+  const shortSession = session === "" ? "" : session.length > 8 ? `${session.slice(0, 8)}…` : session;
+  const title = session === "" ? "" : (props.sessionTitle ?? "");
   const modeLabel =
     row.mode === "chat" ? "聊天" : row.mode === "group-assistant" ? "助理" : "超级助理";
   return (
@@ -439,15 +448,26 @@ function BindingRow(props: {
       <div className="binding-readonly-grid">
         <div className="binding-readonly-cell">
           <span className="binding-readonly-label">目标</span>
-          <span className="binding-readonly-value" title={row.route}>
-            {kind === "group" ? "群聊" : "好友"} {number}
-          </span>
+          <div className="binding-readonly-value-row">
+            <span className="binding-readonly-value" title={row.route}>
+              {kind === "group" ? "群聊" : "好友"} {shortRoute}
+            </span>
+            <CopyButton value={row.route} onError={props.onCopyError} />
+          </div>
         </div>
         <div className="binding-readonly-cell">
           <span className="binding-readonly-label">会话</span>
-          <span className="binding-readonly-value" title={row.session}>
-            {row.session.trim() === "" ? "（静默，不路由）" : row.session}
-          </span>
+          <div className="binding-readonly-value-row">
+            <span className="binding-readonly-value" title={row.session}>
+              {session === "" ? "（静默，不路由）" : title !== "" ? title : shortSession}
+            </span>
+            {session !== "" ? <CopyButton value={session} onError={props.onCopyError} /> : null}
+            {title !== "" && session !== "" ? (
+              <span className="binding-readonly-secondary" title={row.session}>
+                {shortSession}
+              </span>
+            ) : null}
+          </div>
         </div>
         <div className="binding-readonly-cell">
           <span className="binding-readonly-label">模式</span>
@@ -478,6 +498,57 @@ const BINDING_MODE_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "group-assistant", label: "助理" },
   { value: "personal-assistant", label: "超级助理" },
 ];
+
+/** 复制小按钮（任务 B，lead m09058）：navigator.clipboard 优先，失败降级
+ *  document.execCommand；成功后 1.2 秒内按钮文案变「已复制」。 */
+function CopyButton(props: { value: string; onError?: (message: string) => void }): React.JSX.Element {
+  const [copied, setCopied] = React.useState(false);
+  const timerRef = React.useRef<number | undefined>(undefined);
+  async function copy(): Promise<void> {
+    const value = props.value;
+    let ok = false;
+    try {
+      await navigator.clipboard.writeText(value);
+      ok = true;
+    } catch {
+      try {
+        const area = document.createElement("textarea");
+        area.value = value;
+        area.style.position = "fixed";
+        area.style.opacity = "0";
+        document.body.appendChild(area);
+        area.select();
+        ok = document.execCommand("copy");
+        document.body.removeChild(area);
+      } catch {
+        ok = false;
+      }
+    }
+    if (ok) {
+      setCopied(true);
+      if (timerRef.current !== undefined) window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => setCopied(false), 1200);
+    } else {
+      props.onError?.("复制失败：浏览器拒绝了剪贴板访问");
+    }
+  }
+  React.useEffect(
+    () => () => {
+      if (timerRef.current !== undefined) window.clearTimeout(timerRef.current);
+    },
+    [],
+  );
+  return (
+    <button
+      type="button"
+      className={copied ? "copy-btn is-copied" : "copy-btn"}
+      title="复制完整值"
+      onClick={() => void copy()}
+    >
+      {copied ? "已复制" : "复制"}
+    </button>
+  );
+}
 
 /** 通知接收目标只读投影（batch5 §F）：解析 bot.notify.targets JSON，坏值按空列表。 */
 function parseNotifyTargetsDisplay(raw: string): Array<{ kind: "private" | "group"; id: string }> {
@@ -563,6 +634,8 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   const [bindings, setBindings] = React.useState<BotBindingsRead | null>(null);
   const [bindingsDraft, setBindingsDraft] = React.useState<BindingDraftRow[]>([]);
   const [bindingsMsg, setBindingsMsg] = React.useState("");
+  // 任务 B（lead m09058）：绑定会话标题缓存（session id → title），由 searchBotSessions 补全。
+  const [sessionTitles, setSessionTitles] = React.useState<Record<string, string>>({});
   // 自动签到名单（用户 m17546 / task-57 重设计）：平铺全部账号，每行一个
   // 「自动签到」开关（初值 = 后端 enabled）+「删除账号」危险按钮；开关只改
   // 本地草稿，仍需点「保存名单」落盘（写 signin-ltuids.json）。
@@ -705,6 +778,25 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     return botData?.specs.find((spec) => !spec.hidden && spec.key === key);
   }
 
+  /** 会话标题补全（任务 B，lead m09058）：绑定只读返回没有 title 字段，用既有
+   *  searchBotSessions 按 session id 精确匹配补全（纯前端调用，不新增数据层方法）。 */
+  async function loadSessionTitles(rows: BindingDraftRow[]): Promise<void> {
+    const ids = Array.from(new Set(rows.map((r) => r.session.trim()).filter((s) => s !== "")));
+    if (ids.length === 0) {
+      setSessionTitles({});
+      return;
+    }
+    const lists = await Promise.all(
+      ids.map((id) => rendererApi.searchBotSessions(id).catch(() => [] as Array<{ id: string; title: string; workspace: string }>)),
+    );
+    const next: Record<string, string> = {};
+    ids.forEach((id, i) => {
+      const hit = lists[i]?.find((s) => s.id === id);
+      if (hit && hit.title.trim() !== "") next[id] = hit.title.trim();
+    });
+    setSessionTitles(next);
+  }
+
   /** 绑定表读取（只读展示；失败只在卡内提示）。用户 2026-12-01 批 2 定案：
    *  4 条 UI 测试草稿保留（绑定区仍要先能看到行长什么样），但它们只进本地草稿、
    *  页面已无保存入口，因此不会再落盘。 */
@@ -713,8 +805,10 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
       const r = await rendererApi.getBotBindings();
       setBindings(r);
       if (r.bindings.length > 0) {
-        setBindingsDraft(r.bindings.map((b) => ({ ...b, wakeWords: [...b.wakeWords] }) as BindingDraftRow));
+        const realRows = r.bindings.map((b) => ({ ...b, wakeWords: [...b.wakeWords] }) as BindingDraftRow);
+        setBindingsDraft(realRows);
         setBindingsMsg("");
+        void loadSessionTitles(realRows);
         return;
       }
       // 用户 2026-12-01 定案：绑定区重做前先填 3–4 条测试数据供查看。
@@ -1070,6 +1164,31 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
         out["bot.mhy"]["bot.mhy.signin.time"] = display;
         out["bot.mhy"]["bot.mhy.signin.enabled"] = "1";
       }
+    }
+    // 图片留存（用户 2026-12-02 定案）：count 0–100000、days 0–3650 整数，0 = 不限；
+    // 非法/越界回落默认值。React 状态异步，这里直接在 payload 里覆盖草稿值，
+    // 不先 setBotValue 再读 draft（同 rulesFields 的教训）。默认值取 constants
+    // 登记表（SettingSpec 契约不带 def）。
+    const mediaOrig = botData.sections["bot.media"] ?? {};
+    const mediaCountDef = BOT_SETTING_FIELDS.find((s) => s.key === "bot.media.keep.count")?.def ?? "200";
+    const mediaDaysDef = BOT_SETTING_FIELDS.find((s) => s.key === "bot.media.keep.days")?.def ?? "0";
+    const mediaCount = sanitizeBoundedInt(
+      botDraft["bot.media"]?.["bot.media.keep.count"] ?? "",
+      mediaCountDef,
+      0,
+      100000,
+    );
+    const mediaDays = sanitizeBoundedInt(
+      botDraft["bot.media"]?.["bot.media.keep.days"] ?? "",
+      mediaDaysDef,
+      0,
+      3650,
+    );
+    if (mediaCount !== (mediaOrig["bot.media.keep.count"] ?? "200")) {
+      (out["bot.media"] ??= {})["bot.media.keep.count"] = mediaCount;
+    }
+    if (mediaDays !== (mediaOrig["bot.media.keep.days"] ?? "0")) {
+      (out["bot.media"] ??= {})["bot.media.keep.days"] = mediaDays;
     }
     return out;
   }
@@ -2267,6 +2386,62 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                       空 = 不自动建会话；填了根目录后，未绑定的聊天会按 <code>&lt;根&gt;/dsh</code>、<code>&lt;根&gt;/yunzai</code> 自动建会话。
                     </p>
                   </section>
+                  {/* 图片留存（用户 2026-12-02 定案）：bot.media.keep.count / bot.media.keep.days，
+                      src/bot-channel-row.ts 的 pruneMediaDir 读取（compact-fix 落地）。
+                      bot tab 此前没有媒体/文件分组，就近挂在「机器人账号」卡之后；
+                      保存走既有 setBotValue 草稿 + saveBot 通道，非法值回落默认。 */}
+                  <section id="bot-media" className="card setting-card">
+                    <div className="card-head"><h2>图片留存</h2></div>
+                    <div className="media-keep-cols">
+                      <label className="media-keep-item">
+                        <span className="k">图片最大张数</span>
+                        <span className="v media-keep-control">
+                          <input
+                            className="input"
+                            type="number"
+                            min={0}
+                            max={100000}
+                            step={1}
+                            value={botDraft["bot.media"]?.["bot.media.keep.count"] ?? "200"}
+                            disabled={busy}
+                            onChange={(ev) =>
+                              setBotValue(
+                                "bot.media",
+                                botSpec("bot.media.keep.count")!,
+                                ev.target.value,
+                              )
+                            }
+                          />
+                          <span className="media-keep-unit">张</span>
+                        </span>
+                      </label>
+                      <label className="media-keep-item">
+                        <span className="k">图片最长保留天数</span>
+                        <span className="v media-keep-control">
+                          <input
+                            className="input"
+                            type="number"
+                            min={0}
+                            max={3650}
+                            step={1}
+                            value={botDraft["bot.media"]?.["bot.media.keep.days"] ?? "0"}
+                            disabled={busy}
+                            onChange={(ev) =>
+                              setBotValue(
+                                "bot.media",
+                                botSpec("bot.media.keep.days")!,
+                                ev.target.value,
+                              )
+                            }
+                          />
+                          <span className="media-keep-unit">天</span>
+                        </span>
+                      </label>
+                    </div>
+                    <p className="setting-card-intro">
+                      图片保存在 ~/.as-one/media；超过「最大张数」时先删最早的；填 0 表示该维度不限。
+                    </p>
+                  </section>
                   {/* 主人绑定（batch5 §F）：bot.owner.openid 读写都在 bot_setting；页面只显示
                       当前主人 + 「解除主人绑定」一个写口（confirm → 写空串 → 刷新），
                       同时只读列出 bot.notify.targets，方便判断「谁是主人、通知发到哪」。 */}
@@ -2418,7 +2593,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                               <span className="signin-account-title">
                                 米游社 {acc.ltuid}
                                 {acc.nick !== null && acc.nick !== "" ? `（${acc.nick}）` : ""}
-                                {acc.qq !== null && acc.qq !== "" ? ` · QQ ${acc.qq}` : ""}
                               </span>
                               <label className="signin-toggle">
                                 <input
@@ -2510,14 +2684,16 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                         onClose={() => setModeEdit(null)}
                         className="bot-popover modes-popover"
                         minWidth={560}
-                        maxHeight={480}
+                        maxHeight={Math.max(320, Math.round(window.innerHeight * 0.8))}
                       >
                         <div className="modes-form">
-                          <label className="modes-field">
-                            <span>聊天 · 说明（{modeEdit.chat.length} 字）</span>
+                          {/* 任务 A（lead m09058）：内容区独立滚动，按钮区常驻底部不随滚动。 */}
+                          <div className="modes-scroll">
+                            <label className="modes-field">
+                              <span>聊天 · 说明（{modeEdit.chat.length} 字）</span>
                             <textarea
                               className="input"
-                              rows={5}
+                              rows={4}
                               value={modeEdit.chat}
                               onChange={(ev) =>
                                 setModeEdit((e) => (e ? { ...e, chat: ev.target.value } : e))
@@ -2528,7 +2704,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                             <span>助理 · 说明（{modeEdit.assistant.length} 字）</span>
                             <textarea
                               className="input"
-                              rows={5}
+                              rows={4}
                               value={modeEdit.assistant}
                               onChange={(ev) =>
                                 setModeEdit((e) => (e ? { ...e, assistant: ev.target.value } : e))
@@ -2539,18 +2715,19 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                             <span>超级助理 · 说明（{modeEdit.super.length} 字）</span>
                             <textarea
                               className="input"
-                              rows={5}
+                              rows={4}
                               value={modeEdit.super}
                               onChange={(ev) =>
                                 setModeEdit((e) => (e ? { ...e, super: ev.target.value } : e))
                               }
                             />
                           </label>
-                          <label className="setting-check">
-                            <input
-                              type="checkbox"
-                              className="checkInput"
-                              checked={modeEdit.assistantInject}
+                          <div className="modes-checks">
+                            <label className="setting-check">
+                              <input
+                                type="checkbox"
+                                className="checkInput"
+                                checked={modeEdit.assistantInject}
                               onChange={(ev) =>
                                 setModeEdit((e) => (e ? { ...e, assistantInject: ev.target.checked } : e))
                               }
@@ -2568,6 +2745,8 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                             />
                             超级助理 · 注入人设
                           </label>
+                          </div>
+                          </div>
                           <div className="modes-actions">
                             <button type="button" className="rowBtn" onClick={() => setModeEdit(null)}>
                               取消
@@ -2627,7 +2806,14 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                         {bindingsDraft.length > 0 ? (
                           <ul className="binding-list">
                             {bindingsDraft.map((row, i) => (
-                              <BindingRow key={i} row={row} onUnbind={(r) => void unbindBinding(r)} onModeChange={setBindingMode} />
+                              <BindingRow
+                                key={i}
+                                row={row}
+                                sessionTitle={sessionTitles[row.session.trim()] ?? ""}
+                                onUnbind={(r) => void unbindBinding(r)}
+                                onModeChange={setBindingMode}
+                                onCopyError={(message) => setBindingsMsg(message)}
+                              />
                             ))}
                           </ul>
                         ) : (

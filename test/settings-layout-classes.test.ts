@@ -132,13 +132,14 @@ describe("设置页长标签卡片布局类", () => {
 
   it("目标/会话选择器随绑定只读化下线，旧交互不再回归（2026-11-30 → 2026-12-01 批 2）", () => {
     // 组合目标选择器与会话选择器只服务绑定编辑行；页面只读后一并移除。
+    // 注意：rendererApi.searchBotSessions 在任务 B（lead m09058）里被重新合法
+    // 使用——只读模式下用它按 session id 补全会话标题，不属于旧选择器交互。
     for (const gone of [
       "function TargetPicker",
       "function SessionPicker",
       "TargetPicker",
       "SessionPicker",
       "rendererApi.listBotTargets()",
-      "rendererApi.searchBotSessions",
       "targetChoices",
       "sessionWorkspaceLabel",
       "不选择（静默）",
@@ -535,9 +536,11 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).toContain("保存名单");
     expect(panelTs).toContain("function saveSigninLtuids");
     expect(panelTs).toContain("rendererApi.saveSigninLtuids(ltuids)");
-    // 每行：账号标题（米游社 ltuid + 昵称 + QQ）+「自动签到」开关（初值=enabled，
-    // 切换只改本地草稿）+「删除账号」危险按钮。
+    // 每行：账号标题（米游社 ltuid + 昵称）+「自动签到」开关（初值=enabled，
+    // 切换只改本地草稿）+「删除账号」危险按钮。QQ 号不显示（数据层该字段是
+    // bot 自己的 QQ，与米游社账号无对应关系，lead 2026-12-02 定案只改渲染）。
     expect(panelTs).toContain("米游社 {acc.ltuid}");
+    expect(panelTs).not.toContain("· QQ ${acc.qq}");
     expect(panelTs).toContain("checked={signinEnabledDraft[acc.ltuid] === true}");
     expect(panelTs).toContain("function switchSigninEnabled");
     expect(panelTs).toContain("className=\"rowBtn danger\"");
@@ -558,6 +561,31 @@ describe("设置页长标签卡片布局类", () => {
     expect(css).toContain(".signin-account-title");
     expect(css).toContain(".signin-toggle");
     expect(css).toContain(".signin-advanced");
+  });
+
+  it("任务 A/B（lead m09058）：模式说明弹层竖排滚动 + 绑定表标题/短 id/复制按钮", () => {
+    // 任务 A：内容区独立滚动（80vh 上限），textarea rows=4，注入人设单独一组，
+    // 按钮区在滚动区外。
+    expect(panelTs).toContain("className=\"modes-scroll\"");
+    expect(panelTs).toContain("className=\"modes-checks\"");
+    expect(panelTs).toContain("maxHeight={Math.max(320, Math.round(window.innerHeight * 0.8))}");
+    expect(panelTs).toContain("rows={4}");
+    expect(panelTs).not.toContain("rows={5}");
+    expect(css).toContain(".modes-scroll {");
+    expect(css).toContain(".modes-checks {");
+    // 任务 B：会话列优先标题（searchBotSessions 补全），长 id 前 8 位 + …，
+    // 目标列 id 后 6 位，长/短 id 各带复制按钮。
+    expect(panelTs).toContain("function loadSessionTitles");
+    expect(panelTs).toContain("rendererApi.searchBotSessions(id)");
+    expect(panelTs).toContain("sessionTitle={sessionTitles[row.session.trim()] ?? \"\"}");
+    expect(panelTs).toContain("row.route.slice(-6)");
+    expect(panelTs).toContain("session.length > 8 ? `${session.slice(0, 8)}…` : session");
+    expect(panelTs).toContain("<CopyButton value={row.route}");
+    expect(panelTs).toContain("<CopyButton value={session}");
+    expect(panelTs).toContain("function CopyButton");
+    expect(css).toContain(".binding-readonly-value-row {");
+    expect(css).toContain(".binding-readonly-secondary {");
+    expect(css).toContain(".copy-btn {");
   });
 
   it("图片压缩（image 段）在设置页有渲染入口且能进 client 产物", () => {
@@ -586,5 +614,32 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelHostTs).toContain("from \"@as-one/panel-ui\"");
     expect(panelIndexTs).toContain("./pages/SettingsPage");
     expect(panelIndexTs).toContain("./pages/SettingsPanel");
+  });
+
+  it("图片留存（用户 2026-12-02 定案）：bot.media.keep.* 登记 + 页面卡片 + 有界整数校验", () => {
+    const constants = readFileSync(join(here, "..", "panel", "constants.ts"), "utf8");
+    // constants 登记表：两键、默认值、范围。
+    expect(constants).toContain('key: "bot.media.keep.count"');
+    expect(constants).toContain('key: "bot.media.keep.days"');
+    expect(constants).toContain('label: "图片最大张数"');
+    expect(constants).toContain('label: "图片最长保留天数"');
+    expect(constants).toContain('min: 0');
+    expect(constants).toContain('max: 100000');
+    expect(constants).toContain('max: 3650');
+    // 校验纯函数在 constants（行为另见 panel/media-keep.test.ts）。
+    expect(constants).toContain("export function sanitizeBoundedInt");
+    // 页面卡片：两个 number 输入 + 单位 + 说明文案，保存走 setBotValue 草稿通道。
+    expect(panelTs).toContain('id="bot-media"');
+    expect(panelTs).toContain("图片留存");
+    expect(panelTs).toContain('type="number"');
+    expect(panelTs).toContain("min={0}");
+    expect(panelTs).toContain("step={1}");
+    expect(panelTs).toContain('botSpec("bot.media.keep.count")!');
+    expect(panelTs).toContain('botSpec("bot.media.keep.days")!');
+    expect(panelTs).toContain("图片保存在 ~/.as-one/media；超过「最大张数」时先删最早的；填 0 表示该维度不限。");
+    expect(panelTs).toContain("sanitizeBoundedInt(");
+    // CSS：两个输入并列，窄视口自动堆叠。
+    expect(css).toContain(".media-keep-cols {");
+    expect(css).toContain(".media-keep-unit {");
   });
 });

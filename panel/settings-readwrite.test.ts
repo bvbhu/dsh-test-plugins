@@ -158,11 +158,15 @@ describe("bot_setting 读写", () => {
       "bot.channel",
       "bot.chat",
       "bot.chime",
+      "bot.media",
       "bot.mhy",
       "bot.mode",
       "bot.notify",
       "bot.owner",
     ]);
+    // 图片留存（用户 2026-12-02 定案）：两键落在 bot.media 段，默认值回显。
+    expect(read.sections["bot.media"]?.["bot.media.keep.count"]).toBe("200");
+    expect(read.sections["bot.media"]?.["bot.media.keep.days"]).toBe("0");
     // 每个值都能在「它所属的两段段名」下取回——这是 UI 的实际读取路径。
     expect(read.sections["bot.mhy"]?.["bot.mhy.yunzai.port"]).toBe("2537");
     // 通知多目标替代旧单 QQ 设置（m08493）；默认 JSON 数组，不再显示 owner 语义。
