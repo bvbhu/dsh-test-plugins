@@ -4757,6 +4757,35 @@ body {
   flex-wrap: wrap;
   gap: 10px;
 }
+/* 新增绑定内联表单（lead m10128）：三段横排（目标/会话/档位），不弹模态。 */
+.binding-add-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 10px;
+  border: 1px solid var(--border, #ccc);
+  border-radius: 6px;
+}
+.binding-add-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.binding-add-head > span {
+  flex: 0 0 auto;
+  font-size: 12px;
+  color: var(--text-soft, #888);
+}
+.binding-add-head .input {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+.binding-add-head .settings-select {
+  flex: 1 1 160px;
+  min-width: 0;
+}
 /* 会话选择器（用户 m04768 定案）：输入框 + 浏览按钮 + 绝对定位下拉。 */
 .session-field {
   position: relative;
@@ -5477,6 +5506,24 @@ body {
   margin: 0;
   padding: 0;
   list-style: none;
+}
+/* 通知目标行：label + 复制按钮同行（用户 2026-12-02 23:24 定案）。 */
+.bot-owner-targets li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.bot-owner-targets li > .setting-key {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+/* 刷新昵称按钮区（用户 2026-12-02 23:24 定案）：按钮 + 结果提示一行。 */
+.bot-owner-refresh {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
 }
 
 /* 自动签到名单（§C2）：账号一行 + 其下游戏 UID 一行。 */

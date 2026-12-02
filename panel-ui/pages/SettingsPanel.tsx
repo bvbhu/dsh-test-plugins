@@ -51,6 +51,9 @@ import type {
   BotFileEntry,
   BotFileKind,
   BotSettingsRead,
+  BotSessionMode,
+  BotTargetList,
+  BotWorkspaceEntry,
   DeploymentItem,
   LogicalModelGroup,
   RequestLogContentMode,
@@ -434,9 +437,10 @@ function BindingRow(props: {
   onCopyError?: (message: string) => void;
 }): React.JSX.Element {
   const row = props.row;
-  const kind = row.route.startsWith("group:") ? "group" : "private";
-  // 任务 B（lead m09058）：目标列只显示「好友/群聊 + id 后 6 位」，完整 route 放 title。
-  const shortRoute = row.route.slice(-6);
+  // 昵称投影（用户 2026-12-02 23:24 定案）：后端下发 target_label（昵称优先、
+  // 回落短标识；查不到为空串）。空串/缺失 → 「—」，不显示问号占位。
+  const rawTargetLabel = (row.target_label ?? "").trim();
+  const targetLabel = rawTargetLabel !== "" ? rawTargetLabel : "—";
   const session = row.session.trim();
   // 长 id 收敛为前 8 位 + …；完整值放 title 属性，复制按钮复制原值。
   const shortSession = session === "" ? "" : session.length > 8 ? `${session.slice(0, 8)}…` : session;
@@ -450,7 +454,7 @@ function BindingRow(props: {
           <span className="binding-readonly-label">目标</span>
           <div className="binding-readonly-value-row">
             <span className="binding-readonly-value" title={row.route}>
-              {kind === "group" ? "群聊" : "好友"} {shortRoute}
+              {targetLabel}
             </span>
             <CopyButton value={row.route} onError={props.onCopyError} />
           </div>
@@ -634,6 +638,30 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   const [bindings, setBindings] = React.useState<BotBindingsRead | null>(null);
   const [bindingsDraft, setBindingsDraft] = React.useState<BindingDraftRow[]>([]);
   const [bindingsMsg, setBindingsMsg] = React.useState("");
+  // 新增绑定（lead m10128 / 用户 2026-12-03 定案）：面板内直接建 route → 会话 + 档位
+  // 的绑定，不再依赖 QQ `#绑定` 指令。目标来自 listBotTargets()（昵称显示），
+  // 返回空/失败降级手工输入 openid；会话二选一（选已有 / 新建走 createAndBindBotSession）。
+  const [newBindingOpen, setAddBindingOpen] = React.useState(false);
+  const [targetList, setTargetList] = React.useState<BotTargetList | null>(null);
+  const [targetsLoading, setTargetsLoading] = React.useState(false);
+  const [addTargetKind, setAddTargetKind] = React.useState<"private" | "group">("private");
+  const [addTargetId, setAddTargetId] = React.useState("");
+  const [addTargetManual, setAddTargetManual] = React.useState(false);
+  const [addSessionSource, setAddSessionSource] = React.useState<"existing" | "new">("existing");
+  const [existingSessions, setExistingSessions] = React.useState<Array<{ id: string; title: string; workspace: string }>>([]);
+  const [existingQuery, setExistingQuery] = React.useState("");
+  const [existingSessionId, setExistingSessionId] = React.useState("");
+  const [newTitle, setNewTitle] = React.useState("");
+  const [newLocationKind, setNewLocationKind] = React.useState<"workspace" | "cwd">("cwd");
+  const [newPath, setNewPath] = React.useState("");
+  const [workspaces, setWorkspaces] = React.useState<BotWorkspaceEntry[]>([]);
+  const [addMode, setAddMode] = React.useState<BotSessionMode>("chat");
+  const [creating, setCreating] = React.useState(false);
+  const [newBindingMsg, setAddBindingMsg] = React.useState("");
+  // 昵称刷新（用户 2026-12-02 23:24 定案）：refreshBotIdentities 强制回查已知
+  // openid，10 QPS 串行限速，目标多时会慢；进行中禁用按钮，不加超时放弃。
+  const [identityRefreshing, setIdentityRefreshing] = React.useState(false);
+  const [identityMsg, setIdentityMsg] = React.useState("");
   // 任务 B（lead m09058）：绑定会话标题缓存（session id → title），由 searchBotSessions 补全。
   const [sessionTitles, setSessionTitles] = React.useState<Record<string, string>>({});
   // 自动签到名单（用户 m17546 / task-57 重设计）：平铺全部账号，每行一个
@@ -871,6 +899,115 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     }
   }
 
+  /** 新增绑定（lead m10128）：打开内联表单即拉 SL 好友/群列表 + 工作区列表；
+   *  两者任一失败都不阻塞表单（目标降级手输、工作区列表为空时只能选 cwd）。 */
+  async function loadNewBindingData(): Promise<void> {
+    setTargetsLoading(true);
+    try {
+      const [targets, ws] = await Promise.all([rendererApi.listBotTargets(), rendererApi.listBotWorkspaces()]);
+      setTargetList(targets);
+      setWorkspaces(ws);
+    } catch (e) {
+      setTargetList(null);
+      setAddBindingMsg(`读取 SL 列表失败:${errText(e)}（目标可手工填写 openid）`);
+    } finally {
+      setTargetsLoading(false);
+    }
+  }
+
+  function openNewBinding(): void {
+    setAddBindingOpen(true);
+    setAddBindingMsg("");
+    setAddTargetId("");
+    setAddTargetManual(false);
+    setAddSessionSource("existing");
+    setExistingSessions([]);
+    setExistingQuery("");
+    setExistingSessionId("");
+    setNewTitle("");
+    setNewPath("");
+    setAddMode("chat");
+    void loadNewBindingData();
+  }
+
+  function closeAddBinding(): void {
+    setAddBindingOpen(false);
+    setAddBindingMsg("");
+  }
+
+  /** 已有会话搜索：searchBotSessions 空 query 返回空（src/bot-bindings.ts:631），
+   *  必须先输关键词再搜；结果进下拉供选择。 */
+  async function searchExistingSessions(): Promise<void> {
+    const q = existingQuery.trim();
+    if (q === "") {
+      setExistingSessions([]);
+      setExistingSessionId("");
+      setAddBindingMsg("请先输入会话标题或 ID 关键词");
+      return;
+    }
+    try {
+      const rows = await rendererApi.searchBotSessions(q);
+      setExistingSessions(rows);
+      setExistingSessionId("");
+      if (rows.length === 0) setAddBindingMsg("没有匹配的会话（标题/ID 子串）");
+    } catch (e) {
+      setExistingSessions([]);
+      setAddBindingMsg(`搜索会话失败:${errText(e)}`);
+    }
+  }
+
+  /** 新增绑定保存：选已有会话走 bindBotSession（只绑定不建会话）；新建走
+   *  createAndBindBotSession（创建 + 原子绑定当前 route）。后端 error 原文透出。 */
+  async function submitNewBinding(): Promise<void> {
+    const id = addTargetId.trim();
+    const route = addTargetKind === "private" ? `private:${id}` : `group:${id}`;
+    if (!/^(private|group):.+$/.test(route)) {
+      setAddBindingMsg("请选择或填写目标 openid（好友/群）");
+      return;
+    }
+    if (addSessionSource === "existing" && existingSessionId.trim() === "") {
+      setAddBindingMsg("请选择已有会话");
+      return;
+    }
+    if (addSessionSource === "new" && newPath.trim() === "") {
+      setAddBindingMsg("请填写会话位置（已有目录）");
+      return;
+    }
+    const binding = { route, mode: addMode };
+    setCreating(true);
+    setAddBindingMsg("");
+    try {
+      let r;
+      if (addSessionSource === "existing") {
+        r = await rendererApi.bindBotSession({ sessionId: existingSessionId.trim(), binding, route });
+      } else {
+        r = await rendererApi.createAndBindBotSession({
+          title: newTitle.trim() || undefined,
+          mode: addMode,
+          location: { kind: newLocationKind, path: newPath.trim() },
+          binding,
+          route,
+        });
+      }
+      if (!r.ok) {
+        // 两条写路径返回形状不同（ApiResult.message / BotSessionCreateResult.error），
+        // 后端原文一律透出，不吞。
+        const detail = ("error" in r ? r.error : undefined) || ("message" in r ? r.message : undefined) || "新增绑定失败";
+        throw new Error(String(detail));
+      }
+      setAddBindingMsg(
+        r.warning ? `已创建会话（标题未生效）:${r.warning}；绑定「${route}」` : `已新增绑定「${route}」`,
+      );
+      await loadBindings();
+      closeAddBinding();
+    } catch (e) {
+      // 后端 error 原文不吞（保存失败/位置校验失败/绑定表读取失败都在 message 里）。
+      setAddBindingMsg(`新增绑定失败:${errText(e)}`);
+    } finally {
+      setCreating(false);
+    }
+  }
+
   /** 文件库读取（单类型失败不阻塞其它类型；task-15 绑定选择器依赖）。 */  async function refreshBotFiles(kind: BotFileKind): Promise<void> {
     try {
       const files = await rendererApi.listBotFiles(kind);
@@ -981,6 +1118,42 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
       setMsg("已解除主人绑定");
     } catch (e) {
       setErr(`解除主人绑定失败:${errText(e)}`);
+    }
+  }
+
+  /** 刷新昵称（用户 2026-12-02 23:24 定案）：强制回查已知 openid，忽略 TTL；
+   *  成功后重拉 getBotSettings + getBotBindings，让主人卡与绑定表即时显示新昵称。
+   *  后端 10 QPS 串行限速，目标多时会慢——前端不加超时放弃，如实透出结果。 */
+  async function refreshIdentities(): Promise<void> {
+    if (identityRefreshing) return;
+    setIdentityRefreshing(true);
+    setIdentityMsg("");
+    let refreshedCount: number;
+    let failedCount: number;
+    try {
+      const r = await rendererApi.refreshBotIdentities();
+      refreshedCount = r.refreshed;
+      failedCount = r.failed;
+    } catch (e) {
+      // IPC 断开 / 后端不可达：catch 住按「后端未响应」提示，不留 unhandled rejection。
+      setIdentityMsg(`后端未响应:${errText(e)}`);
+      setIdentityRefreshing(false);
+      return;
+    }
+    if (failedCount > 0) {
+      setIdentityMsg(`刷新 ${refreshedCount} 个，失败 ${failedCount} 个`);
+    } else {
+      setIdentityMsg(`已刷新 ${refreshedCount} 个昵称`);
+    }
+    try {
+      await loadBot();
+      await loadBindings();
+    } catch (e) {
+      // 刷新本身已成功，只是重拉失败——与「刷新本身失败」区分开。
+      setIdentityMsg(`昵称已刷新，但重拉设置/绑定失败:${errText(e)}`);
+    } finally {
+      // 部分失败（failed > 0）或重拉失败都不把按钮卡在「刷新中…」。
+      setIdentityRefreshing(false);
     }
   }
 
@@ -2160,8 +2333,28 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
 
   /** 主人 openid（batch5 §F；bot.owner.openid，认主由 QQ 私聊 `#绑定` 写入）。 */
   const ownerOpenId = (botDraft["bot.owner"]?.["bot.owner.openid"] ?? "").trim();
+  /** 主人昵称投影（用户 2026-12-02 23:24 定案）：后端 getBotSettings 下发 owner.label
+   *  （昵称优先、回落短标识；查不到为空串）。label 空串不是 nullish，必须先 trim
+   *  再判空，否则「—」会渲染成一片空白；后端未下发 owner 时才回落 openid 短显示。 */
+  const ownerLabelRaw = botData?.owner?.label?.trim();
+  const ownerLabel =
+    ownerLabelRaw !== ""
+      ? ownerLabelRaw
+      : ownerOpenId !== ""
+        ? `好友 ${ownerOpenId.slice(-6)}`
+        : "未绑定";
   /** 通知接收目标只读投影（bot.notify.targets，JSON 数组）。 */
   const notifyTargets = parseNotifyTargetsDisplay(botDraft["bot.notify"]?.["bot.notify.targets"] ?? "");
+  /** 通知目标昵称投影（用户 2026-12-02 23:24 定案）：后端 notifyTargets 带 label
+   *  （查不到为空串）；按 openid 查后端 label，空串/未下发时回落按 kind + 后 6 位短标识。 */
+  const backendTargetLabels = new Map(
+    (botData?.notifyTargets ?? []).map((t) => [t.openid, t.label.trim()] as const),
+  );
+  const notifyTargetRows: Array<{ openid: string; label: string }> = notifyTargets.map((t) => {
+    const label = backendTargetLabels.get(t.id);
+    const fallback = t.kind === "group" ? `群 ${t.id.slice(-6)}` : `好友 ${t.id.slice(-6)}`;
+    return { openid: t.id, label: label !== undefined && label !== "" ? label : fallback };
+  });
   /** yunzai 进程状态行（batch5 §G；compact-fix 写入 bot.mhy.yunzai.status，空=不显示）。 */
   const yunzaiStatus = (botDraft["bot.mhy"]?.["bot.mhy.yunzai.status"] ?? "").trim();
 
@@ -2451,7 +2644,12 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                       <span className="k">当前主人</span>
                       <span className="v">
                         <span className="bot-owner-value">
-                          <code className="setting-key">{ownerOpenId || "未绑定"}</code>
+                          <code className="setting-key" title={ownerOpenId}>
+                            {ownerLabel}
+                          </code>
+                          {ownerOpenId !== "" ? (
+                            <CopyButton value={ownerOpenId} onError={(m) => setBindingsMsg(m)} />
+                          ) : null}
                           <span className={`pill${ownerOpenId !== "" ? " ok" : ""}`}>
                             {ownerOpenId !== "" ? "已绑定" : "未绑定"}
                           </span>
@@ -2473,17 +2671,29 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                       解绑后，下一位在私聊发 <code>#绑定 &lt;one_api_key&gt;</code> 的人即成为新主人（安全校验沿用既有认主流程）。
                     </p>
                     <div className="card-subhead"><h3>通知接收目标</h3></div>
-                    {notifyTargets.length > 0 ? (
+                    {notifyTargetRows.length > 0 ? (
                       <ul className="bot-owner-targets">
-                        {notifyTargets.map((t, i) => (
+                        {notifyTargetRows.map((t, i) => (
                           <li key={i}>
-                            {t.kind === "group" ? "群" : "私聊"} <code className="setting-key">{t.id}</code>
+                            <code className="setting-key" title={t.openid}>{t.label}</code>
+                            <CopyButton value={t.openid} onError={(m) => setBindingsMsg(m)} />
                           </li>
                         ))}
                       </ul>
                     ) : (
                       <div className="hint">暂无通知目标（bot.notify.targets 为空）。</div>
                     )}
+                    <div className="bot-owner-refresh">
+                      <button
+                        type="button"
+                        className="rowBtn"
+                        disabled={identityRefreshing}
+                        onClick={() => void refreshIdentities()}
+                      >
+                        {identityRefreshing ? "刷新中…" : "刷新昵称"}
+                      </button>
+                      {identityMsg ? <span className="hint">{identityMsg}</span> : null}
+                    </div>
                   </section>
                   {/* 全局通知接收目标卡已整体移除（用户 2026-12-01 EditHere 标注 8）：
                       bot.notify.targets 仍由后端读取，改由 QQ `#绑定` 命令自动登记。 */}
@@ -2824,6 +3034,157 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                             <button type="button" className="primaryButton" disabled={busy} onClick={() => void saveBindingModes()}>
                               保存绑定模式
                             </button>
+                            <button type="button" className="rowBtn" onClick={openNewBinding}>
+                              新增绑定
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="binding-actions">
+                            <button type="button" className="rowBtn" onClick={openNewBinding}>
+                              新增绑定
+                            </button>
+                          </div>
+                        )}
+                        {newBindingOpen ? (
+                          <div className="binding-add-form">
+                            <div className="binding-add-head">
+                              <span>目标</span>
+                              <label className="setting-check">
+                                <input
+                                  type="radio"
+                                  name="addTargetKind"
+                                  checked={addTargetKind === "private"}
+                                  onChange={() => { setAddTargetKind("private"); setAddTargetId(""); }}
+                                />
+                                好友
+                              </label>
+                              <label className="setting-check">
+                                <input
+                                  type="radio"
+                                  name="addTargetKind"
+                                  checked={addTargetKind === "group"}
+                                  onChange={() => { setAddTargetKind("group"); setAddTargetId(""); }}
+                                />
+                                群
+                              </label>
+                              {targetList && targetList.connected && (addTargetKind === "private" ? targetList.friends.length > 0 : targetList.groups.length > 0) ? (
+                                <SettingsSelect
+                                  label="目标"
+                                  value={addTargetId}
+                                  busy={targetsLoading}
+                                  className="binding-add-target-select"
+                                  emptyLabel="选择好友/群"
+                                  options={addTargetKind === "private"
+                                    ? targetList.friends.map((f) => ({ value: f.id, label: f.name, shortLabel: f.name, description: `好友 · remark ${f.remark || "无"}` }))
+                                    : targetList.groups.map((g) => ({ value: g.id, label: g.name, shortLabel: g.name, description: `群 · remark ${g.remark || "无"}` }))}
+                                  onChange={(next) => { setAddTargetId(next); setAddTargetManual(false); setAddBindingMsg(""); }}
+                                />
+                              ) : (
+                                <input
+                                  className="input"
+                                  placeholder="手工填写 openid（好友/群）"
+                                  value={addTargetId}
+                                  onChange={(e) => { setAddTargetId(e.target.value); setAddTargetManual(true); setAddBindingMsg(""); }}
+                                />
+                              )}
+                              {addTargetManual ? <span className="hint">SL 列表未连接或为空，按手工 openid 处理。</span> : null}
+                            </div>
+                            <div className="binding-add-head">
+                              <span>会话</span>
+                              <label className="setting-check">
+                                <input
+                                  type="radio"
+                                  name="addSessionSource"
+                                  checked={addSessionSource === "existing"}
+                                  onChange={() => setAddSessionSource("existing")}
+                                />
+                                选已有会话
+                              </label>
+                              <label className="setting-check">
+                                <input
+                                  type="radio"
+                                  name="addSessionSource"
+                                  checked={addSessionSource === "new"}
+                                  onChange={() => setAddSessionSource("new")}
+                                />
+                                新建会话
+                              </label>
+                              {addSessionSource === "existing" ? (
+                                <>
+                                  <input
+                                    className="input"
+                                    placeholder="标题或 ID 关键词"
+                                    value={existingQuery}
+                                    onChange={(e) => setExistingQuery(e.target.value)}
+                                  />
+                                  <button type="button" className="rowBtn" onClick={() => void searchExistingSessions()} disabled={creating}>
+                                    搜索
+                                  </button>
+                                  {existingSessions.length > 0 ? (
+                                    <SettingsSelect
+                                      label="会话"
+                                      value={existingSessionId}
+                                      className="binding-add-session-select"
+                                      emptyLabel="选择会话"
+                                      options={existingSessions.map((s) => ({ value: s.id, label: s.title || s.id, shortLabel: s.title || s.id.slice(0, 8), description: s.workspace || "未记录工作区" }))}
+                                      onChange={(next) => { setExistingSessionId(next); setAddBindingMsg(""); }}
+                                    />
+                                  ) : null}
+                                </>
+                              ) : (
+                                <>
+                                  <input
+                                    className="input"
+                                    placeholder="会话标题（可选）"
+                                    value={newTitle}
+                                    onChange={(e) => setNewTitle(e.target.value)}
+                                  />
+                                  <label className="setting-check">
+                                    <input
+                                      type="radio"
+                                      name="newLocationKind"
+                                      checked={newLocationKind === "cwd"}
+                                      onChange={() => setNewLocationKind("cwd")}
+                                    />
+                                    普通目录
+                                  </label>
+                                  {newLocationKind === "workspace" ? (
+                                    <SettingsSelect
+                                      label="工作区"
+                                      value={newPath}
+                                      className="binding-add-workspace-select"
+                                      emptyLabel="选择工作区"
+                                      options={workspaces.map((w) => ({ value: w.path, label: `${w.name}（${w.id}）`, shortLabel: w.name, description: w.path }))}
+                                      onChange={(next) => setNewPath(next)}
+                                    />
+                                  ) : (
+                                    <input
+                                      className="input"
+                                      placeholder="已有目录绝对路径或 ~/…"
+                                      value={newPath}
+                                      onChange={(e) => setNewPath(e.target.value)}
+                                    />
+                                  )}
+                                </>
+                              )}
+                            </div>
+                            <div className="binding-add-head">
+                              <span>档位</span>
+                              <SettingsSelect
+                                label="档位"
+                                value={addMode}
+                                className="binding-add-mode-select"
+                                options={BINDING_MODE_OPTIONS}
+                                onChange={(next) => setAddMode(next as BotSessionMode)}
+                              />
+                              <button type="button" className="rowBtn" onClick={closeAddBinding} disabled={creating}>
+                                取消
+                              </button>
+                              <button type="button" className="primaryButton" onClick={() => void submitNewBinding()} disabled={creating}>
+                                {creating ? "提交中…" : "保存"}
+                              </button>
+                            </div>
+                            {newBindingMsg ? <div className="ui-err">{newBindingMsg}</div> : null}
                           </div>
                         ) : null}
                         {bindingsMsg ? <span className="setting-savebar-msg" title={bindingsMsg}>{bindingsMsg}</span> : null}

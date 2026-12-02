@@ -83,6 +83,8 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).toContain("window.confirm");
     expect(panelTs).toContain("bindingsMsg");
     // 其它编辑入口一个都不能回来。
+    // 注：rendererApi.bindBotSession 由「面板新增绑定」（lead m10128）重新合法
+    // 使用——选已有会话并绑定，不属于旧编辑器交互；新用例正向断言它。
     for (const gone of [
       "添加绑定",
       "保存绑定表",
@@ -93,7 +95,6 @@ describe("设置页长标签卡片布局类", () => {
       "patchBinding",
       "bindCurrentBinding",
       "pendingBind",
-      "rendererApi.bindBotSession",
     ]) {
       expect(panelTs, gone).not.toContain(gone);
     }
@@ -134,12 +135,13 @@ describe("设置页长标签卡片布局类", () => {
     // 组合目标选择器与会话选择器只服务绑定编辑行；页面只读后一并移除。
     // 注意：rendererApi.searchBotSessions 在任务 B（lead m09058）里被重新合法
     // 使用——只读模式下用它按 session id 补全会话标题，不属于旧选择器交互。
+    // 注：rendererApi.listBotTargets() 由「面板新增绑定」（lead m10128）重新合法
+    // 使用——目标选择器数据源，不属于旧编辑器交互；新用例正向断言它。
     for (const gone of [
       "function TargetPicker",
       "function SessionPicker",
       "TargetPicker",
       "SessionPicker",
-      "rendererApi.listBotTargets()",
       "targetChoices",
       "sessionWorkspaceLabel",
       "不选择（静默）",
@@ -363,8 +365,9 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).not.toContain("personaPath: row.personaPath");
     expect(panelTs).not.toContain("modePromptPath: row.modePromptPath");
     expect(panelTs).not.toContain("SessionCreateButton");
-    expect(panelTs).not.toContain("createAndBindBotSession");
-    expect(panelTs).not.toContain("listBotWorkspaces");
+    // 注：createAndBindBotSession / listBotWorkspaces 由「面板新增绑定」
+    // （lead m10128）在页面层重新合法使用（新建会话路径），旧组件里的调用
+    // 仍由下面 botToolsTs 的负向断言守住；新用例正向断言页面层调用。
     expect(botToolsTs).not.toContain("SessionCreateButton");
     expect(botToolsTs).not.toContain("BotFileStatePicker");
     expect(botToolsTs).not.toContain("createAndBindBotSession");
@@ -501,8 +504,24 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).toContain('rendererApi.saveBotSettings({ "bot.owner.openid": "" })');
     expect(panelTs).toContain("parseNotifyTargetsDisplay");
     expect(panelTs).toContain("通知接收目标");
+    // 昵称投影（用户 2026-12-02 23:24 定案）：主人/通知目标/绑定行都显示后端 label，
+    // 完整 openid 只进 title 与复制按钮；前端不再自算短标识。
+    expect(panelTs).toContain("ownerLabelRaw");
+    expect(panelTs).toContain("notifyTargetRows");
+    expect(panelTs).toContain("backendTargetLabels");
+    expect(panelTs).toContain("(row.target_label ?? \"\").trim()");
+    // 空串/缺失 → 「—」，不显示问号占位（lead m10059：后端第 5 情形改空串）。
+    expect(panelTs).toContain('rawTargetLabel !== "" ? rawTargetLabel : "—"');
+    expect(panelTs).toContain("refreshBotIdentities");
+    expect(panelTs).toContain("刷新昵称");
+    expect(panelTs).toContain("identityRefreshing");
+    // 边界：刷新本身失败与重拉失败区分；按钮任何路径都恢复可点。
+    expect(panelTs).toContain("后端未响应");
+    expect(panelTs).toContain("昵称已刷新，但重拉设置/绑定失败");
+    expect(apiTs).toContain("refreshBotIdentities");
+    expect(apiTs).toContain("BotIdentityRefreshResult");
     // 未绑定时显示「未绑定」，不显示空串。
-    expect(panelTs).toContain('ownerOpenId || "未绑定"');
+    expect(panelTs).toContain('ownerLabelRaw !== ""');
     // §C2：自动签到名单展示（候选全量列表 + 每行开关；task-57 起读候选接口）。
     expect(panelTs).toContain("getBotSigninCandidateAccounts");
     expect(panelTs).toContain("自动签到名单");
@@ -524,6 +543,7 @@ describe("设置页长标签卡片布局类", () => {
     // 样式类齐备。
     expect(css).toContain(".binding-mode-select");
     expect(css).toContain(".bot-owner-targets");
+    expect(css).toContain(".bot-owner-refresh");
     expect(css).toContain(".bot-signin-account");
     expect(css).toContain(".bot-yunzai-status");
   });
@@ -578,7 +598,9 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).toContain("function loadSessionTitles");
     expect(panelTs).toContain("rendererApi.searchBotSessions(id)");
     expect(panelTs).toContain("sessionTitle={sessionTitles[row.session.trim()] ?? \"\"}");
-    expect(panelTs).toContain("row.route.slice(-6)");
+    // 目标列改显示后端 target_label（昵称投影，空串/缺失 → 「—」），完整 route 仍进 title。
+    expect(panelTs).toContain("title={row.route}");
+    expect(panelTs).toContain('rawTargetLabel !== "" ? rawTargetLabel : "—"');
     expect(panelTs).toContain("session.length > 8 ? `${session.slice(0, 8)}…` : session");
     expect(panelTs).toContain("<CopyButton value={row.route}");
     expect(panelTs).toContain("<CopyButton value={session}");
@@ -641,5 +663,73 @@ describe("设置页长标签卡片布局类", () => {
     // CSS：两个输入并列，窄视口自动堆叠。
     expect(css).toContain(".media-keep-cols {");
     expect(css).toContain(".media-keep-unit {");
+  });
+
+  it("提示音试听改走面板 API 取字节（用户 2026-12-02 报「桌面应用无法试听」）", () => {
+    // 根因：dsh-app://app/ origin 下根相对路径 /as-one/chime/sounds/... 不转发
+    // webServer 路由，new Audio(url) 必然 MEDIA_ERR_SRC_NOT_SUPPORTED。
+    // 修法：panel readChimeAsset 取字节 → 前端 Blob 播放；直链分支只留 http(s)。
+    const panelDispatch = readFileSync(join(here, "..", "panel", "panel.ts"), "utf8");
+    const panelTypes = readFileSync(join(here, "..", "panel", "types.ts"), "utf8");
+    const chimeAsset = readFileSync(join(here, "..", "panel", "chime-asset.ts"), "utf8");
+    expect(panelDispatch).toContain('case "readChimeAsset"');
+    expect(panelTypes).toContain("readChimeAsset(arg: { kind: \"builtin\" | \"external\"; value: string })");
+    expect(panelTypes).toContain("ChimeAssetRead");
+    expect(apiTs).toContain('call<ChimeAssetRead>("readChimeAsset", arg)');
+    // 纯函数模块：防穿越、8 MiB 上限、MIME 表。
+    expect(chimeAsset).toContain("CHIME_MAX_BYTES = 8 * 1024 * 1024");
+    expect(chimeAsset).toContain("内置音名非法");
+    expect(chimeAsset).toContain("音频文件超过 8 MiB");
+    // 前端：不再拼根相对直链；builtin/external 走 readChimeAsset → Blob → objectURL；
+    // 切歌/关闭/卸载 revoke；失败消息透出后端原因。
+    expect(selectTs).not.toContain("/as-one/chime/sounds/");
+    expect(selectTs).not.toContain("/as-one/chime/external");
+    expect(selectTs).toContain("rendererApi.readChimeAsset({ kind:");
+    expect(selectTs).toContain("new Blob([bytes], { type: r.mime })");
+    expect(selectTs).toContain("URL.createObjectURL");
+    expect(selectTs).toContain("URL.revokeObjectURL");
+    expect(selectTs).toContain("无法试听: 音频解码失败");
+    expect(selectTs).toContain("canPreviewSound");
+  });
+
+  it("上传音频后列表重拉与渲染不过滤（用户 2026-12-02 报「上传 mp3 看不到」）", () => {
+    // 根因排查结论：源码上传成功即 refreshBotFiles（SettingsPanel.tsx），
+    // 渲染层 BotBindingTools 不按扩展名过滤（accept 属性只是文件选择器过滤，
+    // 不是渲染过滤），listBotFiles 后端也不过滤；部署 lib/client.js 已含重拉。
+    // 该缺陷属安装态 stale 或瞬时问题，源码无需改。
+    expect(panelTs).toContain("await refreshBotFiles(kind)");
+    expect(botToolsTs).toContain('accept: ".mp3,.wav,.ogg,.m4a,.flac"');
+    // 渲染层无扩展名白名单过滤逻辑。
+    expect(botToolsTs).not.toContain("FILE_EXTS");
+    expect(botToolsTs).not.toContain("endsWith(");
+  });
+
+  it("面板新增绑定（lead m10128 / 用户 2026-12-03 定案）：目标选择器 + 会话二选一 + 档位", () => {
+    // 入口与表单：按钮展开内联表单（不弹模态）；目标/会话/档位三段。
+    expect(panelTs).toContain("新增绑定");
+    expect(panelTs).toContain("function openNewBinding");
+    expect(panelTs).toContain("function submitNewBinding");
+    expect(panelTs).toContain("function loadNewBindingData");
+    expect(panelTs).toContain("function searchExistingSessions");
+    // 目标：从 listBotTargets() 选（昵称显示），失败/空降级手工 openid。
+    expect(panelTs).toContain("rendererApi.listBotTargets()");
+    expect(panelTs).toContain("label: f.name");
+    expect(panelTs).toContain("label: g.name");
+    expect(panelTs).toContain('placeholder="手工填写 openid（好友/群）"');
+    expect(panelTs).toContain("SL 列表未连接或为空，按手工 openid 处理");
+    // 会话二选一：选已有（searchBotSessions + bindBotSession）或新建
+    // （createAndBindBotSession + 位置 工作区/目录）。
+    expect(panelTs).toContain("rendererApi.searchBotSessions");
+    expect(panelTs).toContain("rendererApi.bindBotSession");
+    expect(panelTs).toContain("rendererApi.createAndBindBotSession");
+    expect(panelTs).toContain("rendererApi.listBotWorkspaces()");
+    expect(panelTs).toContain('placeholder="已有目录绝对路径或 ~/…"');
+    // 档位复用 BINDING_MODE_OPTIONS；保存后重拉 getBotBindings，错误原文透出。
+    expect(panelTs).toContain("options={BINDING_MODE_OPTIONS}");
+    expect(panelTs).toContain("await loadBindings()");
+    expect(panelTs).toContain("新增绑定失败:${errText(e)}");
+    // CSS：表单容器与横排头。
+    expect(css).toContain(".binding-add-form {");
+    expect(css).toContain(".binding-add-head {");
   });
 });

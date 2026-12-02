@@ -20,6 +20,7 @@ import type { RendererApi } from "./types";
 import type {
   ApiResult,
   BotBindingsRead,
+  BotIdentityRefreshResult,
   BotSessionCreateArgs,
   BotSessionCreateResult,
   BotSettingsRead,
@@ -35,6 +36,7 @@ import type {
   CheckinAllResult,
   CheckinOverview,
   ChannelOverview,
+  ChimeAssetRead,
   ClientPathsResult,
   DataDirInfo,
   DeploymentList,
@@ -71,6 +73,7 @@ import type {
 export type {
   ApiResult,
   BotBindingsRead,
+  BotIdentityRefreshResult,
   BotSessionCreateArgs,
   BotSessionCreateResult,
   BotSettingsRead,
@@ -84,6 +87,7 @@ export type {
   CheckinAllResult,
   CheckinOverview,
   ChannelOverview,
+  ChimeAssetRead,
   ClientPathsResult,
   DataDirInfo,
   DeploymentList,
@@ -139,6 +143,8 @@ export interface BotFileText {
 export interface PanelRendererApi extends RendererApi {
   /** 会话已创建但绑定失败时，只重试当前 route 的绑定（不重建会话）。 */
   bindBotSession(a: { sessionId: string; binding: unknown; route?: string }): Promise<ApiResult>;
+  /** 刷新昵称（用户 2026-12-02 23:24 定案）：强制回查已知 openid，忽略 TTL。 */
+  refreshBotIdentities(): Promise<BotIdentityRefreshResult>;
 }
 
 // ── 数据桥实现(宿主注入) ────────────────────────────────────────────────
@@ -386,6 +392,11 @@ export function createPanelApi(): PanelRendererApi {
     async saveBotBindings(bindings: unknown[]) {
       return call<ApiResult>("saveBotBindings", bindings);
     },
+    /** 刷新昵称（用户 2026-12-02 23:24 定案）：强制回查已知 openid，忽略 TTL；
+     *  10 QPS 串行限速，目标多时会慢，前端不加超时放弃。 */
+    async refreshBotIdentities() {
+      return call<BotIdentityRefreshResult>("refreshBotIdentities");
+    },
     async searchBotSessions(query: string, limit?: number) {
       return call<Array<{ id: string; title: string; workspace: string }>>("searchBotSessions", query, limit);
     },
@@ -435,6 +446,14 @@ export function createPanelApi(): PanelRendererApi {
      */
     async deleteSigninAccount(ltuid: string) {
       return call<ApiResult>("deleteSigninAccount", ltuid);
+    },
+    /**
+     * 提示音试听资产（用户 2026-12-02 报「桌面应用里无法试听」修复）：
+     * dsh-app:// 协议下根相对路径不转发 webServer 路由，改走 API 取字节，
+     * 前端 new Blob 播放。builtin 纯文件名 / external 路径；8 MiB 上限。
+     */
+    async readChimeAsset(arg: { kind: "builtin" | "external"; value: string }) {
+      return call<ChimeAssetRead>("readChimeAsset", arg);
     },
     // 请求日志
     async getRequestLog() {
