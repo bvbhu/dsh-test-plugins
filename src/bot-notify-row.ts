@@ -335,9 +335,13 @@ export function apply(ctx: Context): void {
 	const bot = (ctx as unknown as { get(name: string): unknown }).get(
 		"asOneBotChannel",
 	) as AsOneBotChannelService | undefined;
+	// 用户 2026-12-02 反馈：通道暂时缺席不再让整行停摆（此前整行 return，
+	// 提示音队列/面板路由全丢）；send 路径在 sendOwner 里降级跳过，通道
+	// 恢复后通知自动恢复。
 	if (!bot || typeof bot.send !== "function") {
-		ctx.logger?.warn?.("[as-one] bot channel service unavailable, bot-notify row skipped");
-		return;
+		ctx.logger?.warn?.(
+			"[as-one] bot channel service unavailable, bot-notify row runs degraded (notifications skipped until channel returns)",
+		);
 	}
 
 	const config = (ctx as unknown as { get(name: string): unknown }).get(
@@ -566,9 +570,12 @@ export function apply(ctx: Context): void {
 		// 目标本身仍受 A 节约束：纯数字 QQ号无 openid 映射的已在 notifyRoutes() 里跳过。
 		// onlyRoute（回复回执场景）：只回「回那条通知」的路由，不打扰其他通知目标。
 		const routes = onlyRoute !== undefined ? [onlyRoute] : deliverableNotifyRoutes();
+		if (!bot || typeof bot.send !== "function") return; // 通道缺席：降级跳过（通道恢复后自动恢复）
 		for (const route of routes) {
 			if (chimeEvent !== undefined) pushChimeEvent(chimeEvent);
-			void Promise.resolve(bot.send(route, text)).catch((err: unknown) => {
+			// replyTo "none"（用户 2026-12-02 批准 replyTo 机制）：通知是**主动推送**
+			// （回合完成/催复/签到），不能挂到某条入站消息上占被动回复额度。
+			void Promise.resolve(bot.send(route, text, { replyTo: "none" })).catch((err: unknown) => {
 				ctx.logger?.warn?.("[as-one] bot-notify send failed:", err);
 			});
 		}

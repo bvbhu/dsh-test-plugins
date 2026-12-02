@@ -713,14 +713,22 @@ export function apply(ctx: Context): void {
             return;
           }
           const channel = (ctx as unknown as { get(name: string): unknown }).get("asOneBotChannel") as
-            | { send?: (target: { kind: "private" | "group"; id: string }, text: string) => Promise<void> }
+            | {
+                send?: (
+                  target: { kind: "private" | "group"; id: string },
+                  text: string,
+                  opts?: { replyTo?: "auto" | "none" | { msgId: string } },
+                ) => Promise<void>;
+              }
             | undefined;
           if (typeof channel?.send !== "function") {
             ctx.logger?.warn?.("[as-one] bot-mhy: 机器人通道不可用，签到通知不推送");
             return;
           }
           try {
-            await channel.send({ kind: "private", id: owner }, text);
+            // replyTo "none"（用户 2026-12-02 批准 replyTo 机制）：签到结果是主动推送，
+            // 不挂 msg_id、不占被动回复额度。
+            await channel.send({ kind: "private", id: owner }, text, { replyTo: "none" });
             ctx.logger?.info?.(
               `[as-one] bot-mhy: signin ${signinOverallOk(accounts) ? "ok" : "failed"} → 通知已发主人；${res.summary}`,
             );

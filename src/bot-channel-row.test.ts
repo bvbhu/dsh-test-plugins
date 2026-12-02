@@ -17,7 +17,17 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { apply, enrichFrameImages, pruneMediaDir, resolveQqbotCredential } from "./bot-channel-row.js";
+import {
+  apply,
+  enrichFrameImages,
+  pruneMediaDir,
+  resolveQqbotCredential,
+  recordInboundMessageId,
+  resolveReply,
+  buildSendBody,
+  resetReplyStateForTest,
+  backdateInboundForTest,
+} from "./bot-channel-row.js";
 import { invalidateBindingsCache } from "./bot-bindings.js";
 import type { Context } from "./context-types.js";
 
@@ -724,6 +734,51 @@ describe("apply：send 与本地缓存上限", () => {
 		dispose();
 	});
 
+	it("被动回复：入站消息后 send 自动带 msg_id/msg_seq（auto），再发 seq 递增", async () => {
+		const { ctx, provided, dispose } = fakeCtx(CREDS);
+		apply(ctx);
+		const channel = provided["asOneBotChannel"] as {
+			send(
+				t: { kind: "private" | "group"; id: string },
+				text: string,
+				opts?: { replyTo?: "auto" | "none" | { msgId: string } },
+			): Promise<void>;
+		};
+		const sock = FakeSocket.instances[0]!;
+		sock.open();
+		sock.message({ op: 10, d: { heartbeat_interval: 45000 } });
+		await vi.waitFor(() => expect(sock.sent.length).toBe(1));
+		sock.message({ op: 0, t: "READY", s: 1, d: { user: { id: "BOT" } } });
+
+		const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
+		fetchMock.mockClear();
+		fetchMock.mockResolvedValue({ ok: true, status: 200, text: async () => JSON.stringify({ id: "m1" }) });
+
+		// 入站一条带 id 的私聊消息（recordInbound 在 emit 前执行）。
+		sock.message({
+			op: 0,
+			t: "C2C_MESSAGE_CREATE",
+			s: 2,
+			d: { id: "INBOUND-1", content: "在吗", author: { user_openid: "U1" } },
+		});
+		await channel.send({ kind: "private", id: "U1" }, "在的");
+		await channel.send({ kind: "private", id: "U1" }, "在的（第二条）");
+
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		const body1 = JSON.parse((fetchMock.mock.calls[0] as [string, { body: string }])[1].body) as {
+			msg_id?: string;
+			msg_seq?: number;
+		};
+		const body2 = JSON.parse((fetchMock.mock.calls[1] as [string, { body: string }])[1].body) as {
+			msg_id?: string;
+			msg_seq?: number;
+		};
+		expect(body1).toEqual({ msg_type: 0, content: "在的", msg_id: "INBOUND-1", msg_seq: 1 });
+		expect(body2.msg_id).toBe("INBOUND-1");
+		expect(body2.msg_seq).toBe(2);
+		dispose();
+	});
+
 	it("本地见过缓存上限 500，LRU 淘汰最旧", async () => {
 		const { ctx, provided, dispose } = fakeCtx(CREDS);
 		apply(ctx);
@@ -907,13 +962,161 @@ describe("enrichFrameImages（task-56 B 方案：入站图片下载落盘）", (
     expect(warns.some((w) => w.includes("入站图片下载失败"))).toBe(true);
   });
 
-  it("pruneMediaDir：超过上限按最旧淘汰", () => {
+  it("留存策略：两张都下载成功 → 只清理一次，count=1 留最新 + info 日志", async () => {
     const dir = mkdtempSync(join(tmpdir(), "as-one-media-"));
-    for (let i = 0; i < 5; i++) writeFileSync(join(dir, `f${i}.png`), Buffer.from([i]));
-    // 手动把 f0 设为最旧
-    utimesSync(join(dir, "f0.png"), new Date(0), new Date(0));
-    pruneMediaDir(dir, 3);
-    // max=3 → 淘汰最旧 2 个（f0/f1），留 f2/f3/f4
-    expect(readdirSync(dir).sort()).toEqual(["f2.png", "f3.png", "f4.png"]);
+    const { fetchImpl } = stubFetch(
+      new Map([
+        ["https://cdn.example/a.png", Buffer.from([1])],
+        ["https://cdn.example/b.png", Buffer.from([2])],
+      ]),
+      new Set(),
+    );
+    const infos: string[] = [];
+    const frame = frameWith([
+      { filename: "a.png", contentType: "image/png", url: "https://cdn.example/a.png" },
+      { filename: "b.png", contentType: "image/png", url: "https://cdn.example/b.png" },
+    ]) as Record<string, unknown> & { text: string };
+    await enrichFrameImages(frame as never, {
+      fetch: fetchImpl as never,
+      mediaDir: dir,
+      keep: { maxCount: 1 },
+      logger: { info: (s) => infos.push(s) },
+    });
+    // 两张都下载成功，但清理只在循环后执行一次：留最新一张（b）。
+    expect(readdirSync(dir)).toHaveLength(1);
+    expect(infos).toHaveLength(1);
+    expect(infos[0]).toContain("media prune: removed 1 (count=1 days=0)");
+  });
+
+  it("pruneMediaDir：超过 maxCount 按最旧淘汰（只删哈希命名的自有文件）", () => {
+    const dir = mkdtempSync(join(tmpdir(), "as-one-media-"));
+    // 本插件落盘的名字是 sha256 十六进制 + 扩展名；手放文件不受清理影响。
+    for (let i = 0; i < 5; i++) writeFileSync(join(dir, `${`${i}`.padStart(64, "0")}.png`), Buffer.from([i]));
+    writeFileSync(join(dir, "manual.txt"), "user file");
+    // 手动把最旧的设为最旧
+    utimesSync(join(dir, `${`0`.padStart(64, "0")}.png`), new Date(0), new Date(0));
+    const removed = pruneMediaDir(dir, { maxCount: 3 });
+    // maxCount=3 → 淘汰最旧 2 个（0..2 号的哈希文件），manual.txt 保留
+    expect(removed).toBe(2);
+    const names = readdirSync(dir);
+    expect(names.filter((n) => n.endsWith(".png"))).toHaveLength(3);
+    expect(names).toContain("manual.txt");
+  });
+
+  it("pruneMediaDir：maxDays 超龄先删（最旧在前），与 maxCount 叠加", () => {
+    const dir = mkdtempSync(join(tmpdir(), "as-one-media-"));
+    const h = (i: number) => `${`${i}`.padStart(64, "0")}`;
+    for (let i = 0; i < 4; i++) writeFileSync(join(dir, `${h(i)}.png`), Buffer.from([i]));
+    // f0/f1 设为 3 天前，f2/f3 保持新
+    const old = new Date(Date.now() - 3 * 86_400_000);
+    utimesSync(join(dir, `${h(0)}.png`), old, old);
+    utimesSync(join(dir, `${h(1)}.png`), old, old);
+    // count=10（不触发超额）但 days=1 → 只删两个超龄
+    expect(pruneMediaDir(dir, { maxCount: 10, maxDays: 1 })).toBe(2);
+    expect(readdirSync(dir).sort()).toEqual([`${h(2)}.png`, `${h(3)}.png`]);
+  });
+
+  it("pruneMediaDir：超龄 + 超额叠加——先删超龄再从剩余里删超额", () => {
+    const dir = mkdtempSync(join(tmpdir(), "as-one-media-"));
+    const h = (i: number) => `${`${i}`.padStart(64, "0")}`;
+    for (let i = 0; i < 6; i++) writeFileSync(join(dir, `${h(i)}.png`), Buffer.from([i]));
+    // f0/f1 超龄（3 天前）
+    const old = new Date(Date.now() - 3 * 86_400_000);
+    utimesSync(join(dir, `${h(0)}.png`), old, old);
+    utimesSync(join(dir, `${h(1)}.png`), old, old);
+    // days=1 删 2 个超龄；count=3 从剩余 4 个里再删最旧 1 个（f2）
+    expect(pruneMediaDir(dir, { maxCount: 3, maxDays: 1 })).toBe(3);
+    expect(readdirSync(dir).sort()).toEqual([`${h(3)}.png`, `${h(4)}.png`, `${h(5)}.png`]);
+  });
+
+  it("pruneMediaDir：count=0 且 days=0 → 一个都不删", () => {
+    const dir = mkdtempSync(join(tmpdir(), "as-one-media-"));
+    const h = (i: number) => `${`${i}`.padStart(64, "0")}`;
+    for (let i = 0; i < 10; i++) writeFileSync(join(dir, `${h(i)}.png`), Buffer.from([i]));
+    expect(pruneMediaDir(dir, { maxCount: 0, maxDays: 0 })).toBe(0);
+    expect(readdirSync(dir)).toHaveLength(10);
+  });
+
+  it("pruneMediaDir：非自有命名（哈希名之外）不删", () => {
+    const dir = mkdtempSync(join(tmpdir(), "as-one-media-"));
+    // 短哈希/手放文件都不匹配 ^[0-9a-f]{64}\.\w+$
+    writeFileSync(join(dir, "abc.png"), Buffer.from([1]));
+    writeFileSync(join(dir, "notes.txt"), Buffer.from([2]));
+    expect(pruneMediaDir(dir, { maxCount: 0, maxDays: 0 })).toBe(0);
+    expect(readdirSync(dir).sort()).toEqual(["abc.png", "notes.txt"]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 被动回复 replyTo（用户 2026-12-02 批准）：带 msg_id 的回复不占主动消息额度。
+// ---------------------------------------------------------------------------
+describe("replyTo 被动回复", () => {
+  beforeEach(() => resetReplyStateForTest());
+
+  it("auto + 新鲜入站 → body 含 msg_id 且 msg_seq=1；再发 seq=2；新入站后重置", () => {
+    recordInboundMessageId("private", "U1", "MSG-A");
+    const first = resolveReply(undefined, "private:U1", undefined);
+    expect(first).toEqual({ msgId: "MSG-A", seq: 1 });
+    const body1 = buildSendBody("hi", first);
+    expect(body1).toMatchObject({ msg_id: "MSG-A", msg_seq: 1 });
+
+    const second = resolveReply(undefined, "private:U1", undefined);
+    expect(second).toEqual({ msgId: "MSG-A", seq: 2 });
+
+    // 换一条新入站 → seq 从 1 重新计数
+    recordInboundMessageId("private", "U1", "MSG-B");
+    const third = resolveReply(undefined, "private:U1", undefined);
+    expect(third).toEqual({ msgId: "MSG-B", seq: 1 });
+  });
+
+  it("auto + 入站超过 60 分钟 → 不带 msg_id（退回主动）", () => {
+    recordInboundMessageId("private", "U1", "MSG-OLD");
+    // 回拨 61 分钟模拟超龄（官方被动回复有效期 60 分钟）。
+    backdateInboundForTest("private:U1", Date.now() - 61 * 60 * 1000);
+    expect(resolveReply(undefined, "private:U1", undefined)).toEqual({});
+  });
+
+  it("route 无入站记录 → auto 不带 msg_id", () => {
+    expect(resolveReply(undefined, "private:U1", undefined)).toEqual({});
+    expect(resolveReply(undefined, "group:G1", undefined)).toEqual({});
+  });
+
+  it("同一 msg_id 发满 5 条后 → 第 6 条不带 msg_id 且 warn 一次", () => {
+    recordInboundMessageId("private", "U1", "MSG-C");
+    const warns: string[] = [];
+    for (let i = 1; i <= 5; i++) {
+      expect(resolveReply(undefined, "private:U1", { warn: (s) => warns.push(s) })).toEqual({
+        msgId: "MSG-C",
+        seq: i,
+      });
+    }
+    // 第 6 条：回落主动
+    expect(resolveReply(undefined, "private:U1", { warn: (s) => warns.push(s) })).toEqual({});
+    expect(warns.filter((w) => w.includes("被动回复已达 5 次上限")).length).toBe(1);
+  });
+
+  it("none → 永不带 msg_id（即使 route 有新鲜入站）", () => {
+    recordInboundMessageId("private", "U1", "MSG-D");
+    expect(resolveReply({ replyTo: "none" }, "private:U1", undefined)).toEqual({});
+    expect(buildSendBody("hi", resolveReply({ replyTo: "none" }, "private:U1", undefined))).toEqual({
+      msg_type: 0,
+      content: "hi",
+    });
+  });
+
+  it("{ msgId: X } → 显式带 X（与 route 无关；seq 按该 msg_id 递增）", () => {
+    expect(resolveReply({ replyTo: { msgId: "X" } }, "private:U1", undefined)).toEqual({
+      msgId: "X",
+      seq: 1,
+    });
+    // route 无记录时显式指定仍然生效；同一 msg_id 的 seq 继续递增
+    expect(resolveReply({ replyTo: { msgId: "X" } }, "group:NOPE", undefined)).toEqual({
+      msgId: "X",
+      seq: 2,
+    });
+  });
+
+  it("buildSendBody：无 reply 时就是纯文本主动消息体", () => {
+    expect(buildSendBody("hello", {})).toEqual({ msg_type: 0, content: "hello" });
   });
 });

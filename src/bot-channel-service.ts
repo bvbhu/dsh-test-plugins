@@ -19,6 +19,21 @@ import type { AsOneRuntime } from "./setup.js";
 export type BotTarget = { kind: "private"; id: string } | { kind: "group"; id: string };
 
 /**
+ * 发送选项（用户 2026-12-02 批准 replyTo 机制）：被动回复。
+ * QQ 官方规则：主动消息受 Bot 维度 QPM 与群主开关限制；带 msg_id 的被动回复
+ * 60 分钟内有效、同一 msg_id 最多回 5 次（群主/管理员 50 次），不占主动额度。
+ */
+export interface BotSendOptions {
+  /**
+   * - "auto"（缺省）：该 route 有 60 分钟内未过期的入站 msg_id 就带上（被动回复），
+   *   否则退回主动消息 —— 回复类消息（chat/assistant 回执、催复）用这个；
+   * - "none"：永不带 msg_id —— 定时通知、签到提醒等**主动推送**必须用这个；
+   * - { msgId }：显式指定（跨会话工具想复用某条入站消息时用）。
+   */
+  replyTo?: "auto" | "none" | { msgId: string };
+}
+
+/**
  * 入站帧契约（lead 契约修正 4）：bot-chat / bot-assistant / bot-notify
  * 都按这个形状消费 `asOne:bot-message` 事件。
  */
@@ -86,8 +101,9 @@ export interface AsOneBotChannelService {
   /**
    * 单向发送（OneBot send_private_msg / send_group_msg）。
    * 连接不可用时 warn 一次后 resolve —— 不做故障降级、不做状态机。
+   * opts.replyTo 控制被动回复（带 msg_id），详见 BotSendOptions。
    */
-  send(target: BotTarget, text: string): Promise<void>;
+  send(target: BotTarget, text: string, opts?: BotSendOptions): Promise<void>;
   /** { connected: WS 是否 OPEN, qq: 最近一次帧里的 self_id（未知为 null） }。 */
   status(): { connected: boolean; qq: string | null };
   /**

@@ -76,6 +76,7 @@ import type {
   AsOneBotConfigService,
   AsOneBotFrame,
   AsOneHistoryMessage,
+  BotSendOptions,
   BotTarget,
   BotTargetFriend,
   BotTargetGroup,
@@ -229,7 +230,9 @@ export interface ImageEnrichDeps {
   fetch?: typeof fetch;
   /** media 目录（测试注入临时目录；缺省 ~/.as-one/media）。 */
   mediaDir?: string;
-  logger?: { warn?: (s: string) => void };
+  /** 留存策略（用户 2026-12-02 定案；缺省用默认值 200/0）。 */
+  keep?: MediaKeepOptions;
+  logger?: { warn?: (s: string) => void; info?: (s: string) => void };
 }
 
 /** contentType → 落盘扩展名（未知 image/* 按 MIME 子段；非 image 归 img）。 */
@@ -259,25 +262,64 @@ function appendImageNote(frame: AsOneBotFrame, note: string): void {
   if (seg && typeof seg.data?.text === "string") seg.data.text = frame.text;
 }
 
-/** LRU 清理 media 目录（按 mtime 淘汰最旧；max 可注入便于测试）。 */
-export function pruneMediaDir(dir: string, max = MEDIA_LRU_MAX): void {
+/**
+ * media 目录留存策略清理（用户 2026-12-02 定案，可配置）：
+ *   - maxCount：最多保留多少个文件（0 = 不限），默认 200；
+ *   - maxDays：文件龄上限（天，0 = 不限），默认 0。
+ * 按 mtime 旧→新；先删超龄再删超额；两个都不限时一个都不删。
+ * **只删本插件自己写的文件**（内容哈希命名 `<sha256>.<ext>`）——目录里
+ * 若有用户手放的东西绝不动。
+ * 返回本次删除的文件数（调用方打日志用）。
+ */
+export interface MediaKeepOptions {
+  /** 最多保留文件数（0 = 不限）。缺省 200。 */
+  maxCount?: number;
+  /** 文件龄上限天数（0 = 不限）。缺省 0。 */
+  maxDays?: number;
+}
+
+/** 本插件落盘文件的名字模式：sha256 十六进制 + 扩展名。 */
+const OWN_MEDIA_NAME_RE = /^[0-9a-f]{64}\.[A-Za-z0-9]+$/;
+
+export function pruneMediaDir(dir: string, opts: MediaKeepOptions = {}): number {
+  const maxCount = opts.maxCount ?? MEDIA_LRU_MAX;
+  const maxDays = opts.maxDays ?? 0;
   let files: Array<{ name: string; mtimeMs: number }>;
   try {
     files = readdirSync(dir)
-      .filter((name) => existsSync(join(dir, name)))
+      .filter((name) => OWN_MEDIA_NAME_RE.test(name) && existsSync(join(dir, name)))
       .map((name) => ({ name, mtimeMs: statMtimeMs(join(dir, name)) }));
   } catch {
-    return; // 目录不存在/读不了 → 无从清理，不抛
+    return 0; // 目录不存在/读不了 → 无从清理，不抛
   }
-  if (files.length <= max) return;
+  // 两个维度都不限 → 不删。
+  if ((maxCount === 0 || maxCount >= files.length) && (maxDays === 0)) return 0;
   files.sort((a, b) => a.mtimeMs - b.mtimeMs);
-  for (const f of files.slice(0, files.length - max)) {
+  const cutoffMs = maxDays > 0 ? Date.now() - maxDays * 86_400_000 : null;
+  const victims = new Set<string>();
+  // 先删超龄（最旧在前）。
+  if (cutoffMs !== null) {
+    for (const f of files) {
+      if (f.mtimeMs < cutoffMs) victims.add(f.name);
+    }
+  }
+  // 再删超额：剩下的按 mtime 旧→新，留最新的 maxCount 个（maxCount=0 不删）。
+  if (maxCount > 0) {
+    const remaining = files.filter((f) => !victims.has(f.name));
+    if (remaining.length > maxCount) {
+      for (const f of remaining.slice(0, remaining.length - maxCount)) victims.add(f.name);
+    }
+  }
+  let removed = 0;
+  for (const name of victims) {
     try {
-      unlinkSync(join(dir, f.name));
+      unlinkSync(join(dir, name));
+      removed += 1;
     } catch {
       /* 删不掉就跳过，不阻断 */
     }
   }
+  return removed;
 }
 
 /** stat mtime（不可读返回 0，让对应文件按最旧处理，不阻断清理）。 */
@@ -308,6 +350,7 @@ export async function enrichFrameImages(frame: AsOneBotFrame, deps: ImageEnrichD
   const dir = deps.mediaDir ?? join(asOneHome(), "media");
   const doFetch = deps.fetch ?? fetch;
   const done = enrichedUrlsByFrame.get(frame) ?? new Set<string>();
+  let downloaded = 0;
   for (const att of images) {
     if (!att.url.startsWith("https://")) continue; // 仅 https（http 直链不碰）
     if (done.has(att.url)) continue; // 同一帧重复投递（重连补发等）
@@ -319,7 +362,7 @@ export async function enrichFrameImages(frame: AsOneBotFrame, deps: ImageEnrichD
       if (!existsSync(file)) writeFileSync(file, buf);
       appendImageNote(frame, `[图片: ${file}]`);
       done.add(att.url);
-      pruneMediaDir(dir);
+      downloaded += 1;
     } catch {
       deps.logger?.warn?.("[as-one] QQ 官方机器人：入站图片下载失败，降级为 [图片]");
       appendImageNote(frame, "[图片]");
@@ -327,6 +370,133 @@ export async function enrichFrameImages(frame: AsOneBotFrame, deps: ImageEnrichD
     }
   }
   enrichedUrlsByFrame.set(frame, done);
+  // 留存策略（用户 2026-12-02 定案）：只在**本次有下载成功**后清理一次，
+  // 不逐张触发；removed=0 时不打日志，避免刷屏。
+  if (downloaded > 0) {
+    const removed = pruneMediaDir(dir, deps.keep);
+    if (removed > 0) {
+      deps.logger?.info?.(
+        `[as-one] media prune: removed ${removed} (count=${deps.keep?.maxCount ?? MEDIA_LRU_MAX} days=${deps.keep?.maxDays ?? 0})`,
+      );
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 被动回复（replyTo，用户 2026-12-02 批准）：带 msg_id 的回复不占主动消息额度。
+// QQ 官方规则：主动消息受 Bot 维度 60/30 QPM + 群主开关限制；被动回复 60 分钟内
+// 有效、同一 msg_id 最多回 5 次（群主/管理员 50 次）。全仓此前 100% 主动消息。
+// ---------------------------------------------------------------------------
+
+/** 被动回复有效期（官方口径 60 分钟）。 */
+const REPLY_TTL_MS = 60 * 60 * 1000;
+/**
+ * lastInbound 的容量上限：route 数 = 私聊人数 + 群数，上限 200 覆盖日常使用
+ * （私聊 + 群合计数百条内不会淘汰）；长期运行下超出按「at 最小」淘汰，
+ * 保证 Map 内存有界。被淘汰的 route 退回主动消息（安全降级，不丢消息）。
+ */
+const MAX_REPLY_ENTRIES = 200;
+/** 同一 msg_id 的被动回复上限（官方普通用户 5 次；群主/管理员 50 次，按保守值）。 */
+const MAX_REPLIES_PER_MSG_ID = 5;
+
+/**
+ * 每个 route（chatKeyOf：private:<openid> / group:<groupOpenid>）最近一条
+ * 入站消息的 msg_id 与时间戳。发送 "auto" 时查这里决定是否带 msg_id。
+ */
+const lastInbound = new Map<string, { msgId: string; at: number }>();
+/** 同一 msg_id 已用掉的被动回复次数（msg_seq = 次数 + 1；满上限后回落主动）。 */
+const replySeqs = new Map<string, number>();
+/** 已因发满 5 次回落主动的 msg_id（warn 只一次，避免刷屏）。 */
+const replyLimitWarned = new Set<string>();
+
+/** 路由键（与 bot-bindings 的 chatKeyOf 同口径，保证 key 一致）。 */
+function inboundKeyOf(messageType: "private" | "group", targetId: string): string {
+	return `${messageType}:${targetId}`;
+}
+
+/**
+ * 记录入站 msg_id（onMessage 在 emit 前调用）。TTL 60 分钟；Map 上限 200，
+ * 超出按 at 最小淘汰（LRU 近似——只保留最近一条/route，淘汰最旧 entry）。
+ */
+export function recordInboundMessageId(messageType: "private" | "group", targetId: string, msgId: string): void {
+	const key = inboundKeyOf(messageType, targetId);
+	const now = Date.now();
+	lastInbound.set(key, { msgId, at: now });
+	if (lastInbound.size > MAX_REPLY_ENTRIES) {
+		let oldestKey: string | undefined;
+		let oldestAt = Infinity;
+		for (const [k, v] of lastInbound) {
+			if (v.at < oldestAt) {
+				oldestAt = v.at;
+				oldestKey = k;
+			}
+		}
+		if (oldestKey !== undefined) lastInbound.delete(oldestKey);
+	}
+}
+
+/**
+ * 解析一次发送的被动回复参数：返回 { msgId?, seq? }；msgId 为 undefined 表示
+ * 主动消息（不带 msg_id）。发满 MAX_REPLIES_PER_MSG_ID 次后自动回落主动 + warn 一次。
+ */
+export function resolveReply(
+	opts: { replyTo?: "auto" | "none" | { msgId: string } } | undefined,
+	routeKey: string,
+	logger: { warn?: (s: string) => void } | undefined,
+): { msgId?: string; seq?: number } {
+	const mode = opts?.replyTo ?? "auto";
+	if (mode === "none") return {};
+	if (typeof mode === "object" && mode.msgId !== undefined) {
+		const explicitMsgId = mode.msgId;
+		const seq = (replySeqs.get(explicitMsgId) ?? 0) + 1;
+		if (seq > MAX_REPLIES_PER_MSG_ID) {
+			// 发满上限：回落主动消息（不硬撞官方报错），warn 一次。
+			if (!replyLimitWarned.has(explicitMsgId)) {
+				replyLimitWarned.add(explicitMsgId);
+				logger?.warn?.(`[as-one] msg_id ${explicitMsgId} 被动回复已达 ${MAX_REPLIES_PER_MSG_ID} 次上限，后续回落到主动消息`);
+			}
+			return {};
+		}
+		replySeqs.set(explicitMsgId, seq);
+		return { msgId: explicitMsgId, seq };
+	}
+	// "auto"：route 有 60 分钟内未过期的入站 msg_id 才带。
+	const entry = lastInbound.get(routeKey);
+	if (!entry) return {};
+	if (Date.now() - entry.at > REPLY_TTL_MS) return {};
+	const seq = (replySeqs.get(entry.msgId) ?? 0) + 1;
+	if (seq > MAX_REPLIES_PER_MSG_ID) {
+		if (!replyLimitWarned.has(entry.msgId)) {
+			replyLimitWarned.add(entry.msgId);
+			logger?.warn?.(`[as-one] msg_id ${entry.msgId} 被动回复已达 ${MAX_REPLIES_PER_MSG_ID} 次上限，后续回落到主动消息`);
+		}
+		return {};
+	}
+	replySeqs.set(entry.msgId, seq);
+	return { msgId: entry.msgId, seq };
+}
+
+/**
+ * 发送 body：有 msg_id 时带 msg_id + msg_seq（msg_seq 从 1 起严格递增），
+ * 否则退回纯文本主动消息。
+ */
+export function buildSendBody(text: string, reply: { msgId?: string; seq?: number }): unknown {
+	return reply.msgId !== undefined
+		? { msg_type: 0, content: text, msg_id: reply.msgId, msg_seq: reply.seq }
+		: sendBody(text);
+}
+
+/** 清理被动回复状态（测试用）。 */
+export function resetReplyStateForTest(): void {
+	lastInbound.clear();
+	replySeqs.clear();
+	replyLimitWarned.clear();
+}
+
+/** 回拨某 route 入站记录的 at（测试用：验证 60 分钟 TTL）。 */
+export function backdateInboundForTest(routeKey: string, at: number): void {
+	const entry = lastInbound.get(routeKey);
+	if (entry) entry.at = at;
 }
 
 /**
@@ -344,9 +514,17 @@ export function apply(ctx: Context): void {
 
   ctx.effect(
     async () => {
-      const botConfig = makeConfigService(core);
-      const emitter = ctx as unknown as { emit(event: string, payload: unknown): void };
-      const credential = resolveQqbotCredential(core.runtime.db.botSetting);
+      // ⚠️ provide 必须同步、尽早（用户 2026-12-02 反馈「QQ 发送工具整个消失」）：
+      // asOneBotChannel 原本 provide 在本异步体**末尾**——插件重载/更新时 core 的 db
+      // 已 dispose，resolveQqbotCredential 之类的同步访问直接抛错，provide 永不执行；
+      // 下游 bot-session-tools（inject 该服务）等行全部停摆，deliver_message 消失，
+      // 界面反复催复而模型无工具可调，重启 DSH 才恢复。改为：构造一成功就 provide
+      // 真服务；构造抛错时 provide 一个「未就绪」桩并 warn，绝不冒泡成未捕获异常。
+      let channel: AsOneBotChannelService | null = null;
+      try {
+        const botConfig = makeConfigService(core);
+        const emitter = ctx as unknown as { emit(event: string, payload: unknown): void };
+        const credential = resolveQqbotCredential(core.runtime.db.botSetting);
 
       /** 本地「见过」目标缓存（openid → kind/首见序）：官方不给好友/群列表。 */
       const seen = new Map<string, { kind: "private" | "group" }>();
@@ -388,6 +566,19 @@ export function apply(ctx: Context): void {
         } catch {
           return undefined;
         }
+      };
+      /**
+       * media 留存策略（用户 2026-12-02 定案）：bot.media.keep.count 默认 200（0=不限），
+       * bot.media.keep.days 默认 0（0=不限）。空串/缺失按缺省，非法值按缺省。
+       */
+      const mediaKeep = (): { maxCount: number; maxDays: number } => {
+        const rawCount = String(readSetting("bot.media.keep.count") ?? "").trim();
+        const parsedCount = rawCount === "" ? NaN : Number(rawCount);
+        const maxCount = Number.isFinite(parsedCount) && parsedCount >= 0 ? Math.floor(parsedCount) : MEDIA_LRU_MAX;
+        const rawDays = String(readSetting("bot.media.keep.days") ?? "").trim();
+        const parsedDays = rawDays === "" ? NaN : Number(rawDays);
+        const maxDays = Number.isFinite(parsedDays) && parsedDays >= 0 ? Math.floor(parsedDays) : 0;
+        return { maxCount, maxDays };
       };
       const writeSetting = (key: string, value: string): void => {
         try {
@@ -458,7 +649,7 @@ export function apply(ctx: Context): void {
        * key 只读 env，不落库、不写文件、不进日志/回执；不写 lastPrivate。
        */
       const commandReply = (route: { kind: "private" | "group"; id: string }, text: string): void => {
-        void Promise.resolve(channel.send(route, text)).catch((err: unknown) => {
+        void Promise.resolve(channel!.send(route, text)).catch((err: unknown) => {
           ctx.logger?.warn?.("[as-one] 指令绑定回执发送失败:", err);
         });
       };
@@ -566,6 +757,12 @@ export function apply(ctx: Context): void {
         expiresAt: number;
         createdAt: number;
         timer: ReturnType<typeof setTimeout>;
+        /**
+         * 发起请求的那条**群**消息 id（replyTo 被动回复用）：主人私聊回执
+         * 挂它走单聊接口（需好友关系，失败回落主动）；群回执走 "auto" 自动命中。
+         * 旧帧无 messageId 时缺省。
+         */
+        groupMsgId?: string;
       }
       const pendingGroupBinds = new Map<string, PendingGroupBind>();
       /**
@@ -598,14 +795,30 @@ export function apply(ctx: Context): void {
         const ownerRoute = { kind: "private" as const, id: String(frame.userId ?? "") };
         // openid 只露后 6 位（群标识在主人侧足够认，全量 openid 不进回执）。
         const groupTail = pickedKey.slice(-6);
+        /**
+         * 私聊回执（replyTo，用户 2026-12-02 批准）：挂请求那条**群**消息 id
+         * 走单聊被动回复（需好友关系）。失败（过期/非好友）回落主动消息 +
+         * warn 一次 —— 回执绝不因一条 msg_id 丢掉。
+         */
+        const replyOwnerReceipt = (text: string): void => {
+          if (!picked.groupMsgId) {
+            commandReply(ownerRoute, text);
+            return;
+          }
+          void Promise.resolve(channel!.send(ownerRoute, text, { replyTo: { msgId: picked.groupMsgId } }))
+            .catch((err: unknown) => {
+              ctx.logger?.warn?.("[as-one] 群绑定私聊回执被动回复失败，回落主动消息:", err);
+              void Promise.resolve(channel!.send(ownerRoute, text)).catch(() => {});
+            });
+        };
         if (isGroupBindRefusal(String(frame.text ?? ""))) {
           commandReply(groupRoute, "❌ 主人拒绝了群绑定请求");
-          commandReply(ownerRoute, `❌ 已拒绝群绑定请求（群 ${groupTail}）`);
+          replyOwnerReceipt(`❌ 已拒绝群绑定请求（群 ${groupTail}）`);
           return true;
         }
         writeBindings(chatKeyOf("group", pickedKey), picked.sessionId, "group-assistant");
         commandReply(groupRoute, `✅ 已绑定会话：${sessionLabelOf(picked.sessionId)}（消息会直接转发到该会话）`);
-        commandReply(ownerRoute, `✅ 群绑定成功：${sessionLabelOf(picked.sessionId)}（群 ${groupTail}，档位：群助理）`);
+        replyOwnerReceipt(`✅ 群绑定成功：${sessionLabelOf(picked.sessionId)}（群 ${groupTail}，档位：群助理）`);
         return true;
       };
       const handleBindingCommand = (frame: AsOneBotFrame): boolean => {
@@ -661,6 +874,7 @@ export function apply(ctx: Context): void {
               actorId,
               expiresAt: Date.now() + GROUP_BIND_CONFIRM_TTL_MS,
               createdAt: Date.now(),
+              groupMsgId: frame.messageId,
               timer: setTimeout(() => {
                 // 超时才回执（§A1.4）；已被确认/拒绝的请求不会走到这里。
                 const cur = pendingGroupBinds.get(id);
@@ -675,7 +889,10 @@ export function apply(ctx: Context): void {
             entry.timer.unref?.();
             pendingGroupBinds.set(id, entry);
             void Promise.resolve(
-              channel.send({ kind: "private", id: ownerId }, buildGroupBindConfirmText(id, cmd.sessionRef)),
+              // 主动推送（replyTo "none"）：确认请求不是对某条消息的回复，不能挂 msg_id。
+              channel!.send({ kind: "private", id: ownerId }, buildGroupBindConfirmText(id, cmd.sessionRef), {
+                replyTo: "none",
+              }),
             ).catch((err: unknown) => {
               ctx.logger?.warn?.("[as-one] 群绑定确认请求发送失败:", err);
             });
@@ -946,11 +1163,19 @@ export function apply(ctx: Context): void {
         const frame = parseGatewayEvent(obj, { logger: ctx.logger });
         if (frame) {
           recordSeen(frame);
+          // 被动回复（replyTo）：emit 前记录入站 msg_id（TTL 60 分钟，Map 上限 200）。
+          // 必须在任何 await 之前同步执行——onMessage 是 async，下游（LLM/回执）可能在
+          // enrichFrameImages 的微任务间隙里先发消息，此时入站 id 尚未记录会退回主动。
+          if (frame.messageId !== undefined) {
+            recordInboundMessageId(frame.messageType, frame.targetId, frame.messageId);
+          }
           // task-56 B 方案：图片附件下载落盘 + 正文补 [图片: 路径]（fail-open，不阻断）。
-          await enrichFrameImages(frame);
+          // 留存策略从 bot_setting 读（用户 2026-12-02 定案），只在有下载成功后清理一次。
+          await enrichFrameImages(frame, { keep: mediaKeep(), logger: ctx.logger });
           // batch5 §A1：主人私聊回复 → 确认/拒绝群绑定请求（先于普通指令判断）。
           if (handleGroupBindConfirmation(frame)) return;
           if (handleBindingCommand(frame)) return; // 指令命中：只回执，不进 LLM（用户 2026-12-01 定案 D）
+          // 群绑定私聊回执挂的是**发起请求那条群消息**的 msg_id（handleGroupBindConfirmation 内）。
           emitter.emit("asOne:bot-message", frame);
           return;
         }
@@ -989,14 +1214,20 @@ export function apply(ctx: Context): void {
         ws.on("error", onError);
       };
 
-      const channel: AsOneBotChannelService = {
-        async send(target: BotTarget, text: string): Promise<void> {
+      channel = {
+        async send(target: BotTarget, text: string, opts?: BotSendOptions): Promise<void> {
           if (!ready || !socket || socket.readyState !== SOCKET_OPEN) {
             warnOfflineOnce();
             return; // 未就绪：warn 一次后 resolve，不 throw
           }
+          // 被动回复（replyTo）：按 route 查最近入站 msg_id；发满 5 次自动回落主动。
+          const reply = resolveReply(opts, inboundKeyOf(target.kind, target.id), ctx.logger);
           const token = await ensureAccessToken();
-          const body = JSON.stringify(sendBody(text));
+          const body = JSON.stringify(
+            reply.msgId !== undefined
+              ? { msg_type: 0, content: text, msg_id: reply.msgId, msg_seq: reply.seq }
+              : sendBody(text),
+          );
           const resp = await fetchJson(sendUrl(target), {
             method: "POST",
             headers: {
@@ -1107,7 +1338,7 @@ export function apply(ctx: Context): void {
             return {};
           }
           if (!markdownEnabled()) {
-            await channel.send(target, text);
+            await channel!.send(target, text);
             return {};
           }
           const token = await ensureAccessToken();
@@ -1132,7 +1363,7 @@ export function apply(ctx: Context): void {
                 err instanceof Error ? err.message : String(err)
               }`,
             );
-            await channel.send(target, text);
+            await channel!.send(target, text);
             return {};
           }
         },
@@ -1224,10 +1455,9 @@ export function apply(ctx: Context): void {
         },
       };
 
-      // provide 两个服务（服务名不变，下游 bot-chat/assistant/notify/panel 零改动）。
+      // 构造完成：同步 provide 真服务（下游 inject 行拿到真对象，测试也补丁真对象）。
       ctx.provide("asOneBotChannel", channel);
       ctx.provide("asOneBotConfig", botConfig);
-      // 面板要目标列表：通道服务的窄投影挂到 runtime（panel-host 经 runtime 调用）。
       const runtime = (core as unknown as { runtime?: { botChannel?: unknown } }).runtime;
       if (runtime) runtime.botChannel = channel;
 
@@ -1256,6 +1486,29 @@ export function apply(ctx: Context): void {
         socket?.close();
         socket = null;
       };
+      } catch (err) {
+        // 初始化抛错（重载时 db 已 dispose 等）：provide 一个「未就绪」桩并 warn，
+        // 绝不冒泡成未捕获异常（用户反馈的「重载后工具消失」根因之一）。
+        if (channel === null) {
+          ctx.provide("asOneBotChannel", {
+            send: () => Promise.reject(new Error("QQ 通道未就绪（初始化失败，请重启 DSH）")),
+            status: () => ({ connected: false, qq: null }),
+            recentHistory: () => Promise.reject(new Error("QQ 通道未就绪（初始化失败，请重启 DSH）")),
+            listBotTargets: () => Promise.reject(new Error("QQ 通道未就绪（初始化失败，请重启 DSH）")),
+            listGroupMembers: () => Promise.reject(new Error("QQ 通道未就绪（初始化失败，请重启 DSH）")),
+            sendImage: () => Promise.reject(new Error("QQ 通道未就绪（初始化失败，请重启 DSH）")),
+            sendFile: () => Promise.reject(new Error("QQ 通道未就绪（初始化失败，请重启 DSH）")),
+            sendMarkdown: () => Promise.reject(new Error("QQ 通道未就绪（初始化失败，请重启 DSH）")),
+            sendWithButtons: () => Promise.reject(new Error("QQ 通道未就绪（初始化失败，请重启 DSH）")),
+            sendCard: () => Promise.reject(new Error("QQ 通道未就绪（初始化失败，请重启 DSH）")),
+            recall: () => Promise.reject(new Error("QQ 通道未就绪（初始化失败，请重启 DSH）")),
+          });
+        }
+        ctx.logger?.warn?.(
+          `[as-one] bot channel init failed, channel stays not-ready (restart DSH to recover): ${(err as Error).message ?? String(err)}`,
+        );
+        return () => {};
+      }
     },
     "as-one-bot-channel",
   );

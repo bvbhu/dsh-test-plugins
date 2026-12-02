@@ -37,7 +37,12 @@ export interface ReplyResult {
 
 /** 发送通道（与 bot-relay 的 RelayChannel 同形）。 */
 export interface ReplyChannel {
-	send(route: RelayRoute, text: string): Promise<void>;
+	/**
+	 * send 的第三参透传被动回复选项（replyTo，用户 2026-12-02 批准）：
+	 * 催复/回执类回复用缺省 "auto"（有新鲜入站 msg_id 就带），主动推送由
+	 * 调用方显式传 "none"。
+	 */
+	send(route: RelayRoute, text: string, opts?: { replyTo?: "auto" | "none" | { msgId: string } }): Promise<void>;
 }
 
 /** 日志窄接口。 */

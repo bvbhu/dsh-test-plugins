@@ -22,6 +22,14 @@
  *
  * 跨行契约：bot-channel 行 provide `asOneBotChannel`；次数状态与 bot-reply
  * 共享（同模块单例）；事件订阅与 bot-chat / bot-assistant 行同签名。
+ *
+ * ⚠️ 通道服务**不在 inject 里**（用户 2026-12-02 反馈修复）：inject 会让本行
+ * 等 bot-channel 行先 provide，而 bot-channel 的 provide 在其异步 effect
+ * 末尾——插件重载窗口里 core db 已 dispose 时它抛错，asOneBotChannel 永不
+ * provide，本行因 inject 失败整行跳过，deliver_message 等五个工具全部消失
+ * （界面反复催复「回复没有通过 deliver_message 工具发送」）。改为调用时
+ * 经 ctx.get 惰性解析：工具无条件注册，通道缺席时 deliver_message 返回
+ * 明确文案而不是让工具凭空消失。
  */
 import type { Context } from "./context-types.js";
 import { modeDisplayName, resolveSessionRef, searchSessions, targetOfRoute, type BotBindMode } from "./bot-bindings.js";
@@ -30,7 +38,8 @@ import { bindingForSession, setReplyChannel, tryDeliver, onUserMessage } from ".
 import { formatHistoryLines, normalizeHistoryMessages } from "./bot-history.js";
 
 export const name = "@bvbhu/as-one/bot-session-tools";
-export const inject = ["tools", "asOneBotChannel", "agents", "sessionQuery"];
+// 不 inject asOneBotChannel：见文件头「通道服务不在 inject 里」注释。
+export const inject = ["tools", "agents", "sessionQuery"];
 
 /** send_to_session 单条消息长度上限（内部投递，比 QQ 的 3000 字宽松）。 */
 const SEND_MAX_CHARS = 8000;
@@ -45,7 +54,11 @@ interface SessionToolsRegistry {
 
 /** 聊天通道窄投影（send 与 bot-reply 的 ReplyChannel 同形；recentHistory 为只读历史）。 */
 interface SessionToolsChannel {
-	send(route: { kind: "private" | "group"; id: string }, text: string): Promise<void>;
+	send(
+		route: { kind: "private" | "group"; id: string },
+		text: string,
+		opts?: { replyTo?: "auto" | "none" | { msgId: string } },
+	): Promise<void>;
 	recentHistory?(target: { kind: "private" | "group"; id: string }, limit?: number): Promise<unknown[]>;
 	status?(): { connected: boolean; qq: string | null };
 }
@@ -134,7 +147,8 @@ function extractMessagesOfEvents(events: unknown[]): SessionMessage[] {
 
 export function apply(ctx: Context): void {
 	const tools = (ctx as unknown as { tools?: SessionToolsRegistry }).tools;
-	const channel =
+	/** 通道服务惰性取值：bot-channel 行 provide 之前/失败时返回 undefined。 */
+	const channelOf = (): SessionToolsChannel | undefined =>
 		(ctx as unknown as { get(name: string): unknown }).get("asOneBotChannel") as
 			| SessionToolsChannel
 			| undefined;
@@ -147,14 +161,32 @@ export function apply(ctx: Context): void {
 		ctx.logger?.warn?.("[as-one] tools service unavailable, bot-session-tools row skipped");
 		return;
 	}
-	if (!channel || typeof channel.send !== "function") {
-		ctx.logger?.warn?.("[as-one] bot channel service unavailable, bot-session-tools row skipped");
-		return;
-	}
 
 	// 次数状态与 bot-chat / bot-assistant 两行共享（同模块单例）。
+	// 通道缺失也照设：代理 send 在通道不在时抛明确错误，bot-reply 的
+	// tryDeliver 会把它变成给模型的失败文案，且不消耗「每条消息只能发送
+	// 一次」的次数预算（静默 resolve 会被误记为已发送）。
+	let replyChannelWarned = false;
 	setReplyChannel(
-		{ send: (route, text) => channel.send(route, text) },
+		{
+			send: async (route, text, opts) => {
+				const ch = channelOf();
+				if (!ch || typeof ch.send !== "function") {
+					if (!replyChannelWarned) {
+						replyChannelWarned = true;
+						ctx.logger?.warn?.(
+							"[as-one] asOneBotChannel 未就绪（bot-channel 行初始化失败），QQ 回复发送将失败；重启 DSH 恢复",
+						);
+					}
+					throw new Error(
+						"QQ 通道未就绪：as-one 的 bot-channel 行没提供 asOneBotChannel（通常是插件重载后初始化失败）。重启 DSH 即可恢复",
+					);
+				}
+				// opts（replyTo 被动回复选项）原样透传：deliver_message 是回复类消息，
+				// 缺省 "auto" 挂最近入站 msg_id；跨会话 send_to_session 由工具显式指定。
+				return ch.send(route, text, opts);
+			},
+		},
 		{
 			warn: (...args: unknown[]) => {
 				const log = ctx.logger?.warn;
@@ -273,6 +305,11 @@ export function apply(ctx: Context): void {
 				if (sessionId === "") return "无法确定当前会话（工具未在会话内调用）";
 				const text = String(args?.text ?? "").trim();
 				if (text === "") return "text 不能为空";
+				// 通道缺席时给明确文案（用户 2026-12-02 反馈：工具曾整行消失，
+				// 界面反复催复而模型无工具可调——「像人说话」而不是凭空消失）。
+				if (!channelOf()?.send) {
+					return "QQ 通道未就绪：as-one 的 bot-channel 行没提供 asOneBotChannel（通常是插件重载后初始化失败）。重启 DSH 即可恢复；本回合请勿重复调用。";
+				}
 				const result = await tryDeliver(sessionId, text);
 				if (!result.ok) return result.error ?? "发送失败";
 				return `已发送到 QQ（${sessionId}）`;
@@ -411,20 +448,21 @@ export function apply(ctx: Context): void {
 				if (!binding) return "当前会话未绑定 QQ 路由（检查 ~/.as-one/bot-bindings.json），无法读取聊天记录";
 				const target = targetOfRoute(binding.route);
 				if (!target) return `绑定路由 ${binding.route} 无法解析为 QQ 目标，无法读取聊天记录`;
-				if (typeof channel?.recentHistory !== "function") {
+				const histChannel = channelOf();
+				if (typeof histChannel?.recentHistory !== "function") {
 					return "当前 QQ 通道不支持读取聊天记录（bot-channel 行需重启 DSH 后生效）";
 				}
 				const rawLimit = Number(args?.limit);
 				const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(100, Math.round(rawLimit)) : 20;
 				let messages: unknown[];
 				try {
-					messages = await channel.recentHistory!(target, limit);
+					messages = await histChannel.recentHistory!(target, limit);
 				} catch (err) {
 					ctx.logger?.warn?.(`[as-one] bot-session-tools recentHistory failed (${sessionId}):`, err);
 					return `读取聊天记录失败：${(err as Error).message ?? String(err)}`;
 				}
 				return formatHistoryLines(normalizeHistoryMessages(messages, { limit }), {
-					selfId: channel.status?.().qq ?? undefined,
+					selfId: histChannel.status?.().qq ?? undefined,
 					title: target.kind === "group" ? "群聊" : "私聊",
 				});
 			},
