@@ -1249,6 +1249,8 @@ export interface BotIdentityRefreshResult {
   ok: boolean;
   refreshed: number;
   failed: number;
+  /** ok=false 时携带原因（如「通道未接入」），前端据此区分「后端未接入」与「确实 0 个」。 */
+  error?: string;
 }
 
 /**

@@ -177,7 +177,7 @@ export interface AsOneRuntime {
    * 面板 refreshBotIdentities 返回 { ok:false, refreshed:0, failed:0 }。
    */
   botIdentity?: {
-    refresh(): Promise<{ ok: boolean; refreshed: number; failed: number }>;
+    refresh(knownOpenids?: ReadonlyArray<{ kind: "private" | "group"; openid: string }>): Promise<{ ok: boolean; refreshed: number; failed: number }>;
   };
   startedAtMs: number;
   /**

@@ -1626,7 +1626,7 @@ function validateSettingWrites(
      * 失败细节只在宿主 warn 日志里，不把上游错误原文丢给前端。
      */
     async refreshBotIdentities(): Promise<BotIdentityRefreshResult> {
-      if (!ctx.botIdentityRefresh) return { ok: false, refreshed: 0, failed: 0 };
+      if (!ctx.botIdentityRefresh) return { ok: false, refreshed: 0, failed: 0, error: "通道未接入（bot-channel 行未加载）" };
       return ctx.botIdentityRefresh();
     },
 

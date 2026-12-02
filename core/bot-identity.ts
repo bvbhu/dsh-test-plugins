@@ -142,15 +142,38 @@ export class IdentityStore {
 
 	/**
 	 * 面板「刷新昵称」:强制回查全部已知 openid(忽略 TTL,no_friend 也重试一次)。
+	 * knownOpenids:来自 bot_setting(主人 + 通知目标)+ 绑定表 route 的 openid
+	 * 列表——表里没有的也会登记并查询,避免表空时 refreshed=0(用户 m18681 反馈)。
 	 * 返回汇总:refreshed=成功更新行数,failed=失败行数(错误只在 warn 里)。
 	 */
-	async refreshAll(): Promise<{ ok: boolean; refreshed: number; failed: number }> {
-		let refreshed = 0;
-		let failed = 0;
+	async refreshAll(
+		knownOpenids?: ReadonlyArray<{ kind: IdentityKind; openid: string }>,
+	): Promise<{ ok: boolean; refreshed: number; failed: number }> {
+		// 合并已有行 + 调用方传入的已知 openid,按 key 去重。
+		const seen = new Set<string>();
+		const targets: Array<{ kind: IdentityKind; openid: string }> = [];
 		for (const row of this.deps.db.botIdentity.list()) {
 			const key = identityKeyOf(row.kind, row.openid);
+			if (!seen.has(key)) {
+				seen.add(key);
+				targets.push({ kind: row.kind, openid: row.openid });
+			}
+		}
+		if (knownOpenids) {
+			for (const item of knownOpenids) {
+				const key = identityKeyOf(item.kind, item.openid);
+				if (!seen.has(key)) {
+					seen.add(key);
+					targets.push({ kind: item.kind, openid: item.openid });
+				}
+			}
+		}
+		let refreshed = 0;
+		let failed = 0;
+		for (const item of targets) {
+			const key = identityKeyOf(item.kind, item.openid);
 			const updated = await this.enqueue(key, () =>
-				this.fetchOne(row.kind, row.openid, true),
+				this.fetchOne(item.kind, item.openid, true),
 			);
 			if (updated) refreshed++;
 			else failed++;

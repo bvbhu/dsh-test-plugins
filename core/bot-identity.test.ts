@@ -195,6 +195,25 @@ describe("IdentityStore", () => {
 		}
 	});
 
+	it("refreshAll：knownOpenids 表里没有的也登记并查询（用户 m18681 反馈刷新 0 个）", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "as-one-identity-"));
+		try {
+			const db = openDatabase(join(dir, "identity.db"));
+			// 表空——模拟主人/通知目标从未入站过
+			const { fetchInfo } = fakeFetchInfo();
+			const store = storeOf(db, fetchInfo);
+			const summary = await store.refreshAll([
+				{ kind: "private", openid: "OWNER-123456" },
+				{ kind: "group", openid: "GROUP-789012" },
+			]);
+			expect(summary).toEqual({ ok: true, refreshed: 2, failed: 0 });
+			expect(db.botIdentity.get("private", "OWNER-123456")?.state).toBe("ok");
+			expect(db.botIdentity.get("group", "GROUP-789012")?.state).toBe("ok");
+			db.close();
+		} finally {
+		}
+	});
+
 	it("fetchInfo 抛 40184001 → state=no_friend（永久不自动重试）", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "as-one-identity-"));
 		try {

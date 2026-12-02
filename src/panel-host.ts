@@ -407,10 +407,43 @@ export function createPanelHost(rt: AsOneRuntime, options: PanelHostOptions = {}
       return botChannel ? { botTargets: { list: () => botChannel.listBotTargets() } } : {};
     })(),
     // bot_identity 刷新（用户 2026-12-02 23:24 定案）：bot-channel 行把 IdentityStore
-    // 的 refresh 挂到 runtime.botIdentity；未挂载（通道行没加载）时 undefined → 面板
-    // refreshBotIdentities 返回 { ok:false, refreshed:0, failed:0 }。
+    // 的 refresh 挂到 runtime.botIdentity；未挂载（通道行没加载）时不加字段 → 面板
+    // refreshBotIdentities 返回 { ok:false, error:"通道未接入" }。
     ...(rt.botIdentity
-      ? { botIdentityRefresh: () => rt.botIdentity!.refresh() }
+      ? {
+          botIdentityRefresh: async () => {
+            // 收集已知 openid：bot_setting 的 bot.owner.openid + bot.notify.targets JSON
+            // + 绑定表所有 route——表里没有的也一并登记并查询，避免表空时 refreshed=0。
+            const known: Array<{ kind: "private" | "group"; openid: string }> = [];
+            const ownerRow = rt.db.botSetting.get("bot.owner.openid");
+            if (ownerRow) known.push({ kind: "private", openid: String(ownerRow.v ?? "") });
+            const targetsRow = rt.db.botSetting.get("bot.notify.targets");
+            if (targetsRow) {
+              try {
+                const parsed = JSON.parse(String(targetsRow.v ?? ""));
+                if (Array.isArray(parsed)) {
+                  for (const t of parsed) {
+                    if (t && typeof t === "object" && typeof t.kind === "string" && typeof t.id === "string" && t.id) {
+                      known.push({ kind: t.kind as "private" | "group", openid: t.id });
+                    }
+                  }
+                }
+              } catch { /* 坏 JSON 跳过 */ }
+            }
+            // 绑定表 route：private:<openid> / group:<openid>
+            try {
+              const bindingsRow = rt.db.botSetting.get("bot.bindings");
+              const bindings = JSON.parse(String(bindingsRow?.v ?? "{}"));
+              if (bindings && typeof bindings === "object") {
+                for (const [route] of Object.entries(bindings as Record<string, unknown>)) {
+                  const m = route.match(/^(private|group):(.+)$/);
+                  if (m) known.push({ kind: m[1] as "private" | "group", openid: m[2] });
+                }
+              }
+            } catch { /* 坏 JSON 跳过 */ }
+            return rt.botIdentity!.refresh(known);
+          },
+        }
       : {}),
   };
 
