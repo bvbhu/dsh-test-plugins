@@ -45,6 +45,7 @@ import {
   parseUploadResponse,
   QQBOT_BINARY_UPLOAD_LIMIT,
   QQBOT_ACCESS_TOKEN_URL,
+  QQBOT_API_BASE,
   QQBOT_DEFAULT_HEARTBEAT_MS,
   QQBOT_FILE_TYPE,
   QQBOT_GATEWAY_URL,
@@ -92,6 +93,10 @@ import {
   NOTIFY_TARGETS_SETTING_KEY,
   parseNotifyTargets,
 } from "./bot-channel-service.js";
+import {
+  IdentityNoFriendError,
+  IdentityStore,
+} from "@as-one/core/src/bot-identity.js";
 import {
   buildGroupBindConfirmText,
   frameRoute,
@@ -1052,6 +1057,43 @@ export function apply(ctx: Context): void {
         return accessToken;
       };
 
+      // bot_identity 昵称缓存 store（用户 2026-12-02 23:24 定案：界面所有 openid
+      // 位置显示昵称，拿不到回落「好友 8069C8」/「群 B07027」）。官方接口 10 QPS 且
+      // 要 token——串行/单飞/限速由 store 自己管；这里只注入 fetch 与 token。
+      const identityStore = new IdentityStore({
+        db: { botIdentity: core.runtime.db.botIdentity },
+        fetchInfo: async (kind, openid, token) => {
+          const path = kind === "group" ? "groups" : "users";
+          const body = await fetchJson(`${QQBOT_API_BASE}/v2/${path}/${encodeURIComponent(openid)}/info`, {
+            method: "GET",
+            headers: { Authorization: `QQBot ${token}` },
+          });
+          if (body && typeof body === "object" && "err_code" in body) {
+            const err = body as { err_code: number; err_message?: string };
+            // 40184001：对方不是机器人好友（私聊场景）——永久标记，不再自动重试。
+            if (err.err_code === 40184001) throw new IdentityNoFriendError(err.err_message ?? "对方不是机器人好友");
+            throw new Error(`QQ 官方机器人：${path} 信息接口错误 ${err.err_code} ${err.err_message ?? ""}`.trim());
+          }
+          const info = (body ?? {}) as {
+            username?: string;
+            avatar?: string;
+            allow_proactive_msg?: number;
+            group_name?: string;
+          };
+          return {
+            nickname:
+              kind === "group"
+                ? (info.group_name?.trim() || null)
+                : (info.username?.trim() || null),
+            avatar: typeof info.avatar === "string" && info.avatar ? info.avatar : null,
+            allowProactiveMsg:
+              typeof info.allow_proactive_msg === "number" ? info.allow_proactive_msg : null,
+          };
+        },
+        tokenProvider: ensureAccessToken,
+        logger: ctx.logger,
+      });
+
       const stopHeartbeat = () => {
         if (heartbeatTimer !== null) {
           clearInterval(heartbeatTimer);
@@ -1168,6 +1210,10 @@ export function apply(ctx: Context): void {
           // enrichFrameImages 的微任务间隙里先发消息，此时入站 id 尚未记录会退回主动。
           if (frame.messageId !== undefined) {
             recordInboundMessageId(frame.messageType, frame.targetId, frame.messageId);
+            // bot_identity（用户 2026-12-02 23:24 定案）：异步登记昵称/群名，
+            // fire-and-forget 不阻塞 emit；store 内部跳过 ok 新鲜/no_friend/未到重试窗。
+            // private 的 targetId 即 user openid，group 的 targetId 即 group openid。
+            identityStore.registerInbound(frame.messageType, frame.targetId);
           }
           // task-56 B 方案：图片附件下载落盘 + 正文补 [图片: 路径]（fail-open，不阻断）。
           // 留存策略从 bot_setting 读（用户 2026-12-02 定案），只在有下载成功后清理一次。
@@ -1453,13 +1499,30 @@ export function apply(ctx: Context): void {
           parseSendResponse(resp);
           sentAt.delete(messageId);
         },
+
+        /**
+         * 强制回查昵称/群名（用户 2026-12-03 m18599 定案：chat 自动会话标题后台补昵称）。
+         * 忽略 TTL 与 no_friend 闸；拿不到返回 null（不抛，调用方保持降级标题）。
+         */
+        async resolveBotIdentity(
+          kind: "private" | "group",
+          openid: string,
+        ): Promise<{ nickname: string | null } | null> {
+          if (!ready) return null;
+          return identityStore.resolveOnce(kind, openid);
+        },
       };
 
       // 构造完成：同步 provide 真服务（下游 inject 行拿到真对象，测试也补丁真对象）。
       ctx.provide("asOneBotChannel", channel);
       ctx.provide("asOneBotConfig", botConfig);
-      const runtime = (core as unknown as { runtime?: { botChannel?: unknown } }).runtime;
-      if (runtime) runtime.botChannel = channel;
+      const runtime = (core as unknown as { runtime?: { botChannel?: unknown; botIdentity?: unknown } }).runtime;
+      if (runtime) {
+        runtime.botChannel = channel;
+        // bot_identity 刷新（用户 2026-12-02 23:24 定案）：面板「刷新昵称」强制回查
+        // 已知 openid（含 no_friend 重试一次），忽略 TTL。通道行未加载时面板回退汇总。
+        runtime.botIdentity = { refresh: () => identityStore.refreshAll() };
+      }
 
       if (credential.appId === "" || credential.secret === "") {
         // 凭据缺失：warn 一次后不连（不抛、不空转重连风暴）。
@@ -1502,6 +1565,7 @@ export function apply(ctx: Context): void {
             sendWithButtons: () => Promise.reject(new Error("QQ 通道未就绪（初始化失败，请重启 DSH）")),
             sendCard: () => Promise.reject(new Error("QQ 通道未就绪（初始化失败，请重启 DSH）")),
             recall: () => Promise.reject(new Error("QQ 通道未就绪（初始化失败，请重启 DSH）")),
+            resolveBotIdentity: () => Promise.resolve(null),
           });
         }
         ctx.logger?.warn?.(

@@ -1155,6 +1155,17 @@ export interface BotSettingsRead {
   /** 完整点号键 → 当前值字符串（client / 行配置页用的扁平视图）。 */
   values: Record<string, string>;
   specs: SettingSpec[];
+  /**
+   * 主人 openid 的昵称投影（用户 2026-12-02 23:24 定案：界面显示昵称）。
+   * 来自 bot_identity 本地缓存；未登记/未刷新时 nickname 为 null，
+   * label 回落「好友 8069C8」后 6 位短标识。缺省 = 没配 bot.owner.openid。
+   */
+  owner?: { nickname: string | null; label: string };
+  /**
+   * 通知目标 openid 的昵称投影（同 owner；每项 openid 为 bot.notify.targets
+   * 解析结果，nickname 为 null 时 UI 用 label 回落短标识）。
+   */
+  notifyTargets?: Array<{ openid: string; nickname: string | null; label: string }>;
 }
 
 /** 一条绑定（与 src/bot-bindings.ts 的 BotBinding 同形状，跨包不 import patch 行）。 */
@@ -1173,6 +1184,14 @@ export interface BotBindingView {
   personaPath?: string;
   /** 模式说明文件：缺省 = 内置默认模式说明；非空 = 文件内容替换内置文案。 */
   modePromptPath?: string;
+  /**
+   * route 的昵称投影（用户 2026-12-02 23:24 定案）：target_kind 从 route 前缀解析
+   * （private/group），target_nickname 来自 bot_identity 缓存，target_label 永不
+   * 是完整 openid（拿不到回落「好友 8069C8」/「群 B07027」）。未登记时两者皆 null/回落。
+   */
+  target_kind?: "private" | "group";
+  target_nickname?: string | null;
+  target_label?: string;
 }
 
 export interface BotSessionCreateArgs {
@@ -1219,6 +1238,17 @@ export interface BotBindingsRead {
   errors: string[];
   /** 可选会话索引（服务端搜索用；前端也可直接调 searchBotSessions）。 */
   sessions?: Array<{ id: string; title: string; workspace: string }>;
+}
+
+/**
+ * 「刷新昵称」结果（用户 2026-12-02 23:24 定案）：强制回查已知 openid，
+ * 忽略 TTL（含 no_friend 重试一次）。failed>0 时 ok=false，错误细节只在
+ * 宿主 warn 日志里（不把上游错误原文丢给前端）。
+ */
+export interface BotIdentityRefreshResult {
+  ok: boolean;
+  refreshed: number;
+  failed: number;
 }
 
 /**
@@ -1302,6 +1332,26 @@ export interface DataDirInfo {
   logs: string;
   state: string;
 }
+
+/**
+ * 提示音试听资产读取结果（用户 2026-12-02 报「桌面应用里无法试听」修复）：
+ * 成功回 base64 字节 + mime（前端 new Blob 播放，dsh-app:// 协议下绕开
+ * 根相对路径路由问题）；失败回明确 message（文件不存在 / 超过 8 MiB /
+ * 路径非法），不吞错误。
+ */
+export interface ChimeAssetOk {
+  ok: true;
+  mime: string;
+  bytes: number;
+  base64: string;
+}
+
+export interface ChimeAssetErr {
+  ok: false;
+  message: string;
+}
+
+export type ChimeAssetRead = ChimeAssetOk | ChimeAssetErr;
 
 // ─────────────────────────── RendererApi ───────────────────────────
 
@@ -1569,6 +1619,16 @@ export interface RendererApi {
    * ok:false（不吞错误、不假成功）。
    */
   deleteSigninAccount(ltuid: string): Promise<ApiResult>;
+  /**
+   * 读取提示音试听资产（用户 2026-12-02 报「桌面应用里无法试听」修复）：
+   * 桌面应用 origin 是 dsh-app://app/，根相对路径 `/as-one/chime/sounds/...`
+   * 在该协议下不转发 webServer 路由，浏览器直接 new Audio(url) 必然
+   * MEDIA_ERR_SRC_NOT_SUPPORTED。改走面板 API 取字节：builtin 只许纯
+   * 文件名（防穿越），external 同款 expandHome + 绝对路径校验；上限
+   * 8 MiB（更大的音频文件不该进 IPC/base64 通道）。失败消息区分
+   * 「文件不存在」「超过 8 MiB」，让前端能如实提示。
+   */
+  readChimeAsset(arg: { kind: "builtin" | "external"; value: string }): Promise<ChimeAssetRead>;
   // 请求日志
   getRequestLog(): Promise<RequestLogStatus>;
   setRequestLog(patch: {

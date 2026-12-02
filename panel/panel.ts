@@ -49,6 +49,7 @@ import type {
   UsageSource,
   UsageHistory,
   UsageRange,
+  BotIdentityRefreshResult,
 } from "./types.js";
 
 /**
@@ -85,6 +86,16 @@ export interface Panel extends RendererApi {
   getUsageSummary(): Promise<UsageHistory>;
   /** 网关运维:重启监听(托盘菜单与面板按钮同一实现,返回人话结论)。 */
   restartGateway(): Promise<ApiResult>;
+  /**
+   * 刷新昵称（用户 2026-12-02 23:24 定案）：强制回查 bot_identity 里已知 openid，
+   * 忽略 TTL（no_friend 也重试一次）。宿主未注入刷新能力时返回
+   * { ok:false, refreshed:0, failed:0 }，不抛错。
+   *
+   * 为什么挂 Panel 而不是 RendererApi：panel-ui/api.ts 保留 RendererApi 的局部类型镜像
+   * （避与 panel/** 并行开发冲突），新增方法会逼它同步——契约同步由 lead 转给
+   * settings-page。IPC 方法名本身不受影响（invokePanel 按字符串调用）。
+   */
+  refreshBotIdentities(): Promise<BotIdentityRefreshResult>;
 }
 
 export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
@@ -1108,6 +1119,8 @@ export function dispatchPanel(panel: Panel, method: string, args: unknown[]): Pr
       return panel.searchBotSessions(String(a[0] ?? ""), a[1] === undefined ? undefined : Number(a[1]));
     // SL 好友/群列表(会话绑定与通知目标共用;连接不可用时 connected=false+error)
     case "listBotTargets": return panel.listBotTargets();
+    // 刷新昵称（用户 2026-12-02 23:24 定案：强制回查 bot_identity，忽略 TTL）
+    case "refreshBotIdentities": return panel.refreshBotIdentities();
     // 一键创建会话（创建+只保存当前 route）/ 文件库（用户 2026-11-30 定案）
     case "createAndBindBotSession":
       return panel.createAndBindBotSession((a[0] ?? {}) as {
@@ -1155,6 +1168,10 @@ export function dispatchPanel(panel: Panel, method: string, args: unknown[]): Pr
         String(a[0] ?? ""),
         (a[1] === "persona" || a[1] === "prompt" ? a[1] : undefined) as "persona" | "prompt" | undefined,
       );
+    // 提示音试听资产（用户 2026-12-02 报「桌面应用里无法试听」修复）：
+    // dsh-app:// 协议下根相对路径不转发 webServer 路由，改走 API 取字节。
+    case "readChimeAsset":
+      return panel.readChimeAsset((a[0] ?? {}) as { kind: "builtin" | "external"; value: string });
     // 请求日志
     case "getRequestLog": return panel.getRequestLog();
     case "setRequestLog": return panel.setRequestLog((a[0] ?? {}) as { enabled?: boolean; content_mode?: "off" | "structure" | "full" | "edges" });

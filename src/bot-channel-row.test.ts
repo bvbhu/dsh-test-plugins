@@ -102,6 +102,12 @@ function fakeCtx(settings: Record<string, string> = {}, existingStore?: Map<stri
 						store.delete(key);
 					},
 				},
+				// bot_identity 桩：onMessage 的 registerInbound 会读它（无行→跳过登记）
+				botIdentity: {
+					get: () => undefined,
+					set: () => undefined,
+					list: () => [],
+				},
 			},
 		},
 	};
@@ -764,15 +770,17 @@ describe("apply：send 与本地缓存上限", () => {
 		await channel.send({ kind: "private", id: "U1" }, "在的");
 		await channel.send({ kind: "private", id: "U1" }, "在的（第二条）");
 
-		expect(fetchMock).toHaveBeenCalledTimes(2);
-		const body1 = JSON.parse((fetchMock.mock.calls[0] as [string, { body: string }])[1].body) as {
-			msg_id?: string;
-			msg_seq?: number;
-		};
-		const body2 = JSON.parse((fetchMock.mock.calls[1] as [string, { body: string }])[1].body) as {
-			msg_id?: string;
-			msg_seq?: number;
-		};
+		// fetch 里混着 bot_identity 回查（入站触发 registerInbound，db 桩无行 →
+		// 回查 /v2/users/U1/info，GET 无 body）；两条 send 是 POST，按 method 挑出来。
+		const posts = fetchMock.mock.calls.filter(
+			(c) => (c[1] as { method?: string } | undefined)?.method === "POST",
+		);
+		expect(fetchMock).toHaveBeenCalledTimes(3);
+		expect(posts).toHaveLength(2);
+		const sendBody = (init: { body: string }) =>
+			JSON.parse(init.body) as { msg_id?: string; msg_seq?: number };
+		const body1 = sendBody(posts[0]![1] as { body: string });
+		const body2 = sendBody(posts[1]![1] as { body: string });
 		expect(body1).toEqual({ msg_type: 0, content: "在的", msg_id: "INBOUND-1", msg_seq: 1 });
 		expect(body2.msg_id).toBe("INBOUND-1");
 		expect(body2.msg_seq).toBe(2);

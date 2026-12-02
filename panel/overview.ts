@@ -19,10 +19,13 @@
  */
 
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { homedir } from "node:os";
+import { fileURLToPath } from "node:url";
 
 import { buildSigninAccounts, parseSigninLtuids } from "./bot-signin-accounts.js";
 import { deleteSigninAccount, listSigninCandidates } from "./signin-candidates.js";
+import { readChimeAsset } from "./chime-asset.js";
 
 import {
   cooldownDefaultsJson,
@@ -36,6 +39,9 @@ import { getAllConnectors } from "@as-one/core/src/connectors/index.js";
 import { dayKey, parseContentMode } from "@as-one/core/src/request-log/index.js";
 import { computeTps } from "@as-one/core/src/request-log/tps.js";
 import { providerDisplayName } from "@as-one/core/src/config/provider-labels.js";
+// bot_identity 昵称投影（用户 2026-12-02 23:24 定案）：界面所有 openid 位置显示
+// 昵称；纯函数读本地缓存，零网络。
+import { targetLabelOf, type IdentityKind, type IdentityRowLike } from "@as-one/core/src/bot-identity.js";
 import { BOT_SETTING_FIELDS, KIND_BY_PROTOCOL, KNOWN_PROTOCOLS, REQUEST_LOG_CONTENT_MODES, SETTING_FIELDS } from "./constants.js";
 import type { SettingFieldSpec } from "./constants.js";
 import {
@@ -55,6 +61,7 @@ import type {
   AccountInfo,
   ApiResult,
   BotBindingsRead,
+  BotIdentityRefreshResult,
   BotSessionCreateArgs,
   BotSessionCreateResult,
   BotSettingsRead,
@@ -63,6 +70,7 @@ import type {
   BotSigninCandidateAccountView,
   BotTargetList,
   BotWorkspaceEntry,
+  ChimeAssetRead,
   DataDirInfo,
   GatewayStatus,
   InflightLogicalGroup,
@@ -155,6 +163,11 @@ export interface OverviewDomain {
     getBotBindings(): Promise<BotBindingsRead>;
     saveBotBindings(bindings: unknown[]): Promise<ApiResult>;
     searchBotSessions(query: string, limit?: number): Promise<Array<{ id: string; title: string; workspace: string }>>;
+    /**
+     * 刷新昵称（用户 2026-12-02 23:24 定案）：强制回查 bot_identity 已知 openid，
+     * 忽略 TTL（no_friend 也重试一次）。宿主未注入时回退 {ok:false,0,0}，不抛错。
+     */
+    refreshBotIdentities(): Promise<BotIdentityRefreshResult>;
     /** SL 好友/群列表（用户 m08493 定案：面板选择通知目标/绑定路由用）。 */
     listBotTargets(): Promise<BotTargetList>;
     /** 一键创建并绑定当前 route（经宿主 sessionController.create + rename）。 */
@@ -195,6 +208,11 @@ export interface OverviewDomain {
      * 前端二次确认后调用；库异常如实返回 ok:false。
      */
     deleteSigninAccount(ltuid: string): Promise<ApiResult>;
+    /**
+     * 提示音试听资产（用户 2026-12-02 报「桌面应用里无法试听」修复）：
+     * builtin 纯文件名 / external expandHome+绝对路径；8 MiB 上限；失败消息区分原因。
+     */
+    readChimeAsset(arg: { kind: "builtin" | "external"; value: string }): Promise<ChimeAssetRead>;
     getRequestLog(): Promise<RequestLogStatus>;
     setRequestLog(patch: { enabled?: boolean; content_mode?: RequestLogContentMode }): Promise<ApiResult>;
     getDataDir(): Promise<DataDirInfo>;
@@ -205,6 +223,42 @@ export function createOverviewDomain(ctx: PanelContext, deps: OverviewDomainDeps
   // 图片压缩引擎预热（用户 2026-12-01 定案）：面板域一创建就后台探一次，
   // 用户真打开设置页时通常已有读数；预热不 await、失败按不可用。
   warmImageEngineStatus();
+
+  /**
+   * bot_identity 昵称投影（用户 2026-12-02 23:24 定案）：从 bot_setting 的
+   * 主人 openid 与通知目标 JSON 里取 openid，查本地 bot_identity 表出 label。
+   * 零网络——渲染路径绝不回查官方接口；拿不到回落「好友 8069C8」短标识。
+   */
+  const identityOf = (kind: IdentityKind, openid: string) => {
+    const row = ctx.db.botIdentity.get(kind, openid) as IdentityRowLike | undefined;
+    return { nickname: row?.nickname ?? null, label: targetLabelOf(row) };
+  };
+  const enrichBotIdentities = (values: Record<string, string>) => {
+    const ownerOpenid = values["bot.owner.openid"]?.trim();
+    const identities: {
+      owner?: { nickname: string | null; label: string };
+      notifyTargets?: Array<{ openid: string; nickname: string | null; label: string }>;
+    } = {};
+    if (ownerOpenid) identities.owner = identityOf("private", ownerOpenid);
+    const rawTargets = values["bot.notify.targets"];
+    if (rawTargets) {
+      let targets: Array<{ kind?: string; id?: string }> = [];
+      try {
+        const parsed: unknown = JSON.parse(rawTargets);
+        if (Array.isArray(parsed)) targets = parsed as typeof targets;
+      } catch {
+        targets = [];
+      }
+      const rows = targets
+        .filter((t) => (t.kind === "private" || t.kind === "group") && typeof t.id === "string" && t.id !== "")
+        .map((t) => {
+          const openid = t.id as string;
+          return { openid, ...identityOf(t.kind as IdentityKind, openid) };
+        });
+      if (rows.length > 0) identities.notifyTargets = rows;
+    }
+    return identities;
+  };
 
   interface RowAgg {
     tokens: number;
@@ -1499,7 +1553,10 @@ function validateSettingWrites(
         ...(f.options === undefined ? {} : { options: f.options.map((o) => ({ ...o })) }),
         ...(f.suggestions === undefined ? {} : { suggestions: f.suggestions.map((o) => ({ ...o })) }),
       }));
-      return { sections, values, specs };
+      // bot_identity 昵称投影（用户 2026-12-02 23:24 定案）：主人 + 通知目标
+      // 的 openid 一律显示昵称（本地缓存，零网络）；拿不到回落短标识。
+      const identities = enrichBotIdentities(values);
+      return { sections, values, specs, ...identities };
     },
 
     /** Bot 配置写入 —— 复用 saveSettings 的整段校验,只把入库 repo 换成 botSetting。 */
@@ -1526,8 +1583,23 @@ function validateSettingWrites(
         return { bindings: [], errors: ["绑定表能力不可用：宿主未注入 botBindings"] };
       }
       const loaded = ctx.botBindings.load();
+      // bot_identity 昵称投影（用户 2026-12-02 23:24 定案）：route 前缀
+      // private:/group: 解析出 kind+openid，查本地缓存出 label；永不显示完整 openid。
+      const bindings = loaded.bindings.map((b) => {
+        const [kindRaw, openid] = b.route.split(":");
+        const kind: IdentityKind | undefined =
+          kindRaw === "private" || kindRaw === "group" ? kindRaw : undefined;
+        if (kind === undefined || !openid) return b;
+        const row = ctx.db.botIdentity.get(kind, openid) as IdentityRowLike | undefined;
+        return {
+          ...b,
+          target_kind: kind,
+          target_nickname: row?.nickname ?? null,
+          target_label: targetLabelOf(row),
+        };
+      });
       // 用户 m07761 定案：路径不出现在设置页，面板方法不把 file 发给前端。
-      return { bindings: loaded.bindings, errors: loaded.errors };
+      return { bindings, errors: loaded.errors };
     },
 
     /** 整份写回绑定表 —— 服务端复用 src/bot-bindings.ts 的 normalizeBinding 校验。 */
@@ -1545,6 +1617,17 @@ function validateSettingWrites(
     async searchBotSessions(query: string, limit?: number): Promise<Array<{ id: string; title: string; workspace: string }>> {
       if (!ctx.botBindings) return [];
       return ctx.botBindings.searchSessions(query, limit);
+    },
+
+    /**
+     * 刷新昵称（用户 2026-12-02 23:24 定案）：设置页「刷新昵称」按钮的唯一后端
+     * 入口。宿主（bot-channel 行注入 IdentityStore）强制回查 bot_identity 全表，
+     * 忽略 TTL、no_friend 也重试一次；通道行没加载时回退 {ok:false,0,0}，不抛错。
+     * 失败细节只在宿主 warn 日志里，不把上游错误原文丢给前端。
+     */
+    async refreshBotIdentities(): Promise<BotIdentityRefreshResult> {
+      if (!ctx.botIdentityRefresh) return { ok: false, refreshed: 0, failed: 0 };
+      return ctx.botIdentityRefresh();
     },
 
     /**
@@ -1615,6 +1698,19 @@ function validateSettingWrites(
     async readBotFileText(name: string, kind?: "persona" | "audio" | "prompt"): Promise<{ name: string; text: string } | null> {
       if (!ctx.botBindings) return null;
       return ctx.botBindings.readFileText(name, kind);
+    },
+
+    /**
+     * 提示音试听资产（用户 2026-12-02 报「桌面应用里无法试听」修复）：
+     * 桌面应用 origin 是 dsh-app://app/，根相对路径 `/as-one/chime/sounds/...`
+     * 在该协议下不转发 webServer 路由，浏览器直接 new Audio(url) 必然
+     * MEDIA_ERR_SRC_NOT_SUPPORTED。改走面板 API 取字节，前端 new Blob 播放。
+     *
+     * builtin/external 解析、防穿越与 8 MiB 上限全部在 chime-asset.ts（纯函数
+     * + deps 注入，可单测）；本方法只做装配。
+     */
+    async readChimeAsset(arg: { kind: "builtin" | "external"; value: string }): Promise<ChimeAssetRead> {
+      return readChimeAsset(arg);
     },
 
     /**

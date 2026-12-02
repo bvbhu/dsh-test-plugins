@@ -144,6 +144,13 @@ export interface AsOneBotChannelService {
   ): Promise<{ messageId?: string }>;
   /** 撤回一条自己发的消息（官方限 2 分钟内）。 */
   recall?(target: BotTarget, messageId: string): Promise<void>;
+
+  /**
+   * 强制回查一次昵称/群名（用户 2026-12-03 m18599 定案：chat 自动会话标题后台补昵称）。
+   * 忽略 TTL 与 no_friend 闸（no_friend 也重试一次）；返回 { nickname } 或
+   * null（通道未就绪/查询失败/no_friend）。不抛——调用方按拿不到处理。
+   */
+  resolveBotIdentity?(kind: "private" | "group", openid: string): Promise<{ nickname: string | null } | null>;
 }
 
 /** SL 好友（OneBot get_friend_list 规范化）。 */

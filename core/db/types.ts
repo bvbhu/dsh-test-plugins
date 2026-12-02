@@ -153,6 +153,32 @@ export interface SubagentModelPendingRow {
 	changed_at: number;
 }
 
+/**
+ * bot_identity 表:openid → 昵称/群名本地缓存(用户 2026-12-02 23:24 定案)。
+ *
+ * 界面凡是出现 openid 的位置都读这张表渲染昵称;拿不到才回落
+ * 「好友 8069C8」/「群 B07027」后 6 位短标识。updated_at 是本表时间真源
+ * (IdentityStore 每次登记/刷新写入,不是没人写的幽灵列)。
+ */
+export interface BotIdentityRow {
+	/** 'private' / 'group'。 */
+	kind: "private" | "group";
+	/** 平台 openid(不是 QQ 号——官方明确该 ID 仅机器人场景流通)。 */
+	openid: string;
+	/** private=username;group=群名。 */
+	nickname: string | null;
+	/** 头像 URL(群为 NULL)。 */
+	avatar: string | null;
+	/** 0/1;群为 NULL。 */
+	allow_proactive_msg: number | null;
+	/** ok / no_friend(40184001 无好友关系) / unknown。 */
+	state: "ok" | "no_friend" | "unknown";
+	/** event(入站登记) / api(面板刷新)。 */
+	source: "event" | "api";
+	/** epoch ms。 */
+	updated_at: number;
+}
+
 /** 各表行类型的联合(用于泛型 CRUD 装配)。 */
 export type AnyRow =
 	| ProviderRow

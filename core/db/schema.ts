@@ -174,6 +174,27 @@ CREATE TABLE IF NOT EXISTS subagent_model_pending (
     reasoning_effort TEXT,                        -- NULL = 用 provider 默认档
     changed_at       INTEGER NOT NULL             -- epoch ms,写入时刻(不用 updated_at:D1 幽灵列回归防护禁止)
 );
+
+-- ============================================================
+-- bot_identity 表 —— openid → 昵称/群名本地缓存(用户 2026-12-02 23:24 定案:
+-- 「等位置都显示为昵称,开工」)
+-- ============================================================
+-- 官方接口有 10 QPS 配额且查询要带 access_token;界面渲染一律读本地表,
+-- 绝不给渲染层加网络延迟。入站消息触发异步登记,TTL 7 天;state=no_friend
+-- (40184001 无好友关系)永久不再自动重试——手动「刷新昵称」才再试一次。
+-- updated_at 例外说明:D1 幽灵列回归防护针对「没人写的幽灵列」,本列由
+-- IdentityStore 每次登记/刷新写入,是本表唯一的时间真源。
+CREATE TABLE IF NOT EXISTS bot_identity (
+    kind               TEXT NOT NULL,            -- 'private' / 'group'
+    openid             TEXT NOT NULL,            -- 平台 openid(不是 QQ 号)
+    nickname           TEXT,                     -- private=username;group=群名
+    avatar             TEXT,                     -- 头像 URL(群为 NULL)
+    allow_proactive_msg INTEGER,                 -- 0/1;群为 NULL
+    state              TEXT NOT NULL,            -- ok / no_friend / unknown
+    source             TEXT NOT NULL,            -- event(入站登记) / api(面板刷新)
+    updated_at         INTEGER NOT NULL,         -- epoch ms
+    PRIMARY KEY (kind, openid)
+);
 `;
 
 /**

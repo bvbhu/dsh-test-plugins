@@ -28,6 +28,7 @@ import type {
 	BotSettingRow,
 	StatsExternalRow,
 	SubagentModelPendingRow,
+	BotIdentityRow,
 } from "./types.js";
 
 /** node:sqlite 接受的绑定参数类型。 */
@@ -209,6 +210,18 @@ export interface AsOneDatabase {
 		get(sessionId: string): SubagentModelPendingRow | undefined;
 		set(row: SubagentModelPendingRow): void;
 		delete(sessionId: string): void;
+	};
+
+	// ---- bot_identity(openid → 昵称/群名本地缓存)----------------
+	/**
+	 * 界面渲染昵称读这张表;入站消息异步登记,TTL 7 天;no_friend 永久不自动重试。
+	 * get 按 (kind, openid) 主键查;set 做 upsert(ON CONFLICT 覆盖);
+	 * list 返回全部行(面板刷新时遍历已知 openid 用)。
+	 */
+	botIdentity: {
+		get(kind: "private" | "group", openid: string): BotIdentityRow | undefined;
+		set(row: BotIdentityRow): void;
+		list(): BotIdentityRow[];
 	};
 }
 
@@ -748,6 +761,42 @@ export function openDatabase(target: string | ":memory:"): AsOneDatabase {
 				deleteRow("subagent_model_pending", "session_id = ?", [sessionId]);
 			},
 		},
+
+		botIdentity: {
+			get(kind, openid) {
+				return raw
+					.prepare("SELECT * FROM bot_identity WHERE kind = ? AND openid = ?")
+					.get(kind, openid) as BotIdentityRow | undefined;
+			},
+			set(row) {
+				raw.prepare(
+					`INSERT INTO bot_identity
+						(kind, openid, nickname, avatar, allow_proactive_msg, state, source, updated_at)
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+					 ON CONFLICT (kind, openid) DO UPDATE SET
+						nickname = excluded.nickname,
+						avatar = excluded.avatar,
+						allow_proactive_msg = excluded.allow_proactive_msg,
+						state = excluded.state,
+						source = excluded.source,
+						updated_at = excluded.updated_at`,
+				).run(
+					row.kind,
+					row.openid,
+					row.nickname,
+					row.avatar,
+					row.allow_proactive_msg,
+					row.state,
+					row.source,
+					row.updated_at,
+				);
+			},
+			list() {
+				return raw
+					.prepare("SELECT * FROM bot_identity")
+					.all() as unknown as BotIdentityRow[];
+			},
+		},
 	};
 
 	return db;
@@ -764,4 +813,5 @@ export type {
 	BotSettingRow,
 	StatsExternalRow,
 	SubagentModelPendingRow,
+	BotIdentityRow,
 };

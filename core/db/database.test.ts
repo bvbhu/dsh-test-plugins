@@ -22,6 +22,7 @@ describe("openDatabase(:memory:)", () => {
 			)
 			.all() as Array<{ name: string }>;
 		expect(rows.map((r) => r.name)).toEqual([
+			"bot_identity",
 			"bot_setting",
 			"credential",
 			"logical_model",

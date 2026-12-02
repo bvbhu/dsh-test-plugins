@@ -14,17 +14,21 @@ import type { PanelContext } from "./context.js";
 
 const deps = { realModelMap: () => new Map() };
 
-function ctxWith(botBindings?: PanelContext["botBindings"]): PanelContext {
-  return {
-    db: {
-      setting: { entries: () => [], get: () => undefined, set: () => undefined },
-      botSetting: { entries: () => [], get: () => undefined, set: () => undefined },
-    },
-    keyProvider: { getKey: () => "sk-test" },
-    scheduler: { invalidate: () => undefined },
-    syncRegistry: () => undefined,
-    ...(botBindings ? { botBindings } : {}),
-  } as unknown as PanelContext;
+function ctxWith(
+	botBindings?: PanelContext["botBindings"],
+	botIdentity?: PanelContext["db"]["botIdentity"],
+): PanelContext {
+	return {
+		db: {
+			setting: { entries: () => [], get: () => undefined, set: () => undefined },
+			botSetting: { entries: () => [], get: () => undefined, set: () => undefined },
+			...(botIdentity ? { botIdentity } : {}),
+		},
+		keyProvider: { getKey: () => "sk-test" },
+		scheduler: { invalidate: () => undefined },
+		syncRegistry: () => undefined,
+		...(botBindings ? { botBindings } : {}),
+	} as unknown as PanelContext;
 }
 
 const loaded = {
@@ -61,11 +65,43 @@ const baseBotBindings: NonNullable<PanelContext["botBindings"]> = {
 };
 
 describe("getBotBindings / saveBotBindings / searchBotSessions", () => {
-  it("读：只回 bindings/errors，不暴露 file 路径", async () => {
-    const dom = createOverviewDomain(ctxWith({ ...baseBotBindings, load: () => loaded }), deps);
+  it("读：只回 bindings/errors，不暴露 file 路径；行补昵称投影", async () => {
+    // bot_identity 桩：private:123 → 昵称「小明」（用户 2026-12-02 23:24 定案）
+    const botIdentity = {
+      get: (kind: string, openid: string) =>
+        kind === "private" && openid === "123"
+          ? {
+              kind: "private" as const,
+              openid,
+              nickname: "小明",
+              avatar: null,
+              allow_proactive_msg: 1,
+              state: "ok" as const,
+              source: "event" as const,
+              updated_at: Date.now(),
+            }
+          : undefined,
+      set: () => undefined,
+      list: () => [],
+    };
+    const dom = createOverviewDomain(
+      ctxWith({ ...baseBotBindings, load: () => loaded }, botIdentity),
+      deps,
+    );
     const read = await dom.methods.getBotBindings();
     expect(read).not.toHaveProperty("file");
-    expect(read.bindings).toEqual(loaded.bindings);
+    expect(read.bindings).toEqual([
+      {
+        route: "private:123",
+        session: "session-a",
+        mode: "personal-assistant",
+        wakeWords: ["爱莉"],
+        schedule: null,
+        target_kind: "private",
+        target_nickname: "小明",
+        target_label: "小明",
+      },
+    ]);
     expect(read.errors).toEqual([]);
   });
 

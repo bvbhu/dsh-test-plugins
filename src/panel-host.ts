@@ -406,6 +406,12 @@ export function createPanelHost(rt: AsOneRuntime, options: PanelHostOptions = {}
       const botChannel = rt.botChannel;
       return botChannel ? { botTargets: { list: () => botChannel.listBotTargets() } } : {};
     })(),
+    // bot_identity 刷新（用户 2026-12-02 23:24 定案）：bot-channel 行把 IdentityStore
+    // 的 refresh 挂到 runtime.botIdentity；未挂载（通道行没加载）时 undefined → 面板
+    // refreshBotIdentities 返回 { ok:false, refreshed:0, failed:0 }。
+    ...(rt.botIdentity
+      ? { botIdentityRefresh: () => rt.botIdentity!.refresh() }
+      : {}),
   };
 
   const bundle = createPanel(ctx, { syncSensenovaPool });

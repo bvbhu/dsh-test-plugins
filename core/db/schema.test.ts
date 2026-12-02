@@ -25,10 +25,11 @@ function indexNames(db: DatabaseSync, table: string): string[] {
 }
 
 describe("SCHEMA_V7 — 结构", () => {
-	it("建出 9 张表(provider/credential/real_model/logical_model/stats_daily/stats_external_daily/setting/bot_setting/subagent_model_pending)", () => {
+	it("建出 10 张表(provider/credential/real_model/logical_model/stats_daily/stats_external_daily/setting/bot_setting/subagent_model_pending/bot_identity)", () => {
 		const db = new DatabaseSync(":memory:");
 		db.exec(SCHEMA_V7);
 		expect(tableNames(db)).toEqual([
+			"bot_identity",
 			"bot_setting",
 			"credential",
 			"logical_model",
@@ -42,12 +43,13 @@ describe("SCHEMA_V7 — 结构", () => {
 		db.close();
 	});
 
-	it("总列数 53(按实际 SQL 核对;stats_external_daily 8 列 / subagent_model_pending 5 列 / bot_setting 2 列)", () => {
+	it("总列数 61(按实际 SQL 核对;bot_identity 8 列 / stats_external_daily 8 列 / subagent_model_pending 5 列 / bot_setting 2 列)", () => {
 		const db = new DatabaseSync(":memory:");
 		db.exec(SCHEMA_V7);
 		const perTable: Record<string, number> = {};
 		for (const t of tableNames(db)) perTable[t] = columnNames(db, t).length;
 		expect(perTable).toEqual({
+			bot_identity: 8,
 			bot_setting: 2,
 			credential: 6,
 			logical_model: 4,
@@ -59,7 +61,7 @@ describe("SCHEMA_V7 — 结构", () => {
 			subagent_model_pending: 5,
 		});
 		const total = Object.values(perTable).reduce((a, b) => a + b, 0);
-		expect(total).toBe(53);
+		expect(total).toBe(61);
 		db.close();
 	});
 
@@ -115,6 +117,16 @@ describe("SCHEMA_V7 — 结构", () => {
 			"reasoning_effort",
 			"changed_at",
 		]);
+		expect(columnNames(db, "bot_identity")).toEqual([
+			"kind",
+			"openid",
+			"nickname",
+			"avatar",
+			"allow_proactive_msg",
+			"state",
+			"source",
+			"updated_at",
+		]);
 		db.close();
 	});
 
@@ -149,6 +161,9 @@ describe("SCHEMA_V7 — 结构", () => {
 		const db = new DatabaseSync(":memory:");
 		db.exec(SCHEMA_V7);
 		for (const t of tableNames(db)) {
+			// 例外:bot_identity.updated_at 由 IdentityStore 每次登记/刷新写入,
+			// 是该表唯一的时间真源,不是没人写的幽灵列(用户 2026-12-02 23:24 定案)。
+			if (t === "bot_identity") continue;
 			for (const c of columnNames(db, t)) {
 				expect(["created_at", "updated_at"]).not.toContain(c);
 			}

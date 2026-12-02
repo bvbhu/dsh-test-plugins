@@ -170,6 +170,15 @@ export interface AsOneRuntime {
    * 时 undefined，panel 的 listBotTargets 返回 connected=false。
    */
   botChannel?: { listBotTargets(): Promise<BotTargetsResult> };
+  /**
+   * bot_identity 刷新的**进程级窄投影**（用户 2026-12-02 23:24 定案：面板
+   * 「刷新昵称」强制回查已知 openid）。bot-channel 行构造好 IdentityStore 后
+   * 挂到 runtime 上（同 botChannel 搭桥手法）；通道行没加载时 undefined，
+   * 面板 refreshBotIdentities 返回 { ok:false, refreshed:0, failed:0 }。
+   */
+  botIdentity?: {
+    refresh(): Promise<{ ok: boolean; refreshed: number; failed: number }>;
+  };
   startedAtMs: number;
   /**
    * sensenova key 自愈的**注册口** —— 面板构造完之后由 `panel-host.ts` 挂上来。
@@ -911,6 +920,9 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
     awaitQuota: undefined as (() => Promise<void>) | undefined,
     notifyModelsUpdated: undefined as ((provider: string) => void) | undefined,
     botChannel: undefined as { listBotTargets(): Promise<BotTargetsResult> } | undefined,
+    botIdentity: undefined as
+      | { refresh(): Promise<{ ok: boolean; refreshed: number; failed: number }> }
+      | undefined,
     attachQuotaGate(gate) {
       if (gate === null) {
         runtime.awaitQuota = undefined;

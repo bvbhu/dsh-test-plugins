@@ -151,4 +151,10 @@ export interface PanelContext {
       error?: string;
     }>;
   };
+  /**
+   * bot_identity 刷新（用户 2026-12-02 23:24 定案：面板「刷新昵称」强制回查
+   * 已知 openid，忽略 TTL，no_friend 也重试一次）。宿主（bot-channel 行）注入
+   * IdentityStore.refresh；未注入时面板返回 { ok:false, refreshed:0, failed:0 }。
+   */
+  botIdentityRefresh?: () => Promise<{ ok: boolean; refreshed: number; failed: number }>;
 }
