@@ -18,6 +18,7 @@ import type {
   FreeEntry,
   ProviderRegistry,
   QuotaSnapshot,
+  RawEndpointData,
   RawEndpointRow,
   Rng,
   Rule,
@@ -681,6 +682,11 @@ export class Scheduler {
       const epoch = expiryEpoch(staticExp);
       if (epoch !== null) return epoch;
     }
+    // 最后回落:凭据自身的 token 到期（m16865 / WB 号池）。上面所有「额度到期」
+    // 来源都没有值时才用它;0/null 表示未知,继续走 UNKNOWN_EXPIRY 档末位,
+    // 不能把 0 当作「立刻到期」把号顶到最前。
+    const tokenExp = (row.endpoint as RawEndpointData | undefined)?.credential_expires_at;
+    if (typeof tokenExp === "number" && tokenExp > 0) return tokenExp;
     return null;
   }
   /** 每个真实模型取各凭据里**最早**的到期。 */

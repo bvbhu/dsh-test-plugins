@@ -202,6 +202,12 @@ export interface RawEndpointData {
   max_input_tokens?: unknown;
   max_output_tokens?: unknown;
   cooldown_until?: unknown;
+  /**
+   * 凭据自身的 token 到期（epoch 秒；来源 credential.expires_at，未知为 0）。
+   * 用户 m16865：WB 号池按 token 到期更早优先；只作为 `_expiryOf` 的最后回落，
+   * 不覆盖实时额度快照与 provider 聚合，避免把「额度到期」语义挤掉。
+   */
+  credential_expires_at?: unknown;
 }
 
 /** endpoint_chain / direct_chain 的一行。 */

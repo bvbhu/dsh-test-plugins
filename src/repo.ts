@@ -184,6 +184,9 @@ export class AppSchedulerRepo implements SchedulerRepo {
         max_input_tokens: maxInputTokens,
         max_output_tokens: maxOutputTokens,
         cooldown_until: 0,
+        // 用户 m16865:WB 号池调用按 token 到期更早优先。credential.expires_at
+        // 单位是秒,0/null 都当未知(engine._expiryOf 最后回落,不覆盖额度到期)。
+        credential_expires_at: this.db.credential.get(provider, username)?.expires_at ?? 0,
       };
       if (member) {
         rows.push({ member, real_model_id: `${provider}/${model}`, endpoint });

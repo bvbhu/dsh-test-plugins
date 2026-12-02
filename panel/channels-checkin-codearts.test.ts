@@ -51,6 +51,8 @@ function makeCtx(existingCheckin: Record<string, unknown> | null): {
 			getProvider: () => ({ protocol: "codearts", baseUrl: null }),
 			// 2026-12-02:签到要读账号启用状态(停用账号不进批量签到),这里给「查不到配置」。
 			getAccount: () => null,
+			// 签到前刷新闸门（m16921）会按 provider 调 autoRefreshTick；这里没有可刷新账号。
+			listProviders: () => [],
 		},
 		vault: {
 			list: async () => [{ provider: "codearts", username: "u", raw }],

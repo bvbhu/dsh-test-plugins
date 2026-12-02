@@ -62,7 +62,7 @@ function endpointRow(
   provider: string,
   model: string,
   username: string,
-  opts: { concurrency?: number; vision?: boolean } = {},
+  opts: { concurrency?: number; vision?: boolean; credentialExpiresAt?: number } = {},
 ): RawEndpointRow {
   return {
     member: { provider, model },
@@ -72,6 +72,9 @@ function endpointRow(
       credential_key: [provider, username],
       concurrency: opts.concurrency ?? 1,
       supports_vision: opts.vision ?? false,
+      ...(opts.credentialExpiresAt === undefined
+        ? {}
+        : { credential_expires_at: opts.credentialExpiresAt }),
     },
   };
 }
@@ -863,6 +866,38 @@ describe("Scheduler.策略选择", () => {
     // 同档(同一模型)内:keyA(有到期)排在 keyB(未知)前面,且 keyA 是名单里的
     // 下一跳 —— 号池优先把最快到期的号用掉。
     expect(creds).toEqual(["keyA", "keyB"]);
+  });
+
+  it("token 到期作为最后回落:额度到期全空时 WB 号池按 credential_expires_at 升序(2026-12-02 m16865)", () => {
+    // 场景:workbuddy 同模型两把 key，额度快照都为空；token 分别 12-13/12-29 到期。
+    // 期望先调用 12-13 到期的 key，且静态到期规则不存在才走该回落。
+    const repo = new InMemoryRepo();
+    repo.setLogicalModel("wb-tokens", { strategy: "due-first" });
+    repo.setMembers("wb-tokens", [{ provider: "workbuddy", model: "wb-token-model" }]);
+    const early = expiryEpoch("2026-12-13")!;
+    const late = expiryEpoch("2026-12-29")!;
+    repo.setChain("wb-tokens", [
+      endpointRow("workbuddy", "wb-token-model", "keyLate", { credentialExpiresAt: late }),
+      endpointRow("workbuddy", "wb-token-model", "keyEarly", { credentialExpiresAt: early }),
+    ]);
+    const sched = new Scheduler(repo);
+    const chain = sched.chain("wb-tokens", { now: at(3, 0), force: true });
+    expect(chain.map((c) => c.endpoint.credentialKey[1])).toEqual(["keyEarly", "keyLate"]);
+  });
+
+  it("额度到期存在时优先于 token 到期，token 回落不覆盖语义(2026-12-02 m16865)", () => {
+    const repo = new InMemoryRepo();
+    repo.setLogicalModel("wb-quota-first", { strategy: "due-first" });
+    repo.setMembers("wb-quota-first", [{ provider: "workbuddy", model: "wb-token-model" }]);
+    const quotaEarly = expiryEpoch("2026-12-01")!;
+    repo.setChain("wb-quota-first", [
+      endpointRow("workbuddy", "wb-token-model", "keyQuota", { credentialExpiresAt: expiryEpoch("2026-12-20")! }),
+      endpointRow("workbuddy", "wb-token-model", "keyToken", { credentialExpiresAt: expiryEpoch("2026-12-05")! }),
+    ]);
+    repo.setQuota("workbuddy/keyQuota", { expires_at: quotaEarly });
+    const sched = new Scheduler(repo);
+    const chain = sched.chain("wb-quota-first", { now: at(3, 0), force: true });
+    expect(chain.map((c) => c.endpoint.credentialKey[1])).toEqual(["keyQuota", "keyToken"]);
   });
 
   it("无到期概念的渠道:due-first 不抖成随机,按链序稳定排列(全部到期未知)", () => {

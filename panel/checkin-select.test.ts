@@ -1,11 +1,10 @@
 /**
- * 签到账号选择回归（2026-12-02）。
+ * 签到账号选择回归（2026-12-02；当日下午按用户 m16865 修订「签全部」）。
  *
  * 现场：WorkBuddy 旧令牌被上游作废，用户重登后「自动发现」导入了新账号，旧的只是
- * 停用（vault 里仍在、序号更小）。于是
- *   - `checkinStatus` 的「代表账号」一直落在停用的死账号上 → 面板与概览长期 401；
- *   - `checkinClaim` 批量模式继续拿它打上游 → 天天一个 401，还污染当日签到报告。
- * 这里把「启用优先 + 显式点名照办」两条语义锁死。
+ * 停用（vault 里仍在、序号更小）。`checkinStatus` 的代表账号仍启用优先，避免面板
+ * 长期 401；但 `checkinClaim` 批量模式按 m16865 改为**签全部账号**，无令牌由上层
+ * 跳过。失效旧账号已由 db-cleanup-wb 从 DB 物理删除，不会签出 401。
  */
 import { describe, expect, it } from "vitest";
 import { claimTargetsOf, pickRepresentativeAccount } from "./checkin-select.js";
@@ -48,9 +47,9 @@ describe("pickRepresentativeAccount（checkinStatus 的代表账号）", () => {
 });
 
 describe("claimTargetsOf（checkinClaim 的批量目标）", () => {
-  it("没给 index 时只跑启用账号", () => {
+  it("没给 index 时签全部账号（含停用，m16865）", () => {
     const accounts = [acc(0, false), acc(1, true), acc(2, false), acc(3, true)];
-    expect(claimTargetsOf(accounts).targets.map((a) => a.index)).toEqual([1, 3]);
+    expect(claimTargetsOf(accounts).targets.map((a) => a.index)).toEqual([0, 1, 2, 3]);
   });
 
   it("给了 index 时只跑那一个，即使已停用（用户点了那一行）", () => {
@@ -58,16 +57,16 @@ describe("claimTargetsOf（checkinClaim 的批量目标）", () => {
     expect(claimTargetsOf(accounts, 0).targets.map((a) => a.index)).toEqual([0]);
   });
 
-  it("全部停用时不给目标，并说明原因（不再拿失效令牌打上游）", () => {
+  it("全部停用也照签（失效旧账号已删除；无令牌由 checkinClaimOne 跳过）", () => {
     const picked = claimTargetsOf([acc(0, false), acc(1, false)]);
-    expect(picked.targets).toEqual([]);
-    expect(picked.reason).toBe("该渠道没有启用的凭据(全部已停用),跳过签到");
+    expect(picked.targets.map((a) => a.index)).toEqual([0, 1]);
+    expect(picked.reason).toBeNull();
   });
 
-  it("空输入时同样返回「全部已停用」原因（上层已先行拦截「该渠道没有凭据」）", () => {
+  it("空输入时返回空目标且不报「全部停用」", () => {
     const picked = claimTargetsOf([]);
     expect(picked.targets).toEqual([]);
-    expect(picked.reason).toBe("该渠道没有启用的凭据(全部已停用),跳过签到");
+    expect(picked.reason).toBeNull();
   });
 
   it("index 不存在时原因里带序号", () => {

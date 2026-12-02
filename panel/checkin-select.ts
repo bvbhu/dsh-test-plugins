@@ -1,16 +1,19 @@
 /**
- * 签到账号选择 —— 纯函数,便于单测(2026-12-02 新增)。
+ * 签到账号选择 —— 纯函数,便于单测(2026-12-02 新增,当日下午按用户 m16865 修订)。
  *
  * 背景:凭据里可能有**已停用**的账号(典型:被上游作废的旧 WorkBuddy 令牌,
  * 用户重新登录后通过「自动发现」导入了新账号,旧的只是 disable 掉)。停用账号
  * 仍留在 vault 里,`checkinAccountsOf` 是按 vault 顺序列出的,于是:
  *   - `checkinStatus` 的「代表账号」语义(序号最小的带令牌账号)会一直落在它
  *     身上,面板与概览因此长期显示 `HTTP 401`,看起来像「渠道坏了」;
- *   - `checkinClaim` 的批量模式会继续拿它去打上游,天天换回一个 401,还污染
- *     当日签到报告。
+ *   - 旧版 `checkinClaim` 的批量模式只挑启用账号,漏掉停用但可能仍可签的号。
  *
- * 所以两处选择都改成「启用优先」:显式给了 `index` 就照办(用户点了那一行,
- * 尊重他的选择);没给就只在启用账号里挑,一个都没有才退回全部。
+ * 所以现在两种语义分开:
+ *   - `checkinStatus` 仍「启用优先」(只挑代表账号,不实际领取);
+ *   - `checkinClaim` 无 index 时**签全部账号**(含停用),无令牌者由上层
+ *     checkinClaimOne 跳过。失效旧账号 330134472138 已从 DB 物理删除,故放开
+ *     全签不会签出 401(用户 m16865 / db-cleanup-wb 定案)。
+ * 显式给了 index 时两处都照办(用户点了那一行,尊重他的选择)。
  */
 
 /** 选择所需的最小账号形状(与 `CheckinInputAccount` 结构兼容)。 */
@@ -42,10 +45,10 @@ export function pickRepresentativeAccount<T extends SelectableAccount>(
 }
 
 /**
- * `checkinClaim` 的批量目标。
+ * `checkinClaim` 的批量目标(用户 m16865:签到签全部账号)。
  *
- * - 给了 `index`:只跑那一个(显式点名,即使已停用);
- * - 没给:只跑启用账号;全都停用时返回空并给出原因,不再拿失效令牌打上游。
+ * - 给了 `index`:只跑那一个(显式点名);
+ * - 没给:返回全部账号,含停用;没有令牌的由调用方 `checkinClaimOne` 跳过。
  */
 export function claimTargetsOf<T extends SelectableAccount>(
   accounts: T[],
@@ -57,7 +60,5 @@ export function claimTargetsOf<T extends SelectableAccount>(
       ? { targets, reason: null }
       : { targets: [], reason: `账号序号不存在: ${String(index)}` };
   }
-  const enabled = accounts.filter((a) => a.enabled);
-  if (enabled.length > 0) return { targets: enabled, reason: null };
-  return { targets: [], reason: "该渠道没有启用的凭据(全部已停用),跳过签到" };
+  return { targets: accounts, reason: null };
 }

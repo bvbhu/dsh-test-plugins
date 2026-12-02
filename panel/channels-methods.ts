@@ -152,6 +152,12 @@ export interface ChannelsMethodsDeps {
   checkinClaimOne: (pid: string, protocol: string, acc: CheckinInputAccount, base: string | undefined, confirm: boolean) => Promise<CheckinClaimRow>;
   /** 全通道/单账号刷新(入口即写 refreshLedger.startedAtMs)。 */
   doRefreshRun: (pid: string, confirm: boolean, onlyIndex: number | undefined) => Promise<ApiResult>;
+  /**
+   * 签到前的令牌刷新闸门(2026-12-02 用户 m16921:fresh 与渠道签到同步)。
+   * 由装配层传入按渠道过滤的 `autoRefreshTick`;tick 内有 300s needs_refresh
+   * 闸门 + autoRefreshInFlight 单飞,失败只记日志。dry-run 不调。
+   */
+  refreshBeforeCheckin?: (pid?: string) => Promise<void>;
   /** 客户端路径探测实现(共用,含 L 盘约定)。 */
   getClientPathsImpl: () => Promise<ClientPathsResult>;
   /** 目录落库(只更新不插入)。 */
@@ -226,6 +232,7 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
     checkinBaseOf,
     checkinClaimOne,
     doRefreshRun,
+    refreshBeforeCheckin,
     getClientPathsImpl,
     mergeCatalog,
     mergedChannelModels,
@@ -1232,12 +1239,24 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
         return fail(pid ? "该渠道不支持签到" : "渠道为空,不支持签到");
       }
 
+      // 用户 m16921:手动「全部签到」与自动 checkinAll 都走这个入口,真领取前
+      // 先跑一次定时器的刷新闸门（needs_refresh 300s + 单飞,失败 fail-open）。
+      // dry-run 只读,不刷令牌;checkinStatus/checkinOverview 也保持只读。
+      if (confirm) {
+        try {
+          await refreshBeforeCheckin?.(pid);
+        } catch (err) {
+          console.warn(`[as-one] channels: checkin pre-refresh ${pid} failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+
       const accounts = await checkinAccountsOf(pid);
       if (accounts.length === 0) {
         return fail("该渠道没有凭据,无法签到");
       }
-      // 2026-12-02:批量模式只跑**启用**账号 —— 停用的死凭据(被上游作废的旧令牌)
-      // 天天换回 401,既污染当日报告又白打上游;显式点名(index)时照办。
+      // 2026-12-02 m16865:无 index 时签全部账号(含停用);失效旧令牌已从 DB
+      // 物理删除,不会再签出 401。代表账号仍启用优先(见 pickRepresentativeAccount),
+      // 那只是 checkinStatus 的展示口径。显式点名(index)时照办。
       const picked = claimTargetsOf(accounts, _index);
       if (picked.targets.length === 0) {
         return fail(`${picked.reason}(该渠道共 ${accounts.length} 个凭据)`);

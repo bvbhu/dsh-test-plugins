@@ -1194,9 +1194,11 @@ export function createChannelsDomain(
    * （trae/workbuddy/minimax），对「到期前 REFRESH_MARGIN_S 内或已过期」
    * 的账号自动执行 refreshOne（confirm=true），单飞去重、失败只记日志不抛。
    */
-  const autoRefreshTick = async (): Promise<void> => {
+  const autoRefreshTick = async (providers?: string[]): Promise<void> => {
+    const only = providers === undefined ? null : new Set(providers.map(String));
     for (const p of ctx.registry.listProviders()) {
       const pid = p.id;
+      if (only !== null && !only.has(pid)) continue;
       if (!refreshSupported(pid)) continue;
       let accounts: Array<{ index: number; cred: Credential }>;
       try {
@@ -1272,6 +1274,15 @@ export function createChannelsDomain(
       checkinBaseOf,
       checkinClaimOne,
       doRefreshRun,
+      // 用户 m16921:fresh 定时器与渠道签到同步 —— 真领取前只刷该渠道的令牌。
+      // tick 内已有 needs_refresh 300s 闸门与单飞;失败只记日志,不挡签到。
+      refreshBeforeCheckin: async (pid) => {
+        try {
+          await autoRefreshTick(pid === undefined ? undefined : [pid]);
+        } catch (err) {
+          console.warn(`[as-one] channels: checkin pre-refresh failed: ${errTextOf(err)}`);
+        }
+      },
       getClientPathsImpl,
       mergeCatalog,
       mergedChannelModels,
