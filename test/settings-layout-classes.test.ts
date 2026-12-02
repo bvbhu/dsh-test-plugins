@@ -521,6 +521,11 @@ describe("设置页长标签卡片布局类", () => {
     // 边界：刷新本身失败与重拉失败区分；按钮任何路径都恢复可点。
     expect(panelTs).toContain("后端未响应");
     expect(panelTs).toContain("昵称已刷新，但重拉设置/绑定失败");
+    // 三态区分（用户 2026-12-03 报「刷新 0 个」）：ok:false（后端未接入）与
+    // refreshed===0（确实没得刷）文案分开，failed>0 单独成句。
+    expect(panelTs).toContain("if (!r.ok)");
+    expect(panelTs).toContain("后端未接入昵称刷新");
+    expect(panelTs).toContain("已刷新 0 个昵称（名单为空或均已是最新）");
     expect(apiTs).toContain("refreshBotIdentities");
     expect(apiTs).toContain("BotIdentityRefreshResult");
     // 未绑定时显示「未绑定」，不显示空串。
@@ -613,6 +618,22 @@ describe("设置页长标签卡片布局类", () => {
     expect(css).toContain(".copy-btn {");
   });
 
+  it("复制按钮复制完整 id（lead m10404 自证边界）", () => {
+    // 显示文本与复制值分离：显示「—」（target_label 空串）或短 id 回落时，
+    // 复制按钮仍必须复制完整 route / sessionId，绝不能复制显示值本身。
+    expect(panelTs).toContain("<CopyButton value={row.route}");
+    expect(panelTs).toContain("<CopyButton value={session}");
+    // 负向：复制值不得取自显示文本（targetLabel/rawTargetLabel/shortSession/sessionTitle）。
+    expect(panelTs).not.toContain("CopyButton value={targetLabel}");
+    expect(panelTs).not.toContain("CopyButton value={rawTargetLabel}");
+    expect(panelTs).not.toContain("CopyButton value={shortSession}");
+    expect(panelTs).not.toContain("CopyButton value={sessionTitle}");
+    // ONE_API_KEY 卡：复制 master_key 本身，手写 copyKey 已删（语义不变）。
+    expect(panelTs).toContain("<CopyButton value={data.master_key}");
+    expect(panelTs).not.toContain("function copyKey");
+    expect(panelTs).not.toContain("keyCopied");
+  });
+
   it("图片压缩（image 段）在设置页有渲染入口且能进 client 产物", () => {
     // panel/constants.ts 早已登记三键，但页面此前完全没有 image 段入口（死开关）。
     expect(panelTs).toContain("image: {");
@@ -696,15 +717,31 @@ describe("设置页长标签卡片布局类", () => {
   });
 
   it("上传音频后列表重拉与渲染不过滤（用户 2026-12-02 报「上传 mp3 看不到」）", () => {
-    // 根因排查结论：源码上传成功即 refreshBotFiles（SettingsPanel.tsx），
-    // 渲染层 BotBindingTools 不按扩展名过滤（accept 属性只是文件选择器过滤，
-    // 不是渲染过滤），listBotFiles 后端也不过滤；部署 lib/client.js 已含重拉。
-    // 该缺陷属安装态 stale 或瞬时问题，源码无需改。
+    // 根因排查演进：上传成功即 refreshBotFiles（SettingsPanel.tsx），渲染层
+    // BotBindingTools 不按扩展名过滤（accept 属性只是文件选择器过滤，不是渲染
+    // 过滤），listBotFiles 后端也不过滤——后端确实列出用户上传的文件（lead
+    // m10425 实测 POST listBotFiles 返回 A.mp3）。真正缺口在提示音候选列表从未
+    // 合并上传文件，由下一个用例钉住；本用例保留重拉链路与渲染不过滤的断言。
     expect(panelTs).toContain("await refreshBotFiles(kind)");
     expect(botToolsTs).toContain('accept: ".mp3,.wav,.ogg,.m4a,.flac"');
     // 渲染层无扩展名白名单过滤逻辑。
     expect(botToolsTs).not.toContain("FILE_EXTS");
     expect(botToolsTs).not.toContain("endsWith(");
+  });
+
+  it("提示音候选合并用户上传音频（lead m10425 / 用户 2026-12-03 定案）", () => {
+    // 候选结构：内置音一组（静态 7 项）、自选音频一组（listBotFiles("audio")
+    // 的文件，value 用 ~ 形式服务端展开、文件名原样保留）、静音沉底。
+    expect(panelTs).toContain("botFiles.audio.map((file)");
+    expect(panelTs).toContain("~/.as-one/audio/${file.name}");
+    expect(panelTs).toContain("label: file.name");
+    expect(panelTs).toContain('group: "内置音"');
+    expect(panelTs).toContain('group: "自选音频"');
+    // 上传成功后 refreshBotFiles 已在上一用例钉住 → 候选随 botFiles 重渲染刷新。
+    // 分组标题在弹层里渲染为纯视觉分隔行，选择时跳过空值标题。
+    expect(selectTs).toContain("settings-suggestion-group");
+    expect(selectTs).toContain("option.value === \"\"");
+    expect(css).toContain(".settings-suggestion-group {");
   });
 
   it("面板新增绑定（lead m10128 / 用户 2026-12-03 定案）：目标选择器 + 会话二选一 + 档位", () => {

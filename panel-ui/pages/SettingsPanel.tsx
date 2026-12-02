@@ -697,8 +697,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     superInject: boolean;
   }>(null);
 
-  const [keyCopied, setKeyCopied] = React.useState(false);
-
   /* ── 数据加载 ── */
 
   async function load(): Promise<void> {
@@ -1132,6 +1130,15 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     let failedCount: number;
     try {
       const r = await rendererApi.refreshBotIdentities();
+      // 三种情况必须分开（用户 2026-12-03 报「刷新 0 个」）：ok:false 是后端未接入
+      // 刷新能力（overview.ts 的 botIdentityRefresh 未注入），既不是「刷了 0 个」
+      // 也不是「刷了全失败」；failed>0 是部分/全部失败；两者都成功且 refreshed===0
+      // 才是真的没有可刷的行。
+      if (!r.ok) {
+        setIdentityMsg("后端未接入昵称刷新（botIdentityRefresh 未注入），本次未刷新任何昵称");
+        setIdentityRefreshing(false);
+        return;
+      }
       refreshedCount = r.refreshed;
       failedCount = r.failed;
     } catch (e) {
@@ -1143,7 +1150,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     if (failedCount > 0) {
       setIdentityMsg(`刷新 ${refreshedCount} 个，失败 ${failedCount} 个`);
     } else {
-      setIdentityMsg(`已刷新 ${refreshedCount} 个昵称`);
+      setIdentityMsg(refreshedCount > 0 ? `已刷新 ${refreshedCount} 个昵称` : "已刷新 0 个昵称（名单为空或均已是最新）");
     }
     try {
       await loadBot();
@@ -1526,19 +1533,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     }
   }
 
-  /* ── 只读信息(一键复制到剪贴板) ── */
-
-  async function copyKey(): Promise<void> {
-    if (!data?.master_key) return;
-    try {
-      await navigator.clipboard.writeText(data.master_key);
-      setKeyCopied(true);
-      window.setTimeout(() => setKeyCopied(false), 2000);
-    } catch {
-      setKeyCopied(false);
-    }
-  }
-
   /* ── spec / 字段辅助 ── */
 
   /** 段名:契约给了 `section` 就用它(原设计把 `real.wait_budget_s` 摆在 retry 段),
@@ -1596,13 +1590,33 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     } else if ((spec.suggestions ?? []).length > 0) {
       // 手填路径 + 可搜索候选弹层取代原生 datalist（用户 2026-11-30「重新设计交互」）：
       // 既保留 m07165 的内置音名/外部路径二选一，又让长选项完整可读。
+      // 提示音候选合并用户上传音频（lead m10425）：内置音一组、「自选音频」一组
+      // （value 用 ~ 形式，服务端 expandHome 展开，换机器不失效；文件名含空格/
+      // 中文原样保留不 slug 化）；「静音」沉底。上传成功后 refreshBotFiles 已重拉
+      // botFiles.audio，候选随之刷新。
+      const base = (spec.suggestions ?? []).map((option) => ({ value: option.value, label: option.label }));
+      const chimeNone = base.find((option) => option.value === "none");
+      const suggestions: Array<{ value: string; label: string; group?: string }> =
+        section === "bot.chime"
+          ? [
+              { value: "", label: "内置音", group: "内置音" },
+              ...base.filter((option) => option.value !== "none").map((option) => ({ ...option, group: "内置音" })),
+              { value: "", label: "自选音频", group: "自选音频" },
+              ...botFiles.audio.map((file) => ({
+                value: `~/.as-one/audio/${file.name}`,
+                label: file.name,
+                group: "自选音频",
+              })),
+              ...(chimeNone !== undefined ? [chimeNone] : []),
+            ]
+          : base;
       control = (
         <SuggestionInput
           label={spec.label}
           value={value}
           busy={busy}
           popoverClassName="bot-popover"
-          suggestions={(spec.suggestions ?? []).map((option) => ({ value: option.value, label: option.label }))}
+          suggestions={suggestions.map((option) => ({ value: option.value, label: option.label, group: option.group }))}
           onChange={(next) => setBotValue(section, spec, next)}
         />
       );
@@ -2499,9 +2513,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                       {data.master_key ? (
                         <span className="setting-key-row">
                           <code className="setting-key">{data.master_key}</code>
-                          <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void copyKey()}>
-                            {keyCopied ? "已复制 ✓" : "复制"}
-                          </button>
+                          <CopyButton value={data.master_key} />
                         </span>
                       ) : (
                         <span className="ov-err">未设置</span>

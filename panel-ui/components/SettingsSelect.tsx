@@ -164,6 +164,8 @@ export function SettingsSelect(props: {
 export interface SuggestionOption {
   value: string;
   label: string;
+  /** 分组标题（用户上传文件等动态候选按来源分组显示）；仅渲染分隔行，不参与选择。 */
+  group?: string;
 }
 
 /**
@@ -353,6 +355,8 @@ export function SuggestionInput(props: {
     window.requestAnimationFrame(() => anchorRef.current?.select());
   };
   const choose = (option: SuggestionOption): void => {
+    // 分组标题行的 value 固定为空串，只做视觉分隔（chime 候选里真实值不会为空）。
+    if (option.value === "") return;
     props.onChange(option.value);
     setDraft(option.label);
     setEditing(false);
@@ -472,46 +476,53 @@ export function SuggestionInput(props: {
           <span className="target-popover-count">{filtered.length} 项</span>
         </div>
         <div ref={optionsRef} id={optionsId} className="settings-picker-options" role="listbox" aria-label={props.label}>
-          {filtered.map((option, index) => (
-            <div
-              key={option.value}
-              id={listOptionId(index)}
-              role="option"
-              aria-selected={option.value === props.value}
-              className={`settings-select-option settings-suggestion-option${index === activeIndex ? " is-active" : ""}${option.value === props.value ? " is-selected" : ""}`}
-              onPointerMove={() => setActiveIndex(index)}
-              onClick={() => choose(option)}
-            >
-              <span className="settings-select-option-main">
-                <span className="settings-select-option-label">{option.label}</span>
-                {option.label !== option.value ? <span className="settings-select-option-desc">{option.value}</span> : null}
-              </span>
-              {option.value === props.value ? <span className="settings-suggestion-current">当前</span> : null}
-              {canPreviewSound(option.value) ? (
-                <button
-                  type="button"
-                  className={`settings-suggestion-preview${playingValue === option.value ? " is-playing" : ""}`}
-                  aria-label={`试听 ${option.label}`}
-                  aria-pressed={playingValue === option.value}
-                  title={playingValue === option.value ? "停止试听" : "试听"}
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    void togglePreview(option);
-                  }}
-                  onKeyDown={(event) => {
-                    // Space 触发试听且不冒泡（preventDefault 后不会触发原生 click，避免双触发与滚动）。
-                    if (event.key === " ") {
-                      event.preventDefault();
-                      event.stopPropagation();
-                      void togglePreview(option);
-                    }
-                  }}
+          {filtered.map((option, index) => {
+            const prevGroup = index === 0 ? undefined : filtered[index - 1].group;
+            return (
+              <React.Fragment key={option.value || `group-${index}`}>
+                {option.group !== undefined && option.group !== prevGroup ? (
+                  <div className="settings-suggestion-group" role="presentation">{option.group}</div>
+                ) : null}
+                <div
+                  id={listOptionId(index)}
+                  role="option"
+                  aria-selected={option.value === props.value}
+                  className={`settings-select-option settings-suggestion-option${index === activeIndex ? " is-active" : ""}${option.value === props.value ? " is-selected" : ""}`}
+                  onPointerMove={() => setActiveIndex(index)}
+                  onClick={() => choose(option)}
                 >
-                  {playingValue === option.value ? "⏸" : "▶"}
-                </button>
-              ) : null}
-            </div>
-          ))}
+                  <span className="settings-select-option-main">
+                    <span className="settings-select-option-label">{option.label}</span>
+                    {option.label !== option.value ? <span className="settings-select-option-desc">{option.value}</span> : null}
+                  </span>
+                  {option.value === props.value ? <span className="settings-suggestion-current">当前</span> : null}
+                  {canPreviewSound(option.value) ? (
+                    <button
+                      type="button"
+                      className={`settings-suggestion-preview${playingValue === option.value ? " is-playing" : ""}`}
+                      aria-label={`试听 ${option.label}`}
+                      aria-pressed={playingValue === option.value}
+                      title={playingValue === option.value ? "停止试听" : "试听"}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        void togglePreview(option);
+                      }}
+                      onKeyDown={(event) => {
+                        // Space 触发试听且不冒泡（preventDefault 后不会触发原生 click，避免双触发与滚动）。
+                        if (event.key === " ") {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          void togglePreview(option);
+                        }
+                      }}
+                    >
+                      {playingValue === option.value ? "⏸" : "▶"}
+                    </button>
+                  ) : null}
+                </div>
+              </React.Fragment>
+            );
+          })}
         </div>
         {filtered.length === 0 ? <div className="picker-status">没有匹配项；关闭弹层后点击输入框即可输入或粘贴任意路径。</div> : null}
         <div className="picker-status">↑↓ 选择 · Enter 填入 · Esc 关闭；点击字段可编辑任意路径</div>
