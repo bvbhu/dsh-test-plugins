@@ -24,6 +24,7 @@ import type {
   BotSessionCreateResult,
   BotSettingsRead,
   BotSigninAccountsRead,
+  BotSigninCandidateAccountsRead,
   BotTargetList,
   BotWorkspaceEntry,
   ChannelAccount,
@@ -74,6 +75,7 @@ export type {
   BotSessionCreateResult,
   BotSettingsRead,
   BotSigninAccountsRead,
+  BotSigninCandidateAccountsRead,
   BotTargetList,
   ChannelAccount,
   ChannelCheckin,
@@ -418,6 +420,10 @@ export function createPanelApi(): PanelRendererApi {
     /** 自动签到名单（batch5 §C2）：ltuids 真源 + 最近一次结果里的昵称/游戏 UID。 */
     async getBotSigninAccounts() {
       return call<BotSigninAccountsRead>("getBotSigninAccounts");
+    },
+    /** 候选签到账号全量列表（task-37）：带 enabled 标记，供搜索选择器使用。 */
+    async getBotSigninCandidateAccounts() {
+      return call<BotSigninCandidateAccountsRead>("getBotSigninCandidateAccounts");
     },
     /** 自动签到名单保存（用户 2026-12-02 定案：写数据文件，sign-all.mjs 直接读）。 */
     async saveSigninLtuids(ltuids: string[]) {

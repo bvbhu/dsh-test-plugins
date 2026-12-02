@@ -1240,6 +1240,30 @@ export interface BotSigninAccountsRead {
   error?: string;
 }
 
+/**
+ * 候选签到账号（用户 m17060 / task-37）：yunzai 库里的全部米游社账号，
+ * 供设置页带搜索框的选择器使用。`enabled` 由签到名单决定；ck/device 永不输出。
+ */
+export interface BotSigninCandidateAccountView {
+  ltuid: string;
+  qq: string | null;
+  nick: string | null;
+  hasCk: boolean;
+  games: Array<{ game: string; uid: string }>;
+  enabled: boolean;
+}
+
+/** 候选账号列表返回包。 */
+export interface BotSigninCandidateAccountsRead {
+  accounts: BotSigninCandidateAccountView[];
+  /** 当前启用名单（与 getBotSigninAccounts 的 ltuids 同源）。 */
+  ltuids: string[];
+  /** 最近一次签到结果时间（无结果为 null）。 */
+  resultTime: string | null;
+  /** 库/结果文件读不到时的说明（名单照常返回，不阻塞展示）。 */
+  error?: string;
+}
+
 /** SL 好友（OneBot get_friend_list 规范化；与 src BotTargetFriend 同契约）。 */
 export interface BotTargetFriendView {
   id: string;
@@ -1528,6 +1552,10 @@ export interface RendererApi {
    * 结果里的昵称/游戏 UID（只读展示，不触发任何上游请求）。
    */
   getBotSigninAccounts(): Promise<BotSigninAccountsRead>;
+  /**
+   * 候选签到账号全量列表（用户 m17060 / task-37）：带 enabled 标记，供搜索选择器使用。
+   */
+  getBotSigninCandidateAccounts(): Promise<BotSigninCandidateAccountsRead>;
   /**
    * 保存自动签到名单（用户 2026-12-02 定案）：写数据文件
    * `<yunzaiDir>/plugins/xiaoyao-cvs-plugin/data/signin-ltuids.json`（插件更新不覆盖，

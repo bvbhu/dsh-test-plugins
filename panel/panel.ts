@@ -1128,6 +1128,8 @@ export function dispatchPanel(panel: Panel, method: string, args: unknown[]): Pr
       return panel.listBotFiles((a[0] ?? "persona") as "persona" | "audio" | "prompt");
     // 自动签到名单展示（batch5 §C2：只读，不触发上游请求）
     case "getBotSigninAccounts": return panel.getBotSigninAccounts();
+    // 候选账号全量列表（用户 m17060 / task-37）：只读，供带搜索框的选择器使用
+    case "getBotSigninCandidateAccounts": return panel.getBotSigninCandidateAccounts();
     // 自动签到名单保存（用户 2026-12-02 定案：写数据文件，sign-all.mjs 直接读）
     case "saveSigninLtuids":
       return panel.saveSigninLtuids((a[0] ?? []) as string[]);

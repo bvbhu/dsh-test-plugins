@@ -20,6 +20,7 @@ import { describe, expect, it } from "vitest";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const panelTs = readFileSync(join(here, "..", "panel-ui", "pages", "SettingsPanel.tsx"), "utf8");
+const apiTs = readFileSync(join(here, "..", "panel-ui", "api.ts"), "utf8");
 const css = readFileSync(join(here, "..", "panel-ui", "styles.css"), "utf8");
 const popoverTs = readFileSync(join(here, "..", "panel-ui", "components", "PopoverField.tsx"), "utf8");
 const selectTs = readFileSync(join(here, "..", "panel-ui", "components", "SettingsSelect.tsx"), "utf8");
@@ -524,6 +525,36 @@ describe("设置页长标签卡片布局类", () => {
     expect(css).toContain(".bot-owner-targets");
     expect(css).toContain(".bot-signin-account");
     expect(css).toContain(".bot-yunzai-status");
+  });
+
+  it("task-38：签到名单选择面板（列举全部账号 + 搜索框 + 勾选，完成才更新本地名单）", () => {
+    // 入口按钮与面板组件存在；契约走共享转出（panel/types.ts），不在 api.ts 重复声明。
+    expect(panelTs).toContain("选择账号");
+    expect(panelTs).toContain("function SigninAccountPicker");
+    expect(panelTs).toContain("getBotSigninCandidateAccounts");
+    expect(apiTs).toContain("getBotSigninCandidateAccounts");
+    expect(apiTs).not.toContain("export interface BotSigninCandidateAccount");
+    // 面板规范：PopoverField portal、role=dialog、closeOnTab=false、外点关闭。
+    expect(panelTs).toContain('role="dialog"');
+    expect(panelTs).toContain("closeOnTab={false}");
+    expect(panelTs).toContain('className="bot-popover signin-picker"');
+    // 搜索框按 ltuid / QQ / 昵称 / 游戏 UID 过滤。
+    expect(panelTs).toContain("按 ltuid / QQ / 昵称 / 游戏 UID 过滤");
+    // 每行主标题 + 副标题游戏列表 + 无 CK 提示 + checkbox 勾选。
+    expect(panelTs).toContain("checked={draft.has(a.ltuid)}");
+    expect(panelTs).toContain("无 CK，签到会失败");
+    expect(panelTs).toContain("候选 {accounts.length} · 已选 {draft.size}");
+    // 「完成」把本地 draft 转排序稳定名单写回（不自动落盘），「取消」丢弃。
+    expect(panelTs).toContain("onDone(Array.from(draft).sort())");
+    expect(panelTs).toContain("function applySigninPicker");
+    expect(panelTs).toContain("onClose={() => setSigninPickerOpen(false)}");
+    // 落盘仍只走「保存名单」按钮。
+    expect(panelTs).toContain("保存名单");
+    expect(panelTs).toContain("function saveSigninLtuids");
+    // 样式类齐备（列表滚动、行 hover、底部计数）。
+    expect(css).toContain(".signin-picker-form");
+    expect(css).toContain(".signin-picker-list");
+    expect(css).toContain(".signin-picker-foot");
   });
 
   it("图片压缩（image 段）在设置页有渲染入口且能进 client 产物", () => {

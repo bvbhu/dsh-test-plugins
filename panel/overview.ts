@@ -22,6 +22,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import { join } from "node:path";
 
 import { buildSigninAccounts, parseSigninLtuids } from "./bot-signin-accounts.js";
+import { listSigninCandidates } from "./signin-candidates.js";
 
 import {
   cooldownDefaultsJson,
@@ -58,6 +59,8 @@ import type {
   BotSessionCreateResult,
   BotSettingsRead,
   BotSigninAccountsRead,
+  BotSigninCandidateAccountsRead,
+  BotSigninCandidateAccountView,
   BotTargetList,
   BotWorkspaceEntry,
   DataDirInfo,
@@ -175,6 +178,11 @@ export interface OverviewDomain {
      * 昵称/游戏 UID（只读展示，不触发上游请求）。
      */
     getBotSigninAccounts(): Promise<BotSigninAccountsRead>;
+    /**
+     * 列举全部米游社候选账号供签到选择（用户 m17060 / task-37）：只读 yunzai 库，
+     * enabled 由签到名单文件/设置决定，昵称/游戏按最近一次签到结果补齐。
+     */
+    getBotSigninCandidateAccounts(): Promise<BotSigninCandidateAccountsRead>;
     /**
      * 保存自动签到名单（用户 2026-12-02 定案）：写数据文件
      * `<yunzaiDir>/plugins/xiaoyao-cvs-plugin/data/signin-ltuids.json`（JSON 数组，
@@ -1634,6 +1642,64 @@ function validateSettingWrites(
       }
       const built = buildSigninAccounts(ltuids, raw);
       return error === undefined ? built : { ...built, error };
+    },
+
+    /**
+     * 候选账号全量列表（用户 m17060 / task-37）：在已展示的签到名单之上，
+     * 从 yunzai 的 Users/MysUsers 表补出所有可选 ltuid，并标出 enabled。
+     * 库/结果文件缺失只回 error，不抛断、不影响已有名单。
+     */
+    async getBotSigninCandidateAccounts(): Promise<BotSigninCandidateAccountsRead> {
+      const read = (key: string): string => {
+        try {
+          return String(ctx.db.botSetting.get(key)?.v ?? "").trim();
+        } catch {
+          return "";
+        }
+      };
+      const yunzaiDir = read("bot.mhy.yunzai.dir") || DEFAULT_YUNZAI_DIR_FOR_PANEL;
+      const ltuids = readSigninLtuidsFromFile(yunzaiDir) ?? parseSigninLtuids(read("bot.mhy.signin.ltuids"));
+      const enabledSet = new Set(ltuids);
+
+      const resultFile = join(yunzaiDir, "plugins", "xiaoyao-cvs-plugin", "data", "sign-all-last.json");
+      let raw: unknown = null;
+      try {
+        raw = JSON.parse(readFileSync(resultFile, "utf8")) as unknown;
+      } catch {
+        /* 结果文件缺失只影响昵称/游戏补齐 */
+      }
+      const resultInfo = buildSigninAccounts(ltuids, raw);
+      const enriched = new Map<string, { nick: string | null; games: Array<{ game: string; uid: string }> }>();
+      for (const a of resultInfo.accounts) enriched.set(a.ltuid, { nick: a.nick, games: a.games });
+
+      // 先列候选库全量，再按白名单标 enabled；库读不到时仍返回白名单账号。
+      const candidates = listSigninCandidates(yunzaiDir);
+      const accounts: BotSigninCandidateAccountView[] = [];
+      const seen = new Set<string>();
+      const push = (a: {
+        ltuid: string;
+        qq: string | null;
+        nick: string | null;
+        hasCk: boolean;
+        games: Array<{ game: string; uid: string }>;
+      }): void => {
+        if (seen.has(a.ltuid)) return;
+        seen.add(a.ltuid);
+        const hint = enriched.get(a.ltuid);
+        accounts.push({
+          ...a,
+          nick: hint?.nick || a.nick,
+          games: hint?.games?.length ? hint.games : a.games,
+          enabled: enabledSet.has(a.ltuid),
+        });
+      };
+      for (const a of candidates.accounts) push(a);
+      // 白名单里但库里没有的 ltuid 也保留，避免设置页看不到已选账号。
+      for (const ltuid of ltuids) {
+        push({ ltuid, qq: null, nick: null, hasCk: false, games: [] });
+      }
+      const error = candidates.error;
+      return { accounts, ltuids: [...ltuids], resultTime: resultInfo.resultTime, error };
     },
 
     async saveSigninLtuids(ltuids: string[]): Promise<ApiResult> {
