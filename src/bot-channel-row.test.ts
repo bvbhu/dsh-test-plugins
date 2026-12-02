@@ -479,27 +479,6 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 		f.dispose();
 	});
 
-	it("#解绑 移出通知目标并删除会话绑定", async () => {
-		const f = await ready({
-			"bot.owner.openid": OPEN_USER,
-			"bot.notify.targets": JSON.stringify([{ kind: "private", id: OPEN_USER }]),
-		});
-		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "#解绑", author: { user_openid: OPEN_USER } } });
-		await vi.waitFor(() => expect(f.sent.length).toBe(1));
-		expect(f.sent[0]!.text).toContain("已解除绑定");
-		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([]);
-		f.dispose();
-	});
-
-	it("#状态 所有人可查（未登记时也回，不认主）", async () => {
-		const f = await ready();
-		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "#状态", author: { user_openid: OPEN_USER_B } } });
-		await vi.waitFor(() => expect(f.sent.length).toBe(1));
-		expect(f.sent[0]!.text).toContain("未登记");
-		expect(f.store.get("bot.owner.openid")).toBeUndefined();
-		f.dispose();
-	});
-
 	it("群 @ 的 #绑定（主人已定）以 group_openid 登记通知目标，且不进 LLM", async () => {
 		const f = await ready({ "bot.owner.openid": OPEN_USER });
 		f.sock.message({
@@ -527,18 +506,6 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 		expect(f.sent[0]!.text).toContain("请先在私聊");
 		expect(f.store.get("bot.owner.openid")).toBeUndefined();
 		expect(f.store.get("bot.notify.targets")).toBeUndefined();
-		f.dispose();
-	});
-
-	it("非主人 #解绑 → 仅主人可操作且不做任何写操作", async () => {
-		const f = await ready({
-			"bot.owner.openid": OPEN_USER,
-			"bot.notify.targets": JSON.stringify([{ kind: "private", id: OPEN_USER }]),
-		});
-		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "#解绑", author: { user_openid: OPEN_USER_B } } });
-		await vi.waitFor(() => expect(f.sent.length).toBe(1));
-		expect(f.sent[0]!.text).toContain("仅主人可操作");
-		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([{ kind: "private", id: OPEN_USER }]);
 		f.dispose();
 	});
 

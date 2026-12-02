@@ -26,9 +26,7 @@ export type NotifyRouteKey = `${"private" | "group"}:${string}`;
 /** 指令解析结果：`none` = 非指令，按普通聊天处理。 */
 export type BindingCommand =
 	| { kind: "none" }
-	| { kind: "bind"; sessionRef: string }
-	| { kind: "unbind" }
-	| { kind: "status" };
+	| { kind: "bind"; sessionRef: string };
 
 /** 老配置里的 QQ 号 → openid 映射（由主人手工写入 bot_setting，不猜）。 */
 export type NotifyOpenIdMap = Readonly<Record<string, string>>;
@@ -122,8 +120,8 @@ export function parseBindingCommand(text: string): BindingCommand {
 	if (!raw.startsWith("#")) return { kind: "none" };
 	const body = raw.slice(1).trim();
 	const lower = body.toLowerCase();
-	if (lower === "解绑" || lower === "unbind") return { kind: "unbind" };
-	if (lower === "状态" || lower === "status") return { kind: "status" };
+	// 用户 m18681 定案（2026-12-03）：#解绑 / #状态 指令移除——面板已覆盖
+	// （绑定表可解绑、绑定表展示登记态），指令不再识别，普通聊天照常进 LLM。
 	if (lower === "绑定" || lower === "bind") return { kind: "bind", sessionRef: "" };
 	const m = body.match(/^(?:绑定|bind)[\s:：]+(.+)$/i);
 	if (m?.[1]) return { kind: "bind", sessionRef: normalizeArg(m[1]) };

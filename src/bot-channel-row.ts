@@ -646,11 +646,13 @@ export function apply(ctx: Context): void {
 
       /**
        * D 节指令绑定（用户 2026-12-01 12:03 定案，m12007 私聊截图 + lead m12026 要求）：
-       * `#绑定 [会话]` / `#解绑` / `#状态`，私聊与群@ 都触发，命中后直接 channel.send
+       * `#绑定 [会话]`，私聊与群@ 都触发，命中后直接 channel.send
        * 回执，不 emit `asOne:bot-message`（因此不走 LLM）。
        * 安全加固（用户 2026-12-01 12:50 定案 ask A）：未认主时仅私聊 `#绑定 <key>`
-       * 且 key 匹配 `process.env.one_api_key` 才能认主；已认主后所有 bind/unbind
+       * 且 key 匹配 `process.env.one_api_key` 才能认主；已认主后所有 bind
        * 先校验发指令者 openid === 主人；会话绑定只接受完整 session id（不再模糊搜）。
+       * 用户 m18681 定案（2026-12-03）：`#解绑` / `#状态` 指令移除——面板已覆盖
+       * （绑定表可解绑、绑定表展示登记态），指令不再识别，普通聊天照常进 LLM。
        * key 只读 env，不落库、不写文件、不进日志/回执；不写 lastPrivate。
        */
       const commandReply = (route: { kind: "private" | "group"; id: string }, text: string): void => {
@@ -842,17 +844,6 @@ export function apply(ctx: Context): void {
         // 主人身份永远按「人」算 = 发指令者的 openid（frame.userId）；群聊里那是
         // member_openid，不是 group_openid。路由登记仍用 route id（群=group_openid）。
         const actorId = String(frame.userId || frame.targetId || "");
-        // `#状态` 所有人可查（用户 2026-12-01 定案 D.3），也不因此认主。
-        if (cmd.kind === "status") {
-          const targets = readNotifyTargetsRaw();
-          const registered = targets.some((t) => t.kind === kind && t.id === id);
-          const binding = parseBindingsSafe().find((b) => b.route === routeKey);
-          commandReply(
-            route,
-            `📊 状态：通知 ${registered ? "已登记" : "未登记"}；会话 ${binding?.session || "无"}`,
-          );
-          return true;
-        }
         // batch5 §A1（用户 2026-12-01 晚间定案）：群里 `#绑定` 不再校验发指令者是不是
         // 主人（member_openid 与私聊 user_openid 不同源，无法判断），改为向主人私聊
         // 推确认请求；主人回复非拒绝词才写入。已绑定的群拒绝再绑。
@@ -933,12 +924,6 @@ export function apply(ctx: Context): void {
           justClaimed = true;
         } else if (!isOwner(actorId)) {
           commandReply(route, "⛔ 仅主人可操作");
-          return true;
-        }
-        if (cmd.kind === "unbind") {
-          writeNotifyTargets(readNotifyTargetsRaw().filter((t) => !(t.kind === kind && t.id === id)));
-          writeBindings(routeKey, null);
-          commandReply(route, "✅ 已解除绑定");
           return true;
         }
         // #绑定 [会话]：先登记通知目标（无论是否带会话）。

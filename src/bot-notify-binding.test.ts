@@ -10,14 +10,12 @@ import {
 } from "./bot-notify-binding.js";
 
 describe("parseBindingCommand（用户 2026-12-01 12:03 定案 D）", () => {
-  it("识别 #绑定 / #解绑 / #状态（全角空格、大小写、引号）", () => {
-    expect(parseBindingCommand("#绑定 会话")).toEqual({ kind: "bind", sessionRef: "会话" });
-    expect(parseBindingCommand("＃绑定　「标题」")).toEqual({ kind: "bind", sessionRef: "标题" });
-    expect(parseBindingCommand("#BIND abc")).toEqual({ kind: "bind", sessionRef: "abc" });
-    expect(parseBindingCommand("#绑定")).toEqual({ kind: "bind", sessionRef: "" });
-    expect(parseBindingCommand("#解绑")).toEqual({ kind: "unbind" });
-    expect(parseBindingCommand("#状态")).toEqual({ kind: "status" });
-  });
+	it("识别 #绑定（全角空格、大小写、引号）", () => {
+		expect(parseBindingCommand("#绑定 会话")).toEqual({ kind: "bind", sessionRef: "会话" });
+		expect(parseBindingCommand("＃绑定　「标题」")).toEqual({ kind: "bind", sessionRef: "标题" });
+		expect(parseBindingCommand("#BIND abc")).toEqual({ kind: "bind", sessionRef: "abc" });
+		expect(parseBindingCommand("#绑定")).toEqual({ kind: "bind", sessionRef: "" });
+	});
 
   it("非指令帧返回 none（含普通文字与未知指令）", () => {
     expect(parseBindingCommand("111")).toEqual({ kind: "none" });
