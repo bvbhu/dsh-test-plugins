@@ -366,8 +366,11 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).not.toContain("modePromptPath: row.modePromptPath");
     expect(panelTs).not.toContain("SessionCreateButton");
     // 注：createAndBindBotSession / listBotWorkspaces 由「面板新增绑定」
-    // （lead m10128）在页面层重新合法使用（新建会话路径），旧组件里的调用
-    // 仍由下面 botToolsTs 的负向断言守住；新用例正向断言页面层调用。
+    // （lead m10128）在页面层重新合法使用（新建会话路径）。守备分两段：
+    // createAndBindBotSession / listBotWorkspaces 由下面 botToolsTs 的负向断言
+    // 守住；bindBotSession / listBotTargets 在 botToolsTs 上目前没有对应断言，
+    // 靠代码评审保证 —— 不要在这条注释里把守备范围说得比实际大。
+    // 新用例正向断言页面层调用（见文末「面板新增绑定」一例）。
     expect(botToolsTs).not.toContain("SessionCreateButton");
     expect(botToolsTs).not.toContain("BotFileStatePicker");
     expect(botToolsTs).not.toContain("createAndBindBotSession");

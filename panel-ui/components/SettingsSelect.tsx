@@ -1,5 +1,6 @@
 import React from "react";
 import { PopoverField } from "./PopoverField.js";
+import { rendererApi } from "../api.js";
 
 export interface SelectOption {
   value: string;
@@ -167,8 +168,8 @@ export interface SuggestionOption {
 
 /**
  * 候选值 → 可播放 URL 的解析（与服务端 chimeSoundOf 同口径，见 src/bot-notify-row.ts:502-514）：
- * 内置音名 → /as-one/chime/sounds/<file>；http(s) URL 直接用；~/绝对路径交给服务端
- * /as-one/chime/external 代播（expandHome 在服务端做，客户端只编码原文）；
+ * 内置音名 → 服务端内置音文件（走 readChimeAsset 取字节）；http(s) URL 直接用；
+ * ~/绝对路径交给面板 API external 代播（expandHome 在服务端做，客户端只传原文）；
  * none/空/其它无法识别的值 → null（不出试听按钮）。
  * ⚠️ 内置名→文件名映射与服务端 BUILTIN_SOUNDS（src/bot-notify-row.ts:71-79）同源，
  * 服务端增删内置音时需同步此处。
@@ -183,17 +184,54 @@ const BUILTIN_PREVIEW_SOUNDS: Record<string, string> = {
   "notify-intervention": "sound-notify-intervention.wav",
 };
 
-export function previewUrlOf(value: string): string | null {
+/** 可试听判定（用户 2026-12-02 报「桌面应用里无法试听」修复）：
+ *  http(s) 直链、内置音名、绝对/~ 路径可播；「静音」与空值不可播。
+ *  桌面应用 origin 是 dsh-app://app/，根相对路径在该协议下不转发 webServer
+ *  路由（报 MEDIA_ERR_SRC_NOT_SUPPORTED），所以内置音/外部路径不再拼 URL，
+ *  改走面板 API 取字节（见 fetchPreviewSource）。 */
+export function canPreviewSound(value: string): boolean {
   const raw = value.trim();
-  if (raw === "") return null;
-  if (/^https?:\/\//i.test(raw)) return raw;
+  if (raw === "" || raw.toLowerCase() === "none") return false;
+  if (/^https?:\/\//i.test(raw)) return true;
+  if (BUILTIN_PREVIEW_SOUNDS[raw.toLowerCase()] !== undefined) return true;
+  return raw.startsWith("/") || raw.startsWith("~") || /^[a-zA-Z]:[\\/]/.test(raw);
+}
+
+type PreviewSource =
+  | { ok: true; url: string; revoke: boolean }
+  | { ok: false; message: string };
+
+/** base64 → Uint8Array（atob + 手写填充，禁 fetch("data:...")）。
+ *  显式构造 ArrayBuffer 而非 Uint8Array.from：后者的元素类型推断为
+ *  ArrayBufferLike，Blob 构造器只收 ArrayBufferView<ArrayBuffer>。 */
+function base64ToBytes(base64: string): Uint8Array<ArrayBuffer> {
+  const binary = atob(base64);
+  const buffer = new ArrayBuffer(binary.length);
+  const view = new Uint8Array(buffer);
+  for (let i = 0; i < binary.length; i += 1) view[i] = binary.charCodeAt(i);
+  return view;
+}
+
+/** 取试听源：http(s) 直链直接返回；内置音/外部路径走面板 API 取字节再 Blob。
+ *  失败消息由后端区分「文件不存在」「超过 8 MiB」「路径非法」，前端如实透出。 */
+async function fetchPreviewSource(value: string): Promise<PreviewSource> {
+  const raw = value.trim();
+  if (raw === "") return { ok: false, message: "音源为空" };
+  if (/^https?:\/\//i.test(raw)) return { ok: true, url: raw, revoke: false };
   const builtin = BUILTIN_PREVIEW_SOUNDS[raw.toLowerCase()];
-  if (builtin !== undefined) return `/as-one/chime/sounds/${builtin}`;
-  // 绝对路径（含 ~ 开头与 Windows 盘符）：服务端 external 路由代播。
-  if (raw.startsWith("/") || raw.startsWith("~") || /^[a-zA-Z]:[\\/]/.test(raw)) {
-    return `/as-one/chime/external?path=${encodeURIComponent(raw)}`;
+  if (builtin !== undefined) {
+    const r = await rendererApi.readChimeAsset({ kind: "builtin", value: builtin });
+    if (!r.ok) return { ok: false, message: r.message };
+    const bytes = base64ToBytes(r.base64);
+    return { ok: true, url: URL.createObjectURL(new Blob([bytes], { type: r.mime })), revoke: true };
   }
-  return null;
+  if (raw.startsWith("/") || raw.startsWith("~") || /^[a-zA-Z]:[\\/]/.test(raw)) {
+    const r = await rendererApi.readChimeAsset({ kind: "external", value: raw });
+    if (!r.ok) return { ok: false, message: r.message };
+    const bytes = base64ToBytes(r.base64);
+    return { ok: true, url: URL.createObjectURL(new Blob([bytes], { type: r.mime })), revoke: true };
+  }
+  return { ok: false, message: "音源不可识别" };
 }
 
 /** 可手填候选输入：取代原生 datalist。关闭态显示完整候选名，点击后进入编辑并允许任意
@@ -227,6 +265,8 @@ export function SuggestionInput(props: {
   const [previewError, setPreviewError] = React.useState<string | null>(null);
   /** 全局单 audio（模块级懒建）：多个字段弹窗共用，保证同时只允许一个在播。 */
   const previewAudioRef = React.useRef<HTMLAudioElement | null>(null);
+  /** 当前 blob 试听 URL（切歌/关闭/卸载时 revoke，防内存泄漏）。 */
+  const previewUrlRef = React.useRef<string | null>(null);
   const stopPreview = React.useCallback((): void => {
     const audio = previewAudioRef.current;
     if (audio !== null) {
@@ -235,14 +275,23 @@ export function SuggestionInput(props: {
       audio.load();
     }
     previewAudioRef.current = null;
+    if (previewUrlRef.current !== null) {
+      URL.revokeObjectURL(previewUrlRef.current);
+      previewUrlRef.current = null;
+    }
     setPlayingValue(null);
   }, []);
-  const togglePreview = React.useCallback((option: SuggestionOption): void => {
-    const url = previewUrlOf(option.value);
-    if (url === null) return;
+  const togglePreview = React.useCallback(async (option: SuggestionOption): Promise<void> => {
     stopPreview();
     setPreviewError(null);
-    const audio = new Audio(url);
+    const source = await fetchPreviewSource(option.value);
+    if (source.ok !== true) {
+      // 后端消息已区分「文件不存在」「超过 8 MiB」「路径非法」，如实透出。
+      setPreviewError(`无法试听: ${source.message}`);
+      return;
+    }
+    if (source.revoke) previewUrlRef.current = source.url;
+    const audio = new Audio(source.url);
     previewAudioRef.current = audio;
     setPlayingValue(option.value);
     const settle = (): void => {
@@ -252,7 +301,8 @@ export function SuggestionInput(props: {
     audio.addEventListener("ended", settle);
     audio.addEventListener("error", () => {
       settle();
-      setPreviewError(`无法试听: ${option.label}`);
+      // blob 源解码失败与网络源失败分开提示（用户 2026-12-02 要求三态区分）。
+      setPreviewError(source.revoke ? "无法试听: 音频解码失败" : `无法试听: ${option.label}`);
     });
     void audio.play().catch((error: unknown) => {
       settle();
@@ -437,7 +487,7 @@ export function SuggestionInput(props: {
                 {option.label !== option.value ? <span className="settings-select-option-desc">{option.value}</span> : null}
               </span>
               {option.value === props.value ? <span className="settings-suggestion-current">当前</span> : null}
-              {previewUrlOf(option.value) === null ? null : (
+              {canPreviewSound(option.value) ? (
                 <button
                   type="button"
                   className={`settings-suggestion-preview${playingValue === option.value ? " is-playing" : ""}`}
@@ -446,20 +496,20 @@ export function SuggestionInput(props: {
                   title={playingValue === option.value ? "停止试听" : "试听"}
                   onClick={(event) => {
                     event.stopPropagation();
-                    togglePreview(option);
+                    void togglePreview(option);
                   }}
                   onKeyDown={(event) => {
                     // Space 触发试听且不冒泡（preventDefault 后不会触发原生 click，避免双触发与滚动）。
                     if (event.key === " ") {
                       event.preventDefault();
                       event.stopPropagation();
-                      togglePreview(option);
+                      void togglePreview(option);
                     }
                   }}
                 >
                   {playingValue === option.value ? "⏸" : "▶"}
                 </button>
-              )}
+              ) : null}
             </div>
           ))}
         </div>

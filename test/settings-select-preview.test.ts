@@ -1,41 +1,42 @@
 import { describe, expect, it } from "vitest";
-import { previewUrlOf } from "../panel-ui/components/SettingsSelect.js";
+import { canPreviewSound } from "../panel-ui/components/SettingsSelect.js";
 
-// 声音文件选择弹窗试听：候选值 → 可播放 URL 的解析（与服务端 chimeSoundOf 同口径，
-// src/bot-notify-row.ts:502-514）。组件挂载测试不可行（vitest 无 jsdom 环境，
-// 见 vitest.config.ts environment:"node"），故对纯函数做单测。
+// 声音文件选择弹窗试听（用户 2026-12-02 报「桌面应用无法试听」修复）：
+// 旧 previewUrlOf 拼根相对 URL（/as-one/chime/sounds/...），在 dsh-app://app/
+// origin 下不转发 webServer 路由，必然 MEDIA_ERR_SRC_NOT_SUPPORTED；改走
+// 面板 API readChimeAsset 取字节后 Blob 播放（异步路径，组件挂载测试不可行，
+// 见 vitest.config.ts environment:"node"，故对纯函数做单测）。
 
-describe("previewUrlOf", () => {
-  it("内置音名 → /as-one/chime/sounds/<文件名>（与服务端 BUILTIN_SOUNDS 同源）", () => {
-    expect(previewUrlOf("done")).toBe("/as-one/chime/sounds/chime-done.mp3");
-    expect(previewUrlOf("question")).toBe("/as-one/chime/sounds/chime-question.mp3");
-    expect(previewUrlOf("error")).toBe("/as-one/chime/sounds/chime-error.mp3");
-    expect(previewUrlOf("bubble")).toBe("/as-one/chime/sounds/bubble-chime.wav");
-    expect(previewUrlOf("ringtone")).toBe("/as-one/chime/sounds/turn-music-ringtone.mp3");
-    expect(previewUrlOf("notify-turn")).toBe("/as-one/chime/sounds/sound-notify-turn.wav");
-    expect(previewUrlOf("notify-intervention")).toBe("/as-one/chime/sounds/sound-notify-intervention.wav");
+describe("canPreviewSound", () => {
+  it("内置音名可播（与服务端 BUILTIN_SOUNDS 同源映射）", () => {
+    expect(canPreviewSound("done")).toBe(true);
+    expect(canPreviewSound("question")).toBe(true);
+    expect(canPreviewSound("error")).toBe(true);
+    expect(canPreviewSound("bubble")).toBe(true);
+    expect(canPreviewSound("ringtone")).toBe(true);
+    expect(canPreviewSound("notify-turn")).toBe(true);
+    expect(canPreviewSound("notify-intervention")).toBe(true);
     // 比较用小写，服务端同样小写匹配。
-    expect(previewUrlOf("DONE")).toBe("/as-one/chime/sounds/chime-done.mp3");
+    expect(canPreviewSound("DONE")).toBe(true);
   });
 
-  it("http(s) URL 原样使用", () => {
-    expect(previewUrlOf("https://example.com/a.mp3")).toBe("https://example.com/a.mp3");
-    expect(previewUrlOf("http://127.0.0.1:9/x.wav")).toBe("http://127.0.0.1:9/x.wav");
+  it("http(s) URL 可播", () => {
+    expect(canPreviewSound("https://example.com/a.mp3")).toBe(true);
+    expect(canPreviewSound("http://127.0.0.1:9/x.wav")).toBe(true);
   });
 
-  it("绝对/~ 路径 → /as-one/chime/external?path=<编码原文>", () => {
-    expect(previewUrlOf("/tmp/a.mp3")).toBe("/as-one/chime/external?path=%2Ftmp%2Fa.mp3");
-    // encodeURIComponent 不编码 ~（unreserved mark），与服务端构造 URL 同口径。
-    expect(previewUrlOf("~/Music/song.mp3")).toBe("/as-one/chime/external?path=~%2FMusic%2Fsong.mp3");
-    expect(previewUrlOf("C:\\Sounds\\a.mp3")).toBe("/as-one/chime/external?path=C%3A%5CSounds%5Ca.mp3");
-    expect(previewUrlOf("D:/sounds/b.mp3")).toBe("/as-one/chime/external?path=D%3A%2Fsounds%2Fb.mp3");
+  it("绝对/~ 路径可播（走面板 API 取字节，expandHome 在服务端做）", () => {
+    expect(canPreviewSound("/tmp/a.mp3")).toBe(true);
+    expect(canPreviewSound("~/Music/song.mp3")).toBe(true);
+    expect(canPreviewSound("C:\\Sounds\\a.mp3")).toBe(true);
+    expect(canPreviewSound("D:/sounds/b.mp3")).toBe(true);
   });
 
-  it("none/空/无法识别的值 → null（不出试听按钮）", () => {
-    expect(previewUrlOf("none")).toBeNull();
-    expect(previewUrlOf("")).toBeNull();
-    expect(previewUrlOf("   ")).toBeNull();
-    expect(previewUrlOf("随便写的音效名")).toBeNull();
-    expect(previewUrlOf("chime-done.mp3")).toBeNull();
+  it("none/空/无法识别的值不可播（不出试听按钮）", () => {
+    expect(canPreviewSound("none")).toBe(false);
+    expect(canPreviewSound("")).toBe(false);
+    expect(canPreviewSound("   ")).toBe(false);
+    expect(canPreviewSound("随便写的音效名")).toBe(false);
+    expect(canPreviewSound("chime-done.mp3")).toBe(false);
   });
 });
