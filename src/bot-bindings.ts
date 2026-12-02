@@ -152,8 +152,19 @@ export interface BindingPromptOptions {
 	personaSegmentOverride?: string;
 }
 
-/** 模式 → 设置页「模式说明」键（用户 2026-12-01 定案）。 */
+/**
+ * 模式 → 设置页「模式说明」键（用户 2026-12-01 定案）。
+ *
+ * 2026-12-02 修复（task-52，用户 m17388 截图）：这里曾直接拼 `bot.mode.${mode}.desc`，
+ * 而 BotBindMode 的值是 group-assistant / personal-assistant，拼出
+ * `bot.mode.group-assistant.desc` / `bot.mode.personal-assistant.desc` ——
+ * 设置页（panel/constants.ts）与 DB 实际写的是 `bot.mode.assistant.desc` /
+ * `bot.mode.super.desc`，用户配置永远读不到、一直回落内置默认。
+ * 与 modePersonaKeyOf 同口径特判；设置页键名不动，以它为准。
+ */
 export function modeDescKeyOf(mode: BotBindMode): string {
+	if (mode === "group-assistant") return "bot.mode.assistant.desc";
+	if (mode === "personal-assistant") return "bot.mode.super.desc";
 	return `bot.mode.${mode}.desc`;
 }
 

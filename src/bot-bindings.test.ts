@@ -234,7 +234,10 @@ describe("会话引用解析", () => {
 describe("模式说明 / 模式人设改读 bot_setting（用户 2026-12-01 定案）", () => {
 	it("键映射：desc 按模式；聊天人设按来源 bot（dsh→bot.channel.qqbot.persona，yunzai→bot.mhy.persona）", () => {
 		expect(modeDescKeyOf("chat")).toBe("bot.mode.chat.desc");
-		expect(modeDescKeyOf("group-assistant")).toBe("bot.mode.group-assistant.desc");
+		// 2026-12-02 修复（task-52）：设置页写的是 bot.mode.assistant.desc / bot.mode.super.desc，
+		// 之前直接拼 mode 值拼出 bot.mode.group-assistant.desc，用户配置永远读不到。
+		expect(modeDescKeyOf("group-assistant")).toBe("bot.mode.assistant.desc");
+		expect(modeDescKeyOf("personal-assistant")).toBe("bot.mode.super.desc");
 		// 用户 2026-12-01 定案（batch2 §三.3）：聊天人设按入站来源 bot 决定键。
 		expect(modePersonaKeyOf("chat", "dsh")).toBe("bot.channel.qqbot.persona");
 		expect(modePersonaKeyOf("chat", "yunzai")).toBe("bot.mhy.persona");
@@ -248,6 +251,14 @@ describe("模式说明 / 模式人设改读 bot_setting（用户 2026-12-01 定�
 		expect(modeDescTextOf("chat", { settings })).toBe("自定义聊天说明");
 		expect(modeDescTextOf("group-assistant", { settings })).toContain("群助理"); // 内置默认
 		expect(modeDescTextOf("chat", { settings: () => "  " })).toContain("QQ"); // 空白 → 内置
+	});
+
+	it("端到端：settings 提供 bot.mode.super.desc 时 personal-assistant 返回该值（不再回落内置默认）", () => {
+		const settings = (key: string) => (key === "bot.mode.super.desc" ? "超级助理说明" : undefined);
+		expect(modeDescTextOf("personal-assistant", { settings })).toBe("超级助理说明");
+		// group-assistant 同样走 bot.mode.assistant.desc
+		const settings2 = (key: string) => (key === "bot.mode.assistant.desc" ? "群助理说明" : undefined);
+		expect(modeDescTextOf("group-assistant", { settings: settings2 })).toBe("群助理说明");
 	});
 
 	it("模式人设：文件名从 personas 目录读内容并包【人设】；空/不存在 → 空串", () => {
