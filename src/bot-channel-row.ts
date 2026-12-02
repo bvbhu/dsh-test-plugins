@@ -108,6 +108,7 @@ import {
   chatKeyOf,
   invalidateBindingsCache,
   parseBindings,
+  sessionTitleOf,
 } from "./bot-bindings.js";
 import type { BotBindMode } from "./bot-bindings.js";
 
@@ -401,6 +402,14 @@ export function apply(ctx: Context): void {
         }
       };
       /**
+       * 会话绑定回执展示名（task-43 / 用户 m17240）：优先 DSH 会话索引里的标题，
+       * 标题读不到/为空就回落完整 id。只读本地索引，不发网络、不改变 id 校验语义。
+       */
+      const sessionLabelOf = (id: string): string => {
+        const title = sessionTitleOf(id, process.env).trim();
+        return title !== "" ? title : id;
+      };
+      /**
        * 精确完整 session id 校验（用户 2026-12-01 12:50 定案 ask A）：
        * 只接受 DSH `sessions` 目录里逐字存在的 id；标题/前缀一律拒绝，
        * 不再用 searchSessions/resolveSessionRef 的模糊匹配。
@@ -470,7 +479,7 @@ export function apply(ctx: Context): void {
           return true;
         }
         writeBindings(chatKeyOf("group", pickedKey), picked.sessionId, "group-assistant");
-        commandReply(groupRoute, `✅ 主人已确认绑定；会话：${picked.sessionId}`);
+        commandReply(groupRoute, `✅ 已绑定会话：${sessionLabelOf(picked.sessionId)}（消息会直接转发到该会话）`);
         return true;
       };
       const handleBindingCommand = (frame: AsOneBotFrame): boolean => {
@@ -592,7 +601,7 @@ export function apply(ctx: Context): void {
         writeNotifyTargets(targets);
         if (cmd.sessionRef === "" || justClaimed) {
           // 首次认主指令里的参数是凭证，不是会话 id —— 只登记目标，不尝试绑定会话。
-          commandReply(route, "✅ 已登记通知目标");
+          commandReply(route, "✅ 已登记通知目标（未绑定会话）");
           return true;
         }
         // 带参只接受精确完整 session id（标题/前缀一律拒），避免误绑到别的会话。
@@ -607,7 +616,7 @@ export function apply(ctx: Context): void {
             ? "personal-assistant"
             : "group-assistant";
         writeBindings(routeKey, cmd.sessionRef, defaultMode);
-        commandReply(route, `✅ 已登记通知目标；会话：${cmd.sessionRef}`);
+        commandReply(route, `✅ 已绑定会话：${sessionLabelOf(cmd.sessionRef)}（消息会直接转发到该会话）`);
         return true;
       };
       /** 已发出的消息 id → 发出时刻（撤回限 2 分钟，超过就不再尝试）。 */

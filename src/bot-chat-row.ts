@@ -32,7 +32,7 @@ import {
 	isChatWakeMode,
 } from "./bot-bindings.js";
 import type { BotBinding } from "./bot-bindings.js";
-import { createRelay, assistantTextOf } from "./bot-relay.js";
+import { createRelay, assistantTextOf, probeDeliverMessageOfSession } from "./bot-relay.js";
 import type { RelayAgents, RelayRoute } from "./bot-relay.js";
 import { createAutoSessions } from "./bot-auto-session.js";
 import {
@@ -126,7 +126,10 @@ export function apply(ctx: Context): void {
 
 	ctx.effect(() => {
 		const agents = (ctx as unknown as { agents?: RelayAgents }).agents;
-		const relay = createRelay({ agents, channel, logger: ctx.logger });
+		// task-45：本行只服务 chat / group-assistant 档（:357 非 chat-wake 转走
+		// bot-assistant 行），两档今天都不是 relaxable（chat 早退、群助理 fail-open），
+		// probe 在此实际不生效；接线保持与 assistant 行同口径，未来档位放开即生效。
+		const relay = createRelay({ agents, channel, logger: ctx.logger, probeTools: (sid) => probeDeliverMessageOfSession(agents, sid) });
 
 		/**
 		 * bot_setting 读取器（用户 2026-12-01 定案）：模式说明读 bot.mode.*.desc、

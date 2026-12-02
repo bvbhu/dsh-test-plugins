@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createRelay, QUOTE_GUIDE, type RelayEvent } from "./bot-relay.js";
+import { createRelay, probeDeliverMessageOfSession, QUOTE_GUIDE, type RelayAgents, type RelayEvent } from "./bot-relay.js";
 import { resetReplyState, setReplyChannel, tryDeliver } from "./bot-reply.js";
 
 const temps: string[] = [];
@@ -40,13 +40,20 @@ function assistantText(text: string): RelayEvent {
 	});
 }
 
-function setup(dir: string): {
+function setup(
+	dir: string,
+	probeTools?: (sessionId: string) => boolean | undefined,
+	logger?: { warn?: (...args: unknown[]) => void },
+	agents?: RelayAgents,
+): {
 	relay: ReturnType<typeof createRelay>;
 	sent: string[];
 	steered: string[];
+	warns: string[];
 } {
 	const sent: string[] = [];
 	const steered: string[] = [];
+	const warns: string[] = [];
 	setReplyChannel({
 		send: async (_route, text) => {
 			sent.push(text);
@@ -59,10 +66,12 @@ function setup(dir: string): {
 		},
 	};
 	const relay = createRelay({
-		agents: { get: () => agent },
+		agents: agents ?? { get: () => agent },
 		channel: { send: async (_route, text) => { sent.push(text); } },
+		probeTools,
+		logger: logger ?? { warn: (...args: unknown[]) => { warns.push(String(args[0])); } },
 	});
-	return { relay, sent, steered };
+	return { relay, sent, steered, warns };
 }
 
 function endTurn(relay: ReturnType<typeof createRelay>, sessionId: string): Promise<void> {
@@ -131,6 +140,79 @@ describe("bot-relay 兜底与催复指令（按档位）", () => {
 		expect(steered).toHaveLength(1);
 	});
 
+	it("助理档：探测到缺 deliver_message → 跳过催复，兜底发送作为终点", async () => {
+		const dir = mkTmp();
+		writeBindings(dir, [
+			{ route: `private:${PRIVATE_ID}`, session: SESSION, mode: "personal-assistant" },
+		]);
+		process.env.AS_ONE_HOME = dir;
+		const { relay, sent, steered, warns } = setup(dir, () => false);
+
+		const ok = await relay.deliver(SESSION, { kind: "private", id: PRIVATE_ID }, "你好");
+		expect(ok).toBe(true);
+		await endTurn(relay, SESSION);
+
+		// 兜底发送仍在；模型没有 deliver_message，催复指令无意义 → 不投第二条 steer。
+		expect(sent).toEqual(["会话里的回复"]);
+		expect(steered).toHaveLength(1);
+		expect(steered[0]).toBe("你好");
+		// 跳过时打一条日志（sessionId 前 8 位），且每条新消息只打一次。
+		expect(warns).toHaveLength(1);
+		expect(warns[0]).toContain(SESSION.slice(0, 8));
+		expect(warns[0]).toContain("deliver_message");
+	});
+
+	it("助理档：探测到 deliver_message 可用 → 保留催复指令", async () => {
+		const dir = mkTmp();
+		writeBindings(dir, [
+			{ route: `private:${PRIVATE_ID}`, session: SESSION, mode: "personal-assistant" },
+		]);
+		process.env.AS_ONE_HOME = dir;
+		const { relay, sent, steered } = setup(dir, () => true);
+
+		const ok = await relay.deliver(SESSION, { kind: "private", id: PRIVATE_ID }, "你好");
+		expect(ok).toBe(true);
+		await endTurn(relay, SESSION);
+
+		expect(sent).toEqual(["会话里的回复"]);
+		expect(steered).toHaveLength(2);
+		expect(steered[1]).toContain("deliver_message");
+	});
+
+	it("群助理档：探测不到工具集 → fail-open，仍投催复指令", async () => {
+		const dir = mkTmp();
+		writeBindings(dir, [
+			{ route: `private:${PRIVATE_ID}`, session: SESSION, mode: "group-assistant" },
+		]);
+		process.env.AS_ONE_HOME = dir;
+		// probeTools 即便返回 false 也只对可放宽档生效；群助理档必须 fail-open。
+		const { relay, sent, steered } = setup(dir, () => false);
+
+		const ok = await relay.deliver(SESSION, { kind: "private", id: PRIVATE_ID }, "你好");
+		expect(ok).toBe(true);
+		await endTurn(relay, SESSION);
+
+		expect(sent).toEqual(["会话里的回复"]);
+		expect(steered).toHaveLength(2);
+		expect(steered[1]).toContain("deliver_message");
+	});
+
+	it("聊天档：探测缺工具也不放宽（不兜底、不催复）", async () => {
+		const dir = mkTmp();
+		writeBindings(dir, [
+			{ route: `private:${PRIVATE_ID}`, session: SESSION, mode: "chat" },
+		]);
+		process.env.AS_ONE_HOME = dir;
+		const { relay, sent, steered } = setup(dir, () => false);
+
+		const ok = await relay.deliver(SESSION, { kind: "private", id: PRIVATE_ID }, "你好");
+		expect(ok).toBe(true);
+		await endTurn(relay, SESSION);
+
+		expect(sent).toHaveLength(0);
+		expect(steered).toHaveLength(1);
+	});
+
 	it("助理档：错误回合 → 不回传也不催复", async () => {
 		const dir = mkTmp();
 		writeBindings(dir, [
@@ -173,5 +255,102 @@ describe("bot-relay 引用回复解读指引（QUOTE_GUIDE）", () => {
 		expect(steered).toHaveLength(1);
 		expect(steered[0]).toBe("你好");
 		expect(steered[0]).not.toContain(QUOTE_GUIDE);
+	});
+});
+
+describe("probeDeliverMessageOfSession 会话级工具探测（task-45 接线）", () => {
+	it("requestHeader 链：最近请求工具集不含 deliver_message → false（跳过催复）", () => {
+		const agents: RelayAgents = {
+			get: () => ({
+				session: {
+					requestHeader: () => ({ tools: [{ name: "search_sessions" }, { name: "send_to_session" }] }),
+				},
+			}),
+		};
+		expect(probeDeliverMessageOfSession(agents, SESSION)).toBe(false);
+	});
+
+	it("requestHeader 链：工具集含 deliver_message → true（保留催复）", () => {
+		const agents: RelayAgents = {
+			get: () => ({
+				session: {
+					requestHeader: () => ({ tools: [{ name: "deliver_message" }, { name: "read_session" }] }),
+				},
+			}),
+		};
+		expect(probeDeliverMessageOfSession(agents, SESSION)).toBe(true);
+	});
+
+	it("requestHeader 抛错 → 退 ctx.tools.get 链：作用域可见 → true", () => {
+		const agents: RelayAgents = {
+			get: () => ({
+				session: { requestHeader: () => { throw new Error("boom"); } },
+				ctx: { tools: { get: (name: string) => name === "deliver_message" ? { name } : undefined } },
+			}),
+		};
+		expect(probeDeliverMessageOfSession(agents, SESSION)).toBe(true);
+	});
+
+	it("无 session 字段 → ctx.tools.get 链：作用域不可见 → false", () => {
+		const agents: RelayAgents = {
+			get: () => ({ ctx: { tools: { get: () => undefined } } }),
+		};
+		expect(probeDeliverMessageOfSession(agents, SESSION)).toBe(false);
+	});
+
+	it("agents.get 抛错 / agents 缺失 → undefined（fail-open，不误跳）", () => {
+		expect(probeDeliverMessageOfSession(undefined, SESSION)).toBeUndefined();
+		expect(probeDeliverMessageOfSession({}, SESSION)).toBeUndefined();
+		expect(probeDeliverMessageOfSession({ get: () => { throw new Error("boom"); } }, SESSION)).toBeUndefined();
+	});
+
+	it("两条链都拿不到（无 session 无 ctx.tools）→ undefined（fail-open）", () => {
+		const agents: RelayAgents = { get: () => ({}) };
+		expect(probeDeliverMessageOfSession(agents, SESSION)).toBeUndefined();
+	});
+});
+
+describe("bot-relay 生产接线：真实探测函数 + 桩 agents（task-45）", () => {
+	it("个人助理档：真实探测发现缺 deliver_message → 只兜底发送，不投催复", async () => {
+		const dir = mkTmp();
+		writeBindings(dir, [
+			{ route: `private:${PRIVATE_ID}`, session: SESSION, mode: "personal-assistant" },
+		]);
+		process.env.AS_ONE_HOME = dir;
+		// 桩宿主 agents：会话在 registry，requestHeader 的精确工具集里没有 deliver_message
+		// （模拟用户 m17240 截图：模型档位根本没有工具）。
+		const agents: RelayAgents = {
+			get: () => ({
+				steer: (message: unknown) => {
+					const text = (message as { content?: Array<{ text?: string }> })?.content?.[0]?.text ?? "";
+					steered.push(text);
+				},
+				session: {
+					requestHeader: () => ({ tools: [{ name: "search_sessions" }] }),
+				},
+			}),
+		};
+		const sent: string[] = [];
+		const steered: string[] = [];
+		const warns: string[] = [];
+		setReplyChannel({ send: async (_route, text) => { sent.push(text); } });
+		const relay = createRelay({
+			agents,
+			channel: { send: async (_route, text) => { sent.push(text); } },
+			// 与 bot-assistant-row 生产接线同口径：真实探测函数。
+			probeTools: (sid) => probeDeliverMessageOfSession(agents, sid),
+			logger: { warn: (...args: unknown[]) => { warns.push(String(args[0])); } },
+		});
+
+		const ok = await relay.deliver(SESSION, { kind: "private", id: PRIVATE_ID }, "你好");
+		expect(ok).toBe(true);
+		await endTurn(relay, SESSION);
+
+		// 兜底发送保留；催复指令被跳过；告警只打一次且带 sessionId 前 8 位。
+		expect(sent).toEqual(["会话里的回复"]);
+		expect(steered).toHaveLength(1);
+		expect(warns).toHaveLength(1);
+		expect(warns[0]).toContain(SESSION.slice(0, 8));
+		expect(warns[0]).toContain("deliver_message");
 	});
 });

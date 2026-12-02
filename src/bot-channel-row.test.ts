@@ -521,13 +521,19 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 		f.dispose();
 	});
 
-	it("绑定会话：精确完整 session id 接受并写 bindings", async () => {
+	it("绑定会话：精确完整 session id 接受并写 bindings；有标题显示标题", async () => {
 		const dshHome = mkdtempSync(join(tmpdir(), "as-one-dsh-"));
 		temps.push(dshHome);
 		const prevHome = process.env.DSH_HOME;
 		process.env.DSH_HOME = dshHome;
 		mkdirSync(join(dshHome, "sessions", "--tmp--"), { recursive: true });
 		writeFileSync(join(dshHome, "sessions", "--tmp--", "session-aaa1111"), "", "utf8");
+		mkdirSync(join(dshHome, "storages", "session_projcache", "sessions"), { recursive: true });
+		writeFileSync(
+			join(dshHome, "storages", "session_projcache", "sessions", "session-aaa1111.json"),
+			JSON.stringify({ record: { rows: { title: "我的会话" } } }),
+			"utf8",
+		);
 		try {
 			const f = await ready({ "bot.owner.openid": OPEN_USER });
 			f.sock.message({
@@ -537,9 +543,33 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 				d: { content: "#绑定 session-aaa1111", author: { user_openid: OPEN_USER } },
 			});
 			await vi.waitFor(() => expect(f.sent.length).toBe(1));
-			expect(f.sent[0]!.text).toContain("会话：session-aaa1111");
+			expect(f.sent[0]!.text).toBe("✅ 已绑定会话：我的会话（消息会直接转发到该会话）");
 			const bindings = JSON.parse(readFileSync(f.bindingsFile, "utf8")) as { bindings: Array<{ route: string; session: string }> };
 			expect(bindings.bindings).toEqual([{ route: "private:" + OPEN_USER, session: "session-aaa1111", mode: "personal-assistant", wakeWords: [], schedule: null }]);
+			f.dispose();
+		} finally {
+			if (prevHome === undefined) delete process.env.DSH_HOME;
+			else process.env.DSH_HOME = prevHome;
+		}
+	});
+
+	it("绑定会话：标题读不到时回退完整 session id", async () => {
+		const dshHome = mkdtempSync(join(tmpdir(), "as-one-dsh-"));
+		temps.push(dshHome);
+		const prevHome = process.env.DSH_HOME;
+		process.env.DSH_HOME = dshHome;
+		mkdirSync(join(dshHome, "sessions", "--tmp--"), { recursive: true });
+		writeFileSync(join(dshHome, "sessions", "--tmp--", "session-ccc3333"), "", "utf8");
+		try {
+			const f = await ready({ "bot.owner.openid": OPEN_USER });
+			f.sock.message({
+				op: 0,
+				t: "C2C_MESSAGE_CREATE",
+				s: 2,
+				d: { content: "#绑定 session-ccc3333", author: { user_openid: OPEN_USER } },
+			});
+			await vi.waitFor(() => expect(f.sent.length).toBe(1));
+			expect(f.sent[0]!.text).toBe("✅ 已绑定会话：session-ccc3333（消息会直接转发到该会话）");
 			f.dispose();
 		} finally {
 			if (prevHome === undefined) delete process.env.DSH_HOME;

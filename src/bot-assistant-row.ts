@@ -14,7 +14,7 @@ import type { AsOneBotChannelService, AsOneBotFrame, AsOneBotPersonaService } fr
 import type { Context } from "./context-types.js";
 import { bindingFor, bindingPromptPrefixOf, chatKeyOf, loadBindings, resolveSessionRef } from "./bot-bindings.js";
 import type { BotBinding, BotBindMode } from "./bot-bindings.js";
-import { createRelay } from "./bot-relay.js";
+import { createRelay, probeDeliverMessageOfSession } from "./bot-relay.js";
 import type { RelayAgents, RelayRoute } from "./bot-relay.js";
 import { createPersonaInjector, readPersonaFileFromDir } from "./bot-persona-inject.js";
 import { asOneHome } from "./bot-bindings.js";
@@ -82,7 +82,10 @@ export function apply(ctx: Context): void {
 
 	ctx.effect(() => {
 		const agents = (ctx as unknown as { agents?: RelayAgents }).agents;
-		const relay = createRelay({ agents, channel, logger: ctx.logger });
+		// task-45：本行只服务 personal-assistant（超级助理）档 —— 正是 relay 里
+		// relaxable、会真正调用 probeTools 的档位。探测链见 probeDeliverMessageOfSession
+		// 的依据注释（dsh-agent / dsh-tools 源码行号）；拿不到一律 undefined → fail-open。
+		const relay = createRelay({ agents, channel, logger: ctx.logger, probeTools: (sid) => probeDeliverMessageOfSession(agents, sid) });
 		/** bot_setting 读取器（模式说明 bot.mode.*.desc / 人设 bot.mode.*.persona）。 */
 		const botSetting = botSettingOf(ctx);
 		const settings = (key: string): string | undefined => {

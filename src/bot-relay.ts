@@ -66,6 +66,75 @@ export interface RelayHandle {
 	dispose?(): void | Promise<void>;
 }
 
+/**
+ * 装配级探测：当前会话此刻是否真的看得见 deliver_message（task-45）：
+ * 行创建 relay 时把本函数接进 probeTools，替 relay 走一遍
+ * `agents.get(sessionId) → (agent.session.requestHeader() | agent.ctx.tools.get)`
+ * 的会话级工具可见性查询。
+ *
+ * 依据（DSH 0.2.2-rc.5 安装包源码，app.asar 可直读；两条链都验证过，任一生效即可）：
+ *   - @deepseek-ai/dsh-session lib/index.js：`session.requestHeader()` 是同步
+ *     缓存 fold，返回的 `header.tools` 即最近一次请求的**精确工具集**
+ *     （dsh-agent-loop toolsChanged 事件用的同一份，arch-audit 复核）；
+ *   - @deepseek-ai/dsh-agent-loop lib/index.js：ReactLoopAgent 持有 `session`
+ *     字段（`this.session.id` / `session.requestContext()` 同款访问路径）；
+ *   - @deepseek-ai/dsh-agent src/index.ts:155-158：`ctx.agents.get(id)` 返回
+ *     **裸 Agent**（句柄只暴露给创建者）；
+ *   - @deepseek-ai/dsh-agent src/index.ts:270-275：Agent 带 agent 作用域的
+ *     `ctx`（typert `contexts.registerHost('agent', … resolve: id => this.get(id)?.ctx)`）；
+ *   - @deepseek-ai/dsh-tools src/index.ts:229-241：`tools.get(name, scope)` 返回
+ *     该作用域解析到的定义（scoped shadowing / restrict 之后），不可见为 undefined。
+ *     不用 `executable`：它对无 toolSet 的条件注册一律当 absent（:251-255），
+ *     会高估「工具消失」；`get` 只答「模型此刻看不看得见」。
+ *
+ * 查询顺序：先 arch-audit 复核的 requestHeader 链（精确工具集口径），
+ * 拿不到（老版本形状 / 抛错）再退 ctx.tools.get 链；两条都拿不到 →
+ * undefined，relay 按 fail-open 维持催复现状，绝不因探测失败误跳。
+ */
+export function probeDeliverMessageOfSession(
+	agents: RelayAgents | undefined,
+	sessionId: string,
+): boolean | undefined {
+	if (!agents || typeof agents.get !== "function") return undefined;
+	let entry: unknown;
+	try {
+		entry = agents.get(sessionId);
+	} catch {
+		return undefined;
+	}
+	// resume 句柄可能包一层裸 agent（与 rawAgentOf 同口径解包）。
+	const agent = (entry !== null && typeof entry === "object" && "agent" in entry
+		? (entry as { agent: unknown }).agent
+		: entry) as
+		| {
+				session?: {
+					requestHeader?: () => {
+						tools?: ReadonlyArray<{ name?: unknown }> | null | undefined;
+					};
+				};
+				ctx?: { tools?: { get?: (name: string, scope?: unknown) => unknown } };
+		  }
+		| undefined;
+	// 链一（arch-audit 复核）：session.requestHeader() 的精确工具集口径。
+	try {
+		const header = agent?.session?.requestHeader?.();
+		const tools = header?.tools;
+		if (tools !== undefined && tools !== null) {
+			return Array.isArray(tools) && tools.some((t) => t?.name === "deliver_message");
+		}
+	} catch {
+		// 落到链二。
+	}
+	// 链二：agent 作用域 tools.get 口径。
+	try {
+		const tools = agent?.ctx?.tools;
+		if (!tools || typeof tools.get !== "function") return undefined;
+		return tools.get("deliver_message", agent) !== undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 /** 投递所需的 agent 能力面。 */
 interface AgentLike {
 	steer?(message: unknown): unknown;
@@ -143,6 +212,17 @@ export function createRelay(options: {
 	agents: RelayAgents | undefined;
 	channel: RelayChannel;
 	logger?: RelayLogger;
+	/**
+	 * 探测当前会话此刻是否真的有 deliver_message（task-42 用户 m17240 截图：
+	 * 会话的工具集可能变化、工具整体不在场）。返回 false 才跳过催复；
+	 * 返回 true/undefined（探测不到）维持现状。默认不传 = fail-open。
+	 *
+	 * ⚠️ 用户 m17299 澄清：会话里那次工具调整是**用户另一套插件的自身行为**，
+	 * 与 as-one 及「切换模型/preset 工具组」都没有因果关系。所以这里只写
+	 * 「工具可能不在场」这个观测事实，不要去推测成因 —— 本修复对「为什么不在」
+	 * 保持无意见，只要不在就不催。
+	 */
+	probeTools?: (sessionId: string) => boolean | undefined;
 }): {
 	deliver(sessionId: string, route: RelayRoute, text: string): Promise<boolean>;
 	onSessionEvent(sessionId: string, event: RelayEvent): void;
@@ -316,14 +396,35 @@ export function createRelay(options: {
 				// 每条新消息只催一次（claimMessage 重置），避免催回复环。
 				if (!nudged.has(sessionId)) {
 					nudged.add(sessionId);
-					void ensureAgent(sessionId).then((agent) => {
-						if (!agent?.steer) return;
+					// task-42：只有个人助理/助理档允许探测工具集；探到缺 deliver_message
+					// 就跳过催复（模型没有工具，催了也照做不了），兜底发送已是终点。
+					// 群助理档与探测失败一律 fail-open，维持既有催复行为。
+					// 工具为何不在场不在本判断范围内（用户 m17299：那是别的插件行为）。
+					// assistant 是迁移前旧档位，类型上已归一到 personal-assistant；这里仍留比较以兼容旧数据。
+					const relaxable =
+						mode === "personal-assistant" || (mode as string) === "assistant";
+					let toolsAvailable: boolean | undefined;
+					if (relaxable) {
 						try {
-							agent.steer(buildUserMessage(NUDGE_TEXT));
-						} catch (err) {
-							logger?.warn?.(`[as-one] bot relay nudge failed (${sessionId}):`, err);
+							toolsAvailable = options.probeTools?.(sessionId);
+						} catch {
+							toolsAvailable = undefined;
 						}
-					});
+					}
+					if (toolsAvailable === false) {
+						logger?.warn?.(
+							`[as-one] bot relay: session ${sessionId.slice(0, 8)} 缺 deliver_message，跳过催复指令（兜底回复已发送）`,
+						);
+					} else {
+						void ensureAgent(sessionId).then((agent) => {
+							if (!agent?.steer) return;
+							try {
+								agent.steer(buildUserMessage(NUDGE_TEXT));
+							} catch (err) {
+								logger?.warn?.(`[as-one] bot relay nudge failed (${sessionId}):`, err);
+							}
+						});
+					}
 				}
 			}
 		},
