@@ -610,6 +610,77 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 			else process.env.DSH_HOME = prevHome;
 		}
 	});
+
+	/** batch5 §A1 群绑定确认：就绪 + DSH_HOME 里有一个合法 session id。 */
+	async function groupBindReady() {
+		const dshHome = mkdtempSync(join(tmpdir(), "as-one-dsh-"));
+		temps.push(dshHome);
+		const prevHome = process.env.DSH_HOME;
+		process.env.DSH_HOME = dshHome;
+		mkdirSync(join(dshHome, "sessions", "--tmp--"), { recursive: true });
+		writeFileSync(join(dshHome, "sessions", "--tmp--", "session-aaa1111"), "", "utf8");
+		const f = await ready({ "bot.owner.openid": OPEN_USER });
+		return { f, restore: () => {
+			f.dispose();
+			if (prevHome === undefined) delete process.env.DSH_HOME;
+			else process.env.DSH_HOME = prevHome;
+		} };
+	}
+
+	it("群绑定确认：主人私聊确认后，群与私聊各收到一条回执（openid 只露后 6 位）", async () => {
+		const { f, restore } = await groupBindReady();
+		try {
+			// 群成员发起绑定请求（§A1）：向主人私聊推确认请求 + 群回执 ⏳。
+			f.sock.message({
+				op: 0,
+				t: "GROUP_AT_MESSAGE_CREATE",
+				s: 2,
+				d: { content: "#绑定 session-aaa1111", group_openid: OPEN_GROUP, author: { member_openid: OPEN_USER } },
+			});
+			await vi.waitFor(() => expect(f.sent.length).toBe(2));
+			// 主人私聊回复确认（非拒绝词）→ 本帧被消费，不进 LLM。
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "确认", author: { user_openid: OPEN_USER } } });
+			await vi.waitFor(() => expect(f.sent.length).toBe(4));
+			const groupAck = f.sent.find((m) => (m.target as { kind: string }).kind === "group" && String(m.text).startsWith("✅ 已绑定会话"));
+			const ownerAck = f.sent.find((m) => (m.target as { kind: string }).kind === "private" && String(m.text).startsWith("✅ 群绑定成功"));
+			expect(groupAck).toBeDefined();
+			expect(ownerAck).toBeDefined();
+			expect(ownerAck!.text).toContain("session-aaa1111");
+			expect(ownerAck!.text).toContain(OPEN_GROUP.slice(-6));
+			expect(ownerAck!.text).not.toContain(OPEN_GROUP);
+			expect(ownerAck!.text).toContain("档位：群助理");
+			const bindings = JSON.parse(readFileSync(f.bindingsFile, "utf8")) as { bindings: Array<{ route: string; session: string }> };
+			expect(bindings.bindings).toEqual([{ route: "group:" + OPEN_GROUP, session: "session-aaa1111", mode: "group-assistant", wakeWords: [], schedule: null }]);
+			expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(0);
+		} finally {
+			restore();
+		}
+	});
+
+	it("群绑定拒绝：私聊同样补一条拒绝回执，且不写绑定", async () => {
+		const { f, restore } = await groupBindReady();
+		try {
+			f.sock.message({
+				op: 0,
+				t: "GROUP_AT_MESSAGE_CREATE",
+				s: 2,
+				d: { content: "#绑定 session-aaa1111", group_openid: OPEN_GROUP, author: { member_openid: OPEN_USER } },
+			});
+			await vi.waitFor(() => expect(f.sent.length).toBe(2));
+			// 主人私聊回复拒绝词。
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "拒绝", author: { user_openid: OPEN_USER } } });
+			await vi.waitFor(() => expect(f.sent.length).toBe(4));
+			const groupRefusal = f.sent.find((m) => (m.target as { kind: string }).kind === "group" && String(m.text).startsWith("❌"));
+			const ownerRefusal = f.sent.find((m) => (m.target as { kind: string }).kind === "private" && String(m.text).startsWith("❌ 已拒绝"));
+			expect(groupRefusal).toBeDefined();
+			expect(ownerRefusal).toBeDefined();
+			expect(ownerRefusal!.text).toContain(OPEN_GROUP.slice(-6));
+			expect(ownerRefusal!.text).not.toContain(OPEN_GROUP);
+			expect(JSON.parse(readFileSync(f.bindingsFile, "utf8")).bindings).toEqual([]);
+		} finally {
+			restore();
+		}
+	});
 });
 
 describe("apply：send 与本地缓存上限", () => {

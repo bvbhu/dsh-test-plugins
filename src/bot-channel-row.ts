@@ -592,12 +592,20 @@ export function apply(ctx: Context): void {
         clearTimeout(picked.timer);
         pendingGroupBinds.delete(pickedKey);
         const groupRoute = { kind: "group" as const, id: pickedKey };
+        // 主人是在**私聊**里回复确认的：群回执他本人看不到（用户 m18167 定案：
+        // 群绑定完成后再给主人私聊补一条确认）。私聊回执发送失败只 warn，
+        // 不影响本函数返回值（commandReply 内部已吞错）。
+        const ownerRoute = { kind: "private" as const, id: String(frame.userId ?? "") };
+        // openid 只露后 6 位（群标识在主人侧足够认，全量 openid 不进回执）。
+        const groupTail = pickedKey.slice(-6);
         if (isGroupBindRefusal(String(frame.text ?? ""))) {
           commandReply(groupRoute, "❌ 主人拒绝了群绑定请求");
+          commandReply(ownerRoute, `❌ 已拒绝群绑定请求（群 ${groupTail}）`);
           return true;
         }
         writeBindings(chatKeyOf("group", pickedKey), picked.sessionId, "group-assistant");
         commandReply(groupRoute, `✅ 已绑定会话：${sessionLabelOf(picked.sessionId)}（消息会直接转发到该会话）`);
+        commandReply(ownerRoute, `✅ 群绑定成功：${sessionLabelOf(picked.sessionId)}（群 ${groupTail}，档位：群助理）`);
         return true;
       };
       const handleBindingCommand = (frame: AsOneBotFrame): boolean => {
