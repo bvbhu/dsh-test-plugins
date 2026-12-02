@@ -50,7 +50,6 @@ import type {
   BotFileEntry,
   BotFileKind,
   BotSettingsRead,
-  BotSigninAccountsRead,
   DeploymentItem,
   LogicalModelGroup,
   RequestLogContentMode,
@@ -535,110 +534,6 @@ function ModeRow(props: {
   );
 }
 
-/** 签到候选账号选择面板（task-38 / 用户 m17060「带搜索框的独立面板」）：
- *  列举全部账号、搜索过滤、勾选控制是否签到；「完成」才把本地 draft 转成
- *  排序稳定的名单交回卡片（不自动落盘，仍需点「保存名单」）。复用 PopoverField
- *  portal 规范（role=dialog、closeOnTab=false、外点关闭、375px、深浅主题）。 */
-function SigninAccountPicker(props: {
-  anchorRef: React.RefObject<HTMLButtonElement>;
-  candidates: BotSigninCandidateAccountsRead | null;
-  initialLtuids: string[];
-  onDone: (ltuids: string[]) => void;
-  onClose: () => void;
-}): React.JSX.Element {
-  const [query, setQuery] = React.useState("");
-  const [draft, setDraft] = React.useState<Set<string>>(new Set(props.initialLtuids));
-  const q = query.trim().toLowerCase();
-  const accounts = props.candidates?.accounts ?? [];
-  const visible = accounts.filter((a) => {
-    if (q === "") return true;
-    if (a.ltuid.toLowerCase().includes(q)) return true;
-    if (a.qq?.toLowerCase().includes(q)) return true;
-    if (a.nick?.toLowerCase().includes(q)) return true;
-    return a.games.some((g) => g.uid.toLowerCase().includes(q) || g.game.toLowerCase().includes(q));
-  });
-  function toggle(ltuid: string): void {
-    setDraft((prev) => {
-      const next = new Set(prev);
-      if (next.has(ltuid)) next.delete(ltuid);
-      else next.add(ltuid);
-      return next;
-    });
-  }
-  return (
-    <PopoverField
-      open
-      anchorRef={props.anchorRef}
-      labelId="signin-picker-label"
-      ariaLabel="选择签到账号"
-      role="dialog"
-      closeOnTab={false}
-      onClose={props.onClose}
-      className="bot-popover signin-picker"
-      minWidth={420}
-      maxHeight={480}
-    >
-      <div className="signin-picker-form">
-        <label className="signin-picker-search">
-          <span>搜索</span>
-          <input
-            className="input"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="按 ltuid / QQ / 昵称 / 游戏 UID 过滤"
-          />
-        </label>
-        {props.candidates === null ? (
-          <div className="hint signin-picker-error">候选账号读取失败，只能用手输添加。</div>
-        ) : null}
-        <div className="signin-picker-list">
-          {visible.length === 0 ? (
-            <div className="hint signin-picker-empty">没有匹配的账号。</div>
-          ) : (
-            visible.map((a) => (
-              <div className="signin-picker-row" key={a.ltuid}>
-                <label className="signin-picker-main">
-                  <input
-                    type="checkbox"
-                    checked={draft.has(a.ltuid)}
-                    onChange={() => toggle(a.ltuid)}
-                  />
-                  <span className="signin-picker-title">
-                    米游社 {a.ltuid}
-                    {a.nick ? `（${a.nick}）` : ""}
-                    {a.qq ? ` · QQ ${a.qq}` : ""}
-                  </span>
-                </label>
-                <div className="signin-picker-games">
-                  {a.games.length > 0
-                    ? a.games.map((g) => `${g.game} ${g.uid}`).join(" / ")
-                    : "（最近一次结果里没有游戏记录）"}
-                  {!a.hasCk ? <span className="signin-picker-no-ck">无 CK，签到会失败</span> : null}
-                </div>
-              </div>
-            ))
-          )}
-        </div>
-        <div className="signin-picker-foot">
-          <span className="hint">
-            候选 {accounts.length} · 已选 {draft.size}
-          </span>
-          <button type="button" className="rowBtn" onClick={props.onClose}>
-            取消
-          </button>
-          <button
-            type="button"
-            className="primaryButton"
-            onClick={() => props.onDone(Array.from(draft).sort())}
-          >
-            完成
-          </button>
-        </div>
-      </div>
-    </PopoverField>
-  );
-}
-
 export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.Element {
   const [data, setData] = React.useState<SettingsRead | null>(null);
   const [draft, setDraft] = React.useState<Record<string, Record<string, string>>>({});
@@ -668,20 +563,17 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   const [bindings, setBindings] = React.useState<BotBindingsRead | null>(null);
   const [bindingsDraft, setBindingsDraft] = React.useState<BindingDraftRow[]>([]);
   const [bindingsMsg, setBindingsMsg] = React.useState("");
-  // 自动签到名单展示（batch5 §C2）：真源 bot.mhy.signin.ltuids；昵称/游戏 UID 由
-  // 面板侧只读补（sign-all-last.json），拿不到就只显示名单。
-  const [signinAccounts, setSigninAccounts] = React.useState<BotSigninAccountsRead | null>(null);
+  // 自动签到名单（用户 m17546 / task-57 重设计）：平铺全部账号，每行一个
+  // 「自动签到」开关（初值 = 后端 enabled）+「删除账号」危险按钮；开关只改
+  // 本地草稿，仍需点「保存名单」落盘（写 signin-ltuids.json）。
+  const [signinCandidates, setSigninCandidates] = React.useState<BotSigninCandidateAccountsRead | null>(null);
+  /** 开关本地草稿：ltuid → 是否自动签到。加载候选时按 enabled 初始化。 */
+  const [signinEnabledDraft, setSigninEnabledDraft] = React.useState<Record<string, boolean>>({});
+  /** 手输添加的 ltuid（后端候选里没有；保存时并入名单）。 */
+  const [signinManualRows, setSigninManualRows] = React.useState<string[]>([]);
   const [signinMsg, setSigninMsg] = React.useState("");
   /** 新增 ltuid 输入框（用户 2026-12-02 定案：名单改为数据文件 + 面板可编辑）。 */
   const [signinDraft, setSigninDraft] = React.useState("");
-  // 签到候选账号选择面板（task-38 / 用户 m17060）：候选来自后端
-  // getBotSigninCandidateAccounts()；pickerOpen 控制弹层，pickerToken 每次打开
-  // 自增以重置面板内本地草稿（Set）与搜索词。「完成」只写回 signinAccounts，
-  // 不落盘——仍需点「保存名单」。
-  const [signinCandidates, setSigninCandidates] = React.useState<BotSigninCandidateAccountsRead | null>(null);
-  const [signinPickerOpen, setSigninPickerOpen] = React.useState(false);
-  const [signinPickerToken, setSigninPickerToken] = React.useState(0);
-  const signinPickerAnchor = React.useRef<HTMLButtonElement>(null);
   // 文件库（persona / audio / prompt），文件库卡共用。
   const [botFiles, setBotFiles] = React.useState<Record<BotFileKind, BotFileEntry[]>>({
     persona: [],
@@ -902,81 +794,80 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     ]);
   }
 
-  /** 自动签到名单读取（batch5 §C2；只读展示，失败只在卡内提示）。 */
-  async function loadSigninAccounts(): Promise<void> {
-    try {
-      const r = await rendererApi.getBotSigninAccounts();
-      setSigninAccounts(r);
-      setSigninMsg(r.error ?? "");
-    } catch (e) {
-      setSigninMsg(`读取自动签到名单失败:${errText(e)}`);
-    }
-  }
-
-  /** 签到候选账号读取（task-38）：列举全部账号供勾选；失败只在卡内/面板内提示，
-   *  不影响手输添加。 */
+  /** 签到账号列表读取（task-57）：打开页面自动加载全部账号；失败只在卡内提示，
+   *  不影响手输添加。开关草稿按后端 enabled 初始化。 */
   async function loadSigninCandidates(): Promise<void> {
     try {
       const r = await rendererApi.getBotSigninCandidateAccounts();
       setSigninCandidates(r);
+      const draft: Record<string, boolean> = {};
+      for (const a of r.accounts) draft[a.ltuid] = a.enabled;
+      setSigninEnabledDraft(draft);
       if (r.error) setSigninMsg(r.error);
     } catch (e) {
       setSigninCandidates(null);
-      setSigninMsg(`读取签到候选账号失败:${errText(e)}`);
+      setSigninMsg(`读取签到账号列表失败:${errText(e)}`);
     }
   }
 
-  /** 保存自动签到名单（用户 2026-12-02 定案：写数据文件，sign-all.mjs 直接读）。 */
+  /** 保存自动签到名单（用户 2026-12-02 定案：写数据文件，sign-all.mjs 直接读）：
+   *  开关草稿里为 true 的 ltuid（候选 + 手输）排序后落盘，仍不自动保存。 */
   async function saveSigninLtuids(): Promise<void> {
-    const ltuids = signinAccounts ? signinAccounts.ltuids : [];
+    const all = signinCandidates?.accounts.map((a) => a.ltuid) ?? [];
+    const ltuids = Array.from(new Set([...all, ...signinManualRows]))
+      .filter((l) => signinEnabledDraft[l] === true)
+      .sort();
     try {
       const r = await rendererApi.saveSigninLtuids(ltuids);
       if (!r.ok) throw new Error(r.message || "保存失败");
       setSigninMsg(r.message ?? "");
-      await loadSigninAccounts();
+      await loadSigninCandidates();
     } catch (e) {
       setSigninMsg(`保存自动签到名单失败:${errText(e)}`);
     }
   }
 
-  /** 移除一个 ltuid（本地先改，保存才落盘）。 */
-  function removeSigninLtuid(ltuid: string): void {
-    if (!signinAccounts) return;
-    setSigninAccounts({ ...signinAccounts, ltuids: signinAccounts.ltuids.filter((l) => l !== ltuid) });
+  /** 开关切换：只改本地草稿（标脏），保存才落盘。 */
+  function switchSigninEnabled(ltuid: string): void {
+    setSigninEnabledDraft((d) => ({ ...d, [ltuid]: d[ltuid] === undefined ? true : !d[ltuid] }));
   }
 
-  /** 新增 ltuid（逗号/空白分隔，去重；保存才落盘）。 */
+  /** 删除账号（用户 m17546 定案 / task-57）：写 yunzai 库不可逆，二次确认后
+   *  调 deleteSigninAccount；成功重新加载列表，失败如实提示。 */
+  async function deleteSigninAccountRow(ltuid: string): Promise<void> {
+    if (
+      !window.confirm(
+        `删除账号「${ltuid}」？\n将从 Yunzai 数据库彻底删除该账号及其登录 CK，不可恢复。`,
+      )
+    ) {
+      return;
+    }
+    try {
+      const r = await rendererApi.deleteSigninAccount(ltuid);
+      if (!r.ok) throw new Error(r.message || "删除失败");
+      setSigninMsg(r.message ?? "");
+      await loadSigninCandidates();
+    } catch (e) {
+      setSigninMsg(`删除账号失败:${errText(e)}`);
+    }
+  }
+
+  /** 新增 ltuid（逗号/空白分隔，去重；保存才落盘；未在后端候选中时进手输行）。 */
   function addSigninLtuids(): void {
-    if (!signinAccounts) return;
     const next = String(signinDraft || "")
       .split(/[,\s]+/)
       .map((s) => s.trim())
       .filter(Boolean);
     if (next.length === 0) return;
-    const set = new Set(signinAccounts.ltuids);
-    next.forEach((l) => set.add(l));
-    setSigninAccounts({ ...signinAccounts, ltuids: Array.from(set) });
-    setSigninDraft("");
-  }
-
-  /** 打开签到候选选择面板（task-38）：token 自增，让面板组件重挂载并重置
-   *  本地草稿与搜索词；每次打开顺带刷新候选（后端只读两个小文件）。 */
-  function openSigninPicker(): void {
-    setSigninPickerToken((t) => t + 1);
-    setSigninPickerOpen(true);
-    void loadSigninCandidates();
-  }
-
-  /** 「完成」：本地 draft → 排序稳定名单，写回 signinAccounts（不落盘）；
-   *  accounts 显示同步收敛到新名单（enabled 显示 = 名单内）。 */
-  function applySigninPicker(ltuids: string[]): void {
-    if (!signinAccounts) return;
-    setSigninAccounts({
-      ...signinAccounts,
-      ltuids,
-      accounts: signinAccounts.accounts.filter((a) => ltuids.includes(a.ltuid)),
+    const known = new Set((signinCandidates?.accounts ?? []).map((a) => a.ltuid));
+    const fresh = next.filter((l) => !known.has(l));
+    setSigninManualRows((rows) => Array.from(new Set([...rows, ...fresh])));
+    setSigninEnabledDraft((d) => {
+      const nd = { ...d };
+      for (const l of next) nd[l] = true;
+      return nd;
     });
-    setSigninPickerOpen(false);
+    setSigninDraft("");
   }
 
   /** 解除主人绑定（batch5 §F）：confirm → bot.owner.openid 写空串 → 刷新。
@@ -1132,7 +1023,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
         tabLoadedRef.current.bot = true;
         void loadBindings();
         void refreshAllBotFiles();
-        void loadSigninAccounts();
+        void loadSigninCandidates();
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2473,15 +2364,30 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                         />
                       </span>
                     </div>
-                    {/* 自动签到名单（用户 2026-12-02 定案）：按 ltuid 编辑名单；
-                        真源是数据文件 data/signin-ltuids.json（设置面板写、sign-all.mjs
-                        直接读，插件更新不覆盖）；昵称与游戏 UID 由 sign-all-last.json
-                        最近一次结果补（有则显示、无则不显示，不额外请求米游社 API）。 */}
+                    {/* 自动签到名单（用户 m17546 / task-57 重设计）：平铺全部账号，
+                        每行一个「自动签到」开关（初值 = 后端 enabled）+「删除账号」
+                        危险按钮；开关只改本地草稿，仍需「保存名单」落盘。手输入口
+                        收进「高级/手动添加」折叠区。 */}
                     <div className="card-subhead"><h3>自动签到名单</h3></div>
-                    {signinAccounts === null ? (
-                      <div className="hint">自动签到名单读取中…</div>
-                    ) : (
-                      <div className="bot-signin-list">
+                    <div className="bot-signin-list">
+                      <div className="fieldRow">
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => void loadSigninCandidates()}
+                        >
+                          刷新列表
+                        </button>
+                        <button
+                          type="button"
+                          className="btn primary"
+                          onClick={saveSigninLtuids}
+                        >
+                          保存名单
+                        </button>
+                      </div>
+                      <details className="signin-advanced">
+                        <summary>高级 / 手动添加</summary>
                         <div className="fieldRow">
                           <input
                             className="field"
@@ -2497,62 +2403,49 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                           >
                             添加
                           </button>
-                          {/* task-38（用户 m17060）：列举全部账号的带搜索选择面板，
-                              勾选后点「完成」更新本地名单，仍需「保存名单」落盘。 */}
-                          <button
-                            type="button"
-                            className="btn"
-                            ref={signinPickerAnchor}
-                            onClick={openSigninPicker}
-                          >
-                            选择账号
-                          </button>
-                          <button
-                            type="button"
-                            className="btn primary"
-                            onClick={saveSigninLtuids}
-                          >
-                            保存名单
-                          </button>
                         </div>
-                        {signinPickerOpen ? (
-                          <SigninAccountPicker
-                            key={signinPickerToken}
-                            anchorRef={signinPickerAnchor}
-                            candidates={signinCandidates}
-                            initialLtuids={signinAccounts.ltuids}
-                            onDone={applySigninPicker}
-                            onClose={() => setSigninPickerOpen(false)}
-                          />
-                        ) : null}
-                        {signinAccounts.ltuids.length === 0 ? (
-                          <div className="hint">暂无自动签到账号（空名单 = 不签到）。</div>
-                        ) : (
-                          signinAccounts.accounts.map((acc) => (
-                            <div className="bot-signin-account" key={acc.ltuid}>
-                              <div className="bot-signin-account-name">
+                      </details>
+                      {signinCandidates === null ? (
+                        <div className="hint">签到账号列表读取中…</div>
+                      ) : null}
+                      {signinCandidates !== null && signinCandidates.accounts.length === 0 ? (
+                        <div className="hint">未发现账号（可展开「高级 / 手动添加」手输）。</div>
+                      ) : null}
+                      {signinCandidates !== null ? (
+                        signinCandidates.accounts.map((acc) => (
+                          <div className="bot-signin-account" key={acc.ltuid}>
+                            <div className="bot-signin-account-name">
+                              <span className="signin-account-title">
                                 米游社 {acc.ltuid}
                                 {acc.nick !== null && acc.nick !== "" ? `（${acc.nick}）` : ""}
-                                <span className="pill ok">✓ 自动签到</span>
-                                <button
-                                  type="button"
-                                  className="btn ghost"
-                                  onClick={() => removeSigninLtuid(acc.ltuid)}
-                                >
-                                  移除
-                                </button>
-                              </div>
-                              {acc.games.length > 0 ? (
-                                <div className="bot-signin-account-games">
-                                  {acc.games.map((g) => `${g.game} ${g.uid}`).join(" / ")}
-                                </div>
-                              ) : null}
+                                {acc.qq !== null && acc.qq !== "" ? ` · QQ ${acc.qq}` : ""}
+                              </span>
+                              <label className="signin-toggle">
+                                <input
+                                  type="checkbox"
+                                  checked={signinEnabledDraft[acc.ltuid] === true}
+                                  onChange={() => switchSigninEnabled(acc.ltuid)}
+                                />
+                                自动签到
+                              </label>
+                              <button
+                                type="button"
+                                className="rowBtn danger"
+                                onClick={() => void deleteSigninAccountRow(acc.ltuid)}
+                              >
+                                删除账号
+                              </button>
                             </div>
-                          ))
-                        )}
-                        {signinMsg !== "" ? <div className="hint">{signinMsg}</div> : null}
-                      </div>
-                    )}
+                            {acc.games.length > 0 ? (
+                              <div className="bot-signin-account-games">
+                                {acc.games.map((g) => `${g.game} ${g.uid}`).join(" / ")}
+                              </div>
+                            ) : null}
+                          </div>
+                        ))
+                      ) : null}
+                      {signinMsg !== "" ? <div className="hint">{signinMsg}</div> : null}
+                    </div>
                   </section>
                   {/* 模式说明（用户 2026-12-01 定案；批 3 round-004 页 3 改为弹出面板）：
                       卡片态每模式一行（说明首行摘要 + 注入人设状态 + 编辑入口）；

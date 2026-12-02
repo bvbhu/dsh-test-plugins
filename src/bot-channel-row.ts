@@ -24,7 +24,8 @@
  *   （不抛、不空转重连风暴）。
  */
 
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Context } from "./context-types.js";
@@ -60,7 +61,7 @@ import {
   uploadMediaByBinaryBody,
   uploadMediaUrl,
 } from "./bot-qqbot-protocol.js";
-import type { QqbotButton, QqbotMediaKind } from "./bot-qqbot-protocol.js";
+import type { QqbotAttachment, QqbotButton, QqbotMediaKind } from "./bot-qqbot-protocol.js";
 import {
   GROUP_CACHE_KEY,
   LEGACY_GROUP_MAP_KEY,
@@ -209,6 +210,123 @@ async function fetchJson(
   } catch {
     throw new Error(`QQ 官方机器人：响应不是 JSON（HTTP ${res.status}）`);
   }
+}
+
+// ---------------------------------------------------------------------------
+// 入站图片附件下载（task-56 B 方案，用户 m17560）
+// 表情标签文本化（A 方案）在 protocol 层；贴纸若带腾讯 CDN 附件，这里下载落盘，
+// 正文追加 [图片: 绝对路径] 让模型 read_image 能看到。全程 fail-open。
+// ---------------------------------------------------------------------------
+
+/** 单张图下载超时与大小上限（腾讯 CDN 表情/贴纸图很小，8MiB 足够宽松）。 */
+const IMAGE_DOWNLOAD_TIMEOUT_MS = 10_000;
+const IMAGE_MAX_BYTES = 8 * 1024 * 1024;
+/** media 目录 LRU 上限（内容哈希命名，重复内容天然去重）。 */
+const MEDIA_LRU_MAX = 200;
+
+export interface ImageEnrichDeps {
+  /** fetch 替身（测试注入；缺省用全局 fetch）。 */
+  fetch?: typeof fetch;
+  /** media 目录（测试注入临时目录；缺省 ~/.as-one/media）。 */
+  mediaDir?: string;
+  logger?: { warn?: (s: string) => void };
+}
+
+/** contentType → 落盘扩展名（未知 image/* 按 MIME 子段；非 image 归 img）。 */
+function imageExtOf(contentType: string | undefined): string {
+  const ct = (contentType ?? "").split(";")[0].trim().toLowerCase();
+  if (ct === "image/jpeg" || ct === "image/jpg") return "jpg";
+  if (ct.startsWith("image/")) return ct.slice("image/".length) || "img";
+  return "img";
+}
+
+/** 下载单张图（仅 https、超时、大小上限）；任何失败抛错由调用方降级。 */
+async function downloadImage(url: string, doFetch: typeof fetch): Promise<Buffer> {
+  const res = await doFetch(url, { signal: AbortSignal.timeout(IMAGE_DOWNLOAD_TIMEOUT_MS) });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const declared = Number(res.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > IMAGE_MAX_BYTES) throw new Error("超过 8MiB 上限");
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.byteLength > IMAGE_MAX_BYTES) throw new Error("超过 8MiB 上限");
+  return buf;
+}
+
+/** 正文与首个 text 段同步追加图片注记（frame.text 与 segments 保持一致）。 */
+function appendImageNote(frame: AsOneBotFrame, note: string): void {
+  const sep = frame.text === "" ? "" : "\n";
+  frame.text = `${frame.text}${sep}${note}`;
+  const seg = frame.segments?.[0] as { data?: { text?: string } } | undefined;
+  if (seg && typeof seg.data?.text === "string") seg.data.text = frame.text;
+}
+
+/** LRU 清理 media 目录（按 mtime 淘汰最旧；max 可注入便于测试）。 */
+export function pruneMediaDir(dir: string, max = MEDIA_LRU_MAX): void {
+  let files: Array<{ name: string; mtimeMs: number }>;
+  try {
+    files = readdirSync(dir)
+      .filter((name) => existsSync(join(dir, name)))
+      .map((name) => ({ name, mtimeMs: statMtimeMs(join(dir, name)) }));
+  } catch {
+    return; // 目录不存在/读不了 → 无从清理，不抛
+  }
+  if (files.length <= max) return;
+  files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+  for (const f of files.slice(0, files.length - max)) {
+    try {
+      unlinkSync(join(dir, f.name));
+    } catch {
+      /* 删不掉就跳过，不阻断 */
+    }
+  }
+}
+
+/** stat mtime（不可读返回 0，让对应文件按最旧处理，不阻断清理）。 */
+function statMtimeMs(path: string): number {
+  try {
+    return statSync(path).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * 把 frame 里 image/* 附件下载到 media 目录（内容哈希命名），正文追加
+ * `[图片: <绝对路径>]`；单张失败降级为 `[图片]`，**绝不阻断投递**。
+ * 非 image 附件（http url、非图片 MIME）不动。
+ */
+/** 每帧已处理过的附件 URL（同一帧重复投递时不重复下载/追加）。 */
+const enrichedUrlsByFrame = new WeakMap<AsOneBotFrame, Set<string>>();
+
+export async function enrichFrameImages(frame: AsOneBotFrame, deps: ImageEnrichDeps = {}): Promise<void> {
+  const attachments = (frame as { attachments?: QqbotAttachment[] }).attachments;
+  if (!attachments || attachments.length === 0) return;
+  const images = attachments.filter((a) => {
+    const ct = a.contentType ?? (a as { content_type?: string }).content_type ?? "";
+    return ct.startsWith("image/");
+  });
+  if (images.length === 0) return;
+  const dir = deps.mediaDir ?? join(asOneHome(), "media");
+  const doFetch = deps.fetch ?? fetch;
+  const done = enrichedUrlsByFrame.get(frame) ?? new Set<string>();
+  for (const att of images) {
+    if (!att.url.startsWith("https://")) continue; // 仅 https（http 直链不碰）
+    if (done.has(att.url)) continue; // 同一帧重复投递（重连补发等）
+    try {
+      const buf = await downloadImage(att.url, doFetch);
+      const hash = createHash("sha256").update(buf).digest("hex");
+      const file = join(dir, `${hash}.${imageExtOf(att.contentType)}`);
+      mkdirSync(dir, { recursive: true });
+      if (!existsSync(file)) writeFileSync(file, buf);
+      appendImageNote(frame, `[图片: ${file}]`);
+      done.add(att.url);
+      pruneMediaDir(dir);
+    } catch {
+      deps.logger?.warn?.("[as-one] QQ 官方机器人：入站图片下载失败，降级为 [图片]");
+      appendImageNote(frame, "[图片]");
+      // 失败不入 done：下次投递可重试
+    }
+  }
+  enrichedUrlsByFrame.set(frame, done);
 }
 
 /**
@@ -766,7 +884,7 @@ export function apply(ctx: Context): void {
         ctx.logger?.info?.("[as-one] QQ 官方机器人网关已连接，等待 Hello");
       };
 
-      const onMessage = (event: unknown) => {
+      const onMessage = async (event: unknown) => {
         const data = (event as MessageEventLike)?.data;
         if (typeof data !== "string") return;
         let parsed: unknown;
@@ -817,9 +935,11 @@ export function apply(ctx: Context): void {
           return;
         }
         // 其余 op=0 事件：消息就 emit，非消息（GUILD_* 等）忽略。
-        const frame = parseGatewayEvent(obj);
+        const frame = parseGatewayEvent(obj, { logger: ctx.logger });
         if (frame) {
           recordSeen(frame);
+          // task-56 B 方案：图片附件下载落盘 + 正文补 [图片: 路径]（fail-open，不阻断）。
+          await enrichFrameImages(frame);
           // batch5 §A1：主人私聊回复 → 确认/拒绝群绑定请求（先于普通指令判断）。
           if (handleGroupBindConfirmation(frame)) return;
           if (handleBindingCommand(frame)) return; // 指令命中：只回执，不进 LLM（用户 2026-12-01 定案 D）
@@ -854,7 +974,9 @@ export function apply(ctx: Context): void {
         const ws = new MiniWebSocket(QQBOT_GATEWAY_URL);
         socket = ws;
         ws.on("open", onOpen);
-        ws.on("message", (m) => onMessage({ data: (m as { data: string }).data }));
+        ws.on("message", (m) => {
+          void onMessage({ data: (m as { data: string }).data });
+        });
         ws.on("close", onClose);
         ws.on("error", onError);
       };

@@ -1562,6 +1562,13 @@ export interface RendererApi {
    * sign-all.mjs 直接读取；不再经 bot_setting / 环境变量）。
    */
   saveSigninLtuids(ltuids: string[]): Promise<ApiResult>;
+  /**
+   * 删除签到账号（用户 m17546 定案 / task-57）：从 Yunzai 库彻底删除
+   * （`Users.ltuids` 剔除 + `MysUsers` 删除该行，登录 CK 一并没了），并移出
+   * signin-ltuids.json。不可逆，前端必须二次确认后才调用；库异常如实返回
+   * ok:false（不吞错误、不假成功）。
+   */
+  deleteSigninAccount(ltuid: string): Promise<ApiResult>;
   // 请求日志
   getRequestLog(): Promise<RequestLogStatus>;
   setRequestLog(patch: {

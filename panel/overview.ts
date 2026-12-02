@@ -22,7 +22,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import { join } from "node:path";
 
 import { buildSigninAccounts, parseSigninLtuids } from "./bot-signin-accounts.js";
-import { listSigninCandidates } from "./signin-candidates.js";
+import { deleteSigninAccount, listSigninCandidates } from "./signin-candidates.js";
 
 import {
   cooldownDefaultsJson,
@@ -189,6 +189,12 @@ export interface OverviewDomain {
      * 插件更新不覆盖、耐久），供 sign-all.mjs 直接读取；不再经 bot_setting/env。
      */
     saveSigninLtuids(ltuids: string[]): Promise<ApiResult>;
+    /**
+     * 删除签到账号（用户 m17546 定案 / task-57）：写 yunzai 库
+     * （Users.ltuids 剔除 + MysUsers 删除）并移出 signin-ltuids.json，不可逆，
+     * 前端二次确认后调用；库异常如实返回 ok:false。
+     */
+    deleteSigninAccount(ltuid: string): Promise<ApiResult>;
     getRequestLog(): Promise<RequestLogStatus>;
     setRequestLog(patch: { enabled?: boolean; content_mode?: RequestLogContentMode }): Promise<ApiResult>;
     getDataDir(): Promise<DataDirInfo>;
@@ -1714,6 +1720,16 @@ function validateSettingWrites(
       } catch (err) {
         return { ok: false, message: `签到名单保存失败：${err instanceof Error ? err.message : String(err)}` };
       }
+    },
+
+    async deleteSigninAccount(ltuid: string): Promise<ApiResult> {
+      // 权限提示（用户 m17546 定案 / task-57）：这是写用户外部数据库（yunzai
+      // data/db/data.db）的不可逆操作——MysUsers 登录 CK 一并删除；前端在
+      // 「删除账号」按钮上已做二次确认，这里只如实返回结果，不吞异常。
+      const yunzaiDir = String(ctx.db.botSetting.get("bot.mhy.yunzai.dir")?.v ?? "").trim()
+        || DEFAULT_YUNZAI_DIR_FOR_PANEL;
+      const r = deleteSigninAccount(yunzaiDir, ltuid);
+      return { ok: r.ok, message: r.message };
     },
 
     async getRequestLog(): Promise<RequestLogStatus> {

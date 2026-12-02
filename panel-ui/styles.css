@@ -5480,76 +5480,34 @@ body {
   overflow-wrap: anywhere;
 }
 
-/* 签到候选选择面板（task-38 / 用户 m17060）：PopoverField portal 内容，
-   搜索框 + 可滚动列表 + 底部计数/操作；375px 不横向溢出。 */
-.signin-picker-form {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  min-width: 0;
-}
-.signin-picker-search {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  color: var(--text-soft, #5b6472);
-}
-.signin-picker-search .input {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-.signin-picker-list {
-  max-height: 320px;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-.signin-picker-row {
-  padding: 6px 8px;
-  border-radius: 6px;
-  min-width: 0;
-}
-.signin-picker-row:hover {
-  background: var(--surface-hover, rgba(127, 127, 127, 0.08));
-}
-.signin-picker-main {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  min-width: 0;
-  cursor: pointer;
-}
-.signin-picker-title {
+/* 签到账号行（task-57 / 用户 m17546）：标题 + 自动签到开关 + 删除按钮。 */
+.signin-account-title {
   font-size: 13px;
   color: var(--text);
   overflow-wrap: anywhere;
 }
-.signin-picker-games {
-  margin-top: 2px;
-  padding-left: 24px;
+.signin-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   font-size: 12px;
   color: var(--text-soft, #5b6472);
-  overflow-wrap: anywhere;
+  cursor: pointer;
+  white-space: nowrap;
 }
-.signin-picker-no-ck {
-  margin-left: 6px;
-  color: var(--warn);
+.signin-toggle input[type="checkbox"] {
+  margin: 0;
 }
-.signin-picker-empty {
-  padding: 8px;
+.signin-advanced {
+  margin: 4px 0 8px;
 }
-.signin-picker-foot {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+.signin-advanced summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--text-soft, #5b6472);
 }
-.signin-picker-foot .hint {
-  flex: 1 1 auto;
-  min-width: 0;
+.signin-advanced .fieldRow {
+  margin-top: 6px;
 }
 
 /* yunzai 进程状态行（§G）：失败原因来自 supervisor，只读灰字。 */

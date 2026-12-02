@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { listSigninCandidates } from "./signin-candidates.js";
+import { deleteSigninAccount, listSigninCandidates, type DatabaseWriteLike } from "./signin-candidates.js";
 
 const SEP = "\uF03A";
 const temps: string[] = [];
@@ -105,5 +105,121 @@ describe("listSigninCandidates (task-37)", () => {
     });
     expect(res.error).toContain("sqlite locked");
     expect(res.accounts).toEqual([]);
+  });
+});
+
+describe("deleteSigninAccount (task-57/58)", () => {
+  /** 造一个库：Users 一行挂两个 ltuid（111/222），MysUsers 两行。 */
+  function seedTwoAccounts(): { dir: string; dbPath: string } {
+    const { dir, dbPath } = makeDb();
+    insert(dbPath, {
+      users: [[`12345${SEP}openid-aaa`, "昵称A", "111,222", "[]"]],
+      mys: [[111, "{}", "ck-a", ""], [222, "{}", "ck-b", ""]],
+    });
+    return { dir, dbPath };
+  }
+
+  function readLtuids(dbPath: string): string {
+    const db = new DatabaseSync(dbPath);
+    const row = db.prepare("SELECT ltuids FROM Users").all() as Array<Record<string, unknown>>;
+    db.close();
+    return String(row[0]?.ltuids ?? "");
+  }
+
+  function countMys(dbPath: string): number {
+    const db = new DatabaseSync(dbPath);
+    const row = db.prepare("SELECT COUNT(*) AS n FROM MysUsers").all() as Array<Record<string, unknown>>;
+    db.close();
+    return Number(row[0]?.n ?? 0);
+  }
+
+  it("删目标 ltuid：Users.ltuids 只剩另一个、MysUsers 删行、Users 行仍在", () => {
+    const { dir, dbPath } = seedTwoAccounts();
+    const res = deleteSigninAccount(dir, "111");
+    expect(res.ok).toBe(true);
+    // Users 行保留（QQ 账号级记录），ltuids 剔除后变单值逗号串。
+    expect(readLtuids(dbPath)).toBe("222");
+    expect(countMys(dbPath)).toBe(1);
+    const db = new DatabaseSync(dbPath);
+    const users = db.prepare("SELECT COUNT(*) AS n FROM Users").all() as Array<Record<string, unknown>>;
+    db.close();
+    expect(Number(users[0]?.n)).toBe(1);
+  });
+
+  it("ltuids 为 JSON 数组串时同样剔除", () => {
+    const { dir, dbPath } = makeDb();
+    insert(dbPath, {
+      users: [[`12345${SEP}openid-aaa`, "昵称A", JSON.stringify(["111", "222"]), "[]"]],
+      mys: [[111, "{}", "", ""], [222, "{}", "", ""]],
+    });
+    expect(deleteSigninAccount(dir, "111").ok).toBe(true);
+    expect(readLtuids(dbPath)).toBe("222");
+  });
+
+  it("ltuid 为空串 → ok:false，不动库", () => {
+    const { dir, dbPath } = seedTwoAccounts();
+    const res = deleteSigninAccount(dir, "   ");
+    expect(res.ok).toBe(false);
+    expect(readLtuids(dbPath)).toBe("111,222");
+    expect(countMys(dbPath)).toBe(2);
+  });
+
+  it("库不存在 → ok:false（不抛）", () => {
+    const dir = mkdtempSync(join(tmpdir(), "as-one-signin-delete-missing-"));
+    temps.push(dir);
+    expect(deleteSigninAccount(dir, "111")).toEqual({ ok: false, message: expect.stringContaining("未找到") });
+  });
+
+  it("事务内 run 抛错 → ROLLBACK，Users.ltuids 与 MysUsers 均未被改", () => {
+    const { dir, dbPath } = seedTwoAccounts();
+    const real = new DatabaseSync(dbPath) as unknown as DatabaseWriteLike;
+    // 桩：UPDATE/DELETE 的 run 一律抛错（模拟磁盘满/约束冲突），SELECT 与事务语句透传。
+    const stub: DatabaseWriteLike = {
+      prepare: (sql) => {
+        if (/^(UPDATE|DELETE)/u.test(sql.trim())) {
+          return {
+            all: () => [],
+            run: () => {
+              throw new Error("disk full");
+            },
+          };
+        }
+        return real.prepare(sql);
+      },
+      exec: (sql) => real.exec(sql),
+      close: () => real.close(),
+    };
+    const res = deleteSigninAccount(dir, "111", { openDbWrite: () => stub });
+    expect(res.ok).toBe(false);
+    expect(readLtuids(dbPath)).toBe("111,222");
+    expect(countMys(dbPath)).toBe(2);
+  });
+
+  it("白名单文件存在 → 同步移除目标；不存在 → 不写（writeLtuidsFile 调用次数 0）", () => {
+    const { dir } = seedTwoAccounts();
+    const wlDir = join(dir, "plugins", "xiaoyao-cvs-plugin", "data");
+    mkdirSync(wlDir, { recursive: true });
+    const wlFile = join(wlDir, "signin-ltuids.json");
+    writeFileSync(wlFile, JSON.stringify(["111", "222", "333"]), "utf8");
+
+    const calls: Array<{ dir: string; ltuids: string[] }> = [];
+    const res = deleteSigninAccount(dir, "111", {
+      writeLtuidsFile: (d, ltuids) => {
+        calls.push({ dir: d, ltuids });
+      },
+    });
+    expect(res.ok).toBe(true);
+    expect(calls).toEqual([{ dir, ltuids: ["222", "333"] }]);
+
+    // 文件不存在时：名单视为空，不创建文件（writeLtuidsFile 不被调用）。
+    const calls2: string[][] = [];
+    const { dir: dir2 } = seedTwoAccounts();
+    const res2 = deleteSigninAccount(dir2, "222", {
+      writeLtuidsFile: (d, ltuids) => {
+        calls2.push(ltuids);
+      },
+    });
+    expect(res2.ok).toBe(true);
+    expect(calls2).toEqual([]);
   });
 });

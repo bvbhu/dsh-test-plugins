@@ -98,6 +98,115 @@ function authorOpenId(author: unknown, order: readonly string[]): string {
   return "";
 }
 
+// ---------------------------------------------------------------------------
+// 表情标签文本化（task-56，用户 m17560）：QQ 官方平台把表情/贴纸渲染成
+// `<faceType=N,faceId="X",ext="b64">` 标签原样塞进 content，模型看不懂。
+// 规则参照成熟实现 @zaofan/dsh-qqbot@1.13.45 dist/features/face-tags.js。
+// ---------------------------------------------------------------------------
+
+/**
+ * 经典系统表情 faceId → 中文名（0=微笑…，常见 0~161；覆盖不全的按 ext.text）。
+ * 照抄参考实现 @zaofan/dsh-qqbot@1.13.45 的 QQ_FACE_NAMES 表。
+ */
+export const QQ_FACE_NAMES: Record<string, string> = {
+  "0": "微笑", "1": "撇嘴", "2": "色", "3": "发呆", "4": "得意", "5": "流泪",
+  "6": "害羞", "7": "闭嘴", "8": "睡", "9": "大哭", "10": "尴尬", "11": "发怒",
+  "12": "调皮", "13": "呲牙", "14": "惊讶", "15": "难过", "16": "酷", "17": "冷汗",
+  "18": "抓狂", "19": "吐", "20": "偷笑", "21": "可爱", "22": "白眼", "23": "傲慢",
+  "24": "饥饿", "25": "困", "26": "惊恐", "27": "流汗", "28": "憨笑", "29": "悠闲",
+  "30": "奋斗", "31": "咒骂", "32": "疑问", "33": "嘘", "34": "晕", "35": "狂躁",
+  "36": "衰", "37": "骷髅", "38": "敲打", "39": "再见", "40": "擦汗", "41": "抠鼻",
+  "42": "鼓掌", "43": "糗大了", "44": "坏笑", "45": "左哼哼", "46": "右哼哼", "47": "哈欠",
+  "48": "鄙视", "49": "委屈", "50": "快哭了", "51": "阴险", "52": "亲亲", "53": "吓",
+  "54": "可怜", "55": "菜刀", "56": "西瓜", "57": "啤酒", "58": "篮球", "59": "乒乓",
+  "60": "咖啡", "61": "饭", "62": "猪头", "63": "玫瑰", "64": "凋谢", "65": "示爱",
+  "66": "爱心", "67": "心碎", "68": "蛋糕", "69": "闪电", "70": "炸弹", "71": "刀",
+  "72": "足球", "73": "便便", "74": "月亮", "75": "太阳", "76": "礼物", "77": "拥抱",
+  "78": "强", "79": "弱", "80": "握手", "81": "胜利", "82": "抱拳", "83": "勾引",
+  "84": "拳头", "85": "差劲", "86": "爱你", "87": "NO", "88": "OK", "89": "爱情",
+  "90": "飞吻", "91": "跳跳", "92": "发抖", "93": "怄火", "94": "转圈", "95": "磕头",
+  "96": "回头", "97": "跳绳", "98": "挥手", "99": "激动", "100": "街舞", "101": "献吻",
+  "102": "左太极", "103": "右太极", "104": "双喜", "105": "鞭炮", "106": "灯笼", "107": "发财",
+  "108": "K歌", "109": "购物", "110": "邮件", "111": "帅", "112": "喝彩", "113": "祈祷",
+  "114": "爆筋", "115": "棒棒糖", "116": "喝奶", "117": "下面", "118": "香蕉", "119": "飞机",
+  "120": "开车", "121": "左车头", "122": "车厢", "123": "右车头", "124": "多云", "125": "下雨",
+  "126": "钞票", "127": "熊猫", "128": "灯泡", "129": "风车", "130": "闹钟", "131": "打伞",
+  "132": "彩球", "133": "钻戒", "134": "沙发", "135": "纸巾", "136": "药", "137": "手枪",
+  "138": "茶", "139": "眨眼", "140": "泪奔", "141": "无奈", "142": "托腮", "143": "卖萌",
+  "144": "斜眼笑", "145": "doge", "146": "惊喜", "147": "骚扰", "148": "小纠结", "149": "赞",
+  "150": "无语", "151": "献花", "152": "撇嘴2", "153": "暗送秋波", "154": "挑眉", "155": "委屈2",
+  "156": "吓哭", "157": "财神", "158": "右太极", "159": "歌唱", "160": "水", "161": "猪头2",
+};
+
+/** 新格式标签内部属性（宽松解析：canonical 时 faceType 在最前裸值，乱序时带引号）。 */
+function faceTagAttrs(inner: string): { faceType: string; faceId: string; ext: string } {
+  const pick = (re: RegExp): string => {
+    const m = inner.match(re);
+    return m ? m[1] : "";
+  };
+  // canonical（`<faceType=6,faceId="0",ext="">`）：捕获组紧跟在 faceType= 之后，
+  // 组内已不含字面 faceType=，故先试「开头裸值」，再退「带引号的任意位置」。
+  const faceType = /^(\d+)/.exec(inner)?.[1] ?? pick(/faceType="?(\d+)/);
+  return {
+    faceType,
+    faceId: pick(/faceId="([^"]*)"/),
+    ext: pick(/ext="([^"]*)"/),
+  };
+}
+
+/**
+ * 单个新格式标签 → 可读文本（照抄参考实现 decodeNewTag 的规则）：
+ * 1) ext base64 JSON 的 text 非空 → `【表情: {text}】`（官方给的名字最准）；
+ * 2) faceType=6（图片贴纸/收藏表情）→ `【图片表情】` —— **绝不能**拿 faceId="0"
+ *    去查经典表（那会一律错成「微笑」；用户 m17560 的截图正是这种贴纸）；
+ * 3) 其余按 faceId 查经典表；查不到 → `【表情: id{n}】`；连 faceId 都没有 → `【表情】`。
+ */
+function decodeFaceTag(faceType: string, faceId: string, ext: string): string {
+  if (ext !== "") {
+    try {
+      const decoded = Buffer.from(ext, "base64").toString("utf-8");
+      const parsed = JSON.parse(decoded) as { text?: unknown };
+      const t = typeof parsed?.text === "string" ? parsed.text.trim() : "";
+      if (t !== "") return `【表情: ${t}】`;
+    } catch {
+      /* ext 不可解 → 走兜底 */
+    }
+  }
+  if (faceType === "6") return "【图片表情】";
+  const name = QQ_FACE_NAMES[faceId];
+  if (name !== undefined) return `【表情: ${name}】`;
+  return faceId !== "" ? `【表情: id${faceId}】` : "【表情】";
+}
+
+/** 新格式标签 `<faceType=...>`（内部属性顺序宽松）；老格式 `[<face,id=N/>]`。 */
+const NEW_FACE_TAG_RE = /<faceType=([^>]*)>/g;
+const OLD_FACE_TAG_RE = /\[<face,id=(\d+)\/>\]/g;
+
+/** content 里是否含表情标签（取证日志触发条件；test 用非全局副本避免 lastIndex 状态）。 */
+const FACE_TAG_TEST_RE = /<faceType=|\[<face,id=/;
+
+export function containsFaceTag(text: string): boolean {
+  return FACE_TAG_TEST_RE.test(text);
+}
+
+/**
+ * 把消息 content 里的表情标签全部转成可读文本（纯函数，无 I/O）。
+ * 规则与 @zaofan/dsh-qqbot@1.13.45 dist/features/face-tags.js 的 resolveFaceTags 一致：
+ * 新格式（含 ext / 缺 ext / 属性顺序不同）+ 老格式 `[<face,id=N/>]`。
+ */
+export function resolveFaceTags(text: string): string {
+  if (text === "") return text;
+  return text
+    .replace(NEW_FACE_TAG_RE, (_m, inner: string) => {
+      const { faceType, faceId, ext } = faceTagAttrs(inner);
+      return decodeFaceTag(faceType, faceId, ext);
+    })
+    .replace(OLD_FACE_TAG_RE, (_m, id: string) => {
+      const name = QQ_FACE_NAMES[id];
+      return name !== undefined ? `【表情: ${name}】` : "【表情】";
+    });
+}
+
 /**
  * 把官方网关下行 payload 映射为下游统一帧 `AsOneBotFrame`；非消息事件返回 null。
  *
@@ -107,14 +216,44 @@ function authorOpenId(author: unknown, order: readonly string[]): string {
  * - 其余（READY / RESUMED / GUILD_* / INTERACTION_CREATE / 心跳回执等）→ null。
  *
  * 官方不给昵称/群名，只有 openid；`content` 已由平台处理（群@消息的 @前缀已剥）。
+ * content 里的表情标签先经 `resolveFaceTags` 文本化（task-56）：segments 与 text
+ * 都是清洗后的文本，模型才能看懂「【表情: 胖三斤】」而不是裸标签。
  */
-export function parseGatewayEvent(payload: unknown): AsOneBotFrame | null {
+export interface GatewayLogSink {
+  info?: (s: string) => void;
+  warn?: (s: string) => void;
+}
+
+export interface ParseGatewayOptions {
+  /**
+   * 脱敏取证日志（task-56）：content 含表情标签时打一条，只含事件类型、
+   * content 前 120 字、附件条目数与 contentType/filename —— **绝不打 url 的
+   * query/rkey，不打 openid**。用于确认贴纸消息是否带腾讯 CDN 附件。
+   */
+  logger?: GatewayLogSink;
+}
+
+export function parseGatewayEvent(payload: unknown, opts?: ParseGatewayOptions): AsOneBotFrame | null {
   if (!payload || typeof payload !== "object") return null;
   const p = payload as Record<string, unknown>;
   if (p.op !== 0 || typeof p.t !== "string") return null;
   const d = p.d !== null && typeof p.d === "object" ? (p.d as Record<string, unknown>) : null;
   if (!d) return null;
-  const content = typeof d.content === "string" ? d.content : "";
+  const rawContent = typeof d.content === "string" ? d.content : "";
+  const content = resolveFaceTags(rawContent);
+  // 取证（task-56）：含表情标签就打脱敏诊断（附件空/非空两种情况都打）。
+  if (rawContent !== "" && containsFaceTag(rawContent) && opts?.logger) {
+    const attachments = parseAttachments(d.attachments);
+    const detail =
+      attachments.length === 0
+        ? "无附件"
+        : attachments
+            .map((a) => `${a.contentType ?? "?"}${a.filename ? `(${a.filename})` : ""}`)
+            .join(" ");
+    opts.logger.info?.(
+      `[as-one] QQ 官方机器人表情标签取证：事件=${p.t} content="${rawContent.slice(0, 120)}" 附件=${attachments.length}（${detail}）`,
+    );
+  }
   const segments: unknown[] = [{ type: "text", data: { text: content } }];
   // 能力拓展（用户 2026-12-01 定案）：附件只透传元数据（URL/MIME/文件名），不下载。
   const attachments = parseAttachments(d.attachments);

@@ -502,11 +502,11 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).toContain("通知接收目标");
     // 未绑定时显示「未绑定」，不显示空串。
     expect(panelTs).toContain('ownerOpenId || "未绑定"');
-    // §C2：自动签到名单展示（ltuids 真源 + 昵称/游戏 UID 只读补）。
-    expect(panelTs).toContain("getBotSigninAccounts");
+    // §C2：自动签到名单展示（候选全量列表 + 每行开关；task-57 起读候选接口）。
+    expect(panelTs).toContain("getBotSigninCandidateAccounts");
     expect(panelTs).toContain("自动签到名单");
     expect(panelTs).toContain("bot-signin-account");
-    expect(panelTs).toContain("✓ 自动签到");
+    expect(panelTs).toContain("自动签到");
     expect(constants).toContain('key: "bot.mhy.signin.ltuids"');
     // §D1：新键 bot.chat.workspace 投影；旧键 bot.mhy.workspace 只作后端兼容读。
     expect(panelTs).toContain('botSpec("bot.chat.workspace")');
@@ -527,34 +527,37 @@ describe("设置页长标签卡片布局类", () => {
     expect(css).toContain(".bot-yunzai-status");
   });
 
-  it("task-38：签到名单选择面板（列举全部账号 + 搜索框 + 勾选，完成才更新本地名单）", () => {
-    // 入口按钮与面板组件存在；契约走共享转出（panel/types.ts），不在 api.ts 重复声明。
-    expect(panelTs).toContain("选择账号");
-    expect(panelTs).toContain("function SigninAccountPicker");
-    expect(panelTs).toContain("getBotSigninCandidateAccounts");
-    expect(apiTs).toContain("getBotSigninCandidateAccounts");
-    expect(apiTs).not.toContain("export interface BotSigninCandidateAccount");
-    // 面板规范：PopoverField portal、role=dialog、closeOnTab=false、外点关闭。
-    expect(panelTs).toContain('role="dialog"');
-    expect(panelTs).toContain("closeOnTab={false}");
-    expect(panelTs).toContain('className="bot-popover signin-picker"');
-    // 搜索框按 ltuid / QQ / 昵称 / 游戏 UID 过滤。
-    expect(panelTs).toContain("按 ltuid / QQ / 昵称 / 游戏 UID 过滤");
-    // 每行主标题 + 副标题游戏列表 + 无 CK 提示 + checkbox 勾选。
-    expect(panelTs).toContain("checked={draft.has(a.ltuid)}");
-    expect(panelTs).toContain("无 CK，签到会失败");
-    expect(panelTs).toContain("候选 {accounts.length} · 已选 {draft.size}");
-    // 「完成」把本地 draft 转排序稳定名单写回（不自动落盘），「取消」丢弃。
-    expect(panelTs).toContain("onDone(Array.from(draft).sort())");
-    expect(panelTs).toContain("function applySigninPicker");
-    expect(panelTs).toContain("onClose={() => setSigninPickerOpen(false)}");
-    // 落盘仍只走「保存名单」按钮。
+  it("task-57：签到名单重设计（平铺全部账号 + 每行签到开关 + 删除账号 + 手输折叠区）", () => {
+    // 打开即自动加载全部账号；顶部「刷新列表」+「保存名单」保留。
+    expect(panelTs).toContain("function loadSigninCandidates");
+    expect(panelTs).toContain("void loadSigninCandidates()");
+    expect(panelTs).toContain("刷新列表");
     expect(panelTs).toContain("保存名单");
     expect(panelTs).toContain("function saveSigninLtuids");
-    // 样式类齐备（列表滚动、行 hover、底部计数）。
-    expect(css).toContain(".signin-picker-form");
-    expect(css).toContain(".signin-picker-list");
-    expect(css).toContain(".signin-picker-foot");
+    expect(panelTs).toContain("rendererApi.saveSigninLtuids(ltuids)");
+    // 每行：账号标题（米游社 ltuid + 昵称 + QQ）+「自动签到」开关（初值=enabled，
+    // 切换只改本地草稿）+「删除账号」危险按钮。
+    expect(panelTs).toContain("米游社 {acc.ltuid}");
+    expect(panelTs).toContain("checked={signinEnabledDraft[acc.ltuid] === true}");
+    expect(panelTs).toContain("function switchSigninEnabled");
+    expect(panelTs).toContain("className=\"rowBtn danger\"");
+    expect(panelTs).toContain("删除账号");
+    // 删除走契约 deleteSigninAccount(ltuid)（写 yunzai 库，不可逆）+ 二次确认文案。
+    expect(panelTs).toContain("rendererApi.deleteSigninAccount(ltuid)");
+    expect(panelTs).toContain("function deleteSigninAccountRow");
+    expect(panelTs).toContain("将从 Yunzai 数据库彻底删除该账号及其登录 CK，不可恢复");
+    expect(apiTs).toContain('call<ApiResult>("deleteSigninAccount", ltuid)');
+    // 手输入口收进「高级 / 手动添加」折叠区；无账号空态提示。
+    expect(panelTs).toContain("高级 / 手动添加");
+    expect(panelTs).toContain("未发现账号");
+    // 选择面板（task-38）被平铺列表取代，不再引用。
+    expect(panelTs).not.toContain("function SigninAccountPicker");
+    expect(panelTs).not.toContain("选择账号");
+    expect(css).not.toContain(".signin-picker-form");
+    // 新样式类齐备。
+    expect(css).toContain(".signin-account-title");
+    expect(css).toContain(".signin-toggle");
+    expect(css).toContain(".signin-advanced");
   });
 
   it("图片压缩（image 段）在设置页有渲染入口且能进 client 产物", () => {

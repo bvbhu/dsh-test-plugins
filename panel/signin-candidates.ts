@@ -8,7 +8,7 @@
  * 为什么放 panel 而不是 core：这是面板的只读查询适配，不进入模型调度；
  * 经依赖注入 sqlite 打开器，测试可用临时库，不碰真实用户数据。
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
@@ -94,13 +94,29 @@ function defaultReadQqMap(yunzaiDir: string): Map<string, string> {
   return out;
 }
 
+/** node:sqlite 会把 TEXT 列里的纯数字读成 number；小数写法（444.0）要规整回整数串。 */
+function normalizeLtuid(raw: unknown): string {
+  const text = typeof raw === "number" ? String(raw) : typeof raw === "string" ? raw.trim() : "";
+  return /^\d+\.0+$/u.test(text) ? text.split(".")[0] ?? text : text;
+}
+
 /** `Users.ltuids` 既可能是逗号串，也可能是 JSON 数组字符串。 */
 function parseLtuids(raw: unknown): string[] {
   const text = typeof raw === "number" ? String(raw) : typeof raw === "string" ? raw.trim() : "";
   if (text === "") return [];
-  const parts = text.split(/[,，]/u).map((v) => v.trim()).filter(Boolean);
-  // node:sqlite 会把 SQLite TEXT 列里的纯数字读成 number；小数写法（444.0）要规整回整数串。
-  return [...new Set(parts.map((v) => (/^\d+\.0+$/u.test(v) ? v.split(".")[0] ?? v : v)))];
+  let parts: string[];
+  if (text.startsWith("[")) {
+    // JSON 数组串：只有形如 `[...]` 才试 JSON.parse，坏 JSON 退回逗号串切分。
+    try {
+      const parsed = JSON.parse(text) as unknown;
+      parts = Array.isArray(parsed) ? parsed.map((v) => String(v).trim()) : [text];
+    } catch {
+      parts = [text];
+    }
+  } else {
+    parts = text.split(/[,，]/u);
+  }
+  return [...new Set(parts.map((v) => normalizeLtuid(v)).filter(Boolean))];
 }
 
 /** `MysUsers.uids` 是 JSON `{gs:["..."],sr:[...]}`；坏 JSON 只跳过，不抛断。 */
@@ -154,8 +170,7 @@ export function listSigninCandidates(yunzaiDir: string, deps: SigninCandidateDep
     const mysUsers = db.prepare("SELECT ltuid, uids, ck FROM MysUsers").all();
     const mysByLtuid = new Map<string, Record<string, unknown>>();
     for (const row of mysUsers) {
-      const rawLtuid = typeof row.ltuid === "number" ? String(row.ltuid) : String(row.ltuid ?? "").trim();
-      const ltuid = /^\d+\.0+$/u.test(rawLtuid) ? rawLtuid.split(".")[0] ?? rawLtuid : rawLtuid;
+      const ltuid = normalizeLtuid(row.ltuid);
       if (ltuid !== "" && !mysByLtuid.has(ltuid)) mysByLtuid.set(ltuid, row);
     }
     const accounts: SigninCandidateAccount[] = [];
@@ -196,6 +211,135 @@ export function listSigninCandidates(yunzaiDir: string, deps: SigninCandidateDep
       db?.close();
     } catch {
       /* 关闭失败不影响已读结果 */
+    }
+  }
+}
+
+/**
+ * 可写连接（删除账号用；只读 DatabaseLike 不含 run/exec）。
+ *
+ * `prepare` 在这里**覆盖**父接口的只读签名：同一个 sqlite 句柄既能查也能改，
+ * 分成两个接口只是为了让「只读投影」那侧不可能误调 run（类型层面挡一道）。
+ */
+export interface DatabaseWriteLike extends DatabaseLike {
+  prepare(sql: string): {
+    all(): Array<Record<string, unknown>>;
+    run(...params: unknown[]): unknown;
+  };
+  exec(sql: string): void;
+}
+
+/** 删除账号的可注入依赖（测试用临时库/临时名单文件）。 */
+export type SigninDeleteDeps = {
+  openDbWrite?: (file: string) => DatabaseWriteLike;
+  writeLtuidsFile?: (yunzaiDir: string, ltuids: string[]) => void;
+};
+
+/** 删除结果（用户 m17546 定案：库异常如实返回 ok:false，不吞）。 */
+export interface SigninDeleteResult {
+  ok: boolean;
+  message: string;
+};
+
+/** 默认可写打开 yunzai 数据库（node:sqlite 默认读写；被占用/只读时抛错由调用方如实上报）。 */
+function defaultOpenDbWrite(file: string): DatabaseWriteLike {
+  return new DatabaseSync(file) as unknown as DatabaseWriteLike;
+}
+
+/** 默认写回 signin-ltuids.json 白名单（目录不存在则创建）。 */
+function defaultWriteLtuidsFile(yunzaiDir: string, ltuids: string[]): void {
+  const file = join(yunzaiDir, "plugins", "xiaoyao-cvs-plugin", "data", "signin-ltuids.json");
+  const dir = join(yunzaiDir, "plugins", "xiaoyao-cvs-plugin", "data");
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+  writeFileSync(file, JSON.stringify(ltuids, null, 2), "utf8");
+}
+
+/** 解析白名单文件（数组或 {ltuids:[...]} 两种形状都吃）。 */
+function readWhitelistLtuids(file: string): string[] {
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as unknown;
+    const arr = Array.isArray(parsed)
+      ? parsed
+      : parsed && Array.isArray((parsed as { ltuids?: unknown[] }).ltuids)
+        ? (parsed as { ltuids: unknown[] }).ltuids
+        : [];
+    return arr.map((v) => String(v).trim()).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 删除签到账号（用户 m17546 定案 / task-57）：写 yunzai 库，不可逆。
+ *
+ * 事务内：① `Users.ltuids` 逗号串里剔除该 ltuid（全空则该列置空串，**不删 Users
+ * 行**——Users 是 QQ 账号级记录，可能还挂着别的 ltuid）；② `DELETE FROM
+ * MysUsers WHERE ltuid = ?`（登录 CK 一并删除）；③ 把 ltuid 移出
+ * signin-ltuids.json 白名单（文件不存在即名单为空，无需写）。
+ * 库缺失/被占用/只读 → 如实返回 ok:false，不吞异常。
+ */
+export function deleteSigninAccount(
+  yunzaiDir: string,
+  ltuid: string,
+  deps: SigninDeleteDeps = {},
+): SigninDeleteResult {
+  const target = String(ltuid ?? "").trim();
+  if (target === "") return { ok: false, message: "ltuid 为空" };
+  const dbFile = join(yunzaiDir, "data", "db", "data.db");
+  if (!existsSync(dbFile)) return { ok: false, message: "未找到 yunzai 账号库（data/db/data.db）" };
+  const openDbWrite = deps.openDbWrite ?? defaultOpenDbWrite;
+  const writeLtuidsFile = deps.writeLtuidsFile ?? defaultWriteLtuidsFile;
+  let db: DatabaseWriteLike | null = null;
+  try {
+    db = openDbWrite(dbFile);
+    // 先挑出挂着该 ltuid 的 Users 行（ltuids 可能是逗号串或 JSON 数组串）。
+    const rows = db.prepare("SELECT id, ltuids FROM Users").all() as Array<Record<string, unknown>>;
+    const touched: Array<{ id: string; ltuids: string }> = [];
+    for (const row of rows) {
+      const id = String(row.id ?? "");
+      const all = parseLtuids(row.ltuids);
+      if (!all.includes(target)) continue;
+      touched.push({ id, ltuids: all.filter((l) => l !== target).join(",") });
+    }
+    // MysUsers.ltuid 可能以 "111.0" 这类小数串落库（node:sqlite 绑 JS number +
+    // TEXT 亲和转换），直接拿 target 删会静默 0 行 —— 先按归一化值挑出
+    // 原始存储值，再按原始值删（用户 m17546 定案：登录 CK 必须一并删除）。
+    const mysRows = db.prepare("SELECT ltuid FROM MysUsers").all() as Array<Record<string, unknown>>;
+    const rawToDelete = mysRows
+      .map((r) => String(r.ltuid ?? ""))
+      .filter((raw) => normalizeLtuid(raw) === target);
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const t of touched) {
+        db.prepare("UPDATE Users SET ltuids = ? WHERE id = ?").run(t.ltuids, t.id);
+      }
+      for (const raw of rawToDelete) {
+        db.prepare("DELETE FROM MysUsers WHERE ltuid = ?").run(raw);
+      }
+      db.exec("COMMIT");
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        /* 回滚失败不掩盖原始错误 */
+      }
+      throw err;
+    }
+    // 白名单文件存在才同步（不存在即名单为空，无需写入）。
+    const whitelistFile = join(yunzaiDir, "plugins", "xiaoyao-cvs-plugin", "data", "signin-ltuids.json");
+    if (existsSync(whitelistFile)) {
+      const current = readWhitelistLtuids(whitelistFile);
+      const next = current.filter((l) => l !== target);
+      if (next.length !== current.length) writeLtuidsFile(yunzaiDir, next);
+    }
+    return { ok: true, message: `已从 Yunzai 库删除账号「${target}」` };
+  } catch (err) {
+    return { ok: false, message: `删除账号失败：${err instanceof Error ? err.message : String(err)}` };
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      /* 关闭失败不影响已返回结果 */
     }
   }
 }

@@ -429,6 +429,13 @@ export function createPanelApi(): PanelRendererApi {
     async saveSigninLtuids(ltuids: string[]) {
       return call<ApiResult>("saveSigninLtuids", ltuids);
     },
+    /**
+     * 删除签到账号（用户 m17546 定案 / task-57）：写 yunzai 库并移出名单，
+     * 不可逆；前端二次确认后调用，库异常如实返回 ok:false。
+     */
+    async deleteSigninAccount(ltuid: string) {
+      return call<ApiResult>("deleteSigninAccount", ltuid);
+    },
     // 请求日志
     async getRequestLog() {
       return call<RequestLogStatus>("getRequestLog");

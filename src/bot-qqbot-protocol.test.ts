@@ -15,6 +15,7 @@ import {
   parseSendResponse,
   QQBOT_INTENTS,
   QQBOT_SUBSCRIBE_INTENTS,
+  resolveFaceTags,
   sendBody,
   sendUrl,
 } from "./bot-qqbot-protocol.js";
@@ -150,6 +151,111 @@ describe("parseSendResponse：错误码校验", () => {
 
   it("code 非 0 抛带 message 的错", () => {
     expect(() => parseSendResponse({ code: 40054, message: "bad request" })).toThrow(/bad request/);
+  });
+});
+
+describe("resolveFaceTags（task-56 A 方案，规则照抄 @zaofan/dsh-qqbot@1.13.45）", () => {
+  it("ext base64 JSON 的 text 非空 → 【表情: {text}】", () => {
+    const ext = Buffer.from(JSON.stringify({ text: "可爱捏" })).toString("base64");
+    expect(
+      resolveFaceTags(`<faceType=3,faceId="0",ext="${ext}">`),
+    ).toBe("【表情: 可爱捏】");
+  });
+
+  it("faceType=6（图片贴纸）且 ext 无 text → 【图片表情】，绝不查经典表（faceId=0 不得错成微笑）", () => {
+    expect(resolveFaceTags(`<faceType=6,faceId="0",ext="">`)).toBe("【图片表情】");
+    expect(resolveFaceTags(`<faceType=6,faceId="0">`)).toBe("【图片表情】");
+  });
+
+  it("faceType=6 但 ext 有 text → 以 text 为准", () => {
+    const ext = Buffer.from(JSON.stringify({ text: "胖三斤" })).toString("base64");
+    expect(resolveFaceTags(`<faceType=6,faceId="0",ext="${ext}">`)).toBe("【表情: 胖三斤】");
+  });
+
+  it("经典表情 faceId 查表 → 【表情: {名}】", () => {
+    expect(resolveFaceTags(`<faceType=0,faceId="0",ext="">`)).toBe("【表情: 微笑】");
+    expect(resolveFaceTags(`<faceType=0,faceId="66",ext="">`)).toBe("【表情: 爱心】");
+  });
+
+  it("经典表外的 faceId → 【表情: id{n}】；无 faceId → 【表情】", () => {
+    expect(resolveFaceTags(`<faceType=0,faceId="999",ext="">`)).toBe("【表情: id999】");
+    expect(resolveFaceTags(`<faceType=0,ext="">`)).toBe("【表情】");
+  });
+
+  it("老格式 [<face,id=N/>] 同样文本化", () => {
+    expect(resolveFaceTags("[<face,id=0/>]")).toBe("【表情: 微笑】");
+    expect(resolveFaceTags("[<face,id=66/>]")).toBe("【表情: 爱心】");
+    expect(resolveFaceTags("[<face,id=999/>]")).toBe("【表情】");
+  });
+
+  it("混合正文与多标签", () => {
+    expect(
+      resolveFaceTags(`你好<faceType=0,faceId="0",ext="">，再看<faceType=0,faceId="1",ext="">`),
+    ).toBe("你好【表情: 微笑】，再看【表情: 撇嘴】");
+  });
+
+  it("无标签原文不动；ext 不可解走兜底", () => {
+    expect(resolveFaceTags("普通文字")).toBe("普通文字");
+    expect(resolveFaceTags(`<faceType=0,faceId="0",ext="!!!not-base64-json!!!">`)).toBe(
+      "【表情: 微笑】",
+    );
+  });
+});
+
+describe("parseGatewayEvent：表情标签文本化 + 脱敏取证日志", () => {
+  it("content 里的标签被文本化，segments 与 text 一致", () => {
+    const frame = parseGatewayEvent({
+      op: 0,
+      t: "C2C_MESSAGE_CREATE",
+      d: { content: `贴纸<faceType=6,faceId="0",ext="">来了`, author: { user_openid: "U1" } },
+    })!;
+    expect(frame.text).toBe("贴纸【图片表情】来了");
+    expect(frame.segments).toEqual([{ type: "text", data: { text: "贴纸【图片表情】来了" } }]);
+  });
+
+  it("取证日志：含标签时打一条，只含事件类型/前 120 字/附件信息，绝不含 url 与 openid", () => {
+    const lines: string[] = [];
+    parseGatewayEvent(
+      {
+        op: 0,
+        t: "C2C_MESSAGE_CREATE",
+        d: {
+          content: `贴纸<faceType=6,faceId="0",ext="">`,
+          author: { user_openid: "SECRET-OPENID" },
+          attachments: [
+            {
+              filename: "sticker.png",
+              content_type: "image/png",
+              url: "https://url.cn/image.png?rkey=SECRET-RKEY",
+            },
+          ],
+        },
+      },
+      { logger: { info: (s) => lines.push(s) } },
+    );
+    expect(lines).toHaveLength(1);
+    const line = lines[0]!;
+    expect(line).toContain("C2C_MESSAGE_CREATE");
+    expect(line).toContain("贴纸<faceType=6");
+    expect(line).toContain("附件=1");
+    expect(line).toContain("image/png(sticker.png)");
+    expect(line).not.toContain("rkey");
+    expect(line).not.toContain("SECRET-OPENID");
+    expect(line).not.toContain("url.cn");
+  });
+
+  it("无标签不打取证日志；无 logger 也不炸", () => {
+    const lines: string[] = [];
+    parseGatewayEvent(
+      { op: 0, t: "C2C_MESSAGE_CREATE", d: { content: "普通", author: { user_openid: "U" } } },
+      { logger: { info: (s) => lines.push(s) } },
+    );
+    expect(lines).toHaveLength(0);
+    expect(
+      parseGatewayEvent(
+        { op: 0, t: "C2C_MESSAGE_CREATE", d: { content: "普通", author: { user_openid: "U" } } },
+      ),
+    ).not.toBeNull();
   });
 });
 

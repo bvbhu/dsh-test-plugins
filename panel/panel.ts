@@ -1133,6 +1133,9 @@ export function dispatchPanel(panel: Panel, method: string, args: unknown[]): Pr
     // 自动签到名单保存（用户 2026-12-02 定案：写数据文件，sign-all.mjs 直接读）
     case "saveSigninLtuids":
       return panel.saveSigninLtuids((a[0] ?? []) as string[]);
+    // 删除签到账号（用户 m17546 定案 / task-57）：写 Yunzai 库，不可逆
+    case "deleteSigninAccount":
+      return panel.deleteSigninAccount(String(a[0] ?? ""));
     case "importBotFile":
       return panel.importBotFile(
         (a[0] ?? "persona") as "persona" | "audio" | "prompt",

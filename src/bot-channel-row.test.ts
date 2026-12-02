@@ -12,11 +12,12 @@
  * MiniWebSocket 用 FakeSocket 替身（vi.mock）；access_token / 发送的 fetch 用 stub 替换，不打真实网络。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { apply, resolveQqbotCredential } from "./bot-channel-row.js";
+import { apply, enrichFrameImages, pruneMediaDir, resolveQqbotCredential } from "./bot-channel-row.js";
 import { invalidateBindingsCache } from "./bot-bindings.js";
 import type { Context } from "./context-types.js";
 
@@ -204,6 +205,8 @@ describe("apply：官方网关流程", () => {
 
 		sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "hi", author: { user_openid: "U1" } } });
 		sock.message({ op: 0, t: "GROUP_AT_MESSAGE_CREATE", s: 3, d: { content: "yo", group_openid: "G1", author: { member_openid: "M1" } } });
+		// task-56：onMessage 现为异步管线（图片附件下载），emit 在微任务后发生。
+		await new Promise((r) => setTimeout(r, 0));
 
 		const msgs = emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message");
 		expect(msgs).toHaveLength(2);
@@ -430,6 +433,7 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 	it("非指令帧照常 emit（不进指令分支）", async () => {
 		const f = await ready();
 		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "111", author: { user_openid: OPEN_USER } } });
+		await new Promise((r) => setTimeout(r, 0)); // task-56：emit 走异步管线
 		expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(1);
 		expect(f.sent).toHaveLength(0);
 		f.dispose();
@@ -441,6 +445,7 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 		for (const text of ["bind me a coffee", "bind 一下这个", "bind:whatever", "unbind 一下"]) {
 			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: text, author: { user_openid: OPEN_USER } } });
 		}
+		await new Promise((r) => setTimeout(r, 0)); // task-56：emit 走异步管线
 		// 四条都照常 emit 给下游（不被指令分支吞掉），且没有任何指令回执。
 		expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(4);
 		expect(f.sent).toHaveLength(0);
@@ -755,4 +760,89 @@ describe("能力拓展：sendWithButtons / sendCard / sendMarkdown 真的接进�
 		expect(url).toBe("https://api.bot.qq.com/v2/users/U1/messages/m1?hidetip=false");
 		dispose();
 	});
+});
+
+describe("enrichFrameImages（task-56 B 方案：入站图片下载落盘）", () => {
+  /** 可控 fetch 替身：按 URL 返回预置字节；可注入失败。 */
+  function stubFetch(bytes: Map<string, Buffer>, failUrls: Set<string>) {
+    const calls: string[] = [];
+    const fetchImpl = async (url: string) => {
+      calls.push(url);
+      if (failUrls.has(url)) throw new Error("network down");
+      const buf = bytes.get(url)!;
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (name: string) => (name.toLowerCase() === "content-length" ? String(buf.length) : null) },
+        arrayBuffer: async () => buf,
+      };
+    };
+    return { fetchImpl, calls };
+  }
+
+  function frameWith(attachments: Array<Record<string, unknown>>): Record<string, unknown> {
+    return {
+      messageType: "private",
+      targetId: "U1",
+      userId: "U1",
+      text: "贴纸",
+      segments: [{ type: "text", data: { text: "贴纸" } }],
+      attachments: attachments as never,
+    };
+  }
+
+  it("https image 附件 → 下载、按内容哈希落盘、正文补 [图片: 绝对路径]；重复内容去重", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "as-one-media-"));
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const { fetchImpl, calls } = stubFetch(
+      new Map([["https://cdn.example/a.png", png]]),
+      new Set(),
+    );
+    const frame = frameWith([
+      { filename: "a.png", contentType: "image/png", url: "https://cdn.example/a.png" },
+    ]) as Record<string, unknown> & { text: string; segments: Array<{ data: { text: string } }> };
+    await enrichFrameImages(frame as never, { fetch: fetchImpl as never, mediaDir: dir });
+    expect(calls).toEqual(["https://cdn.example/a.png"]);
+    const hash = createHash("sha256").update(png).digest("hex");
+    expect(frame.text).toBe(`贴纸\n[图片: ${join(dir, `${hash}.png`)}]`);
+    expect(frame.segments[0].data.text).toBe(frame.text);
+    // 同内容第二次：不重复下载、不再追加
+    await enrichFrameImages(frame as never, { fetch: fetchImpl as never, mediaDir: dir });
+    expect(calls).toHaveLength(1);
+    expect(frame.text!.match(/\[图片:/g)).toHaveLength(1);
+  });
+
+  it("http 直链与非 image 附件不动", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "as-one-media-"));
+    const { fetchImpl, calls } = stubFetch(new Map(), new Set());
+    const frame = frameWith([
+      { filename: "a.png", contentType: "image/png", url: "http://plain.example/a.png" },
+      { filename: "doc.zip", contentType: "application/zip", url: "https://cdn.example/doc.zip" },
+    ]) as Record<string, unknown> & { text: string };
+    await enrichFrameImages(frame as never, { fetch: fetchImpl as never, mediaDir: dir });
+    expect(calls).toHaveLength(0);
+    expect(frame.text).toBe("贴纸");
+  });
+
+  it("下载失败 → 降级 [图片] + warn，绝不阻断", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "as-one-media-"));
+    const { fetchImpl } = stubFetch(new Map(), new Set(["https://cdn.example/x.jpg"]));
+    const warns: string[] = [];
+    const frame = frameWith([
+      { filename: "x.jpg", contentType: "image/jpeg", url: "https://cdn.example/x.jpg" },
+    ]) as Record<string, unknown> & { text: string };
+    await enrichFrameImages(frame as never, { fetch: fetchImpl as never, mediaDir: dir, logger: { warn: (s) => warns.push(s) } });
+    expect(frame.text).toBe("贴纸\n[图片]");
+    expect(warns.some((w) => w.includes("入站图片下载失败"))).toBe(true);
+  });
+
+  it("pruneMediaDir：超过上限按最旧淘汰", () => {
+    const dir = mkdtempSync(join(tmpdir(), "as-one-media-"));
+    for (let i = 0; i < 5; i++) writeFileSync(join(dir, `f${i}.png`), Buffer.from([i]));
+    // 手动把 f0 设为最旧
+    utimesSync(join(dir, "f0.png"), new Date(0), new Date(0));
+    pruneMediaDir(dir, 3);
+    // max=3 → 淘汰最旧 2 个（f0/f1），留 f2/f3/f4
+    expect(readdirSync(dir).sort()).toEqual(["f2.png", "f3.png", "f4.png"]);
+  });
 });
