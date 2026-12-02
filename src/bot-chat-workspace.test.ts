@@ -47,15 +47,17 @@ describe("workspaceDirFor（§D1 按 bot 分目录）", () => {
 	});
 });
 
-describe("autoSessionTitleOf（§D2 标题规则）", () => {
-	it("群聊：有群号 → 群(号)；没有群号 → 群<openid 前 8>", () => {
+describe("autoSessionTitleOf（§D2 标题规则 + 2026-12-03 m18599 昵称规则）", () => {
+	it("群聊：yunzai 有群号 → 群(号)；官方帧有群名 → 群名；都没有 → 群<openid 前 8>", () => {
 		expect(autoSessionTitleOf("group:123456789", { bot: "yunzai" })).toBe("群(123456789)");
+		expect(autoSessionTitleOf("group:ABCDEFGHIJKLMNOP", { bot: "dsh", nick: "测试群" })).toBe("测试群");
 		expect(autoSessionTitleOf("group:ABCDEFGHIJKLMNOP", { bot: "dsh" })).toBe("群ABCDEFGH");
 	});
 
-	it("私聊：有昵称 → 昵称(号)；没昵称有号 → openid(号)；都没有 → 私聊<前8>", () => {
+	it("私聊：yunzai 有昵称 → 昵称(号)；官方帧有昵称 → 昵称；都没有 → 私聊<前8>", () => {
 		expect(autoSessionTitleOf("private:123456789", { bot: "yunzai", nick: "小明" })).toBe("小明(123456789)");
 		expect(autoSessionTitleOf("private:123456789", { bot: "yunzai" })).toBe("123456789(123456789)");
+		expect(autoSessionTitleOf("private:ABCDEFGHIJKLMNOP", { bot: "dsh", nick: "小明" })).toBe("小明");
 		expect(autoSessionTitleOf("private:ABCDEFGHIJKLMNOP", { bot: "dsh" })).toBe("私聊ABCDEFGH");
 	});
 
@@ -65,24 +67,34 @@ describe("autoSessionTitleOf（§D2 标题规则）", () => {
 	});
 });
 
-describe("自动会话表文件（§E3）", () => {
+describe("自动会话表文件（§E3 + 2026-12-03 m18599 retitled 条目）", () => {
 	it("路径在 ~/.as-one/bot-auto-sessions.json（尊重 AS_ONE_HOME）", () => {
 		expect(autoSessionsFilePath({ AS_ONE_HOME: "D:\\home" })).toBe(
 			join("D:\\home", "bot-auto-sessions.json"),
 		);
 	});
 
-	it("读写往返；坏文件/缺失 → 空对象", () => {
+	it("读写往返（条目形态）；旧纯字符串值兼容；坏文件/缺失 → 空对象", () => {
 		const home = mkdtempSync(join(tmpdir(), "as-one-auto-"));
 		const env = { AS_ONE_HOME: home };
-		writeAutoSessionsFile({ "private:a": "s1", "group:b": "s2" }, env);
-		expect(readAutoSessionsFile(env)).toEqual({ "private:a": "s1", "group:b": "s2" });
+		writeAutoSessionsFile(
+			{ "private:a": { sessionId: "s1", retitled: true }, "group:b": { sessionId: "s2" } },
+			env,
+		);
+		expect(readAutoSessionsFile(env)).toEqual({
+			"private:a": { sessionId: "s1", retitled: true },
+			"group:b": { sessionId: "s2" },
+		});
 		expect(readFileSync(autoSessionsFilePath(env), "utf8")).toContain("private:a");
+
+		// 旧形态：value 是纯字符串 sessionId → 读时包成条目（retitled 不存在）。
+		writeFileSync(autoSessionsFilePath(env), JSON.stringify({ "private:c": "s3" }), "utf8");
+		expect(readAutoSessionsFile(env)).toEqual({ "private:c": { sessionId: "s3" } });
 
 		writeFileSync(autoSessionsFilePath(env), "{不是JSON", "utf8");
 		expect(readAutoSessionsFile(env)).toEqual({});
 
-		writeFileSync(autoSessionsFilePath(env), JSON.stringify({ "private:c": "" }), "utf8");
+		writeFileSync(autoSessionsFilePath(env), JSON.stringify({ "private:c": { sessionId: "" } }), "utf8");
 		expect(readAutoSessionsFile(env)).toEqual({});
 	});
 });

@@ -50,16 +50,33 @@ export function autoSessionsFilePath(env: NodeJS.ProcessEnv = process.env): stri
 	return join(asOneHome(env), "bot-auto-sessions.json");
 }
 
-/** 读自动会话表（文件不存在/损坏 → 空对象；不抛）。 */
-export function readAutoSessionsFile(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+/** 自动会话表条目（用户 2026-12-03 m18599 定案）：sessionId + retitled 幂等标记
+ *  （后台补昵称 rename 成功后置 true，避免每次消息都重试）。 */
+export interface AutoSessionEntry {
+	sessionId: string;
+	/** 已按昵称 rename 过（标题不再是降级值）。 */
+	retitled?: boolean;
+}
+
+/** 读自动会话表（文件不存在/损坏 → 空对象；不抛）。兼容旧纯字符串值形态。 */
+export function readAutoSessionsFile(env: NodeJS.ProcessEnv = process.env): Record<string, AutoSessionEntry> {
 	try {
 		const raw = JSON.parse(readFileSync(autoSessionsFilePath(env), "utf8")) as unknown;
 		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
-		const out: Record<string, string> = {};
+		const out: Record<string, AutoSessionEntry> = {};
 		for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-			if (key.trim() === "" || typeof value !== "string") continue;
-			const sid = value.trim();
-			if (sid !== "") out[key] = sid;
+			if (key.trim() === "") continue;
+			// 旧形态：value 是 sessionId 字符串 → 包一层（retitled=false）。
+			if (typeof value === "string") {
+				const sid = value.trim();
+				if (sid !== "") out[key] = { sessionId: sid };
+				continue;
+			}
+			const entry = value as AutoSessionEntry | null;
+			if (entry && typeof entry.sessionId === "string") {
+				const sid = entry.sessionId.trim();
+				if (sid !== "") out[key] = { ...entry, sessionId: sid };
+			}
 		}
 		return out;
 	} catch {
@@ -69,7 +86,7 @@ export function readAutoSessionsFile(env: NodeJS.ProcessEnv = process.env): Reco
 
 /** 写自动会话表（全量覆盖；失败不抛，由调用方决定是否 warn）。 */
 export function writeAutoSessionsFile(
-	entries: Record<string, string>,
+	entries: Record<string, AutoSessionEntry>,
 	env: NodeJS.ProcessEnv = process.env,
 ): void {
 	const file = autoSessionsFilePath(env);
@@ -94,10 +111,10 @@ export interface AutoSessionTitleArgs {
 /**
  * 按 §D2 生成会话标题。key 形如 `private:<openid>` / `group:<group_openid>`。
  *
- * ⚠️ 事实约束：官方 QQ 机器人私聊帧只有 user_openid（无 QQ 号、无好友列表接口）；
- * 群里 member_openid 与私聊 user_openid 不同源，不能拿群昵称反推私聊昵称。
- * yunzai 侧经本地 HTTP 转入的 target.id 是 QQ 号（群号/好友号），所以在那边
- * 才有「QQ 号」可用。
+ * 昵称来源（用户 2026-12-03 m18599 定案）：官方机器人现在有 bot_identity 本地
+ * 缓存（入站消息异步登记，TTL 7 天），私聊昵称/群名拿得到——标题直接用昵称；
+ * 拿不到（no_friend/未登记）时降级 `私聊XXXX` / `群XXXX`，后台拿到再 rename。
+ * yunzai 帧的 QQ 号仍保留在标题里（`昵称(QQ号)` / `群(群号)`），现状不变。
  */
 export function autoSessionTitleOf(key: string, args: AutoSessionTitleArgs): string {
 	const raw = String(key ?? "").trim();
@@ -107,13 +124,13 @@ export function autoSessionTitleOf(key: string, args: AutoSessionTitleArgs): str
 	const nick = String(args.nick ?? "").trim();
 	const qqNumber = args.bot === "yunzai" ? id : "";
 	if (kind === "group") {
-		// 群号 = QQ 群号（yunzai 帧）或 group_openid（官方帧，拿不到群号）。
-		return qqNumber !== "" ? `群(${qqNumber})` : `群${head8(id)}`;
+		// yunzai 帧保留现状「群(群号)」；官方帧有群名用群名，否则降级群XXXX。
+		if (qqNumber !== "") return `群(${qqNumber})`;
+		return nick !== "" ? nick : `群${head8(id)}`;
 	}
-	// 私聊
-	if (nick !== "") return `${nick}(${qqNumber !== "" ? qqNumber : id})`;
-	if (qqNumber !== "") return `${id}(${qqNumber})`;
-	return `私聊${head8(id)}`;
+	// 私聊：yunzai 帧保留「昵称(QQ号)」/「id(QQ号)」；官方帧有昵称用昵称，否则降级私聊XXXX。
+	if (qqNumber !== "") return nick !== "" ? `${nick}(${qqNumber})` : `${id}(${qqNumber})`;
+	return nick !== "" ? nick : `私聊${head8(id)}`;
 }
 
 /** 从 key 取 openid/target id（`private:<x>` → x）。 */

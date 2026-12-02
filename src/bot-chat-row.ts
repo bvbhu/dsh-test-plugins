@@ -35,6 +35,7 @@ import type { BotBinding } from "./bot-bindings.js";
 import { createRelay, assistantTextOf, probeDeliverMessageOfSession } from "./bot-relay.js";
 import type { RelayAgents, RelayRoute } from "./bot-relay.js";
 import { createAutoSessions } from "./bot-auto-session.js";
+import type { AutoSessionDeps, AutoSessions } from "./bot-auto-session.js";
 import {
 	autoSessionTitleOf,
 	readAutoSessionsFile,
@@ -86,6 +87,35 @@ function botSettingOf(ctx: Context): BotSettingDb | undefined {
 	} catch {
 		return undefined;
 	}
+}
+
+/** bot_identity 读取器窄投影（用户 2026-12-03 m18599：标题先用本地缓存昵称）。 */
+type BotIdentityDb = {
+	get(kind: "private" | "group", openid: string): { nickname?: string | null } | undefined;
+};
+
+/** 从宿主 core 服务取 bot_identity；缺失返回 undefined（按未登记处理）。 */
+function botIdentityOf(ctx: Context): BotIdentityDb | undefined {
+	try {
+		const core = (ctx as unknown as { get(name: string): unknown }).get("asOneCore") as
+			| { runtime?: { db?: { botIdentity?: BotIdentityDb } } }
+			| undefined;
+		const db = core?.runtime?.db?.botIdentity;
+		return db && typeof db.get === "function" ? db : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** key（`private:<openid>` / `group:<openid>`）→ kind+openid；非法返回 undefined。 */
+function parseAutoSessionKey(key: string): { kind: "private" | "group"; openid: string } | undefined {
+	const raw = String(key ?? "").trim();
+	const sep = raw.indexOf(":");
+	if (sep < 0) return undefined;
+	const kind = raw.slice(0, sep);
+	const openid = raw.slice(sep + 1);
+	if ((kind !== "private" && kind !== "group") || openid.trim() === "") return undefined;
+	return { kind, openid };
 }
 
 /** 引用上下文前缀（QQ「回复」一条消息时，让会话知道在回复什么）。 */
@@ -196,13 +226,15 @@ export function apply(ctx: Context): void {
 		};
 		injectSessionDeps();
 		/**
-		 * batch5 §D/E3（用户 2026-12-01 晚间定案）：
+		 * batch5 §D/E3（用户 2026-12-01 晚间定案）+ 2026-12-03 m18599（昵称标题）：
 		 * - 工作区键改 `bot.chat.workspace`（旧 `bot.mhy.workspace` 兼容读）；
 		 * - 目录按消息来源机器人分 `<workspace>/dsh`、`<workspace>/yunzai`；
 		 * - 自动会话写 `~/.as-one/bot-auto-sessions.json`（不污染人工绑定表）；
-		 * - 标题按 §D2（群 `群(...)` / 私聊 `<昵称>(<QQ号>)`，拿不到就降级）。
+		 * - 标题先用 bot_identity 缓存昵称（零阻塞）；缓存空 → 降级标题，
+		 *   创建后后台补昵称 rename 一次（afterCreate + markRetitled 幂等）。
 		 */
-		const autoSessions = createAutoSessions({
+		// afterCreate 在会话触发时才被调用（异步），故 deps 对象先建、管理器后挂钩子。
+		const autoSessionsDeps: AutoSessionDeps = {
 			workspace: (bot) => workspaceDirFor(resolveChatWorkspace(settings), bot ?? "dsh"),
 			create: (a) =>
 				createBotSessionViaHost(
@@ -213,16 +245,49 @@ export function apply(ctx: Context): void {
 				load: () => readAutoSessionsFile(),
 				save: (entries) => writeAutoSessionsFile(entries),
 			},
-			titleFor: (key) => {
+			titleFor: async (key) => {
 				const raw = String(key ?? "");
 				const bot: ChatSessionBot = raw.startsWith("yunzai:") ? "yunzai" : "dsh";
 				const rest = raw.slice(raw.indexOf(":") + 1);
-				// 昵称：官方机器人没有私聊好友列表接口（不编造）；群成员昵称
-				// 需要时由调用方经 listGroupMembers 查（batch5 §D2）。
-				return autoSessionTitleOf(rest, { bot, nick: "" });
+				// 昵称（用户 2026-12-03 m18599 定案）：官方机器人现在有 bot_identity
+				// 本地缓存（入站消息异步登记），标题直接用缓存昵称；拿不到降级。
+				const parsed = parseAutoSessionKey(raw);
+				const cachedNick = parsed
+					? botIdentityOf(ctx)?.get(parsed.kind, parsed.openid)?.nickname?.trim()
+					: undefined;
+				return autoSessionTitleOf(rest, { bot, nick: cachedNick ?? "" });
 			},
 			log: (message) => ctx.logger?.warn?.(message),
-		});
+		};
+		const autoSessions = createAutoSessions(autoSessionsDeps);
+		autoSessionsDeps.afterCreate = (key, sessionId) => {
+			const parsed = parseAutoSessionKey(key);
+			if (!parsed) return;
+			void (async () => {
+				// 强制回查一次昵称（忽略 TTL；失败/no_friend → null → 永不 rename）。
+				const res = await channel.resolveBotIdentity?.(parsed.kind, parsed.openid);
+				const nickname = res?.nickname?.trim();
+				if (!nickname) return;
+				const raw = String(key ?? "");
+				const bot: ChatSessionBot = raw.startsWith("yunzai:") ? "yunzai" : "dsh";
+				const rest = raw.slice(raw.indexOf(":") + 1);
+				const renamed = await hostSessionDeps.renameSession?.({
+					sessionId,
+					title: autoSessionTitleOf(rest, { bot, nick: nickname }),
+				});
+				if (renamed && renamed.ok) {
+					autoSessions.markRetitled(key);
+				} else {
+					ctx.logger?.warn?.(
+						`[as-one] bot chat 后台补昵称 rename 失败（${key}）：${renamed?.error ?? "未知原因"}`,
+					);
+				}
+			})().catch((err: unknown) => {
+				ctx.logger?.warn?.(
+					`[as-one] bot chat 后台补昵称异常（${key}）：${err instanceof Error ? err.message : String(err)}`,
+				);
+			});
+		};
 
 		/** 人设段落（启用且文件可读时非空；chat 档投递前拼接；assistant 档不消费本行）。 */
 		const personaPrefixOf = (): string => (persona?.personaPrefix() ?? "");

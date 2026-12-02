@@ -77,3 +77,87 @@ describe("createAutoSessions", () => {
     expect(d.create).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("createAutoSessions（2026-12-03 m18599：storage 条目 + 后台补昵称）", () => {
+  it("storage 读写往返：条目形态 + retitled 持久化", async () => {
+    const saved: Record<string, { sessionId: string; retitled?: boolean }> = {};
+    const d = deps({
+      storage: {
+        load: () => ({ ...saved }),
+        save: (entries) => {
+          Object.assign(saved, entries);
+        },
+      },
+    });
+    const auto = createAutoSessions(d);
+    await auto.sessionFor("private:1");
+    auto.markRetitled("private:1");
+    expect(saved).toEqual({
+      "private:1": { sessionId: "s1-QQ private:1", retitled: true },
+    });
+    // 重载后 retitled 标记仍在（幂等闸跨重启生效）：缓存命中，不再 create。
+    const d2 = deps({
+      storage: { load: () => ({ ...saved }), save: vi.fn() },
+    });
+    const auto2 = createAutoSessions(d2);
+    expect(await auto2.sessionFor("private:1")).toBe("s1-QQ private:1");
+    expect(d2.create).not.toHaveBeenCalled();
+  });
+
+  it("旧纯字符串 storage 值兼容读入（retitled 不存在）", async () => {
+    const d = deps({
+      storage: {
+        load: () => ({ "private:1": "s9" }) as unknown as Record<string, never>,
+        save: vi.fn(),
+      },
+    });
+    const auto = createAutoSessions(d);
+    expect(await auto.sessionFor("private:1")).toBe("s9");
+    expect(d.create).not.toHaveBeenCalled();
+  });
+
+  it("afterCreate：新建会话后触发一次；rename 成功后 markRetitled 幂等不再触发", async () => {
+    const afterCreate = vi.fn();
+    const d = deps({ afterCreate });
+    const auto = createAutoSessions(d);
+    await auto.sessionFor("private:1");
+    // afterCreate 是 fire-and-forget：等微任务链跑完再断言。
+    await new Promise((r) => setTimeout(r, 0));
+    expect(afterCreate).toHaveBeenCalledTimes(1);
+    expect(afterCreate.mock.calls[0]![0]).toBe("private:1");
+    expect(afterCreate.mock.calls[0]![1]).toBe("s1-QQ private:1");
+
+    // 模拟后台补昵称 rename 成功 → 标记 → 复用会话不再触发
+    auto.markRetitled("private:1");
+    await auto.sessionFor("private:1");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(afterCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it("afterCreate：rename 失败不标记 → 复用会话再触发一次（自愈）", async () => {
+    const afterCreate = vi.fn(async () => {
+      /* 调用方内部自行处理 rename；这里只计数 */
+    });
+    const d = deps({ afterCreate });
+    const auto = createAutoSessions(d);
+    await auto.sessionFor("private:1");
+    await new Promise((r) => setTimeout(r, 0));
+    // 未 markRetitled：复用会话再触发（后台补昵称的第二次机会）
+    await auto.sessionFor("private:1");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(afterCreate).toHaveBeenCalledTimes(2);
+  });
+
+  it("afterCreate 抛异常 → 只记日志，不影响会话复用", async () => {
+    const d = deps({
+      afterCreate: () => {
+        throw new Error("通道未就绪");
+      },
+    });
+    const auto = createAutoSessions(d);
+    await auto.sessionFor("private:1");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(await auto.sessionFor("private:1")).toBe("s1-QQ private:1");
+    expect(d.log).toHaveBeenCalledWith(expect.stringContaining("后台补昵称失败"));
+  });
+});
