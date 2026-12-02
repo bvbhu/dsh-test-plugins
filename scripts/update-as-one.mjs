@@ -37,6 +37,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 /* ------------------------------------------------------------------ *
  * 参数
@@ -249,26 +250,76 @@ function scopeOf(libChanges) {
  * 步骤 5：替换安装态文件
  * ------------------------------------------------------------------ */
 
+/**
+ * 根目录复制白名单（task-48，plugin-update 发现 scratch 被带进安装态）：
+ * 以 package.json 的 `files` 字段为准（动态读，files 改了脚本自动跟随），
+ * 再加 package.json 自身。`files` 里出现目录（lib/locale）时取顶层段，
+ * 交给 robocopy 镜像；普通文件逐个 copy。
+ *
+ * 为什么不用 git ls-files / git status：`.tmp-*` 等 scratch 被 .gitignore 忽略，
+ * 洁净守卫看不到，旧实现「根目录所有普通文件」会把它们一并复制进安装态。
+ */
+export function rootEntriesToMirror(repo) {
+  const pkg = JSON.parse(fs.readFileSync(path.join(repo, "package.json"), "utf8"));
+  const names = new Set(["package.json"]);
+  const declared = Array.isArray(pkg.files) ? pkg.files : [];
+  for (const raw of declared) {
+    if (typeof raw !== "string") continue;
+    // 兼容 "!negation" 与 "./" 前缀，只取顶层段（files 里都是根级条目）。
+    const clean = raw.replace(/^!/, "").replace(/^[\\/]+/, "").replace(/^\.\//, "");
+    const top = clean.split(/[\\/]/)[0];
+    if (top) names.add(top);
+  }
+  return [...names];
+}
+
+/** 安装态根目录下匹配 `.tmp*` / `.tmp-*` 的遗留普通文件（不递归、不含目录）。 */
+export function scratchFilesOf(dir) {
+  if (!fs.existsSync(dir)) return [];
+  return fs
+    .readdirSync(dir)
+    .filter((name) => name.startsWith(".tmp") && fs.statSync(path.join(dir, name)).isFile())
+    .sort();
+}
+
+/**
+ * 镜像白名单根目录项 + 定向清理历史 scratch。
+ * @param {{ mirror?: (src: string, dest: string) => void, log?: (s: string) => void }} [deps]
+ *        注入缝：测试可替 robocopy/日志，生产走默认。
+ */
+export function mirrorInstalled(repo, installed, deps = {}) {
+  const mirror = deps.mirror ?? robocopyMirror;
+  const log = deps.log ?? say;
+  const names = rootEntriesToMirror(repo);
+  log(`根目录白名单：${names.join(", ")}`);
+  for (const name of names) {
+    const src = path.join(repo, name);
+    if (!fs.existsSync(src)) continue; // README.md / DETAILS.md 可缺
+    const stat = fs.statSync(src);
+    if (stat.isDirectory()) {
+      mirror(src, path.join(installed, name));
+    } else if (stat.isFile()) {
+      fs.copyFileSync(src, path.join(installed, name));
+    }
+  }
+  // assets/ 不在 files 里，但用户 m07165 定案：内置音效随包分发，保持镜像。
+  const assets = path.join(repo, "assets");
+  if (fs.existsSync(assets) && fs.statSync(assets).isDirectory()) {
+    mirror(assets, path.join(installed, "assets"));
+  }
+  // 定向清理：只删安装态根目录 .tmp* 文件，绝不递归、绝不碰 lib/locale/assets/package.json。
+  const removed = scratchFilesOf(installed);
+  for (const name of removed) {
+    fs.unlinkSync(path.join(installed, name));
+    log(`  清理 scratch：${name}`);
+  }
+  if (removed.length === 0) log("  无 scratch 残留");
+  return removed;
+}
+
 function replaceInstalled() {
   say(`镜像仓库文件 → ${INSTALLED}`);
-  const entries = fs.readdirSync(REPO).filter((name) => {
-    if (name === "node_modules" || name === ".git" || name === ".update-backup") return false;
-    try {
-      return fs.statSync(path.join(REPO, name)).isFile();
-    } catch {
-      return false;
-    }
-  });
-  for (const name of entries) {
-    fs.copyFileSync(path.join(REPO, name), path.join(INSTALLED, name));
-  }
-  // lib/ 目录整体镜像（产物 + map + css）
-  robocopyMirror(path.join(REPO, "lib"), path.join(INSTALLED, "lib"));
-  // assets/（提示音音效资产，用户 m07165 定案：内置音效随包分发、静态路由
-  // 暴露给浏览器播放）——目录镜像，与 lib/ 同口径。
-  if (fs.existsSync(path.join(REPO, "assets"))) {
-    robocopyMirror(path.join(REPO, "assets"), path.join(INSTALLED, "assets"));
-  }
+  mirrorInstalled(REPO, INSTALLED);
 }
 
 /* ------------------------------------------------------------------ *
@@ -305,6 +356,23 @@ async function importSelfCheck() {
     process.exit(1);
   }
   say(`行入口自检 ALL_OK（${HOST_ENTRIES.length} 个）`);
+}
+
+/**
+ * 自检：安装态根目录不得有 scratch 残留（task-48，让下次同步立刻暴露回归）。
+ * 与 scratchFilesOf 同一口径，只查根目录普通文件，不递归。
+ */
+export function scratchResidueCheck(installed, deps = {}) {
+  const sayFn = deps.say ?? say;
+  const failed = deps.failed ?? (() => process.exit(1));
+  const left = scratchFilesOf(installed);
+  if (left.length > 0) {
+    sayFn(`✗ 安装态根目录存在 scratch 残留：${left.join(", ")}`);
+    failed();
+    return false;
+  }
+  sayFn(`scratch 残留检查 ALL_OK（无 .tmp* / .tmp-*）`);
+  return true;
 }
 
 function chunkSetCheck() {
@@ -354,6 +422,7 @@ async function main() {
   replaceInstalled();
   await importSelfCheck();
   chunkSetCheck();
+  scratchResidueCheck(INSTALLED);
   markerCheck();
 
   say("");
@@ -367,7 +436,10 @@ async function main() {
   say("注意：lockfile 已同步到新 commit，profile 里 pnpm install/update 不会再把安装态装回旧版。");
 }
 
-main().catch((err) => {
-  say(`✗ ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
-});
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  main().catch((err) => {
+    say(`✗ ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  });
+}
