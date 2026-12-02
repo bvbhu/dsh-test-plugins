@@ -97,8 +97,24 @@ export const CLIENT_CHANNELS: Array<{ channel: string; description: string }> = 
   { channel: "sensenova", description: "SenseNova 客户端路径" },
 ];
 
-/** L 盘约定根(可经 AS_ONE_CLIENT_DRIVE 覆盖)。 */
-export const LDRIVE = process.env.AS_ONE_CLIENT_DRIVE || "L:";
+/**
+ * L 盘约定根(可经 AS_ONE_CLIENT_DRIVE 覆盖)。
+ *
+ * 2026-12-02 修复(`process is not defined`)：本文件原本只在宿主/node 侧被 import，
+ * 所以可以直接读 `process.env`。但 `panel-ui/pages/SettingsPanel.tsx:45` 现在也
+ * import 了本文件的 `BOT_SETTING_FIELDS` / `sanitizeBoundedInt`，于是 client bundle
+ * 里出现了一行模块级的 `process.env.AS_ONE_CLIENT_DRIVE`（lib/client.js 里原文
+ * `var LDRIVE = process.env.AS_ONE_CLIENT_DRIVE || "L:"`）。浏览器 / Electron 渲染
+ * 进程没有 node 的 `process` 全局，这行在 import 时直接抛 ReferenceError，**整个
+ * as-one client 包注册失败** —— 表现为侧栏 as-one 入口、面板页、subagent 模型选择、
+ * 输入框模型徽标一起消失（用户 2026-12-02 22:55 反馈）。
+ *
+ * 因此改成惰性探测：没有 process 就回落默认值 `L:`。宿主侧行为不变。
+ */
+export const LDRIVE =
+  typeof process !== "undefined" && process.env && process.env.AS_ONE_CLIENT_DRIVE
+    ? process.env.AS_ONE_CLIENT_DRIVE
+    : "L:";
 
 /**
  * 客户端安装根目录(按探测顺序)。
