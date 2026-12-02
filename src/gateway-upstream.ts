@@ -372,7 +372,6 @@ import {
 } from "./gateway-upstream-peers.js";
 import { iterUpstreamChunks } from "./gateway-upstream-stream.js";
 import {
-  MAX_CONTEXT_SHRINKS,
   counterForModel,
   describeMaskedOverflow,
   effectiveWindowTokens,
@@ -380,7 +379,6 @@ import {
   fitForEndpoint,
   isContextOverflow,
   isMaskedOverflow,
-  isRateLimitOversize,
   noteContextOverflow,
   notePromptUsage,
   promptScale,
@@ -716,11 +714,6 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
         // 最后一次上游错误:换档耗尽后要把它原样交出去(all_cooldown 出口
         // 保留上游原始状态码,而不是压成 502)。
         let lastError: UpstreamError | null = null;
-        // 🧯 上下文守卫(2026-11-01 `/compact` 故障):上游说「装不下」时把报文
-        // 裁一半重发。`contextShrinks` 是压缩轮数(独立于换档预算,不占次数),
-        // `contextCapHint` 是本次请求学到的硬上限(下一轮按它裁)。
-        let contextShrinks = 0;
-        let contextCapHint: number | null = null;
         // 本轮**真正发出去**的 prompt 量值(裁剪后),溢出判据要用它。
         let sentPromptTokens = 0;
         // 未校准的原始估算(校准比例用它算,免得越校越偏)。
@@ -854,7 +847,6 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               item.endpoint.maxInputTokens,
               clamped ?? item.endpoint.maxOutputTokens ?? null,
               item.endpoint.endpointId,
-              contextCapHint,
               measured,
             );
             // ⚠️ **量的必须是「真正发出去的东西」**(2026-11-26):
@@ -1082,20 +1074,21 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               });
               return;
             }
-            // 🧯 **上游说装不下 → 裁一半重发**(2026-11-01 `/compact` 实测故障)。
+            // 🧯 **上游说装不下 → 直接给用户可执行的错,不重发**(2026-12-02
+            // 用户 m18055 定案:「重发也没用」)。/compact 连试三次全红的死路
+            // 已实测:压一半重发救不回贴着窗口的请求,只会再吃一次 400。这里只
+            // **学**不**重**:把实测被拒的长度记进 `observedCeilings`
+            // (`noteContextOverflow`),后续请求发之前就裁到位 —— 学习免费,
+            // 重发白烧配额。
             //
             // 背景:上游回 `400 context_length_exceeded`(sensenova 的
             // `deepseek-v4-flash` 更省事,只回裸 `code: 3`),报文 2337 条消息 /
-            // 127 万字符。把 400 交回客户端,用户看到的就是「压缩上下文失败」——
-            // 而压缩失败的原因正是上下文太长,靠重试同一个报文永远不会好。
+            // 127 万字符。重发压半后照样装不下(实测),所以把 400 换成能读懂的
+            // 文案交回客户端:用户知道该 /compact 或新建会话,而不是对着裸
+            // `code: 3` 猜。
             //
-            // 口径:
-            // ① `voidAttempt: true` —— 端点没做错任何事(是我们发得太长),
-            //    只释放租约,不记失败、不冷却、不动粘性;
-            // ② `attempt -= 1` —— 这一轮不是「换档」,不占换档预算。否则直连请求
-            //    (链上只有 1 个成员 → maxAttempts=1)连一次重发都做不了;
-            // ③ 每轮把量出来的长度砍半(1 → 1/2 → 1/4 → 1/8),`MAX_CONTEXT_SHRINKS` 封顶,
-            //    收敛出的长度顺手写进 `observedCeilings`,后续请求发之前就裁到位。
+            // 口径:`voidAttempt` 收尾 —— 端点没做错任何事(是我们发得太长),
+            // 只释放租约,不记失败、不冷却、不动粘性。
             // 🪟 端点**实际**输入窗口(声明值与实测值取小):识别「伪装超限」要用它。
             const windowTokens = effectiveWindowTokens(
               item.endpoint.maxInputTokens,
@@ -1116,48 +1109,13 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             const overflow =
               !firstChunkEmitted &&
               isContextOverflow(gerr.detail, gerr.kind, sentPromptTokens, windowTokens);
+            if (overflow) noteContextOverflow(item.endpoint.endpointId, sentPromptTokens);
             // 🛡️ **11128 渠道校验拦截不罚账号**(2026-11-08,A3)。
             // 调研结论(`TROUBLESHOOTING-11-128.md`):11128 是**请求内容 / 客户端身份**
             // 没过渠道校验,不是账号健康问题 —— 换号换 Key 都不改变结果。给它记一次
             // 端点失败会让这个账号吃 15 分钟冷却,下一个**无关**请求就被无辜拖下水。
             // 所以这一轮按 `voidAttempt` 收尾:只释放租约,不记失败、不冷却、不动粘性。
             const channelReject = !firstChunkEmitted && isWorkbuddyChannelReject(gerr, item.endpoint.protocol);
-            // 🆕 **限流 + 请求吃掉大半个窗口 → 也要瘦身**(2026-11-02 `/compact`
-            // 第三次失败)。装得进窗口 ≠ 装得进上游**一分钟的配额**:压缩请求
-            // 一次要几十万 token,硬等满 60s 回来它还是这么大,还是把下一个窗口
-            // 打满 —— 靠「等」永远不会好。这里复用同一套「砍半重发」,但**不学**
-            // `observedCeilings`(429 只说明这一分钟配额不够,不说明窗口小;
-            // 混在一起会把端点永久压到一半窗口,见 `isRateLimitOversize`)。
-            // 压到底后不走下面的「超出上下文窗口」文案,仍按正常 429 收场。
-            const overloaded =
-              !firstChunkEmitted &&
-              !overflow &&
-              isRateLimitOversize(gerr.kind, sentPromptTokens, item.endpoint.maxInputTokens);
-            if (overflow || overloaded) {
-              if (overflow) noteContextOverflow(item.endpoint.endpointId, sentPromptTokens);
-              if (contextShrinks < MAX_CONTEXT_SHRINKS) {
-                const nextCap = Math.max(4096, Math.floor(sentPromptTokens / 2));
-                router.finish(item, {
-                  leaseId,
-                  ok: false,
-                  voidAttempt: true,
-                  status: 0,
-                  error: overflow
-                    ? `上下文超窗(本次 ${sentPromptTokens} tokens),压到 ${nextCap} 后重发:${gerr.detail}`
-                    : `上游限流(本次 ${sentPromptTokens} tokens,一次就吃掉每分钟配额),瘦身到 ${nextCap} 后重发:${gerr.detail}`,
-                  latencyMs: Math.round(performance.now() - t0),
-                });
-                contextShrinks += 1;
-                contextCapHint = nextCap;
-                attempt -= 1;
-                console.warn(
-                  `[as-one] ${overflow ? "context overflow" : "rate-limit oversize"} model=${model} ` +
-                    `endpoint=${item.endpoint.endpointId} 本次 ${sentPromptTokens} tokens → ` +
-                    `压到 ${nextCap} 重发 (${contextShrinks}/${MAX_CONTEXT_SHRINKS}): ${gerr.detail}`,
-                );
-                continue;
-              }
-            }
             // ⚠️ **上游因为 `reasoning_effort` 拒了 → 丢掉这个参数重试**(用户 m09081)。
             // 网关**不解释**思考档位值:客户端要 `high`,我们原样透传;上游说这个模型
             // 不支持,那就绕开 —— 而不是把 400 交回客户端(那等于网关替上游做产品决策)。
@@ -1237,14 +1195,13 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               { statusCode: httpStatusOf(gerr) },
             );
           }
-          // 🧯 上下文超窗压到底仍被拒:换哪个成员都一样装不下,不再换档浪费一轮
-          // 大请求;把「装不下 + 已经压过几次」说清楚,让用户知道该 /compact 或
-          // 新建会话,而不是对着上游的裸 `code: 3` 猜。
+          // 🧯 上下文超窗:换哪个成员都一样装不下,不再换档浪费一轮大请求;
+          // 把「装不下」说清楚,让用户知道该 /compact 或新建会话,而不是对着
+          // 上游的裸 `code: 3` 猜。不重发(2026-12-02 用户 m18055 定案)。
           if (overflow) {
             throw new UpstreamError(
               UpstreamErrorKind.BadRequest,
-              `请求超出模型上下文窗口(本次请求 ${sentPromptTokens} tokens,` +
-                `${contextShrinks > 0 ? `已自动压缩 ${contextShrinks} 次仍被拒` : `未自动压缩（自动压缩已关闭）`}。` +
+              `请求超出模型上下文窗口(本次请求 ${sentPromptTokens} tokens)。` +
                 `请执行 /compact 或新建会话再试。上游原文:${gerr.detail}`,
               { statusCode: httpStatusOf(gerr) },
             );
@@ -1324,9 +1281,6 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             );
         // 最后一次上游错误:换档耗尽后原样交出去(all_cooldown 保留原始状态码)。
         let lastError: UpstreamError | null = null;
-        // 🧯 上下文守卫(同 stream() 口径):压缩轮数 + 本轮学到的硬上限 + 实际发出的量值。
-        let contextShrinks = 0;
-        let contextCapHint: number | null = null;
         let sentPromptTokens = 0;
         // 未校准的原始估算(校准比例用它算,免得越校越偏)。
         let rawPromptTokens = 0;
@@ -1432,7 +1386,6 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               item.endpoint.maxInputTokens,
               clamped ?? item.endpoint.maxOutputTokens ?? null,
               item.endpoint.endpointId,
-              contextCapHint,
               measured,
             );
             // ⚠️ **量的必须是「真正发出去的东西」**(2026-11-26):
@@ -1608,7 +1561,10 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               throw new UpstreamError(UpstreamErrorKind.Connection, "客户端断开");
             }
             const gerr = toGatewayError(err);
-            // 🧯 **上游说装不下 → 裁一半重发**(同 stream() 口径,理由见那里的长注释)。
+            // 🧯 **上游说装不下 → 直接给用户可执行的错,不重发**(2026-12-02
+            // 用户 m18055 定案,同 stream() 口径:压一半重发救不回贴着窗口的
+            // 请求)。这里只**学**不**重**:`noteContextOverflow` 把实测被拒的
+            // 长度记进 `observedCeilings`,后续请求发之前就裁到位。
             // 非流式这一路主要是 `/compact` 之类的聚合请求,同样是「压缩上下文
             // 反而被上下文长度打死」的重灾区。
             // 🪟 端点**实际**输入窗口(声明值与实测值取小):同 stream() 口径。
@@ -1632,38 +1588,9 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               sentPromptTokens,
               windowTokens,
             );
+            if (overflow) noteContextOverflow(item.endpoint.endpointId, sentPromptTokens);
             // 🛡️ 11128 渠道校验拦截不罚账号(同 stream() 口径,见那里的说明)。
             const channelReject = isWorkbuddyChannelReject(gerr, item.endpoint.protocol);
-            // 🆕 限流型「一单吃掉大半个配额」→ 同口径瘦身(理由与不学乖的取舍见
-            // `isRateLimitOversize`;stream() 那条路上有更长的说明)。
-            const overloaded =
-              !overflow &&
-              isRateLimitOversize(gerr.kind, sentPromptTokens, item.endpoint.maxInputTokens);
-            if (overflow || overloaded) {
-              if (overflow) noteContextOverflow(item.endpoint.endpointId, sentPromptTokens);
-              if (contextShrinks < MAX_CONTEXT_SHRINKS) {
-                const nextCap = Math.max(4096, Math.floor(sentPromptTokens / 2));
-                router.finish(item, {
-                  leaseId,
-                  ok: false,
-                  voidAttempt: true,
-                  status: 0,
-                  error: overflow
-                    ? `上下文超窗(本次 ${sentPromptTokens} tokens),压到 ${nextCap} 后重发:${gerr.detail}`
-                    : `上游限流(本次 ${sentPromptTokens} tokens,一次就吃掉每分钟配额),瘦身到 ${nextCap} 后重发:${gerr.detail}`,
-                  latencyMs: Math.round(performance.now() - t0),
-                });
-                contextShrinks += 1;
-                contextCapHint = nextCap;
-                attempt -= 1;
-                console.warn(
-                  `[as-one] ${overflow ? "context overflow" : "rate-limit oversize"} model=${model} ` +
-                    `endpoint=${item.endpoint.endpointId} 本次 ${sentPromptTokens} tokens → ` +
-                    `压到 ${nextCap} 重发 (${contextShrinks}/${MAX_CONTEXT_SHRINKS}): ${gerr.detail}`,
-                );
-                continue;
-              }
-            }
             // ⚠️ **上游因为 `reasoning_effort` 拒了 → 丢掉这个参数重试**(用户 m09081,
             // 同 stream() 口径)。判据只认「文案点名 reasoning」的错,不做宽判据;
             // 本轮尝试作废(`voidAttempt`),端点没做错任何事 —— 是参数不对。
@@ -1714,13 +1641,12 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                 { statusCode: httpStatusOf(gerr) },
               );
             }
-            // 🧯 同 stream() 口径:上下文超窗压到底仍被拒 → 不换档,直接给出
+            // 🧯 同 stream() 口径:上下文超窗 → 不换档、不重发,直接给出
             // 能读懂的错(原始是裸 code 3 / context_length_exceeded)。
             if (overflow) {
               throw new UpstreamError(
                 UpstreamErrorKind.BadRequest,
-                `请求超出模型上下文窗口(本次请求 ${sentPromptTokens} tokens,` +
-                  `${contextShrinks > 0 ? `已自动压缩 ${contextShrinks} 次仍被拒` : `未自动压缩（自动压缩已关闭）`}。` +
+                `请求超出模型上下文窗口(本次请求 ${sentPromptTokens} tokens)。` +
                   `请执行 /compact 或新建会话再试。上游原文:${gerr.detail}`,
                 { statusCode: httpStatusOf(gerr) },
               );

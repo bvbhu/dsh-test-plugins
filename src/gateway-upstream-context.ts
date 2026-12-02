@@ -108,16 +108,6 @@ const GENERIC_OVERFLOW_MIN_TOKENS = 128_000;
  */
 const GENERIC_OVERFLOW_WINDOW_RATIO = 0.9;
 
-/**
- * 一次请求最多自动压缩几轮(每轮把量出来的长度砍半:1 → 1/2 → 1/4 → 1/8)。
- *
- * 2026-11-28 恢复为 1:初始重构(46bd60a)里被设成 0,但整套砍半重发逻辑
- * (noteContextOverflow / contextCapHint / voidAttempt)都保留着,0 让它们变成
- * 死代码,还把超窗文案变成「已自动压缩 0 次」这句空话。设为 1 = 真超窗时砍到
- * 一半重发一次,足以救回贴着窗口的请求,也不会无限重试。
- */
-export const MAX_CONTEXT_SHRINKS = 1;
-
 /** 文本 → token 数。默认实现是字符加权估算,DeepSeek 系换成官方分词器。 */
 export type TextCounter = (text: string) => number;
 
@@ -717,61 +707,6 @@ export function isContextOverflow(
   return estimatedTokens >= GENERIC_OVERFLOW_MIN_TOKENS;
 }
 
-/**
- * 「一单就把每分钟配额吃掉大半」的比例线 —— 请求量到窗口的 50% 才算。
- *
- * 为什么定 50%:普通长对话(sensenova 实测 28 万 / 1M 窗口 ≈ 27%)要能在限流
- * 时保住原样重试,不能被顺手裁掉工具结果;而压缩类请求(`/compact` 一次发整段
- * 历史)通常在 55%~95%,正是该瘦身的那一类。
- */
-export const OVERSIZE_WINDOW_RATIO = 0.5;
-
-/**
- * 这次失败是不是「请求本身太大**, 大到上游一分钟的配额一次就装不下**」。
- *
- * ## 与 {@link isContextOverflow} 的区别(2026-11-02 真实故障)
- *
- * `isContextOverflow` 问的是「装得进窗口吗」;这里问的是「装得进**一分钟的
- * 配额**吗」。两者失败的报错完全不同:前者是 400(`context_length_exceeded`),
- * 后者是 429(`inference exceeds tpm/rpm limit` / `code: 8` /
- * `insufficient_quota`)。
- *
- * 实测那条死路(用户 `/compact` 连试三次全红):
- *
- * | 时间 | 报文 | 上游答复 |
- * |---|---|---|
- * | 22:43 | 2333 条 / 125 万字符 | 400 `context_length_exceeded` |
- * | 23:32 | 2337 条 / 126 万字符 | 400 裸 `code: 3` |
- * | 00:14 | 2338 条 / 126 万字符 | **429 `inference exceeds tpm/rpm limit`** |
- *
- * 也就是说:窗口那条路在装上 tokenizer 之后已经修好了(不再报 400),但请求
- * **仍然太大** —— 它一次要吃掉几十万 token,而上游按每分钟配额放行。压缩请求
- * 天生就是这个形状(把整段历史再发一遍去做总结),靠「等」永远不会好:等满
- * 60 秒回来,它还是这么大,还是把下一个窗口打满。
- *
- * ## 为什么只瘦身、不学乖
- *
- * ⚠️ 这条判据**绝不能**写进 {@link noteContextOverflow} 的 `observedCeilings`:
- * 429 只说明「这一分钟配额不够」,不说明「窗口只有这么大」。把两者混在一起
- * 会把该端点永久压到一半窗口,之后每条正常消息都白丢历史。所以它只影响**本次**
- * 重发(见调用方),端点上限一个字都不改。
- *
- * @param kind         归一后的错误族(`gerr.kind`)。
- * @param sentTokens   本次实际发出的 prompt 估算(已按窗口裁过)。
- * @param windowTokens 端点声明的窗口(`max_input_tokens`);未知 → 不判。
- */
-export function isRateLimitOversize(
-  kind: string,
-  sentTokens: number,
-  windowTokens: number | null | undefined,
-): boolean {
-  if (kind !== "rate_limit") return false;
-  if (typeof windowTokens !== "number" || !Number.isFinite(windowTokens) || windowTokens <= 0) {
-    return false;
-  }
-  return sentTokens >= windowTokens * OVERSIZE_WINDOW_RATIO;
-}
-
 // ---------------------------------------------------------------------------
 // 学到的窗口上限(内存)
 // ---------------------------------------------------------------------------
@@ -927,7 +862,6 @@ export function promptBudget(
  * @param maxInputTokens  端点声明的输入上限。
  * @param maxOutputTokens 本轮输出预算。
  * @param endpointId      端点 id(用于取实测上限)。
- * @param extraCap        额外的硬上限(溢出重试时按上一轮量出来的长度砍半传进来)。
  * @param counter         计数器;不给 = 字符加权估算。DeepSeek 系务必传
  *                        `counterForModel(...)`,否则又退回「猜」。
  */
@@ -936,15 +870,8 @@ export function fitForEndpoint(
   maxInputTokens: number | null | undefined,
   maxOutputTokens: number | null | undefined,
   endpointId?: string,
-  extraCap?: number | null,
   counter: TokenCounter = HEURISTIC_COUNTER,
 ): ContextFit {
   const budget = promptBudget(maxInputTokens, maxOutputTokens, endpointId);
-  const capped =
-    extraCap !== null && extraCap !== undefined && extraCap > 0
-      ? budget > 0
-        ? Math.min(budget, extraCap)
-        : extraCap
-      : budget;
-  return fitMessagesToBudget(messages, capped, counter);
+  return fitMessagesToBudget(messages, budget, counter);
 }

@@ -152,3 +152,65 @@ describe("上游 200 但零内容 → 换档 + 冷却(2026-12-01)", () => {
     vi.unstubAllGlobals();
   });
 });
+
+// ---------------------------------------------------------------------------
+// 超窗 / 限流:不再「砍半重发」(2026-12-02 用户 m18055 定案:重发也没用)
+//
+// /compact 连试三次全红的死路已实测:压一半重发救不回贴着窗口的请求,
+// 只会再吃一次 400/429。这里只**学**(noteContextOverflow 记 observedCeilings)
+// 不**重**:直接按上游时刻冷却/换档,超窗则把能读懂的文案交回客户端。
+// ---------------------------------------------------------------------------
+
+/** 小窗口端点:发一条长消息即可让 sentPromptTokens 贴着窗口(触发超窗/限流判据)。 */
+const SMALL_WINDOW_ENDPOINT = { ...ENDPOINT, max_input_tokens: 100 };
+
+const LONG_TEXT = "x".repeat(4000);
+
+describe("超窗/限流 → 不重发,直接冷却/给文案(2026-12-02 m18055)", () => {
+  it("429(含 Retry-After)→ 只打一次,按上游时刻冷却后抛 rate_limit", async () => {
+    const { runtime, router } = makeRuntime([{ endpoint: SMALL_WINDOW_ENDPOINT }]);
+    const resolve = buildResolveUpstream(runtime);
+    const fetchMock = vi.fn(async () => new Response(
+      JSON.stringify({ error: { message: "rate limit exceeded" } }),
+      { status: 429, headers: { "content-type": "application/json", "retry-after": "60" } },
+    ));
+    vi.stubGlobal("fetch", fetchMock);
+    const finishSpy = vi.spyOn(router, "finish");
+
+    await expect(
+      resolve("logical-model")!.complete({ messages: [{ role: "user", content: LONG_TEXT }], model: "logical-model", stream: false }),
+    ).rejects.toMatchObject({ kind: UpstreamErrorKind.RateLimit });
+
+    // 不再重发:旧口径会压一半后重发,fetch 只应打一次。
+    expect(fetchMock.mock.calls.length).toBe(1);
+    // 按上游时刻冷却:finish 记账带上 cooldownUntil(≈ now + 60s)。
+    const infos = finishSpy.mock.calls.map(([_, info]) => info as { cooldownUntil?: number; ok: boolean });
+    expect(infos.length).toBeGreaterThanOrEqual(1);
+    const cooled = infos.find((i) => typeof i.cooldownUntil === "number");
+    expect(cooled).toBeDefined();
+    expect(Math.abs((cooled!.cooldownUntil as number) - (Date.now() / 1000 + 60))).toBeLessThan(5);
+    vi.unstubAllGlobals();
+  });
+
+  it("400 超窗 → 只打一次,直接返回超窗文案(不再重发、不再说「已自动压缩」)", async () => {
+    const { runtime } = makeRuntime([{ endpoint: SMALL_WINDOW_ENDPOINT }]);
+    const resolve = buildResolveUpstream(runtime);
+    const fetchMock = vi.fn(async () => new Response(
+      JSON.stringify({ error: { message: "This model's maximum context length is 8192 tokens" } }),
+      { status: 400, headers: { "content-type": "application/json" } },
+    ));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const err = await resolve("logical-model")!.complete({ messages: [{ role: "user", content: LONG_TEXT }], model: "logical-model", stream: false })
+      .then(() => null, (e) => e);
+    expect(err).not.toBeNull();
+    expect((err as { kind: string }).kind).toBe(UpstreamErrorKind.BadRequest);
+    const detail = (err as { detail: string }).detail;
+    expect(detail).toContain("请求超出模型上下文窗口");
+    expect(detail).toContain("请执行 /compact 或新建会话再试");
+    expect(detail).not.toContain("已自动压缩");
+    // 只打一次:旧口径会压一半重发,这里直接收场。
+    expect(fetchMock.mock.calls.length).toBe(1);
+    vi.unstubAllGlobals();
+  });
+});
