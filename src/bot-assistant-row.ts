@@ -104,8 +104,9 @@ export function apply(ctx: Context): void {
 			setSetting: (key, value) => {
 				try {
 					botSetting?.set?.(key, value);
-				} catch {
-					/* 写失败不阻断投递 */
+				} catch (err) {
+					// 用户 2026-12-03 定案：仍不阻断投递，但不再静默——记下 key 便于排查。
+					ctx.logger?.warn?.(`[as-one] 人设指纹写入失败（key=${key}），不影响本次投递:`, err);
 				}
 			},
 			readPersonaFile: (name) => readPersonaFileFromDir(join(asOneHome(), "personas"), name),

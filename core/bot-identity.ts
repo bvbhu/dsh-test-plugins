@@ -137,7 +137,12 @@ export class IdentityStore {
 		if (existing?.state === "no_friend") return;
 		if (!canRetryIdentity(existing)) return;
 		// fire-and-forget:fetchOne 内部已兜底,这里再吞一次防止队列机械故障变未捕获 rejection。
-		void this.enqueue(key, () => this.fetchOne(kind, openid)).catch(() => {});
+		// 用户 2026-12-03 定案:兜底要留日志(带 kind/openid),不能静默吞。
+		void this.enqueue(key, () => this.fetchOne(kind, openid)).catch((err) => {
+			this.deps.logger?.warn?.(
+				`[as-one] 身份登记队列异常（${kind}/${openid.slice(-6)}）：${err instanceof Error ? err.message : String(err)}`,
+			);
+		});
 	}
 
 	/**

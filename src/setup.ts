@@ -236,17 +236,19 @@ registerConnector(sensenovaPoolConnector);
  */
 export async function syncSensenovaPool(vault: CredentialVault): Promise<void> {
   try {
-    const creds = await vault.list("sensenova").catch(() => []);
+    // 用户 2026-12-03 定案：任一读取失败就**不刷新整池**（setAccounts 是整池替换，
+    // 读失败静默变空会把所有 sensenova 账号从池里抹掉，用户完全不可见）。
+    const creds = await vault.list("sensenova");
     const accounts: SensenovaAccount[] = [];
     for (const c of creds) {
-      const full = await vault.get("sensenova", c.username).catch(() => null);
+      const full = await vault.get("sensenova", c.username);
       const key = full?.secret?.trim();
       if (!key) continue; // 只登录没 key 的行不进池(拿不到 key 就没法打上游)
       accounts.push({ username: c.username, api_key: key, enabled: true });
     }
     sensenovaPoolConnector.setAccounts(accounts);
   } catch (err) {
-    console.error("[as-one] sensenova account pool sync failed:", err);
+    console.warn("[as-one] sensenova 账号池同步读取失败，保留旧池不刷新:", err);
   }
 }
 
@@ -379,7 +381,10 @@ class LiveAccountOverlay extends Map<string, boolean> {
     try {
       this.db.setting.delete(overlayKeyOf(ref));
     } catch (err) {
-      console.error("[as-one] 账号覆盖删除落库失败:", err);
+      // 用户 2026-12-03 定案：落库失败就**不动内存**，否则重启后账号/覆盖复活，
+      // 用户以为删掉了。provider/ref 写进日志便于定位是哪条覆盖。
+      console.error(`[as-one] 账号覆盖删除落库失败，内存未删（ref=${ref}）:`, err);
+      return false;
     }
     return super.delete(ref);
   }
@@ -646,8 +651,9 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
     onCommit: () => {
       try {
         scheduler.invalidate();
-      } catch {
-        /* 缓存失效失败不影响请求 */
+      } catch (err) {
+        // 用户 2026-12-03 定案：行为不变（仍不抛），但要留下上下文便于排查。
+        console.warn("[as-one] scheduler 缓存失效失败（本轮路由请求仍继续）:", err);
       }
     },
   });
