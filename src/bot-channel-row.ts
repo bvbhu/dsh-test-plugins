@@ -1501,12 +1501,23 @@ export function apply(ctx: Context): void {
       // 构造完成：同步 provide 真服务（下游 inject 行拿到真对象，测试也补丁真对象）。
       ctx.provide("asOneBotChannel", channel);
       ctx.provide("asOneBotConfig", botConfig);
-      const runtime = (core as unknown as { runtime?: { botChannel?: unknown; botIdentity?: unknown } }).runtime;
+      const runtime = (core as unknown as {
+        runtime?: {
+          botChannel?: unknown;
+          botIdentity?: {
+            refresh(knownOpenids?: ReadonlyArray<{ kind: "private" | "group"; openid: string }>): Promise<{ ok: boolean; refreshed: number; failed: number }>;
+          };
+        };
+      }).runtime;
       if (runtime) {
         runtime.botChannel = channel;
         // bot_identity 刷新（用户 2026-12-02 23:24 定案）：面板「刷新昵称」强制回查
         // 已知 openid（含 no_friend 重试一次），忽略 TTL。通道行未加载时面板回退汇总。
-        runtime.botIdentity = { refresh: () => identityStore.refreshAll() };
+        // 必须把 known 透传给 refreshAll——箭头函数漏接参数曾导致「已刷新 0 个」
+        // （用户 2026-12-03 07:56 复测，lead 定位到本行），测试钉参数透传防复发。
+        runtime.botIdentity = {
+          refresh: (known) => identityStore.refreshAll(known),
+        };
       }
 
       if (credential.appId === "" || credential.secret === "") {

@@ -29,6 +29,7 @@ import {
   backdateInboundForTest,
 } from "./bot-channel-row.js";
 import { invalidateBindingsCache } from "./bot-bindings.js";
+import { IdentityStore } from "@as-one/core/src/bot-identity.js";
 import type { Context } from "./context-types.js";
 
 /** 可控假 WS：readyState / sent payload / 手动触发 open / message / close。 */
@@ -182,6 +183,33 @@ describe("apply：凭据缺失", () => {
 });
 
 describe("apply：官方网关流程", () => {
+	it("runtime.botIdentity.refresh(known) 把 known 透传给 IdentityStore.refreshAll（用户 m18681 回归）", async () => {
+		// 用户 2026-12-03 07:56 复测「已刷新 0 个」：根因是 refresh 箭头函数没接参数，
+		// known 被丢掉。只断言「调用过」抓不住——必须断言参数被透传。
+		const calls: Array<ReadonlyArray<{ kind: "private" | "group"; openid: string }> | undefined> = [];
+		const spy = vi.spyOn(IdentityStore.prototype, "refreshAll").mockImplementation(async (known) => {
+			calls.push(known);
+			return { ok: true, refreshed: known?.length ?? 0, failed: 0 };
+		});
+		try {
+			const { ctx, dispose } = fakeCtx(CREDS);
+			apply(ctx);
+			await Promise.resolve();
+			const runtime = (ctx.get("asOneCore") as { runtime?: { botIdentity?: { refresh(knownOpenids?: ReadonlyArray<{ kind: "private" | "group"; openid: string }>): Promise<{ ok: boolean; refreshed: number; failed: number }> } } }).runtime;
+			const known = [
+				{ kind: "private" as const, openid: "OWNER-123456" },
+				{ kind: "group" as const, openid: "GROUP-789012" },
+			];
+			const summary = await runtime!.botIdentity!.refresh(known);
+			expect(summary).toEqual({ ok: true, refreshed: 2, failed: 0 });
+			expect(calls).toHaveLength(1);
+			expect(calls[0]).toEqual(known); // 参数真的透传，不是 undefined
+			dispose();
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
 	it("Hello → 发 Identify(op=2, token=QQBot tok)；READY → status 就绪", async () => {
 		const { ctx, provided, dispose } = fakeCtx(CREDS);
 		apply(ctx);
