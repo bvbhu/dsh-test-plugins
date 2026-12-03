@@ -69,6 +69,24 @@ export interface SubagentRouteOptions {
   warn?: (message: string) => void;
 }
 
+/**
+ * 基于原参数**浅拷贝**出新对象，再写入 provider/model，供 `exec.arguments` 回写。
+ *
+ * 为什么必须拷贝（2026-12-03 定案）：DSH 在 `packages/core/tools/src/pipeline.ts:158`
+ * 用 `deepFreeze(detached)` 冻结了工具参数，中间件拿到的 `exec.arguments` 是不可扩展的；
+ * 直接 `args.provider = ...` 会抛 `Cannot add property provider, object is not extensible`，
+ * 即使调用方根本没传 provider/model 也恒定报错。宿主契约是「arguments 不可变」，
+ * 所以只能改 `exec` 外套上的引用——工具实体读的正是 `exec.arguments`（pipeline.ts:280）。
+ */
+function withModel(
+  source: unknown,
+  ref: { provider: string; model: string },
+): Record<string, unknown> {
+  const args = { ...((source as Record<string, unknown> | undefined) ?? {}) };
+  args.provider = ref.provider;
+  args.model = ref.model;
+  return args;
+}
 
 function modelNameOf(exec: { arguments?: unknown }): string | undefined {
   const args = exec?.arguments as Record<string, unknown> | undefined;
@@ -134,10 +152,7 @@ export function applyModelMapFromParent(
     );
     return null;
   }
-  const args = (exec.arguments as Record<string, unknown> | undefined) ?? {};
-  args.provider = ref.provider;
-  args.model = ref.model;
-  exec.arguments = args;
+  exec.arguments = withModel(exec.arguments, ref);
   return { provider: ref.provider, model: ref.model, source: "parent-map" };
 }
 
@@ -163,10 +178,7 @@ export function applyDefaultModel(
       })()
     : (opts.resolveLogical?.(raw) ?? null);
   if (ref === null) return null;
-  const args = (exec.arguments as Record<string, unknown> | undefined) ?? {};
-  args.provider = ref.provider;
-  args.model = ref.model;
-  exec.arguments = args;
+  exec.arguments = withModel(exec.arguments, ref);
   return { provider: ref.provider, model: ref.model, source: "default" };
 }
 

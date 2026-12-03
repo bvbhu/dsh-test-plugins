@@ -9,6 +9,7 @@
 import { describe, it, expect } from "vitest";
 import {
   applyDefaultModel,
+  applyModelMapFromParent,
   fallbackModelOf,
   limitError,
   resolveModel,
@@ -19,6 +20,15 @@ function execWith(args: unknown, parent?: unknown) {
     arguments: args,
     agent: parent === undefined ? undefined : { model: { current: () => parent } },
   };
+}
+
+/** 深冻结：模拟宿主 `deepFreeze(snapshotJsonValue(args))` 的实际入参形态。 */
+function deepFrozen<T>(value: T): T {
+  if (value !== null && typeof value === "object") {
+    for (const child of Object.values(value as Record<string, unknown>)) deepFrozen(child);
+    Object.freeze(value);
+  }
+  return value;
 }
 
 describe("resolveModel", () => {
@@ -81,6 +91,66 @@ describe("applyDefaultModel", () => {
     const exec = execWith({});
     const r = applyDefaultModel(exec, { getSetting: settings({ "subagent.default_model": "opencsg/deepseek-v4.1-flash-1017" }) });
     expect(r).toEqual({ provider: "opencsg", model: "deepseek-v4.1-flash-1017", source: "default" });
+  });
+});
+
+describe("冻结参数（宿主真实形态）不得抛 Cannot add property", () => {
+  // 2026-12-03 事故回归：DSH 在 `packages/core/tools/src/pipeline.ts:158` 用
+  // `deepFreeze(detached)` 冻结工具参数，中间件拿到的 `exec.arguments` 不可扩展。
+  // 原实现 `args.provider = ...` 直接改原对象，在 ESM(strict) 下恒定抛
+  // `Cannot add property provider, object is not extensible` —— 即使调用方根本没传模型。
+  // 这两组用例必须用冻结对象造入参，可变对象永远抓不到该缺陷。
+
+  const settings = (table: Record<string, string>) => (key: string) => table[key] ?? null;
+  const resolveLogical = (name: string) =>
+    name === "auto" ? { provider: "trae", model: "deepseek-v4.1-flash" } : null;
+
+  it("映射命中：冻结参数不抛错，且回写成含 provider/model 的新对象", () => {
+    const frozen = deepFrozen({ prompt: "x" });
+    const exec = execWith(frozen, { provider: "mock", model: "deepseek-flash" });
+    const r = applyModelMapFromParent(exec, {
+      getSetting: settings({ "subagent.model_map": '[{"from":"deepseek-flash","to":"auto"}]' }),
+      resolveLogical,
+    });
+    expect(r).toEqual({ provider: "trae", model: "deepseek-v4.1-flash", source: "parent-map" });
+    // 回写：必须是新对象，工具实体读的正是 exec.arguments（pipeline.ts:280）。
+    expect(exec.arguments).not.toBe(frozen);
+    expect(exec.arguments).toMatchObject({
+      prompt: "x",
+      provider: "trae",
+      model: "deepseek-v4.1-flash",
+    });
+    // 原冻结对象保持不可变、未被污染。
+    expect(Object.isFrozen(frozen)).toBe(true);
+    expect(frozen).not.toHaveProperty("provider");
+  });
+
+  it("default_model 命中：冻结参数不抛错，静默空参数也不抛错", () => {
+    const frozen = deepFrozen({});
+    const exec = execWith(frozen);
+    const r = applyDefaultModel(exec, {
+      getSetting: settings({ "subagent.default_model": "auto" }),
+      resolveLogical,
+    });
+    expect(r).toEqual({ provider: "trae", model: "deepseek-v4.1-flash", source: "default" });
+    expect(exec.arguments).not.toBe(frozen);
+    expect(exec.arguments).toMatchObject({ provider: "trae", model: "deepseek-v4.1-flash" });
+    expect(frozen).not.toHaveProperty("provider");
+  });
+
+  it("两者都不命中：完全不写，冻结对象原样保留", () => {
+    const frozen = deepFrozen({ prompt: "x" });
+    const exec = execWith(frozen, { provider: "mock", model: "no-such-model" });
+    expect(applyModelMapFromParent(exec, {
+      getSetting: settings({ "subagent.model_map": "[]" }),
+      resolveLogical,
+    })).toBeNull();
+    expect(applyDefaultModel(exec, {
+      getSetting: settings({ "subagent.default_model": "" }),
+      resolveLogical,
+    })).toBeNull();
+    // 未命中时不得替换引用，避免无谓的对象复制。
+    expect(exec.arguments).toBe(frozen);
   });
 });
 

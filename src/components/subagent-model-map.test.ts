@@ -194,8 +194,18 @@ describe("applySubagentLimit 集成四层顺序", () => {
       }),
     );
     const exec = execWith({ provider: "p", model: "auto" });
-    await getHandler()(exec, () => "ok");
+    const original = exec.arguments;
+    // 模拟宿主：中间件返回后，工具实体读的正是 `exec.arguments`（pipeline.ts:280）。
+    let toolInput: unknown;
+    await getHandler()(exec, () => {
+      toolInput = exec.arguments;
+      return "ok";
+    });
     expect(exec.arguments).toMatchObject({ provider: "p", model: "fast-real" });
+    // 必须换成新对象：原对象是宿主冻结的入参，改它会在 strict 模式下抛错。
+    expect(exec.arguments).not.toBe(original);
+    // 回写生效：宿主执行工具时读到的是注入后的参数。
+    expect(toolInput).toBe(exec.arguments);
     expect(capOf).toHaveBeenCalledWith("p", "fast-real");
   });
 
