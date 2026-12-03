@@ -316,8 +316,12 @@ export class Scheduler {
         }
         // ⚠️ 带时段的规则若同时是 P1/P2 语义,仍要登记档位(免费档/积分到期),
         // 否则只是加个时段就会把「免费优先」悄悄弄丢。
-        if (model && priority === 1) {
-          freeModels.push({ provider, model, expiresAt: rule.expires_at ?? null });
+        // 2026-12-03 修(task-65,用户 m19385 定案):P1 允许只填 provider ——
+        // `model` 缺省登记通配 "*"(= 该 provider 全部模型进免费档)。此前
+        // `model && priority === 1` 要求必须点名,只填 provider 的 P1 规则被
+        // 静默丢弃,再因带 expires_at 掉进下面的 P2 分支,全家桶被当成 T3。
+        if (priority === 1) {
+          freeModels.push({ provider, model: model ?? "*", expiresAt: rule.expires_at ?? null });
         }
         if (rule.expires_at !== undefined) {
           // 2026-11-21 修:带 model 的 P2 到期也要登记 —— 否则设置页允许的
@@ -328,8 +332,10 @@ export class Scheduler {
         }
         continue;
       }
-      if (model && priority === 1) {
-        freeModels.push({ provider, model, expiresAt: rule.expires_at ?? null });
+      // 2026-12-03 修(task-65,用户 m19385 定案):P1 允许只填 provider(通配
+      // "*" = 该 provider 全部模型进免费档);带 model 的老行为不变。
+      if (priority === 1) {
+        freeModels.push({ provider, model: model ?? "*", expiresAt: rule.expires_at ?? null });
         continue;
       }
       if (rule.expires_at !== undefined) {
@@ -386,9 +392,21 @@ export class Scheduler {
   private _freeEntries(): FreeEntry[] {
     return this._config().freeModels;
   }
+  /**
+   * 免费档命中判定(2026-12-03 task-65 起支持通配)。
+   *
+   * `realModelId` 形如 "provider/model"。条目 `model === "*"` 表示该 provider
+   * 全部模型(用户 m19385 定案:P1 只填 provider = 该 provider 全部模型进 P1)。
+   * 拆分按**第一个** "/" —— 与 `key()` 的拼接口径一致(provider 名含 "/" 的
+   * 既有假设同 creditExpiryByModel 的键形态)。
+   */
   private _freeEntryOf(realModelId: string): FreeEntry | null {
+    const slash = realModelId.indexOf("/");
+    const provider = slash === -1 ? realModelId : realModelId.slice(0, slash);
+    const model = slash === -1 ? "" : realModelId.slice(slash + 1);
     for (const e of this._freeEntries()) {
-      if (realModelId === `${e.provider}/${e.model}`) return e;
+      if (e.provider !== provider) continue;
+      if (e.model === "*" || e.model === model) return e;
     }
     return null;
   }
@@ -401,10 +419,22 @@ export class Scheduler {
     }
     return true;
   }
-  private _freeRankOf(realModelId: string): number {
-    const entries = this._freeEntries();
-    const i = entries.findIndex((e) => realModelId === `${e.provider}/${e.model}`);
-    return i === -1 ? entries.length : i;
+  /**
+   * 免费档内排序位次(2026-12-03 task-65 改口径,用户 m19385 定案)。
+   *
+   * 旧口径:返回 `freeModels` 数组下标 = **规则解析序** —— 用户在 P1 卡里
+   * 点的顺序,与「成员列表顺序」无关,同名不同序会让人困惑。
+   * 新口径:按 `logical_model.members` 的顺序取序号(`_members()` 优先读
+   * `logical_model.members`,故即成员列表原序);provider 通配条目覆盖的
+   * 多模型也保持成员原序,通配与点名混用时同样以成员序为准。
+   *
+   * 非免费档 → 返回 entries.length(排在本档末,与旧口径一致)。
+   * 免费但不在成员表(理论上不发生,`_order` 只排成员)→ 同样落末位兜底。
+   */
+  private _freeRankOf(members: Pair[], realModelId: string): number {
+    if (this._freeEntryOf(realModelId) === null) return this._freeEntries().length;
+    const idx = members.findIndex(([p, m]) => key(p, m) === realModelId);
+    return idx === -1 ? this._freeEntries().length : idx;
   }
   private _isFreeTier(provider: string, model: string, now: number): boolean {
     return this._isFreeModel(key(provider, model), now);
@@ -778,7 +808,7 @@ export class Scheduler {
       const hasExpiry = expiry.has(mid);
       if (this._degraded(members[i]!, logicalName, now)) keys.push([DEGRADED_TIER, 0, Infinity]);
       else if (this._isFreeTier(members[i]![0], members[i]![1], now))
-        keys.push([FREE_TIER, this._freeRankOf(mid), 0]);
+        keys.push([FREE_TIER, this._freeRankOf(members, mid), 0]);
       else if (isGrantTier(members[i]![0], members[i]![1]) || hasExpiry)
         keys.push([GRANT_TIER, 0, expiry.get(mid) ?? UNKNOWN_EXPIRY]);
       else keys.push([CONSUME_TIER, 0, expiry.get(mid) ?? UNKNOWN_EXPIRY]);
@@ -792,7 +822,7 @@ export class Scheduler {
         continue;
       }
       if (this._isFreeTier(members[src]![0], members[src]![1], now)) {
-        reasons.set(mid, `T1 免费档(名单第 ${this._freeRankOf(mid) + 1} 位)`);
+        reasons.set(mid, `T1 免费档(名单第 ${this._freeRankOf(members, mid) + 1} 位)`);
         continue;
       }
       const tier = isGrantTier(members[src]![0], members[src]![1]) ? GRANT_TIER : CONSUME_TIER;

@@ -600,9 +600,12 @@ describe("Scheduler.due-first 档位排序", () => {
     try {
       const sched = new Scheduler(repo);
       const ids = sched.chain("tiers", { now: at(3, 0) }).map((c) => c.endpoint.realModelKey);
+      // 2026-12-03 task-65(用户 m19385):免费档内部按**成员列表顺序**排,不再按
+      // 规则解析序。成员序是 step-5-preview(下标 3)在前、hy4-preview(下标 4)
+      // 在后 —— 旧口径按 P1 登记序期望 hy4 第一,已随定案更正。
       expect(ids).toEqual([
-        "workbuddy/hy4-preview",
         "workbuddy/step-5-preview",
+        "workbuddy/hy4-preview",
         "longcat/LongCat-2.5-Preview",
         "tokenrhythm/glm-5.3-flash",
         "zzz/no-expiry",
