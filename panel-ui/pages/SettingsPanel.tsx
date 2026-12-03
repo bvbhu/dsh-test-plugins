@@ -41,6 +41,15 @@ import {
   serializeRulesByKey,
 } from "./settings-rules";
 import type { CooldownRule, RuleGroups, TierRule, WindowProfileRow } from "./settings-rules";
+// 子代理映射卡左列两级选择（父会话模型 = Provider + Model）的纯函数。
+import {
+  changeMapModel,
+  changeMapProvider,
+  findHalfFromRow,
+  mapModelOptions,
+  mapProviderOptions,
+  splitMapFrom,
+} from "./model-map-row.js";
 import { moveItemTo, insertIndexAt, outsideRect } from "../components/logical-model-dnd.js";
 import { sanitizeBoundedInt, BOT_SETTING_FIELDS } from "../../panel/constants.js";
 import { SettingsSelect, SuggestionInput } from "../components/SettingsSelect.js";
@@ -1457,6 +1466,17 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
       setErr(problem);
       return;
     }
+    // 子代理映射卡形状校验（lead m13018）：切了 Provider 没选 Model 的行（from="openai/"）
+    // 永远匹配不上父会话键，留着就是配置静默失效。保存这一刻拦下并指出行号；
+    // 只在保存时校验，不阻断编辑（用户切完 Provider 可能马上去选模型）。后端 parseModelMap 再兜一层。
+    const mapSpec = specOf("subagent.model_map");
+    if (mapSpec !== undefined) {
+      const halfRow = findHalfFromRow(draft[sectionOf(mapSpec)]?.[mapSpec.key] ?? "");
+      if (halfRow > 0) {
+        setErr(`子代理模型映射第 ${halfRow} 行只选了 Provider，没有选模型`);
+        return;
+      }
+    }
     // 冷却覆盖是独立键:保存时按卡片视图重算,避免 JSON 视图编辑后它与 rules 脱节。
     // ⚠️ 不能只 setDraft 再读 draft —— React 状态是异步的,changedPayload() 会读到旧值。
     const rulesFields = serializeRulesByKey(groups);
@@ -2310,14 +2330,33 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
           {rows.map((row, i) => (
             <li key={i} className="rowCard model-map-row">
               <div className="model-map-line">
-                <SuggestionInput
-                  label="父会话模型"
-                  value={row.from}
+                {/* 左列：父会话模型两级选择（用户 2026-12-03 19:10 定案）。
+                    Provider=任意 → from=逻辑名；具体 → from=provider/model（后端 parentModelKeysOf 双键查）。
+                    回填只读渲染（splitMapFrom），用户操作才走 changeMap*——老值不会被清。 */}
+                <SettingsSelect
+                  label="父会话 Provider"
+                  value={splitMapFrom(row.from).provider}
                   busy={busy}
+                  emptyLabel="（任意 · 逻辑模型）"
                   popoverClassName="bot-popover"
-                  placeholder="父会话逻辑模型名或 provider/model"
-                  suggestions={names.map((name) => ({ value: name, label: labelOf(name) }))}
-                  onChange={(next) => patch(i, "from", next)}
+                  options={mapProviderOptions(row.from, providerOptions).map((p) => ({
+                    value: p,
+                    label: p,
+                  }))}
+                  onChange={(next) => patch(i, "from", changeMapProvider(row.from, next))}
+                />
+                <SettingsSelect
+                  label="父会话模型"
+                  value={splitMapFrom(row.from).model}
+                  busy={busy}
+                  emptyLabel="选择模型"
+                  popoverClassName="bot-popover"
+                  options={mapModelOptions(
+                    row.from,
+                    names,
+                    modelOptionsFor(splitMapFrom(row.from).provider),
+                  ).map((m) => ({ value: m, label: labelOf(m) }))}
+                  onChange={(next) => patch(i, "from", changeMapModel(row.from, next))}
                 />
                 <span className="model-map-arrow">→</span>
                 <SettingsSelect

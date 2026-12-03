@@ -14,7 +14,8 @@
  * 设置项 `subagent.model_map` 唯一真源是 bot_setting（str，JSON 数组）：
  *   [{"from":"<父会话逻辑模型名或 provider/model>","to":"<目标逻辑模型名>"}]
  * 非法 JSON / 非数组 → 空表 + warn；元素缺 from/to → 丢弃 + warn；
- * from/to 去首尾空白、大小写敏感；to 为空视为「跟随父会话」，该条丢弃。
+ * from/to 去首尾空白、大小写敏感；from 只有半截（"openai/" 或 "/model"）→ 丢弃 + warn；
+ * to 为空视为「跟随父会话」，该条丢弃。
  */
 
 export interface SubagentModelMapEntry {
@@ -62,6 +63,12 @@ export function parseModelMap(raw: string | null | undefined, warn?: ModelMapWar
     const to = hasTo ? parseString(row["to"]) : "";
     if (from === "" || !hasTo) {
       warn?.("[as-one] subagent.model_map 元素缺 from/to，已丢弃");
+      continue;
+    }
+    // 半截的 from（"openai/" 或 "/model"）：面板切了 Provider 没选 Model 就会存出这种值，
+    // 它永远匹配不上父会话键——留着等于配置静默失效，直接丢弃 + warn（lead m13018 定案）。
+    if (from.startsWith("/") || from.endsWith("/")) {
+      warn?.(`[as-one] subagent.model_map 的 from "${from}" 只有半截（缺 provider 或模型），已丢弃`);
       continue;
     }
     // 目标只能是逻辑模型：裸 provider/model 会绕过调度与冷却，坚决不接。

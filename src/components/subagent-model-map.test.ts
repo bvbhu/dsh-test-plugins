@@ -44,6 +44,22 @@ describe("parseModelMap", () => {
     expect(parseModelMap('[{"from":"auto","to":"p/m"}]', warn)).toEqual([]);
     expect(warn.mock.calls[0][0]).toContain("不是逻辑模型名");
   });
+  it("半截 from（\"openai/\"、\"/model\"）→ 丢弃 + warn；合法 provider/model 保留（lead m13018）", () => {
+    const warn = vi.fn();
+    const out = parseModelMap(
+      JSON.stringify([
+        { from: "openai/", to: "fast" },
+        { from: "/model", to: "fast" },
+        { from: "a/b", to: "fast" },
+      ]),
+      warn,
+    );
+    // 半截行永远匹配不上父会话键，留着就是配置静默失效；"a/b" 是合法形态必须保留。
+    expect(out).toEqual([{ from: "a/b", to: "fast" }]);
+    expect(warn).toHaveBeenCalledTimes(2);
+    expect(warn.mock.calls[0][0]).toContain("只有半截");
+    expect(warn.mock.calls[1][0]).toContain("只有半截");
+  });
 });
 
 describe("lookupModelMap", () => {

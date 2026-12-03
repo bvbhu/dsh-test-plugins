@@ -68,6 +68,89 @@ dsh plugin --profile <name> add github:bvbhu/dsh-test-plugins#dsh-as-one
   可寻址占位（不读像素、不发 base64），因此不会占用用户会话的亲和 pin。
 - 配了但库里没有该模型：该次请求**回落原模型并告警**，不产生「半个重路由」。
 
+## 子代理
+
+DSH 的子代理（subagent）是「由主会话派生出去执行任务的另一个会话」。as-one 不实现子代理本身，
+只在宿主暴露的那几个接缝上替用户做三件事：
+
+- **模型路由**：子代理默认跟谁走、什么情况下换模型，可在「设置 → 子代理」里用
+  `subagent.default_model`（默认模型）、`subagent.model_map`（按父会话模型映射）、
+  `subagent.fallback_model`（并发超限替代模型）三个设置项决定；都留空就完全跟随父会话。
+- **并发限制**：子代理并发数不设独立配额，直接取**模型自身的并发容量**（启用凭据数 × 每凭据并发，
+  逻辑模型取成员之和）。创建期按模型容量预留名额，容量用尽时该次子代理创建被拒绝（不是排队等待）；
+  已创建会话的后续请求若在上游首帧返回前被判 `CAPACITY`，才走替代模型。
+  **创建期拒绝 ≠ 请求期兜底**，这是两条路。
+  替代模型**只用于本次请求**，不迁移会话模型；下一次请求仍按原模型尝试。
+- **模型选择器中转**：as-one 接管子代理页的原生模型选择器，切换会被持久化，等子代理真正
+  创建时再写入它的会话。
+
+三个设置项全部存在 `setting` 表、保存即生效，没有第二真源。下面只展开最容易配错的一项：映射表。
+
+### 模型路由
+
+`subagent.model_map` 是一个 JSON 数组，每条形如 `{"from": "<父会话模型标识>", "to": "<目标逻辑模型名>"}`，
+含义是「父会话落在 from 上时，子代理改用 to」。匹配发生在**子代理创建期**，先于默认模型。
+
+**父会话的模型键怎么来。** 从父会话当前选择里取，产出两种键、按顺序比：
+裸 `model` 在前，`provider/model` 仅在 provider 非空时追加。
+
+**匹配口径（三条一起看）：**
+
+- **精确全等**：`from` 必须与候选键逐字符相同；
+- **零归一化**：没有大小写折叠、没有 provider 别名解析、没有「逻辑名 ↔ provider/model」互转；
+  解析时只对 `from` 做 `trim()`；
+- **大小写敏感**。
+
+所以 `from` 写哪种形态就决定了命中什么：
+
+| `from` 写法 | 命中条件 |
+|---|---|
+| `auto`（逻辑模型名，不含 `/`） | 父会话 `model` 字段恰好是 `auto` |
+| `deepseek/deepseek-chat` | 父会话 `provider/model` 拼起来恰好是这串 |
+
+**面板上每行怎么写。** 一行映射是三个下拉：
+`父会话 Provider`、`父会话模型`、`子代理模型`，中间一个 `→`。
+
+- `父会话 Provider` 首项是 **`（任意 · 逻辑模型）`**，其后是当前部署里出现过的 provider（去重）。
+- `父会话模型` 随 Provider 联动：Provider 选「任意」时列出的是**逻辑模型名**；选了具体 provider 时
+  列出的是**该 provider 下的真实模型**。
+- 写入映射表时：Provider 选「任意」→ `from` 是逻辑模型名；选了具体 provider → `from` 是
+  `"provider/model"` 拼好的完整串。
+- 旧配置里的 `from` 若不在当前候选中，仍会并入下拉末尾原样显示，不会因为选不到而被抹掉。
+
+**最容易踩的两个坑：**
+
+1. **切换 `父会话 Provider` 会把 `父会话模型` 清空**（旧模型不属于新 provider），切完必须重新选一次模型。
+2. **只选了 Provider、没选 Model 的行存不进去**：保存时会被拦截并提示「只选了 Provider，没有选模型」；
+   即便手改 JSON 写成 `"openai/"`、`"/model"` 这种半截值，后端也会丢弃并 warn ——
+   这种值永远匹配不上父会话键，留着等于配置静默失效。
+
+**Provider 选「任意 · 逻辑模型」时，模型下拉里给的就是逻辑模型名列表，不要再去手填真实模型名。**
+填真实模型名（如 `deepseek-chat`）**永远不会命中**——裸键取的是父会话当前的 `model` 字段，
+父会话挂逻辑模型时那个字段就是逻辑名。界面不会拦、也不会提示，配错了只是静默不生效。
+
+右列 `to` 的规则：
+
+- **只能是 as-one 逻辑模型名**；写 `provider/model` 会被直接丢弃并 warn（那会绕过调度与冷却）。
+- `to` 留空 = 「跟随父会话」，且**命中即停**：不会再落到 `subagent.default_model`。
+- 目标逻辑模型解析不到可用成员：当未命中处理，回落下一优先级并 warn 一次，不打断子代理创建。
+
+优先级从高到低一句话：显式 `arguments.model` > 映射表 > `subagent.default_model` > 跟随父会话。
+
+**`to` 与另外两个设置项的口径差异（有意为之，不是缺陷）。** `subagent.default_model` 与
+`subagent.fallback_model` 都允许直接写 `provider/model`：带 `/` 时拆成 provider + 模型直连真实模型
+（`fallback_model` 自己只 trim 不解析，真正解析在调用侧）。而 `model_map` 的 `to` 只接受逻辑模型名。
+原因是两者的**语义不同**：`to` 是一条**映射**，要跟着父会话一起进 as-one 的调度（配额、冷却、
+健康检查都挂在逻辑模型上），点名真实模型会绕过调度；`default_model` / `fallback_model` 是**兜底**，
+允许用户直接点一个确定的具体模型。
+
+代码位置：父会话模型键 `src/components/subagent-limit.ts:79-97`（`parentModelKeysOf`）、
+映射命中与回退 `src/components/subagent-limit.ts:111-142`（`applyModelMapFromParent`）、
+`to` 限制与半截 `from` 的丢弃 `src/components/subagent-model-map.ts:37-79`、精确全等查找
+`src/components/subagent-model-map.ts:84-100`（`lookupModelMap`）、
+`default_model` 的 `/` 拆分 `src/components/subagent-limit.ts:150-171`（`applyDefaultModel`）、
+`fallback_model` 只 trim `src/components/subagent-limit.ts:173-177`（`fallbackModelOf`）。
+
 ## QQ Bot
 
 ### 会话创建与绑定

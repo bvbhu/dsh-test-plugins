@@ -763,6 +763,21 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).toContain("未命中映射时使用；留空则跟随父会话");
     expect(panelTs).toContain("已创建的子代理遇到首帧前 CAPACITY 时临时改用此模型；留空则不兜底");
     expect(panelTs).toContain("显式指定 &gt; 映射表 &gt; 默认模型 &gt; 跟随父会话");
+    // 左列两级选择（用户 2026-12-03 19:10 定案）：Provider 下拉（任意=逻辑模型）+ Model 联动。
+    expect(panelTs).toContain('label="父会话 Provider"');
+    expect(panelTs).toContain('emptyLabel="（任意 · 逻辑模型）"');
+    expect(panelTs).toContain("changeMapProvider(row.from, next)");
+    expect(panelTs).toContain("changeMapModel(row.from, next)");
+    expect(panelTs).toContain("mapProviderOptions(row.from, providerOptions)");
+    expect(panelTs).toContain("mapModelOptions(");
+    // 保存前校验（lead m13018）：切了 Provider 没选 Model 的行在保存那一刻拦下。
+    expect(panelTs).toContain("findHalfFromRow(");
+    expect(panelTs).toContain("只选了 Provider，没有选模型");
+    // 两级选择的纯函数就近放 panel-ui/pages/model-map-row.ts（回填/切换口径）。
+    const mapRowTs = readFileSync(join(here, "..", "panel-ui", "pages", "model-map-row.ts"), "utf8");
+    expect(mapRowTs).toContain("export function splitMapFrom");
+    expect(mapRowTs).toContain("export function changeMapProvider");
+    expect(mapRowTs).toContain("export function changeMapModel");
     // 三个键全部走主设置草稿通道（lead m10639 修 bug：键在 SETTING_FIELDS，
     // 早期误用 botSpec/botDraft 导致整卡 return null 不渲染），底部保存统一落盘。
     expect(panelTs).toContain('setValue(sectionOf(spec), spec, JSON.stringify(next))');
