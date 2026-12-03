@@ -114,7 +114,14 @@ describe("applyModelMapFromParent 四层优先级", () => {
   it("空 to → 跟随父会话（命中即停，不套 default_model）", () => {
     const exec = execWith({ provider: "p", model: "auto" });
     const o: SubagentRouteOptions = {
-      getSetting: (k) => (k === "subagent.model_map" ? '[{"from":"auto","to":""}]' : null),
+      // build-verify 指出的假绿修复：default_model 故意配上一个非空值，
+      // 若代码错把「空 to」当未命中回落到 applyDefaultModel，必须能被下面断言抓住。
+      getSetting: (k) =>
+        k === "subagent.model_map"
+          ? '[{"from":"auto","to":""}]'
+          : k === "subagent.default_model"
+            ? "deepseek-flash"
+            : null,
       resolveLogical: () => null,
       warn: vi.fn(),
     };
@@ -123,7 +130,7 @@ describe("applyModelMapFromParent 四层优先级", () => {
       model: "auto",
       source: "parent-map",
     });
-    // 未注入 arguments.model：跟随父会话，不被 default_model 覆盖。
+    // ① 未注入 arguments.provider/model：跟随父会话，不被 default_model 覆盖。
     expect(exec.arguments).toEqual({});
   });
 });
@@ -196,5 +203,29 @@ describe("applySubagentLimit 集成四层顺序", () => {
     const exec = execWith({ provider: "p", model: "other" });
     await getHandler()(exec, () => "ok");
     expect(exec.arguments).toMatchObject({ provider: "q", model: "default-real" });
+  });
+
+  it("空 to 命中时 default_model 不生效（层② 压过层③）", async () => {
+    const { host, getHandler } = collect();
+    const capacity = {
+      usage: vi.fn(() => 0),
+      reserve: vi.fn(),
+      unreserve: vi.fn(),
+      reset: vi.fn(),
+    };
+    applySubagentLimit(
+      host as never,
+      capacity as unknown as Parameters<typeof applySubagentLimit>[1],
+      (() => null) as Parameters<typeof applySubagentLimit>[2],
+      routeOptions({
+        "subagent.model_map": '[{"from":"auto","to":""}]',
+        // 必须是可解析的逻辑模型：若代码错回落，applyDefaultModel 会真的注入它。
+        "subagent.default_model": "fast",
+      }),
+    );
+    const exec = execWith({ provider: "p", model: "auto" });
+    await getHandler()(exec, () => "ok");
+    // 空 to = 显式跟随父会话：连 default_model（本例可解析）也不注入。
+    expect(exec.arguments).toEqual({});
   });
 });

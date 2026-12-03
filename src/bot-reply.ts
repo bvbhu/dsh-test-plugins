@@ -26,9 +26,6 @@ import { renderMarkdownPages } from "./md-image.js";
 /** deliver_message 工具投递的消息认领前缀（防止工具投递的消息刷新次数）。 */
 export const TOOL_RPC_PREFIX = "as-one-tool:";
 
-/** 单次回复长度上限（QQ 文本消息安全余量）。 */
-export const MAX_REPLY_CHARS = 3000;
-
 /** 发送失败/被拒时的结构化结果。 */
 export interface ReplyResult {
 	ok: boolean;
@@ -112,9 +109,9 @@ export function wasDelivered(sessionId: string): boolean {
 /**
  * deliver_message 的发送入口：
  *   - 校验会话绑定存在（私聊/群聊路由均可）；
- *   - 校验次数（本回合未发送过）与长度（≤ MAX_REPLY_CHARS）；
+ *   - 校验次数（本回合未发送过）；
  *   - 成功发送后消耗次数。
- * 长度/未绑定被拒时**不**消耗次数（模型可修正后重试）。
+ * 未绑定/通道未就绪被拒时**不**消耗次数（模型可修正后重试）。
  */
 export async function tryDeliver(sessionId: string, text: string): Promise<ReplyResult> {
 	if (sessionId === "") return { ok: false, error: "无法确定当前会话" };
@@ -148,18 +145,13 @@ export async function tryDeliver(sessionId: string, text: string): Promise<Reply
 			return { ok: false, error: `❌ 回复转图片失败：${reason}（原文 ${body.length} 字，未发送，请重试或让模型精简）` };
 		}
 	} else {
-		if (body.length > MAX_REPLY_CHARS) {
-			return {
-				ok: false,
-				error: `回复超过 ${MAX_REPLY_CHARS} 字上限（${body.length} 字）：请精简后重发，或拆成多条短句只发最关键的一条`,
-			};
-		}
-		try {
-			await channel.send(route, body);
-		} catch (err) {
-			logger?.warn?.(`[as-one] bot-reply send failed (${sessionId}):`, err);
-			return { ok: false, error: `发送失败：${(err as Error).message ?? String(err)}` };
-		}
+		// build-verify 指出的死路清理：生产接线（bot-session-tools setReplyChannel）
+		// 总是同时提供 send + sendImage，文本分支生产不可达。用户口径是「一律转图片、
+		// 不做判断」，这里不留第二条静默文本通道——没 sendImage 就是通道未就绪，大声失败。
+		return {
+			ok: false,
+			error: "❌ 回复发送失败：QQ 通道未提供 sendImage（bot-channel 行未就绪），请重启 DSH",
+		};
 	}
 	delivered.set(sessionId, true);
 	return { ok: true };

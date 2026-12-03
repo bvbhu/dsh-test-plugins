@@ -1,9 +1,10 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRelay, probeDeliverMessageOfSession, QUOTE_GUIDE, type RelayAgents, type RelayEvent } from "./bot-relay.js";
 import { resetReplyState, setReplyChannel, tryDeliver } from "./bot-reply.js";
+import * as mdImageModule from "./md-image.js";
 
 const temps: string[] = [];
 
@@ -29,6 +30,9 @@ function writeBindings(dir: string, bindings: unknown[]): void {
 const SESSION = "session-relay-1";
 const PRIVATE_ID = "3187192488";
 
+/** 伪造的 PNG 字节（渲染被 mock）。 */
+const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
 function ev(e: unknown): RelayEvent {
 	return e as RelayEvent;
 }
@@ -50,15 +54,24 @@ function setup(
 	sent: string[];
 	steered: string[];
 	warns: string[];
+	imgs: unknown[];
 } {
 	const sent: string[] = [];
 	const steered: string[] = [];
 	const warns: string[] = [];
+	const imgs: unknown[] = [];
 	setReplyChannel({
 		send: async (_route, text) => {
 			sent.push(text);
 		},
+		// 用户 2026-12-03 09:24 定案：模型回复正文一律走 sendImage；这里补上图片通道，
+		// 否则 tryDeliver 会走「通道未提供 sendImage」大声失败分支（build-verify m12217 清理）。
+		sendImage: async (_route, png) => {
+			imgs.push(png);
+		},
 	});
+	// 渲染被 mock：这些用例只验证中继兜底/催复语义，不需要真实画布。
+	vi.spyOn(mdImageModule, "renderMarkdownPages").mockResolvedValue([PNG]);
 	const agent = {
 		steer: (message: unknown) => {
 			const text = (message as { content?: Array<{ text?: string }> })?.content?.[0]?.text ?? "";
@@ -71,7 +84,7 @@ function setup(
 		probeTools,
 		logger: logger ?? { warn: (...args: unknown[]) => { warns.push(String(args[0])); } },
 	});
-	return { relay, sent, steered, warns };
+	return { relay, sent, steered, warns, imgs };
 }
 
 function endTurn(relay: ReturnType<typeof createRelay>, sessionId: string): Promise<void> {
@@ -107,18 +120,20 @@ describe("bot-relay 兜底与催复指令（按档位）", () => {
 			{ route: `private:${PRIVATE_ID}`, session: SESSION, mode: "assistant" },
 		]);
 		process.env.AS_ONE_HOME = dir;
-		const { relay, sent, steered } = setup(dir);
+		const { relay, sent, steered, imgs } = setup(dir);
 
 		const ok = await relay.deliver(SESSION, { kind: "private", id: PRIVATE_ID }, "你好");
 		expect(ok).toBe(true);
 		const delivered = await tryDeliver(SESSION, "工具直发的回复");
 		expect(delivered.ok).toBe(true);
-		expect(sent).toEqual(["工具直发的回复"]);
+		// 工具直发正文一律转图片：走 sendImage，文本 send 不落字（deliver 本身不投文本）。
+		expect(imgs).toHaveLength(1);
+		expect(sent).toEqual([]);
 
 		await endTurn(relay, SESSION);
 
 		// 工具直发后：兜底跳过、催复跳过；steered 只有投递本身一条。
-		expect(sent).toEqual(["工具直发的回复"]);
+		expect(imgs).toHaveLength(1);
 		expect(steered).toHaveLength(1);
 	});
 
