@@ -763,18 +763,24 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).toContain("未命中映射时使用；留空则跟随父会话");
     expect(panelTs).toContain("已创建的子代理遇到首帧前 CAPACITY 时临时改用此模型；留空则不兜底");
     expect(panelTs).toContain("显式指定 &gt; 映射表 &gt; 默认模型 &gt; 跟随父会话");
-    // 三个键全部走 botDraft["subagent"] 草稿通道，底部保存统一落盘。
-    expect(panelTs).toContain('setBotValue("subagent", spec, JSON.stringify(next))');
-    expect(panelTs).toContain('setBotValue("subagent", defaultSpec, next)');
-    expect(panelTs).toContain('setBotValue("subagent", fallbackSpec, next)');
-    expect(panelTs).toContain('botDraft["subagent"]?.["subagent.default_model"]');
-    expect(panelTs).toContain('botDraft["subagent"]?.["subagent.fallback_model"]');
+    // 三个键全部走主设置草稿通道（lead m10639 修 bug：键在 SETTING_FIELDS，
+    // 早期误用 botSpec/botDraft 导致整卡 return null 不渲染），底部保存统一落盘。
+    expect(panelTs).toContain('setValue(sectionOf(spec), spec, JSON.stringify(next))');
+    expect(panelTs).toContain('setValue(sectionOf(defaultSpec), defaultSpec, next)');
+    expect(panelTs).toContain('setValue(sectionOf(fallbackSpec), fallbackSpec, next)');
+    expect(panelTs).toContain('draft[sectionOf(defaultSpec)]?.[defaultSpec.key]');
+    expect(panelTs).toContain('draft[sectionOf(fallbackSpec)]?.[fallbackSpec.key]');
+    expect(panelTs).toContain('const spec = specOf("subagent.model_map")');
+    expect(panelTs).not.toContain('botSpec("subagent.model_map")');
     // 行内设置：多行 textarea 直接编辑同一份 JSON（不引入第二真源）。
     const rowConfigTs = readFileSync(join(here, "..", "src", "client", "rowConfig.tsx"), "utf8");
     expect(rowConfigTs).toContain("export function SubagentRowConfig");
     expect(rowConfigTs).toContain('kind: "textarea"');
     expect(rowConfigTs).toContain('key: "subagent.model_map"');
     expect(rowConfigTs).toContain('t("rowConfig.modelMapHint")');
+    // 行内配置也改走主设置通道（lead m10639：早期写 bot_setting 后端读不到）。
+    expect(rowConfigTs).toContain("fetchPanelSettings()");
+    expect(rowConfigTs).toContain("savePanelSettings");
     // client 注册子代理行配置入口（key 与 cordis.patch.yml 的 as-one-subagent 一致）。
     const clientTs = readFileSync(join(here, "..", "src", "client.ts"), "utf8");
     expect(clientTs).toContain('["as-one-subagent", SubagentRowConfig]');
