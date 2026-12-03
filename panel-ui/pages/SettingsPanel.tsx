@@ -2200,17 +2200,27 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   }
 
   /**
-   * 子代理模型映射卡（用户 2026-12-03 09:53 定案 m12301）。
+   * 子代理卡（用户 2026-12-03 12:24 定案 m10569：m12301 映射卡升级）。
    *
-   * 语义：子代理创建时按**父会话当前模型**路由到指定逻辑模型。
-   * 四层优先级：显式 arguments.model > 本映射 > subagent.default_model > 跟随父会话。
-   * 唯一真源是 bot_setting 的 `subagent.model_map`（JSON 数组字符串），
-   * 本卡与 as-one-subagent 行内文本框共用该键，走 setBotValue 草稿通道，不引入第二真源。
+   * 三个键都在一张卡里（可视化，不出现裸 JSON 文本框）：
+   * - `subagent.default_model` —— 默认模型（下拉，留空 = 跟随父会话）
+   * - `subagent.fallback_model` —— 并发超限替代模型（下拉，留空 = 不兜底）
+   * - `subagent.model_map` —— 映射表（父会话模型 → 子代理模型，JSON 数组字符串）
+   *
+   * 优先级四层（src/components/subagent-model-map.ts / subagent-limit.ts 的
+   * applyDefaultModel 语义）：显式 arguments.model > 映射表 > 默认模型 > 跟随父会话。
+   * 唯一真源是 bot_setting，三处全部走 setBotValue("subagent", spec, value) 草稿
+   * 通道，底部「保存本页设置」统一落盘，不引入第二真源。
+   * default_model / fallback_model 在 constants 登记表没有 section 字段
+   * （只有 model_map 写了 section:"subagent"），草稿分区固定用字符串 "subagent"，
+   * 与 model_map 同区，botChangedPayload 的比对口径才对得上。
    * 右列只能选 as-one 逻辑模型（空值 = 跟随会话模型），裸 provider/model 会被后端丢弃。
    */
   function subagentModelMapCard(): React.JSX.Element | null {
     const spec = botSpec("subagent.model_map");
     if (spec === undefined) return null;
+    const defaultSpec = botSpec("subagent.default_model");
+    const fallbackSpec = botSpec("subagent.fallback_model");
     const raw = botDraft["subagent"]?.["subagent.model_map"] ?? "";
     // 宽容解析：草稿在编辑途中可能是半截 JSON；解析失败按空表渲染，不阻断页面。
     let rows: Array<{ from: string; to: string }> = [];
@@ -2241,10 +2251,16 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     const patch = (index: number, key: "from" | "to", value: string): void => {
       commit(rows.map((row, i) => (i === index ? { ...row, [key]: value } : row)));
     };
+    // 历史值（库里配的、但当前逻辑模型列表里没有）也要留在选项里，否则下拉框
+    // 会显示成空项「跟随父会话模型」，用户一保存就把配置抹了（同 miscSchedCard）。
+    const defaultValue = botDraft["subagent"]?.["subagent.default_model"] ?? "";
+    const fallbackValue = botDraft["subagent"]?.["subagent.fallback_model"] ?? "";
+    const modelOptions = (value: string): string[] =>
+      value === "" || names.includes(value) ? names : [value, ...names];
     return (
       <section key="subagent-model-map" className="card setting-card" id="bot-subagent-model-map">
         <div className="card-head">
-          <h2>子代理模型映射</h2>
+          <h2>子代理</h2>
           <button
             type="button"
             className="btn btn-sm"
@@ -2254,6 +2270,42 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
             ＋ 添加映射
           </button>
         </div>
+        {/* 默认模型：未命中映射时使用；留空则跟随父会话（用户 m10569 定案）。 */}
+        {defaultSpec !== undefined ? (
+          <React.Fragment key="default">
+            <span className="k">默认模型</span>
+            <span className="v">
+              <SettingsSelect
+                label="默认模型"
+                value={defaultValue}
+                busy={busy}
+                emptyLabel="跟随父会话模型"
+                popoverClassName="bot-popover"
+                options={modelOptions(defaultValue).map((name) => ({ value: name, label: labelOf(name) }))}
+                onChange={(next) => setBotValue("subagent", defaultSpec, next)}
+              />
+              <span className="hint subagent-hint">未命中映射时使用；留空则跟随父会话</span>
+            </span>
+          </React.Fragment>
+        ) : null}
+        {/* 并发超限替代模型：已创建的子代理首帧前 CAPACITY 时临时改用（用户 m10569 定案）。 */}
+        {fallbackSpec !== undefined ? (
+          <React.Fragment key="fallback">
+            <span className="k">并发超限替代模型</span>
+            <span className="v">
+              <SettingsSelect
+                label="并发超限替代模型"
+                value={fallbackValue}
+                busy={busy}
+                emptyLabel="不兜底"
+                popoverClassName="bot-popover"
+                options={modelOptions(fallbackValue).map((name) => ({ value: name, label: labelOf(name) }))}
+                onChange={(next) => setBotValue("subagent", fallbackSpec, next)}
+              />
+              <span className="hint subagent-hint">已创建的子代理遇到首帧前 CAPACITY 时临时改用此模型；留空则不兜底</span>
+            </span>
+          </React.Fragment>
+        ) : null}
         <ul className="rows model-map-rows">
           {rows.map((row, i) => (
             <li key={i} className="rowCard model-map-row">
@@ -2292,6 +2344,8 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
         {rows.length === 0 ? (
           <p className="hint model-map-empty">未配置时子代理一律跟随父会话模型。</p>
         ) : null}
+        {/* 优先级说明（只读小字）：把 applyDefaultModel 的四层语义显式写给用户。 */}
+        <p className="hint subagent-priority">显式指定 &gt; 映射表 &gt; 默认模型 &gt; 跟随父会话</p>
       </section>
     );
   }

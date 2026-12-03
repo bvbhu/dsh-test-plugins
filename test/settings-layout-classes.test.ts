@@ -749,16 +749,26 @@ describe("设置页长标签卡片布局类", () => {
     expect(css).toContain(".settings-suggestion-group {");
   });
 
-  it("子代理模型映射（m12301）：调度子页可视化卡 + 行内 JSON 文本框 + 设置项", () => {
+  it("子代理卡（m10569：三键齐入可视化卡）：调度子页 + 设置项 + 行内 JSON 文本框", () => {
     const constants = readFileSync(join(here, "..", "panel", "constants.ts"), "utf8");
     // 唯一真源设置项（str，JSON 数组字符串）。
     expect(constants).toContain('key: "subagent.model_map"');
-    // 调度子页可视化卡：左父模型 / 右逻辑模型 + 跟随空值 + 空表灰字。
+    // 调度子页可视化卡：标题「子代理」，默认/替代模型下拉 + 映射行列表 + 优先级说明。
     expect(panelTs).toContain("function subagentModelMapCard");
-    expect(panelTs).toContain("子代理模型映射");
+    expect(panelTs).toContain("子代理");
     expect(panelTs).toContain("未配置时子代理一律跟随父会话模型。");
     expect(panelTs).toContain('emptyLabel="跟随会话模型"');
+    expect(panelTs).toContain('emptyLabel="跟随父会话模型"');
+    expect(panelTs).toContain('emptyLabel="不兜底"');
+    expect(panelTs).toContain("未命中映射时使用；留空则跟随父会话");
+    expect(panelTs).toContain("已创建的子代理遇到首帧前 CAPACITY 时临时改用此模型；留空则不兜底");
+    expect(panelTs).toContain("显式指定 &gt; 映射表 &gt; 默认模型 &gt; 跟随父会话");
+    // 三个键全部走 botDraft["subagent"] 草稿通道，底部保存统一落盘。
     expect(panelTs).toContain('setBotValue("subagent", spec, JSON.stringify(next))');
+    expect(panelTs).toContain('setBotValue("subagent", defaultSpec, next)');
+    expect(panelTs).toContain('setBotValue("subagent", fallbackSpec, next)');
+    expect(panelTs).toContain('botDraft["subagent"]?.["subagent.default_model"]');
+    expect(panelTs).toContain('botDraft["subagent"]?.["subagent.fallback_model"]');
     // 行内设置：多行 textarea 直接编辑同一份 JSON（不引入第二真源）。
     const rowConfigTs = readFileSync(join(here, "..", "src", "client", "rowConfig.tsx"), "utf8");
     expect(rowConfigTs).toContain("export function SubagentRowConfig");
@@ -768,9 +778,11 @@ describe("设置页长标签卡片布局类", () => {
     // client 注册子代理行配置入口（key 与 cordis.patch.yml 的 as-one-subagent 一致）。
     const clientTs = readFileSync(join(here, "..", "src", "client.ts"), "utf8");
     expect(clientTs).toContain('["as-one-subagent", SubagentRowConfig]');
-    // CSS：映射行横排 + 空态说明。
+    // CSS：映射行横排 + 空态说明 + 子代理卡小字。
     expect(css).toContain(".model-map-line {");
     expect(css).toContain(".model-map-empty {");
+    expect(css).toContain(".subagent-hint {");
+    expect(css).toContain(".subagent-priority {");
   });
 
   it("面板新增绑定（lead m10128 / 用户 2026-12-03 定案）：目标选择器 + 会话二选一 + 档位", () => {

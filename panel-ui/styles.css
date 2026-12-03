@@ -2310,6 +2310,14 @@ body {
 .model-map-empty {
   margin: 8px 0 0;
 }
+/* 子代理卡（用户 m10569 定案）：下拉下方的行为说明小字 + 卡底优先级说明。 */
+.subagent-hint {
+  display: block;
+  margin-top: 4px;
+}
+.subagent-priority {
+  margin-top: 8px;
+}
 
 /* 一条规则 = 常展开的一行:⠿ + 供应商 + 模型 + 到期 + 时段 + 删除。 */
 .ruleRowCard {
