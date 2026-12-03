@@ -4967,6 +4967,7 @@ body {
   white-space: nowrap;
   font-size: 13px;
   color: var(--text);
+  flex: 1 1 auto;
 }
 /* 会话 ID 很长，只读行里保持等宽字体便于核对。 */
 .binding-readonly-cell:nth-child(2) .binding-readonly-value {

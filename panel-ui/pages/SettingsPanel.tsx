@@ -504,7 +504,9 @@ const BINDING_MODE_OPTIONS: Array<{ value: string; label: string }> = [
 ];
 
 /** 复制小按钮（任务 B，lead m09058）：navigator.clipboard 优先，失败降级
- *  document.execCommand；成功后 1.2 秒内按钮文案变「已复制」。 */
+ *  document.execCommand；成功后 1.2 秒内按钮文案变「已复制」。
+ *  静止文案统一为「复制id」（用户 2026-12-03 07:56 明确要求）——复制的确实是
+ *  完整 id/值（完整 route、sessionId、openid、master_key），按钮文案说清「id」。 */
 function CopyButton(props: { value: string; onError?: (message: string) => void }): React.JSX.Element {
   const [copied, setCopied] = React.useState(false);
   const timerRef = React.useRef<number | undefined>(undefined);
@@ -546,10 +548,10 @@ function CopyButton(props: { value: string; onError?: (message: string) => void 
     <button
       type="button"
       className={copied ? "copy-btn is-copied" : "copy-btn"}
-      title="复制完整值"
+      title="复制完整 id"
       onClick={() => void copy()}
     >
-      {copied ? "已复制" : "复制"}
+      {copied ? "已复制" : "复制id"}
     </button>
   );
 }
@@ -1135,7 +1137,12 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
       // 也不是「刷了全失败」；failed>0 是部分/全部失败；两者都成功且 refreshed===0
       // 才是真的没有可刷的行。
       if (!r.ok) {
-        setIdentityMsg("后端未接入昵称刷新（botIdentityRefresh 未注入），本次未刷新任何昵称");
+        // 后端 ok=false 会带具体原因（如「通道未接入（bot-channel 行未加载）」），
+        // 有 error 就原文透出；缺省才回落写死文案（lead m10509 B）。
+        const detail = r.error?.trim();
+        setIdentityMsg(detail !== undefined && detail !== ""
+          ? detail
+          : "后端未接入昵称刷新（botIdentityRefresh 未注入），本次未刷新任何昵称");
         setIdentityRefreshing(false);
         return;
       }

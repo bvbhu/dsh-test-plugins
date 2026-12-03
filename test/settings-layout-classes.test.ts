@@ -526,6 +526,9 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).toContain("if (!r.ok)");
     expect(panelTs).toContain("后端未接入昵称刷新");
     expect(panelTs).toContain("已刷新 0 个昵称（名单为空或均已是最新）");
+    // ok:false 时后端 error 原文优先（lead m10509 B），空/缺失才回落写死文案。
+    expect(panelTs).toContain("const detail = r.error?.trim()");
+    expect(panelTs).toContain("detail !== undefined && detail !== \"\"");
     expect(apiTs).toContain("refreshBotIdentities");
     expect(apiTs).toContain("BotIdentityRefreshResult");
     // 未绑定时显示「未绑定」，不显示空串。
@@ -613,6 +616,8 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).toContain("<CopyButton value={row.route}");
     expect(panelTs).toContain("<CopyButton value={session}");
     expect(panelTs).toContain("function CopyButton");
+    // 复制按钮统一文案「复制id」（用户 2026-12-03 07:56，组件内一处定义）。
+    expect(panelTs).toContain('{copied ? "已复制" : "复制id"}');
     expect(css).toContain(".binding-readonly-value-row {");
     expect(css).toContain(".binding-readonly-secondary {");
     expect(css).toContain(".copy-btn {");
