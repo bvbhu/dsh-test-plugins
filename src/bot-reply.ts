@@ -22,6 +22,7 @@ import {
 } from "./bot-bindings.js";
 import type { BotBinding } from "./bot-bindings.js";
 import { renderMarkdownPages } from "./md-image.js";
+import { shouldRenderReplyImage } from "./reply-image.js";
 
 /** deliver_message 工具投递的消息认领前缀（防止工具投递的消息刷新次数）。 */
 export const TOOL_RPC_PREFIX = "as-one-tool:";
@@ -42,7 +43,8 @@ export interface ReplyChannel {
 	 */
 	send(route: RelayRoute, text: string, opts?: { replyTo?: "auto" | "none" | { msgId: string } }): Promise<void>;
 	/**
-	 * 模型回复正文专用：一律渲染成图片发送（用户 2026-12-03 09:24 定案）。
+	 * 模型回复正文专用：除「无格式纯文字且 ≤200 字」外的正文渲染成图片发送
+	 * （用户 2026-12-03 09:24 定案「一律转图」，11:50 调整为短纯文字直接发文字）。
 	 * 只由 tryDeliver 调用；控制器回执（#绑定 等）走 send，不经此路。
 	 */
 	sendImage?(route: RelayRoute, png: Uint8Array): Promise<unknown>;
@@ -129,10 +131,17 @@ export async function tryDeliver(sessionId: string, text: string): Promise<Reply
 		return { ok: false, error: "QQ 通道未就绪（插件行未挂载），发送失败" };
 	}
 	const route = { kind: target.kind, id: target.id };
-	// 用户 2026-12-03 09:24 最终定案：**所有模型回复正文一律转图片**，不做
-	// Markdown/长度/档位/绑定判断；空回复走原有逻辑（上面 body==="" 已拦）。
-	// 控制器短回执（#绑定 等）不经 tryDeliver，保持文本。
-	if (channel.sendImage) {
+	// 用户 2026-12-03 09:24 定案「一律转图」→ 11:50 调整为：**无格式纯文字且 ≤200 字直接输出
+	// 文字**，其它一切（Markdown 特征或超长）转图片；空回复走原有逻辑（上面 body==="" 已拦）。
+	// 控制器短回执（#绑定 等）不经 tryDeliver，保持文本。阈值常量在 src/reply-image.ts。
+	const decision = shouldRenderReplyImage(body);
+	if (decision.image) {
+		if (!channel.sendImage) {
+			return {
+				ok: false,
+				error: "❌ 回复发送失败：QQ 通道未提供 sendImage（bot-channel 行未就绪），请重启 DSH",
+			};
+		}
 		try {
 			const pngs = await renderMarkdownPages(body, { width: 760, maxHeight: 3600 });
 			if (pngs.length === 0) throw new Error("渲染结果为空");
@@ -145,13 +154,20 @@ export async function tryDeliver(sessionId: string, text: string): Promise<Reply
 			return { ok: false, error: `❌ 回复转图片失败：${reason}（原文 ${body.length} 字，未发送，请重试或让模型精简）` };
 		}
 	} else {
-		// build-verify 指出的死路清理：生产接线（bot-session-tools setReplyChannel）
-		// 总是同时提供 send + sendImage，文本分支生产不可达。用户口径是「一律转图片、
-		// 不做判断」，这里不留第二条静默文本通道——没 sendImage 就是通道未就绪，大声失败。
-		return {
-			ok: false,
-			error: "❌ 回复发送失败：QQ 通道未提供 sendImage（bot-channel 行未就绪），请重启 DSH",
-		};
+		// 短纯文字直接走文本通道。≤REPLY_IMAGE_MIN_CHARS(200) 的文本不可能超过 3000 字，
+		// 文本路径不需要长度上限保护；若将来阈值调大，记得回来补上限（用户 m12816 提示）。
+		if (!channel.send) {
+			return {
+				ok: false,
+				error: "❌ 回复发送失败：QQ 通道未提供 send（bot-channel 行未就绪），请重启 DSH",
+			};
+		}
+		try {
+			await channel.send(route, body);
+		} catch (err) {
+			logger?.warn?.(`[as-one] bot-reply send failed (${sessionId}):`, err);
+			return { ok: false, error: `发送失败：${(err as Error).message ?? String(err)}` };
+		}
 	}
 	delivered.set(sessionId, true);
 	return { ok: true };

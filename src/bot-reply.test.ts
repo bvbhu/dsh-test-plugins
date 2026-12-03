@@ -39,35 +39,29 @@ describe("bot-reply 次数与路由限制", () => {
 		]);
 		process.env.AS_ONE_HOME = dir;
 
-		const sent: Array<{ kind: string; id: string }> = [];
+		const sent: Array<{ kind: string; id: string; text: string }> = [];
 		setReplyChannel({
-			send: async () => {},
-			sendImage: async (route) => {
-				sent.push({ kind: route.kind, id: route.id });
+			send: async (route, text) => {
+				sent.push({ kind: route.kind, id: route.id, text });
 			},
 		});
-		const md = await import("./md-image.js");
-		const spy = vi.spyOn(md, "renderMarkdownPages").mockResolvedValue([PNG]);
-		try {
-			const first = await tryDeliver("session-reply-1", "第一条回复");
-			expect(first.ok).toBe(true);
-			expect(sent).toEqual([{ kind: "private", id: PRIVATE_ID }]);
-			expect(wasDelivered("session-reply-1")).toBe(true);
+		// 短纯文字走文本通道（11:50 定案），这里只验证次数/刷新机制。
+		const first = await tryDeliver("session-reply-1", "第一条回复");
+		expect(first.ok).toBe(true);
+		expect(sent).toEqual([{ kind: "private", id: PRIVATE_ID, text: "第一条回复" }]);
+		expect(wasDelivered("session-reply-1")).toBe(true);
 
-			const second = await tryDeliver("session-reply-1", "第二条回复");
-			expect(second.ok).toBe(false);
-			expect(second.error).toContain("已发送过一次");
-			expect(sent).toHaveLength(1);
+		const second = await tryDeliver("session-reply-1", "第二条回复");
+		expect(second.ok).toBe(false);
+		expect(second.error).toContain("已发送过一次");
+		expect(sent).toHaveLength(1);
 
-			// 新的用户消息刷新次数
-			onUserMessage("session-reply-1");
-			expect(wasDelivered("session-reply-1")).toBe(false);
-			const third = await tryDeliver("session-reply-1", "新消息后的回复");
-			expect(third.ok).toBe(true);
-			expect(sent).toHaveLength(2);
-		} finally {
-			spy.mockRestore();
-		}
+		// 新的用户消息刷新次数
+		onUserMessage("session-reply-1");
+		expect(wasDelivered("session-reply-1")).toBe(false);
+		const third = await tryDeliver("session-reply-1", "新消息后的回复");
+		expect(third.ok).toBe(true);
+		expect(sent).toHaveLength(2);
 	});
 
 	it("群聊绑定：允许通过工具发送（群聊回复同样走工具）", async () => {
@@ -77,22 +71,15 @@ describe("bot-reply 次数与路由限制", () => {
 		]);
 		process.env.AS_ONE_HOME = dir;
 
-		const sent: Array<{ kind: string; id: string }> = [];
+		const sent: Array<{ kind: string; id: string; text: string }> = [];
 		setReplyChannel({
-			send: async () => {},
-			sendImage: async (route) => {
-				sent.push({ kind: route.kind, id: route.id });
+			send: async (route, text) => {
+				sent.push({ kind: route.kind, id: route.id, text });
 			},
 		});
-		const md = await import("./md-image.js");
-		const spy = vi.spyOn(md, "renderMarkdownPages").mockResolvedValue([PNG]);
-		try {
-			const result = await tryDeliver("session-reply-2", "发到群里");
-			expect(result.ok).toBe(true);
-			expect(sent).toEqual([{ kind: "group", id: GROUP_ID }]);
-		} finally {
-			spy.mockRestore();
-		}
+		const result = await tryDeliver("session-reply-2", "发到群里");
+		expect(result.ok).toBe(true);
+		expect(sent).toEqual([{ kind: "group", id: GROUP_ID, text: "发到群里" }]);
 	});
 
 	it("未绑定会话：拒绝发送并提示检查绑定表", async () => {
@@ -118,32 +105,25 @@ describe("bot-reply 次数与路由限制", () => {
 
 		const sent: string[] = [];
 		setReplyChannel({
-			send: async () => {},
-			sendImage: async (_r) => {
-				sent.push("img");
+			send: async (_r, text) => {
+				sent.push(text);
 			},
 		});
-		const md = await import("./md-image.js");
-		const spy = vi.spyOn(md, "renderMarkdownPages").mockResolvedValue([PNG]);
-		try {
-			const first = await tryDeliver("session-reply-4", "第一次");
-			expect(first.ok).toBe(true);
-			// 工具自己投的 as-one-tool: 消息 → 不刷新（delivered 保持 true）
-			onUserMessage("session-reply-4", "as-one-tool:def");
-			expect(wasDelivered("session-reply-4")).toBe(true);
-			// 插件自己投的 as-one-bot: 消息 → 刷新（delivered 复位）
-			onUserMessage("session-reply-4", "as-one-bot:abc");
-			expect(wasDelivered("session-reply-4")).toBe(false);
-			// 刷新后还能再发一次
-			const second = await tryDeliver("session-reply-4", "第二次");
-			expect(second.ok).toBe(true);
-			expect(sent).toHaveLength(2);
-		} finally {
-			spy.mockRestore();
-		}
+		const first = await tryDeliver("session-reply-4", "第一次");
+		expect(first.ok).toBe(true);
+		// 工具自己投的 as-one-tool: 消息 → 不刷新（delivered 保持 true）
+		onUserMessage("session-reply-4", "as-one-tool:def");
+		expect(wasDelivered("session-reply-4")).toBe(true);
+		// 插件自己投的 as-one-bot: 消息 → 刷新（delivered 复位）
+		onUserMessage("session-reply-4", "as-one-bot:abc");
+		expect(wasDelivered("session-reply-4")).toBe(false);
+		// 刷新后还能再发一次
+		const second = await tryDeliver("session-reply-4", "第二次");
+		expect(second.ok).toBe(true);
+		expect(sent).toHaveLength(2);
 	});
 
-	it("通道只提供 sendImage 缺失（bot-channel 行未就绪）：大声失败、不消耗次数", async () => {
+	it("转图片路径缺 sendImage（bot-channel 行未就绪）：大声失败、不消耗次数", async () => {
 		const dir = mkTmp();
 		writeBindings(dir, [
 			{ route: `private:${PRIVATE_ID}`, session: "session-reply-noimg", mode: "chat" },
@@ -152,7 +132,8 @@ describe("bot-reply 次数与路由限制", () => {
 
 		const send = vi.fn(async () => {});
 		setReplyChannel({ send });
-		const result = await tryDeliver("session-reply-noimg", "没有图片通道");
+		// 带 Markdown 特征 → 判 image:true，缺 sendImage 即大声失败（短纯文字会走文本通道）。
+		const result = await tryDeliver("session-reply-noimg", "# 标题");
 		expect(result.ok).toBe(false);
 		expect(result.error).toContain("QQ 通道未提供 sendImage");
 		expect(result.error).toContain("请重启 DSH");
@@ -160,7 +141,41 @@ describe("bot-reply 次数与路由限制", () => {
 		expect(wasDelivered("session-reply-noimg")).toBe(false);
 	});
 
-	it("模型回复一律转图片：sendImage 一次、不调文本 send（用户 2026-12-03 09:24 定案）", async () => {
+	it("短纯文字（≤200 无格式）→ 直接走文本 send，sendImage 零调用（11:50 定案）", async () => {
+		const dir = mkTmp();
+		writeBindings(dir, [{ route: `private:${PRIVATE_ID}`, session: "session-reply-text", mode: "chat" }]);
+		process.env.AS_ONE_HOME = dir;
+
+		const send = vi.fn(async () => {});
+		const sendImage = vi.fn(async () => ({ messageId: "img" }));
+		setReplyChannel({ send, sendImage });
+		const result = await tryDeliver("session-reply-text", "好的，马上处理");
+		expect(result.ok).toBe(true);
+		expect(send).toHaveBeenCalledTimes(1);
+		expect(sendImage).not.toHaveBeenCalled();
+		expect(wasDelivered("session-reply-text")).toBe(true);
+	});
+
+	it("长纯文本（>200 字）→ 转图片，文本 send 零调用（11:50 定案）", async () => {
+		const dir = mkTmp();
+		writeBindings(dir, [{ route: `private:${PRIVATE_ID}`, session: "session-reply-long", mode: "chat" }]);
+		process.env.AS_ONE_HOME = dir;
+		const send = vi.fn(async () => {});
+		const sendImage = vi.fn(async () => ({ messageId: "img" }));
+		setReplyChannel({ send, sendImage });
+		const md = await import("./md-image.js");
+		const spy = vi.spyOn(md, "renderMarkdownPages").mockResolvedValue([PNG]);
+		try {
+			const result = await tryDeliver("session-reply-long", "字".repeat(201));
+			expect(result.ok).toBe(true);
+			expect(sendImage).toHaveBeenCalledTimes(1);
+			expect(send).not.toHaveBeenCalled();
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	it("带 Markdown 特征 → 转图片：sendImage 一次、不调文本 send（09:24/11:50 定案）", async () => {
 		const dir = mkTmp();
 		writeBindings(dir, [{ route: `private:${PRIVATE_ID}`, session: "session-reply-img", mode: "chat" }]);
 		process.env.AS_ONE_HOME = dir;
@@ -191,10 +206,12 @@ describe("bot-reply 次数与路由限制", () => {
 		const md = await import("./md-image.js");
 		const spy = vi.spyOn(md, "renderMarkdownPages").mockRejectedValue(new Error("缺少依赖 @napi-rs/canvas"));
 		try {
-			const result = await tryDeliver("session-reply-fail", "原文内容 123");
+			// 带 Markdown 特征 → 判 image:true，渲染失败大声报错（不回落文字）。
+			const body = "# 渲染失败测试原文";
+			const result = await tryDeliver("session-reply-fail", body);
 			expect(result.ok).toBe(false);
 			expect(result.error).toContain("❌ 回复转图片失败：缺少依赖 @napi-rs/canvas");
-			expect(result.error).toContain(`原文 ${"原文内容 123".length} 字，未发送`);
+			expect(result.error).toContain(`原文 ${body.length} 字，未发送`);
 			expect(result.error!.length).toBeLessThanOrEqual(300);
 			expect(send).not.toHaveBeenCalled();
 			expect(sendImage).not.toHaveBeenCalled();

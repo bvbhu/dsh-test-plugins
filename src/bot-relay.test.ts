@@ -124,9 +124,9 @@ describe("bot-relay 兜底与催复指令（按档位）", () => {
 
 		const ok = await relay.deliver(SESSION, { kind: "private", id: PRIVATE_ID }, "你好");
 		expect(ok).toBe(true);
-		const delivered = await tryDeliver(SESSION, "工具直发的回复");
+		const delivered = await tryDeliver(SESSION, "# 工具直发的回复");
 		expect(delivered.ok).toBe(true);
-		// 工具直发正文一律转图片：走 sendImage，文本 send 不落字（deliver 本身不投文本）。
+		// 工具直发正文带 Markdown → 判 image:true，走 sendImage，文本 send 不落字。
 		expect(imgs).toHaveLength(1);
 		expect(sent).toEqual([]);
 
