@@ -109,6 +109,7 @@ import {
   parseStoredNotifyTargets,
   renderNotifyTargets,
 } from "./bot-notify-binding.js";
+import { renderMarkdownPages } from "./md-image.js";
 import {
   asOneHome,
   BINDINGS_ENV,
@@ -726,6 +727,40 @@ export function apply(ctx: Context): void {
         return title !== "" ? title : id;
       };
       /**
+       * #总结（用户 2026-12-03 08:20 定案）：会话日志最后一条 assistant 正文。
+       * sessionQuery 由 bot-session-tools 行 inject，本行没有静态依赖——用字符串 get
+       * 惰性取（行隔离扫描只禁 row↔row import，不禁宿主服务查询）。
+       */
+      const sessionQueryOf = (): { readSession(id: string): Promise<{ events: unknown[] }> } | undefined => {
+        try {
+          return (ctx as unknown as { get(name: string): unknown }).get("sessionQuery") as
+            | { readSession(id: string): Promise<{ events: unknown[] }> }
+            | undefined;
+        } catch {
+          return undefined;
+        }
+      };
+      const textPartsOf = (content: unknown): string =>
+        Array.isArray(content)
+          ? content
+              .filter((p): p is { type: string; text?: string } => typeof p === "object" && p !== null)
+              .filter((p) => p.type === "text")
+              .map((p) => (typeof p.text === "string" ? p.text : ""))
+              .join("")
+          : "";
+      const lastAssistantTextOf = (events: unknown[]): string => {
+        for (let i = events.length - 1; i >= 0; i--) {
+          const ev = events[i];
+          if (!ev || typeof ev !== "object") continue;
+          if ((ev as { type?: unknown }).type !== "assistant/message") continue;
+          const text = textPartsOf((ev as { data?: { message?: { content?: unknown } } }).data?.message?.content).trim();
+          if (text !== "") return text;
+        }
+        return "";
+      };
+      /** #总结 同时只处理一条（防重复点击刷屏/并发渲染打满 CPU）。 */
+      let summaryBusy = false;
+      /**
        * 精确完整 session id 校验（用户 2026-12-01 12:50 定案 ask A）：
        * 只接受 DSH `sessions` 目录里逐字存在的 id；标题/前缀一律拒绝，
        * 不再用 searchSessions/resolveSessionRef 的模糊匹配。
@@ -844,6 +879,68 @@ export function apply(ctx: Context): void {
         // 主人身份永远按「人」算 = 发指令者的 openid（frame.userId）；群聊里那是
         // member_openid，不是 group_openid。路由登记仍用 route id（群=group_openid）。
         const actorId = String(frame.userId || frame.targetId || "");
+
+        // #总结（用户 2026-12-03 08:20 定案）：Markdown 渲染成图片；
+        // 用户 2026-12-03 08:34 定案：**不做文本回落，全部大声失败**（错误含真实原因）。
+        // 只有主人可用；带参可指定完整 session id，不带参用当前路由绑定。
+        if (cmd.kind === "summary") {
+          if (ownerOpenId() === "" || !isOwner(actorId)) {
+            commandReply(route, "⛔ 仅主人可操作");
+            return true;
+          }
+          if (summaryBusy) {
+            commandReply(route, "⏳ 上一条总结还在生成，请稍后再试");
+            return true;
+          }
+          const ref = cmd.ref.trim();
+          const sessionId = ref !== "" && exactSessionId(ref)
+            ? ref
+            : ref === ""
+              ? parseBindingsSafe().find((b) => b.route === routeKey)?.session ?? ""
+              : "";
+          if (sessionId === "") {
+            commandReply(route, ref === "" ? "⚠️ 当前路由未绑定会话，请发 #总结 <完整 session id>" : "⚠️ 未找到该完整 session id");
+            return true;
+          }
+          summaryBusy = true;
+          void (async () => {
+            try {
+              const engine = sessionQueryOf();
+              if (!engine) throw new Error("会话查询服务未就绪");
+              const snapshot = await engine.readSession(sessionId);
+              const summary = lastAssistantTextOf(snapshot.events ?? []);
+              if (summary === "") throw new Error("该会话暂无助手回复");
+              const title = sessionLabelOf(sessionId);
+              // 助手正文本身可能已经是 Markdown（#总结 按 Markdown 渲染成图，
+              // 用户 2026-12-03 08:30 定案）；标题由渲染器画在每张顶部。
+              const pngs = await renderMarkdownPages(summary, {
+                width: 760,
+                maxHeight: 3600,
+                title: `会话总结：${title}`,
+              });
+              if (pngs.length === 0) throw new Error("渲染结果为空");
+              const bot = channel;
+              if (!bot?.sendImage) throw new Error("QQ 通道未就绪（无法发送图片）");
+              for (const png of pngs) await bot.sendImage(route, png);
+              commandReply(route, "📄 已生成会话总结图片");
+            } catch (err) {
+              // 用户 2026-12-03 08:34 定案：全部大声失败，四类错误文案含真实原因。
+              const reason = err instanceof Error ? err.message : String(err);
+              ctx.logger?.warn?.("[as-one] #总结 失败:", reason);
+              const unavailable = reason.includes("缺少依赖")
+                ? `❌ 会话总结图片渲染不可用：${reason}`
+                : reason.includes("未找到可用中文字体") || reason.includes("字体注册失败")
+                  ? `❌ 会话总结图片渲染不可用：${reason}`
+                  : reason.includes("发送失败") || reason.includes("QQ 通道未就绪")
+                    ? `❌ 会话总结图片发送失败：${reason}`
+                    : `❌ 会话总结图片渲染失败：${reason}`;
+              commandReply(route, unavailable);
+            } finally {
+              summaryBusy = false;
+            }
+          })();
+          return true;
+        }
         // batch5 §A1（用户 2026-12-01 晚间定案）：群里 `#绑定` 不再校验发指令者是不是
         // 主人（member_openid 与私聊 user_openid 不同源，无法判断），改为向主人私聊
         // 推确认请求；主人回复非拒绝词才写入。已绑定的群拒绝再绑。

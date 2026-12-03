@@ -81,7 +81,7 @@ interface FakeCtx {
 }
 
 /** 极简 Context 替身：core（bot_setting 读）+ effect/provide/emit/logger 捕获。 */
-function fakeCtx(settings: Record<string, string> = {}, existingStore?: Map<string, string>): FakeCtx {
+function fakeCtx(settings: Record<string, string> = {}, existingStore?: Map<string, string>, extraServices: Record<string, unknown> = {}): FakeCtx {
 	const provided: Record<string, unknown> = {};
 	const emitted: unknown[] = [];
 	const warns: string[] = [];
@@ -120,7 +120,8 @@ function fakeCtx(settings: Record<string, string> = {}, existingStore?: Map<stri
 			},
 			debug: (): void => {},
 		},
-		get: (name: string): unknown => (name === "asOneCore" ? core : undefined),
+		get: (name: string): unknown =>
+			name === "asOneCore" ? core : name === "sessionQuery" ? extraServices[name] : undefined,
 		effect: (fn: () => unknown): Promise<() => void> =>
 			Promise.resolve(fn()).then((dispose) => {
 				disposers.push(() => (dispose as (() => void) | undefined)?.());
@@ -407,15 +408,20 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 	const API_KEY = "sk-test-key-998877";
 
 	/** 就绪通道 + 可写 setting + 临时绑定表 + 发送捕获。 */
-	async function ready(settings: Record<string, string> = {}) {
+	async function ready(settings: Record<string, string> = {}, extraServices: Record<string, unknown> = {}) {
 		const home = mkdtempSync(join(tmpdir(), "as-one-bind-"));
 		temps.push(home);
 		const bindingsFile = join(home, "bot-bindings.json");
 		writeFileSync(bindingsFile, JSON.stringify({ bindings: [] }), "utf8");
 		process.env.AS_ONE_BOT_BINDINGS = bindingsFile;
+		// #总结 带参走 exactSessionId：需要 sessions/<slug>/<id> 逐字存在。
+		// 只在调用方没自带 DSH_HOME 时设置（绑定用例会自带一套 session 目录）。
+		mkdirSync(join(home, "sessions", "default"), { recursive: true });
+		writeFileSync(join(home, "sessions", "default", "session-1"), "", "utf8");
+		if (!process.env.DSH_HOME) process.env.DSH_HOME = home;
 		invalidateBindingsCache();
 
-		const { ctx, provided, emitted, warns, dispose, settings: store } = fakeCtx({ ...CREDS, ...settings });
+		const { ctx, provided, emitted, warns, dispose, settings: store } = fakeCtx({ ...CREDS, ...settings }, undefined, extraServices);
 		apply(ctx);
 		const channel = provided["asOneBotChannel"] as {
 			send(t: { kind: "private" | "group"; id: string }, text: string): Promise<void>;
@@ -433,7 +439,10 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 		channel.send = async (target, text) => {
 			sent.push({ target, text });
 		};
-		return { sock, sent, emitted, warns, store, bindingsFile, dispose };
+		const channelFull = channel as typeof channel & {
+			sendImage(t: { kind: "private" | "group"; id: string }, png: Uint8Array): Promise<{ messageId?: string }>;
+		};
+		return { sock, sent, channelFull, emitted, warns, store, bindingsFile, dispose };
 	}
 
 	it("未认主：私聊 #绑定 带正确 key → 成为主人并登记目标，不进 LLM；key 不进日志/回执", async () => {
@@ -665,6 +674,105 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 			expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(0);
 		} finally {
 			restore();
+		}
+	});
+
+	/** #总结 用：就绪通道 + 当前私聊路由已绑定 session-1（不带参走绑定表）。 */
+	async function summaryReady(extraServices: Record<string, unknown>) {
+		const f = await ready({ "bot.owner.openid": OPEN_USER }, extraServices);
+		writeFileSync(
+			f.bindingsFile,
+			JSON.stringify({ bindings: [{ route: "private:" + OPEN_USER, session: "session-1", mode: "personal-assistant", wakeWords: [], schedule: null }] }),
+			"utf8",
+		);
+		invalidateBindingsCache();
+		return f;
+	}
+
+	it("#总结 成功：渲染 Markdown → sendImage 1 次 + 一句文字回执（用户 m11024/m11153 定案）", async () => {
+		const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+		const imageSpy = vi.fn(async () => ({ messageId: "img-1" }));
+		const readSession = vi.fn(async () => ({
+			events: [{ type: "assistant/message", data: { message: { content: [{ type: "text", text: "# 标题\n正文" }] } } }],
+		}));
+		const f = await summaryReady({ sessionQuery: { readSession } });
+		f.channelFull.sendImage = imageSpy;
+		// 本机未装 @napi-rs/canvas 时真实渲染会大声失败；此处用 spy 固定「渲染成功」分支。
+		const pagesSpy = vi
+			.spyOn(await import("./md-image.js"), "renderMarkdownPages")
+			.mockResolvedValue([png]);
+		try {
+			f.sock.message({
+				op: 0,
+				t: "C2C_MESSAGE_CREATE",
+				s: 2,
+				d: { content: "#总结", author: { user_openid: OPEN_USER } },
+			});
+			await vi.waitFor(() => expect(imageSpy).toHaveBeenCalledTimes(1));
+			expect(readSession).toHaveBeenCalledWith("session-1");
+			await vi.waitFor(() => expect(f.sent.some((s) => s.text.includes("会话总结图片"))).toBe(true));
+			expect(f.sent.every((s) => !s.text.includes("# 标题"))).toBe(true);
+			f.dispose();
+		} finally {
+			pagesSpy.mockRestore();
+		}
+	});
+
+	it("#总结 分页：3 张图片，末张带截断标记（用户 2026-12-03 定案）", async () => {
+		const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+		const imageSpy = vi.fn(async () => ({ messageId: "img" }));
+		const f = await summaryReady({
+			sessionQuery: {
+				readSession: async () => ({
+					events: [{ type: "assistant/message", data: { message: { content: [{ type: "text", text: "很长的内容" }] } } }],
+				}),
+			},
+		});
+		f.channelFull.sendImage = imageSpy;
+		// 分页分支用 spy 覆盖 renderMarkdownPages（避免依赖真实原生模块）。
+		const pagesSpy = vi
+			.spyOn(await import("./md-image.js"), "renderMarkdownPages")
+			.mockResolvedValue([png, png, png]);
+		try {
+			f.sock.message({
+				op: 0,
+				t: "C2C_MESSAGE_CREATE",
+				s: 2,
+				d: { content: "#总结", author: { user_openid: OPEN_USER } },
+			});
+			await vi.waitFor(() => expect(imageSpy).toHaveBeenCalledTimes(3));
+			expect(f.sent.some((s) => s.text.includes("会话总结图片"))).toBe(true);
+			f.dispose();
+		} finally {
+			pagesSpy.mockRestore();
+		}
+	});
+
+	it("#总结 失败：大声回明确错误（不做文本回落，用户 2026-12-03 08:34 定案）", async () => {
+		const f = await summaryReady({
+			sessionQuery: {
+				readSession: async () => ({
+					events: [{ type: "assistant/message", data: { message: { content: [{ type: "text", text: "正文" }] } } }],
+				}),
+			},
+		});
+		const pagesSpy = vi
+			.spyOn(await import("./md-image.js"), "renderMarkdownPages")
+			.mockRejectedValue(new Error("缺少依赖 @napi-rs/canvas（请重装插件依赖后重启 DSH）"));
+		try {
+			f.sock.message({
+				op: 0,
+				t: "C2C_MESSAGE_CREATE",
+				s: 2,
+				d: { content: "#总结", author: { user_openid: OPEN_USER } },
+			});
+			await vi.waitFor(() =>
+				expect(f.sent.some((s) => s.text.includes("❌ 会话总结图片渲染不可用：缺少依赖 @napi-rs/canvas"))).toBe(true),
+			);
+			expect(f.sent.some((s) => s.text.includes("图片渲染不可用，已按文本分条发出"))).toBe(false);
+			f.dispose();
+		} finally {
+			pagesSpy.mockRestore();
 		}
 	});
 

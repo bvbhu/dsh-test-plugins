@@ -21,6 +21,7 @@ import {
 	targetOfRoute,
 } from "./bot-bindings.js";
 import type { BotBinding } from "./bot-bindings.js";
+import { renderMarkdownPages } from "./md-image.js";
 
 /** deliver_message 工具投递的消息认领前缀（防止工具投递的消息刷新次数）。 */
 export const TOOL_RPC_PREFIX = "as-one-tool:";
@@ -43,6 +44,11 @@ export interface ReplyChannel {
 	 * 调用方显式传 "none"。
 	 */
 	send(route: RelayRoute, text: string, opts?: { replyTo?: "auto" | "none" | { msgId: string } }): Promise<void>;
+	/**
+	 * 模型回复正文专用：一律渲染成图片发送（用户 2026-12-03 09:24 定案）。
+	 * 只由 tryDeliver 调用；控制器回执（#绑定 等）走 send，不经此路。
+	 */
+	sendImage?(route: RelayRoute, png: Uint8Array): Promise<unknown>;
 }
 
 /** 日志窄接口。 */
@@ -122,20 +128,38 @@ export async function tryDeliver(sessionId: string, text: string): Promise<Reply
 	if (delivered.get(sessionId) === true) {
 		return { ok: false, error: "本回合已发送过一次消息；只有新的用户消息才会刷新次数，请直接结束回合" };
 	}
-	if (body.length > MAX_REPLY_CHARS) {
-		return {
-			ok: false,
-			error: `回复超过 ${MAX_REPLY_CHARS} 字上限（${body.length} 字）：请精简后重发，或拆成多条短句只发最关键的一条`,
-		};
-	}
 	if (!channel) {
 		return { ok: false, error: "QQ 通道未就绪（插件行未挂载），发送失败" };
 	}
-	try {
-		await channel.send({ kind: target.kind, id: target.id }, body);
-	} catch (err) {
-		logger?.warn?.(`[as-one] bot-reply send failed (${sessionId}):`, err);
-		return { ok: false, error: `发送失败：${(err as Error).message ?? String(err)}` };
+	const route = { kind: target.kind, id: target.id };
+	// 用户 2026-12-03 09:24 最终定案：**所有模型回复正文一律转图片**，不做
+	// Markdown/长度/档位/绑定判断；空回复走原有逻辑（上面 body==="" 已拦）。
+	// 控制器短回执（#绑定 等）不经 tryDeliver，保持文本。
+	if (channel.sendImage) {
+		try {
+			const pngs = await renderMarkdownPages(body, { width: 760, maxHeight: 3600 });
+			if (pngs.length === 0) throw new Error("渲染结果为空");
+			for (const png of pngs) await channel.sendImage(route, png);
+		} catch (err) {
+			logger?.warn?.(`[as-one] bot-reply 回复转图片失败 (${sessionId}):`, err);
+			const raw = err instanceof Error ? err.message : String(err);
+			// 错误文案必须 ≤300 字（QQ 单条上限），含真实原因 + 原文长度 + 「未发送」。
+			const reason = raw.length > 180 ? `${raw.slice(0, 180)}…` : raw;
+			return { ok: false, error: `❌ 回复转图片失败：${reason}（原文 ${body.length} 字，未发送，请重试或让模型精简）` };
+		}
+	} else {
+		if (body.length > MAX_REPLY_CHARS) {
+			return {
+				ok: false,
+				error: `回复超过 ${MAX_REPLY_CHARS} 字上限（${body.length} 字）：请精简后重发，或拆成多条短句只发最关键的一条`,
+			};
+		}
+		try {
+			await channel.send(route, body);
+		} catch (err) {
+			logger?.warn?.(`[as-one] bot-reply send failed (${sessionId}):`, err);
+			return { ok: false, error: `发送失败：${(err as Error).message ?? String(err)}` };
+		}
 	}
 	delivered.set(sessionId, true);
 	return { ok: true };

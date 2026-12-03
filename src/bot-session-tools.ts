@@ -61,6 +61,7 @@ interface SessionToolsChannel {
 	): Promise<void>;
 	recentHistory?(target: { kind: "private" | "group"; id: string }, limit?: number): Promise<unknown[]>;
 	status?(): { connected: boolean; qq: string | null };
+	sendImage?(route: { kind: "private" | "group"; id: string }, png: Uint8Array): Promise<unknown>;
 }
 
 /** 宿主 agent 句柄的裸能力面（steer/followup）。 */
@@ -185,6 +186,17 @@ export function apply(ctx: Context): void {
 				// opts（replyTo 被动回复选项）原样透传：deliver_message 是回复类消息，
 				// 缺省 "auto" 挂最近入站 msg_id；跨会话 send_to_session 由工具显式指定。
 				return ch.send(route, text, opts);
+			},
+			// 用户 2026-12-03 09:24 定案：模型回复正文一律转图片。这里只做
+			// 窄代理，不判档位/绑定；控制器回执不经本通道。
+			sendImage: async (route, png) => {
+				const ch = channelOf();
+				if (!ch || typeof ch.sendImage !== "function") {
+					throw new Error(
+						"QQ 通道未就绪：as-one 的 bot-channel 行没提供 asOneBotChannel.sendImage（通常是插件重载后初始化失败）。重启 DSH 即可恢复",
+					);
+				}
+				return ch.sendImage(route, png);
 			},
 		},
 		{

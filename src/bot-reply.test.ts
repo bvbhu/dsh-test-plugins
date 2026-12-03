@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -135,6 +135,63 @@ describe("bot-reply 次数与路由限制", () => {
 		const second = await tryDeliver("session-reply-4", "第二次");
 		expect(second.ok).toBe(true);
 		expect(sent).toHaveLength(2);
+	});
+
+	it("模型回复一律转图片：sendImage 一次、不调文本 send（用户 2026-12-03 09:24 定案）", async () => {
+		const dir = mkTmp();
+		writeBindings(dir, [{ route: `private:${PRIVATE_ID}`, session: "session-reply-img", mode: "chat" }]);
+		process.env.AS_ONE_HOME = dir;
+		const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+		const send = vi.fn(async () => {});
+		const sendImage = vi.fn(async () => ({ messageId: "img" }));
+		setReplyChannel({ send, sendImage });
+		const md = await import("./md-image.js");
+		const spy = vi.spyOn(md, "renderMarkdownPages").mockResolvedValue([png]);
+		try {
+			const result = await tryDeliver("session-reply-img", "# 一段回复");
+			expect(result.ok).toBe(true);
+			expect(sendImage).toHaveBeenCalledTimes(1);
+			expect(send).not.toHaveBeenCalled();
+			expect(wasDelivered("session-reply-img")).toBe(true);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	it("渲染失败：只回一条错误、原文未发送、次数不消耗（错误 ≤300 字含长度）", async () => {
+		const dir = mkTmp();
+		writeBindings(dir, [{ route: `private:${PRIVATE_ID}`, session: "session-reply-fail", mode: "chat" }]);
+		process.env.AS_ONE_HOME = dir;
+		const send = vi.fn(async () => {});
+		const sendImage = vi.fn(async () => ({ messageId: "img" }));
+		setReplyChannel({ send, sendImage });
+		const md = await import("./md-image.js");
+		const spy = vi.spyOn(md, "renderMarkdownPages").mockRejectedValue(new Error("缺少依赖 @napi-rs/canvas"));
+		try {
+			const result = await tryDeliver("session-reply-fail", "原文内容 123");
+			expect(result.ok).toBe(false);
+			expect(result.error).toContain("❌ 回复转图片失败：缺少依赖 @napi-rs/canvas");
+			expect(result.error).toContain(`原文 ${"原文内容 123".length} 字，未发送`);
+			expect(result.error!.length).toBeLessThanOrEqual(300);
+			expect(send).not.toHaveBeenCalled();
+			expect(sendImage).not.toHaveBeenCalled();
+			expect(wasDelivered("session-reply-fail")).toBe(false);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	it("空回复不渲染，走原有逻辑", async () => {
+		const dir = mkTmp();
+		writeBindings(dir, [{ route: `private:${PRIVATE_ID}`, session: "session-reply-empty", mode: "chat" }]);
+		process.env.AS_ONE_HOME = dir;
+		const send = vi.fn(async () => {});
+		const sendImage = vi.fn(async () => ({ messageId: "img" }));
+		setReplyChannel({ send, sendImage });
+		const result = await tryDeliver("session-reply-empty", "   \n  ");
+		expect(result.ok).toBe(false);
+		expect(result.error).toContain("发送内容不能为空");
+		expect(sendImage).not.toHaveBeenCalled();
 	});
 
 	it("通道未注入：发送失败但不消耗次数", async () => {

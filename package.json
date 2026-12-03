@@ -128,5 +128,9 @@
   "dependencies": {
     "@types/ws": "^8.18.2",
     "ws": "^8.23.0"
+  },
+  "optionalDependencies": {
+    "@napi-rs/canvas": "^1.2.1",
+    "marked": "^18.4.0"
   }
 }

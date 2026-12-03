@@ -1,0 +1,744 @@
+/**
+ * Markdown → PNG（用户 2026-12-03 08:30 定案，#总结 渲染成图片规避 3000 字上限）。
+ *
+ * ## 依赖与大声失败（用户 2026-12-03 08:34 定案，覆盖早先的 fail-open 方案）
+ * `@napi-rs/canvas`（预编译原生模块）+ `marked`（md→token AST）放在 optionalDependencies。
+ * 依赖缺失 / 原生模块加载失败 / 字体缺失 / 8s 超时 → **抛 MdImageUnavailableError**，
+ * 文案带真实原因（依赖名 / 字体路径 / 上游错误原文），由 #总结 原样回给主人，
+ * 便于第一时间发现环境问题。依赖用「变量拼说明符 + 动态 import」加载，
+ * 避免 tsc / esbuild 静态解析可选依赖。
+ *
+ * ## 字体（用户 2026-12-03 08:34 定案）
+ * 优先 `~/.as-one/fonts/` 下第一个可用 .ttf/.otf/.ttc（含 Regular 者优先）；
+ * 其次系统字体；都没有 → 大声失败。**仓库不带字体资产**（OFL 字体在用户数据目录）。
+ *
+ * ## 分层
+ * 纯函数（wrapRuns / layoutDocument / paginateLines / tokensToOps）不 import canvas，
+ * 无依赖环境可单测；默认渲染器把 LaidLine[] 画到 canvas 并导出 PNG。
+ */
+
+import { existsSync, readdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+export interface MdRenderOptions {
+  width: number;
+  maxHeight: number;
+  title?: string;
+}
+
+/** 最小 token 形状（marked.lexer 输出满足它；测试可直接构造）。 */
+export interface MdToken {
+  type: string;
+  text?: string;
+  raw?: string;
+  depth?: number;
+  tokens?: MdToken[];
+  items?: MdToken[];
+  ordered?: boolean;
+  lang?: string;
+  href?: string;
+}
+
+/** 大声失败专用错误：message 含可透出给主人的真实原因。 */
+export class MdImageUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "MdImageUnavailableError";
+  }
+}
+
+/** 字体查找结果（可注入以便单测）。 */
+export interface FontResolution {
+  path: string;
+  family: string;
+}
+
+export interface MdImageDeps {
+  /** 单页渲染注入；应抛错而不是返回 null。 */
+  render?: (md: string, opts: MdRenderOptions) => Promise<Uint8Array>;
+  /** 多页渲染注入（测试分页分支用）。 */
+  renderPages?: (md: string, opts: MdRenderOptions) => Promise<Uint8Array[]>;
+  /** 依赖加载器注入（测试「依赖缺失抛错」用）。 */
+  importers?: {
+    canvas?: () => Promise<CanvasLike>;
+    marked?: () => Promise<MarkedLike>;
+  };
+  /** 字体查找注入（测试「字体缺失」用）。 */
+  resolveFont?: (deps?: MdImageDeps) => FontResolution;
+  /** 用户字体目录（默认 ~/.as-one/fonts）。 */
+  userFontDir?: string;
+  /** 系统字体候选覆盖（按优先级）。 */
+  systemFonts?: readonly string[];
+  /** 整体超时（默认 8000ms）。 */
+  timeoutMs?: number;
+}
+
+/** canvas 模块窄投影（@napi-rs/canvas 的运行时形状，不静态 import 类型）。 */
+export interface CanvasLike {
+  createCanvas(width: number, height: number): CanvasSurface;
+  GlobalFonts: {
+    registerFromPath(path: string, family: string): string | null;
+    families: Array<{ family: string }>;
+  };
+}
+
+export interface CanvasSurface {
+  width: number;
+  height: number;
+  getContext(kind: "2d"): CanvasContext;
+  toBuffer(kind: "image/png"): Uint8Array;
+}
+
+export interface CanvasContext {
+  font: string;
+  fillStyle: string;
+  strokeStyle: string;
+  textBaseline: string;
+  fillText(text: string, x: number, y: number): void;
+  fillRect(x: number, y: number, w: number, h: number): void;
+  beginPath(): void;
+  moveTo(x: number, y: number): void;
+  lineTo(x: number, y: number): void;
+  stroke(): void;
+  measureText(text: string): { width: number };
+}
+
+export interface MarkedLike {
+  lexer(md: string): MdToken[];
+}
+
+/** 绘制参数（与 lead 定案一致）。 */
+export const MD_DEFAULTS = {
+  width: 760,
+  fontPx: 17,
+  lineHeightRatio: 1.55,
+  padding: 24,
+  maxHeight: 3600,
+  maxPages: 3,
+  headingSizes: [26, 22, 19] as const,
+  codeFontPx: 15,
+  timeoutMs: 8000,
+  truncatedSuffix: "…（已截断）",
+} as const;
+
+export interface TextRun {
+  text: string;
+  bold?: boolean;
+  italic?: boolean;
+  code?: boolean;
+  quote?: boolean;
+}
+
+export type DrawOp =
+  | { kind: "heading"; depth: number; runs: TextRun[] }
+  | { kind: "paragraph"; runs: TextRun[] }
+  | { kind: "quote"; runs: TextRun[] }
+  | { kind: "listItem"; ordered: boolean; marker: string; runs: TextRun[] }
+  | { kind: "codeblock"; code: string }
+  | { kind: "rule" }
+  | { kind: "gap"; height: number };
+
+export interface LaidLine {
+  kind: "heading" | "body" | "quote" | "list" | "code" | "rule" | "gap" | "truncated";
+  runs?: TextRun[];
+  fontSize: number;
+  lineHeight: number;
+  height?: number;
+  indent?: number;
+  depth?: number;
+}
+
+/** CJK / 全角 / 常见 emoji 视为宽字符。 */
+export function isWideChar(ch: string): boolean {
+  const c = ch.codePointAt(0) ?? 0;
+  return (
+    (c >= 0x1100 && c <= 0x115f) ||
+    (c >= 0x2e80 && c <= 0xa4cf) ||
+    (c >= 0xac00 && c <= 0xd7a3) ||
+    (c >= 0xf900 && c <= 0xfaff) ||
+    (c >= 0xfe30 && c <= 0xfe6f) ||
+    (c >= 0xff00 && c <= 0xff60) ||
+    (c >= 0xffe0 && c <= 0xffe6) ||
+    (c >= 0x20000 && c <= 0x3ffff)
+  );
+}
+
+/** 宽度估算：CJK≈字号，ASCII≈0.55×，等宽≈0.62×。 */
+export function measureWidth(text: string, fontPx: number = MD_DEFAULTS.fontPx, mono = false): number {
+  const unit = mono ? fontPx * 0.62 : fontPx * 0.55;
+  let w = 0;
+  for (const ch of text) w += isWideChar(ch) ? fontPx : unit;
+  return w;
+}
+
+/** 把 runs 切成原子（英文按词、中文按字、空白独立），保留每个原子的样式。 */
+function atomizeRuns(runs: TextRun[]): Array<{ text: string; run: TextRun }> {
+  const atoms: Array<{ text: string; run: TextRun }> = [];
+  for (const run of runs) {
+    let buf = "";
+    for (const ch of run.text) {
+      if (isWideChar(ch) || /\s/.test(ch)) {
+        if (buf !== "") {
+          atoms.push({ text: buf, run });
+          buf = "";
+        }
+        atoms.push({ text: ch, run });
+      } else {
+        buf += ch;
+      }
+    }
+    if (buf !== "") atoms.push({ text: buf, run });
+  }
+  return atoms;
+}
+
+/** 合并相邻同样式原子，减少绘制次数。 */
+function mergeRuns(runs: TextRun[]): TextRun[] {
+  const out: TextRun[] = [];
+  for (const run of runs) {
+    const last = out[out.length - 1];
+    if (
+      last &&
+      !!last.bold === !!run.bold &&
+      !!last.italic === !!run.italic &&
+      !!last.code === !!run.code &&
+      !!last.quote === !!run.quote
+    ) {
+      last.text += run.text;
+    } else {
+      out.push({ ...run });
+    }
+  }
+  return out;
+}
+
+/**
+ * 按像素宽度折行并保留样式：中文按字断、英文按词断、超长词按字符硬拆。
+ * measure 可注入（测试用估算值）；返回每行的 runs。
+ */
+export function wrapRuns(
+  runs: TextRun[],
+  maxWidth: number,
+  measure: (text: string, fontPx?: number, mono?: boolean) => number = measureWidth,
+  fontPx: number = MD_DEFAULTS.fontPx,
+): TextRun[][] {
+  const atoms = atomizeRuns(runs);
+  const out: TextRun[][] = [];
+  let line: TextRun[] = [];
+  let width = 0;
+  const flush = (): void => {
+    // 折行处不留行尾空白（英文按词断时词后的空格会挂在行尾）。
+    while (line.length > 0 && /^\s+$/.test(line[line.length - 1]!.text)) line.pop();
+    if (line.length > 0) out.push(mergeRuns(line));
+    line = [];
+    width = 0;
+  };
+  for (const atom of atoms) {
+    const mono = !!atom.run.code;
+    const aw = measure(atom.text, fontPx, mono);
+    // 超宽单原子（长 URL / 长英文词）：按字符硬拆。
+    if (aw > maxWidth && [...atom.text].length > 1) {
+      flush();
+      for (const ch of atom.text) {
+        const cw = measure(ch, fontPx, mono);
+        if (width + cw > maxWidth && line.length > 0) flush();
+        line.push({ ...atom.run, text: ch });
+        width += cw;
+      }
+      continue;
+    }
+    // 行首空白丢弃（折行后不留孤立空格）。
+    if (line.length === 0 && /^\s$/.test(atom.text) && atoms.length > 1) continue;
+    if (width + aw > maxWidth && line.length > 0) flush();
+    line.push({ ...atom.run, text: atom.text });
+    width += aw;
+  }
+  flush();
+  return out.length > 0 ? out : [[]];
+}
+
+/** inline token → runs（递归收集 **粗** / *斜* / `code` / 链接文字）。 */
+export function inlineRuns(tokens: MdToken[] | undefined, inherited: Partial<TextRun> = {}): TextRun[] {
+  const out: TextRun[] = [];
+  for (const tok of tokens ?? []) {
+    if (tok.type === "text" || tok.type === "escape" || tok.type === "del") {
+      out.push({ text: tok.text ?? "", ...inherited });
+    } else if (tok.type === "strong") {
+      out.push(...inlineRuns(tok.tokens, { ...inherited, bold: true }));
+    } else if (tok.type === "em") {
+      out.push(...inlineRuns(tok.tokens, { ...inherited, italic: true }));
+    } else if (tok.type === "codespan") {
+      out.push({ text: tok.text ?? "", ...inherited, code: true });
+    } else if (tok.type === "link" || tok.type === "linkImage" || tok.type === "image") {
+      // 链接/图片只显示文字（用户定案：不画下划线，不支持图片）。
+      out.push(...inlineRuns(tok.tokens, inherited));
+      if (tok.text && !tok.tokens?.length) out.push({ text: tok.text, ...inherited });
+    } else if (tok.type === "br") {
+      out.push({ text: "\n", ...inherited });
+    } else if (tok.tokens?.length) {
+      out.push(...inlineRuns(tok.tokens, inherited));
+    } else if (tok.text) {
+      out.push({ text: tok.text, ...inherited });
+    }
+  }
+  return out;
+}
+
+/** 把 \n 拆成独立 runs 段（br 与段落内换行都要占行）。 */
+function splitNewlines(runs: TextRun[]): TextRun[][] {
+  const out: TextRun[][] = [[]];
+  for (const run of runs) {
+    const parts = run.text.split("\n");
+    parts.forEach((part, i) => {
+      if (i > 0) out.push([]);
+      if (part !== "") out[out.length - 1]!.push({ ...run, text: part });
+    });
+  }
+  return out;
+}
+
+/**
+ * md token AST → 绘制指令（纯函数，token 形状来自 marked，但模块不 import marked）。
+ * 表格/图片等不支持的结构按普通文本行画（用户定案）。
+ */
+export function tokensToOps(tokens: MdToken[]): DrawOp[] {
+  const ops: DrawOp[] = [];
+  for (const tok of tokens ?? []) {
+    switch (tok.type) {
+      case "heading": {
+        const depth = Math.min(3, Math.max(1, tok.depth ?? 1));
+        ops.push({ kind: "heading", depth, runs: inlineRuns(tok.tokens) });
+        break;
+      }
+      case "paragraph":
+      case "text":
+      case "html":
+      case "table": {
+        const runs = inlineRuns(tok.tokens);
+        const fallback = runs.length ? runs : [{ text: (tok.text ?? tok.raw ?? "").replace(/<[^>]+>/g, "") }];
+        for (const seg of splitNewlines(fallback)) if (seg.length) ops.push({ kind: "paragraph", runs: seg });
+        break;
+      }
+      case "blockquote": {
+        for (const inner of tok.tokens ?? []) {
+          for (const op of tokensToOps([inner])) {
+            if (op.kind === "paragraph" || op.kind === "heading") {
+              ops.push({ kind: "quote", runs: op.runs.map((r) => ({ ...r, quote: true })) });
+            } else {
+              ops.push(op);
+            }
+          }
+        }
+        break;
+      }
+      case "list": {
+        (tok.items ?? []).forEach((item, i) => {
+          const marker = tok.ordered ? `${(tok.depth ?? 0) + i + 1}. ` : "• ";
+          const runs = [{ text: marker }, ...inlineRuns(item.tokens)];
+          ops.push({ kind: "listItem", ordered: !!tok.ordered, marker, runs });
+        });
+        break;
+      }
+      case "code": {
+        ops.push({ kind: "codeblock", code: String(tok.text ?? "") });
+        break;
+      }
+      case "hr": {
+        ops.push({ kind: "rule" });
+        break;
+      }
+      case "space":
+      case "def":
+        break; // 空行不画（段落间距由 gap 统一给）
+      default: {
+        if (tok.text && tok.text.trim() !== "") ops.push({ kind: "paragraph", runs: [{ text: tok.text }] });
+      }
+    }
+    if (tok.type !== "space" && tok.type !== "def" && tok.type !== "code") {
+      ops.push({ kind: "gap", height: 8 });
+    }
+  }
+  return ops;
+}
+
+export interface LayoutOptions {
+  width: number;
+  padding: number;
+  fontPx: number;
+  lineHeightRatio: number;
+  headingSizes: readonly number[];
+  codeFontPx: number;
+  measure?: (text: string, fontPx?: number, mono?: boolean) => number;
+}
+
+/** 绘制指令 → 逐行布局（纯函数）。 */
+export function layoutDocument(ops: DrawOp[], opts: LayoutOptions): LaidLine[] {
+  const measure = opts.measure ?? measureWidth;
+  const inner = opts.width - opts.padding * 2;
+  const bodyLh = Math.ceil(opts.fontPx * opts.lineHeightRatio);
+  const lines: LaidLine[] = [];
+  for (const op of ops) {
+    if (op.kind === "gap") {
+      lines.push({ kind: "gap", fontSize: 0, lineHeight: 0, height: op.height });
+      continue;
+    }
+    if (op.kind === "rule") {
+      lines.push({ kind: "rule", fontSize: 0, lineHeight: 0, height: 12 });
+      continue;
+    }
+    if (op.kind === "codeblock") {
+      lines.push({ kind: "gap", fontSize: 0, lineHeight: 0, height: 6 });
+      for (const codeLine of op.code.split(/\r?\n/)) {
+        const wrapped = wrapRuns([{ text: codeLine, code: true }], inner, measure, opts.codeFontPx);
+        for (const w of wrapped) {
+          lines.push({
+            kind: "code",
+            runs: w,
+            fontSize: opts.codeFontPx,
+            lineHeight: Math.ceil(opts.codeFontPx * opts.lineHeightRatio),
+            indent: 8,
+          });
+        }
+      }
+      lines.push({ kind: "gap", fontSize: 0, lineHeight: 0, height: 6 });
+      continue;
+    }
+    const depth = op.kind === "heading" ? Math.min(3, Math.max(1, op.depth)) : 0;
+    const fontPx = depth ? opts.headingSizes[depth - 1]! : opts.fontPx;
+    const lh = Math.ceil(fontPx * opts.lineHeightRatio);
+    for (const seg of splitNewlines(op.runs)) {
+      const wrapped = wrapRuns(seg, inner, measure, fontPx);
+      for (const w of wrapped) {
+        lines.push({
+          kind: op.kind === "heading" ? "heading" : op.kind === "listItem" ? "list" : op.kind === "quote" ? "quote" : "body",
+          runs: w,
+          fontSize: fontPx,
+          lineHeight: lh,
+          indent: 0,
+          depth: depth || undefined,
+        });
+      }
+    }
+  }
+  return lines;
+}
+
+export interface PaginateOptions {
+  maxHeight: number;
+  title?: string;
+  maxPages?: number;
+  suffix?: string;
+  fontPx?: number;
+}
+
+/** 分页：按累计高度切页，每页顶部留标题高度；超 maxPages 末页加截断标记。 */
+export function paginateLines(
+  lines: LaidLine[],
+  opts: PaginateOptions,
+): LaidLine[][] {
+  const maxPages = opts.maxPages ?? MD_DEFAULTS.maxPages;
+  const suffix = opts.suffix ?? MD_DEFAULTS.truncatedSuffix;
+  const fontPx = opts.fontPx ?? MD_DEFAULTS.headingSizes[0];
+  const titleHeight = opts.title ? Math.ceil(fontPx * MD_DEFAULTS.lineHeightRatio) + 12 : 0;
+  const pages: LaidLine[][] = [];
+  let cur: LaidLine[] = [];
+  let height = titleHeight;
+  for (const line of lines) {
+    const h = "height" in line && typeof line.height === "number" ? line.height : line.lineHeight;
+    if (cur.length > 0 && height + h > opts.maxHeight) {
+      pages.push(cur);
+      cur = [];
+      height = titleHeight;
+    }
+    cur.push(line);
+    height += h;
+  }
+  if (cur.length > 0) pages.push(cur);
+  const capped = pages.slice(0, maxPages);
+  if (pages.length > maxPages && capped.length > 0) {
+    capped[capped.length - 1] = [
+      ...capped[capped.length - 1]!,
+      {
+        kind: "truncated",
+        runs: [{ text: suffix }],
+        fontSize: MD_DEFAULTS.fontPx,
+        lineHeight: Math.ceil(MD_DEFAULTS.fontPx * MD_DEFAULTS.lineHeightRatio),
+      },
+    ];
+  }
+  return capped;
+}
+
+/** 系统字体候选（用户 2026-12-03 08:34 定案：仅在用户字体目录找不到时使用）。 */
+const SYSTEM_FONT_CANDIDATES = [
+  "C:\\Windows\\Fonts\\msyh.ttc",
+  "C:\\Windows\\Fonts\\msyhbd.ttc",
+  "C:\\Windows\\Fonts\\simhei.ttf",
+  "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+  "/System/Library/Fonts/PingFang.ttc",
+];
+
+/** 用户字体目录：~/.as-one/fonts（不随仓库分发）。 */
+export function userFontDirOf(deps: MdImageDeps = {}): string {
+  return deps.userFontDir ?? join(homedir(), ".as-one", "fonts");
+}
+
+/**
+ * 字体查找顺序（用户 2026-12-03 08:34 定案）：
+ * 1. ~/.as-one/fonts/ 下第一个可用 .ttf/.otf/.ttc（按文件名排序；含 Regular 者优先）；
+ * 2. 系统字体（Windows msyh.ttc → msyhbd.ttc → simhei.ttf）；
+ * 3. 都没有 → 抛 MdImageUnavailableError（大声失败，文案含目录路径）。
+ */
+export function resolveCjkFontPath(deps: MdImageDeps = {}): FontResolution {
+  if (deps.resolveFont) return deps.resolveFont(deps);
+  const userDir = userFontDirOf(deps);
+  try {
+    // 用户字体优先；多个字体时含 Regular 的排前面（其余按文件名排序稳定）。
+    const names = readdirSync(userDir)
+      .filter((name) => /\.(ttf|otf|ttc)$/i.test(name) && !name.startsWith("."))
+      .sort((a, b) => {
+        const ra = /regular/i.test(a) ? 0 : 1;
+        const rb = /regular/i.test(b) ? 0 : 1;
+        return ra - rb || a.localeCompare(b);
+      });
+    for (const name of names) {
+      const path = join(userDir, name);
+      if (existsSync(path)) return { path, family: "AsOneCjk" };
+    }
+  } catch {
+    // 目录不存在=情况 2，继续系统字体。
+  }
+  for (const path of deps.systemFonts ?? SYSTEM_FONT_CANDIDATES) {
+    if (existsSync(path)) return { path, family: "AsOneCjk" };
+  }
+  throw new MdImageUnavailableError(
+    `未找到可用中文字体（请把 .ttf/.otf 放进 ${userDir} 或 ~/.as-one/fonts/）`,
+  );
+}
+
+/** 注册字体到 canvas；注册失败大声抛错，含字体路径。 */
+export function registerCjkFont(canvas: CanvasLike, deps: MdImageDeps = {}): string {
+  const font = resolveCjkFontPath(deps);
+  try {
+    const registered = canvas.GlobalFonts.registerFromPath(font.path, font.family);
+    if (registered) return font.family;
+  } catch (error) {
+    throw new MdImageUnavailableError(
+      `字体注册失败（${font.path}）：${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  throw new MdImageUnavailableError(`字体注册失败（${font.path}）：canvas 未返回 family`);
+}
+
+/** 选等宽字体家族：consolas / Courier New 有则用一个，否则回落主字体。 */
+export function monoFamilyOf(canvas: CanvasLike, cjkFamily: string): string {
+  const families = new Set((canvas.GlobalFonts.families ?? []).map((f) => String(f.family).toLowerCase()));
+  if (families.has("consolas")) return "Consolas";
+  if (families.has("courier new")) return "Courier New";
+  return cjkFamily;
+}
+
+/** 变量拼说明符：避免 tsc / esbuild 静态解析可选依赖。 */
+const CANVAS_SPEC = ["@napi-rs", "canvas"].join("/");
+const MARKED_SPEC = "marked";
+
+async function loadCanvas(deps: MdImageDeps): Promise<CanvasLike> {
+  try {
+    return deps.importers?.canvas
+      ? await deps.importers.canvas()
+      : ((await import(CANVAS_SPEC)) as unknown as CanvasLike);
+  } catch (error) {
+    throw new MdImageUnavailableError(
+      `缺少依赖 @napi-rs/canvas（请重装插件依赖后重启 DSH）：${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+async function loadMarked(deps: MdImageDeps): Promise<MarkedLike> {
+  try {
+    return deps.importers?.marked
+      ? await deps.importers.marked()
+      : ((await import(MARKED_SPEC)) as unknown as MarkedLike);
+  } catch (error) {
+    throw new MdImageUnavailableError(
+      `缺少依赖 marked（请重装插件依赖后重启 DSH）：${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+/** 画一页：返回 PNG 字节。 */
+function drawPage(
+  canvas: CanvasLike,
+  lines: LaidLine[],
+  opts: { width: number; padding: number; title?: string; fontPx: number; headingSizes: readonly number[]; lineHeightRatio: number },
+  cjkFamily: string,
+  monoFamily: string,
+  totalPages: number,
+  pageIndex: number,
+): Uint8Array {
+  const header = opts.title ? Math.ceil(opts.headingSizes[0] * opts.lineHeightRatio) + 12 : 0;
+  // LaidLine.height 只用于 gap/rule；文本行没有 height 字段。
+  const bodyHeight = lines.reduce(
+    (sum, l) => sum + ("height" in l && typeof l.height === "number" ? l.height : l.lineHeight),
+    0,
+  );
+  const height = Math.max(1, Math.ceil(header + bodyHeight + opts.padding * 2));
+  const surface = canvas.createCanvas(opts.width, height);
+  const ctx = surface.getContext("2d");
+  ctx.textBaseline = "top";
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, surface.width, surface.height);
+
+  let y = opts.padding;
+  if (opts.title) {
+    ctx.font = `bold ${opts.headingSizes[0]}px "${cjkFamily}"`;
+    ctx.fillStyle = "#1a1a1a";
+    const label = totalPages > 1 ? `${opts.title}（${pageIndex + 1}/${totalPages}）` : opts.title!;
+    ctx.fillText(label, opts.padding, y);
+    y += header;
+  }
+
+  const inner = opts.width - opts.padding * 2;
+  for (const line of lines) {
+    const h = "height" in line && typeof line.height === "number" ? line.height : line.lineHeight;
+    if (line.kind === "rule") {
+      ctx.strokeStyle = "#cccccc";
+      ctx.beginPath();
+      ctx.moveTo(opts.padding, y + h / 2);
+      ctx.lineTo(opts.width - opts.padding, y + h / 2);
+      ctx.stroke();
+      y += h;
+      continue;
+    }
+    if (line.kind === "gap") {
+      y += h;
+      continue;
+    }
+    if (line.kind === "code") {
+      ctx.fillStyle = "#f3f3f3";
+      ctx.fillRect(opts.padding, y, inner, h);
+    }
+    let x = opts.padding + (line.indent ?? 0);
+    for (const run of line.runs ?? []) {
+      const family = run.code ? monoFamily : cjkFamily;
+      const style = `${run.italic ? "italic " : ""}${run.bold ? "bold " : ""}${line.fontSize}px "${family}"`;
+      ctx.font = style;
+      ctx.fillStyle = run.quote ? "#666666" : run.code ? "#333333" : "#222222";
+      ctx.fillText(run.text, x, y);
+      x += measureWidth(run.text, line.fontSize, !!run.code);
+    }
+    y += h;
+  }
+  return surface.toBuffer("image/png");
+}
+
+/** 默认渲染核心：加载依赖 → 字体 → lexer → ops → 布局 → 分页 → 逐页绘制。任一步失败都抛 MdImageUnavailableError。 */
+async function renderWithDeps(
+  md: string,
+  opts: MdRenderOptions,
+  deps: MdImageDeps,
+): Promise<Uint8Array[]> {
+  const [canvas, marked] = await Promise.all([loadCanvas(deps), loadMarked(deps)]);
+  const cjkFamily = registerCjkFont(canvas, deps);
+  const monoFamily = monoFamilyOf(canvas, cjkFamily);
+
+  const tokens = marked.lexer(String(md ?? ""));
+  const ops = tokensToOps(tokens);
+  const lines = layoutDocument(ops, {
+    width: opts.width,
+    padding: MD_DEFAULTS.padding,
+    fontPx: MD_DEFAULTS.fontPx,
+    lineHeightRatio: MD_DEFAULTS.lineHeightRatio,
+    headingSizes: MD_DEFAULTS.headingSizes,
+    codeFontPx: MD_DEFAULTS.codeFontPx,
+  });
+  const pages = paginateLines(lines, {
+    maxHeight: opts.maxHeight,
+    title: opts.title,
+    maxPages: MD_DEFAULTS.maxPages,
+  });
+  if (pages.length === 0) throw new MdImageUnavailableError("Markdown 内容为空，无法生成图片");
+  return pages.map((page, i) =>
+    drawPage(
+      canvas,
+      page,
+      {
+        width: opts.width,
+        padding: MD_DEFAULTS.padding,
+        title: opts.title,
+        fontPx: MD_DEFAULTS.fontPx,
+        headingSizes: MD_DEFAULTS.headingSizes,
+        lineHeightRatio: MD_DEFAULTS.lineHeightRatio,
+      },
+      cjkFamily,
+      monoFamily,
+      pages.length,
+      i,
+    ),
+  );
+}
+
+/** 8s 超时：超时抛错（含真实超时毫秒数），不吞异常。 */
+async function withTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new MdImageUnavailableError(`渲染超时（${timeoutMs}ms）`)), timeoutMs);
+  });
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * 多页渲染（#总结 接线用）。返回 PNG 数组；不可用/超时/失败 → 抛 MdImageUnavailableError。
+ * 注入顺序：renderPages → render（单页包一层）→ 默认 canvas 路径。
+ * 注意：注入函数抛出的非 MdImageUnavailableError 原样透传，文案由 #总结 接线包一层真实原因。
+ */
+export function renderMarkdownPages(
+  md: string,
+  opts: MdRenderOptions,
+  deps: MdImageDeps = {},
+): Promise<Uint8Array[]> {
+  let work: Promise<Uint8Array[]>;
+  if (deps.renderPages) {
+    work = Promise.resolve().then(() => deps.renderPages!(md, opts));
+  } else if (deps.render) {
+    work = Promise.resolve()
+      .then(() => deps.render!(md, opts))
+      .then((one) => [one]);
+  } else {
+    work = renderWithDeps(md, opts, deps);
+  }
+  return withTimeout(work, deps.timeoutMs ?? MD_DEFAULTS.timeoutMs);
+}
+
+/** 单页渲染：只取第一页。 */
+export async function renderMarkdownToPng(
+  md: string,
+  opts: MdRenderOptions,
+  deps: MdImageDeps = {},
+): Promise<Uint8Array> {
+  const pages = await renderMarkdownPages(md, opts, deps);
+  const first = pages[0];
+  if (!first) throw new MdImageUnavailableError("渲染结果为空（没有生成任何图片）");
+  return first;
+}
+
+/**
+ * 可测试的依赖/字体探测（未来「自检」入口用）：不生成图片，只报告可用性。
+ * 失败 reason 含真实原因。
+ */
+export async function probeMdImage(
+  deps: MdImageDeps = {},
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  try {
+    const [canvas] = await Promise.all([loadCanvas(deps), loadMarked(deps)]);
+    registerCjkFont(canvas, deps);
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+  }
+}
