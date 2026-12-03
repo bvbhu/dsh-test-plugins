@@ -385,7 +385,7 @@ export function parseGatewayEvent(payload: unknown, opts?: ParseGatewayOptions):
   const attachments = parseAttachments(d.attachments);
   const messageId = typeof d.id === "string" && d.id !== "" ? d.id : undefined;
   // 引用消息（task-66，用户 2026-12-03 21:59 定案）：官方通道此前完全不读
-  // msg_elements，quotedText 恒空 —— #总结 只能总结绑定会话。这里解析出来，
+  // msg_elements，quotedText 恒空 —— /总结 只能总结绑定会话。这里解析出来，
   // **字段出现即表示引用了别人**（空串 = 引用了但没读到正文，回执据此自证）。
   const quote = parseQuoted(d);
   const extras = {
@@ -671,6 +671,189 @@ export function sendWithButtonsBody(
 export function recallUrl(target: BotTarget, messageId: string, hideTip = false): string {
   const seg = target.kind === "group" ? "groups" : "users";
   return `${QQBOT_API_BASE}/v2/${seg}/${encodeURIComponent(target.id)}/messages/${encodeURIComponent(messageId)}?hidetip=${hideTip}`;
+}
+
+/**
+ * 指令面板（task-71 B 项）：`/绑定`、`/总结` 等指令想在 QQ 客户端里被**看见并一键填入**
+ * （用户 m19811 定案「让 QQ 指令面板显示 / 指令」），只能用官方「指令面板」接口。
+ * 出处：<https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_panels.post.html>
+ *
+ * 关键官方事实（照抄文档，别凭记忆改）：
+ * - `POST /v2/panels`，body `{ scope, target_type, panel: { items: [{ type: "command",
+ *   name, desc }] } }`；scope 只接受 `c2c` / `group` / `channel` / `dm`；
+ * - `name` **最多 14 字符（约 7 个汉字）**，`desc` 最多 30 字符（约 15 汉字）；
+ * - 一个机器人最多 **20 个面板**，单个面板最多 20 个元素，接口限 10 QPM；
+ * - 平台没有「注册单条指令」的接口，只有面板；面板元素只是**点击后把文字填进输入框**，
+ *   真正的解析仍在 bot-channel 行（`parseBindingCommand`）。
+ *
+ * 面板内容由绑定表 + 会话标题**派生**，浏览器一打开（`GET /as-one/bot/commands`）
+ * 就按需同步一次：靠 `remark` 记下本插件托管的面板 id，只改自己创建的那块，
+ * 绝不碰用户在开放平台后台手工配的菜单/面板。
+ */
+
+/** 指令面板作用域（官方四种；本插件只同步常用的单聊/群聊）。 */
+export const QQBOT_PANEL_SCOPES = ["c2c", "group"] as const;
+export type QqbotPanelScope = (typeof QQBOT_PANEL_SCOPES)[number];
+
+/** 官方限额（逐条对应上面文档，超出会被 40030013 拒）。 */
+export const QQBOT_PANEL_MAX_PANELS = 20;
+export const QQBOT_PANEL_MAX_ITEMS = 20;
+/** `name` 14 / `desc` 30 是官方「字符」上限；emoji 也算 1 个字符，用 Array.from 数。 */
+export const QQBOT_PANEL_NAME_MAX = 14;
+export const QQBOT_PANEL_DESC_MAX = 30;
+/**
+ * remark 前缀（开发者侧标记，最多 255 字符、不对用户展示）：用来在
+ * `GET /v2/panels` 列表里认出「这是我们托管的面板」，从而只改自己的那块。
+ */
+export const QQBOT_PANEL_REMARK_PREFIX = "as-one:commands:";
+
+/** 指令面板元素（官方 PanelItem；本插件只用 type=command）。 */
+export interface QqbotPanelItem {
+  type: "command";
+  name: string;
+  desc: string;
+}
+
+/** 面板查询列表接口的返回（官方分页只给 records/total，不保证给 next_cursor）。 */
+export interface QqbotPanelListPage {
+  /** 所有面板 id（保持接口顺序）。 */
+  panelIds: string[];
+  /** 官方 total（缺失时回落 records 条数）。 */
+  total: number;
+  /** id + remark（判「本插件托管」用；remark 缺省即 undefined）。 */
+  panels: Array<{ id: string; remark?: string }>;
+}
+
+/** 按「字符」（code point）截断，不把 emoji/全角字符劈成半个。 */
+export function clipPanelText(text: string, max: number): string {
+  const chars = Array.from(String(text ?? "").trim().replace(/\s+/g, " "));
+  return chars.length <= max ? chars.join("") : chars.slice(0, max).join("");
+}
+
+/** `POST /v2/panels` 的 URL。 */
+export function panelCreateUrl(): string {
+  return `${QQBOT_API_BASE}/v2/panels`;
+}
+
+/** `GET /v2/panels` 的 URL（列表查询；服务端按 scope 过滤后本地再筛一遍）。 */
+export function panelListUrl(): string {
+  return `${QQBOT_API_BASE}/v2/panels`;
+}
+
+/** `PUT/DELETE /v2/panels/{panel_id}` 的 URL。 */
+export function panelUrl(panelId: string): string {
+  return `${QQBOT_API_BASE}/v2/panels/${encodeURIComponent(panelId)}`;
+}
+
+/**
+ * 创建/修改面板的 body（官方两个接口的请求体形状一致，只差 URL 与方法）。
+ * `target_type` 固定 `all`：面板要对**所有**和机器人说话的人生效，不是只对主人生效；
+ * `name`/`desc` 再按官方上限截断一次（上层的 items 已截过，这里防调用方手工构造漏截）。
+ */
+export function panelBody(
+  scope: QqbotPanelScope,
+  items: readonly QqbotPanelItem[],
+  remark: string,
+): Record<string, unknown> {
+  return {
+    scope,
+    target_type: "all",
+    panel: {
+      items: items.slice(0, QQBOT_PANEL_MAX_ITEMS).map((item) => ({
+        type: "command",
+        name: clipPanelText(item.name, QQBOT_PANEL_NAME_MAX),
+        desc: clipPanelText(item.desc, QQBOT_PANEL_DESC_MAX),
+      })),
+      remark: clipPanelText(remark, 255),
+    },
+  };
+}
+
+/** 官方 err_code/errcode（未置于 2xx 时也可能带，统一取）。 */
+export function panelErrorOf(resp: unknown): { code: number; message: string } | null {
+  if (!resp || typeof resp !== "object") return null;
+  const r = resp as Record<string, unknown>;
+  const code = typeof r.err_code === "number" ? r.err_code : typeof r.errcode === "number" ? r.errcode : undefined;
+  if (code === undefined) return null;
+  return { code, message: typeof r.err_message === "string" ? r.err_message : typeof r.message === "string" ? r.message : "" };
+}
+
+/**
+ * 面板备注：带上同步时的绑定指纹（`bot-bindings.json` 的 mtime+size）。
+ * 指纹没变就不重复写面板——官方修改面板接口 10 QPM、且「操作进行中」会报
+ * 40030009，页面刷新一次就写一次会把额度烧在没变化的内容上。
+ */
+export function panelRemark(scope: QqbotPanelScope, fingerprint: string): string {
+  return `${QQBOT_PANEL_REMARK_PREFIX}${scope}:${clipPanelText(fingerprint, 64)}`;
+}
+
+/** 从列表面板里挑出「本插件托管、且属于 scope」的那块。 */
+export function pickManagedPanel(
+  panels: ReadonlyArray<{ id: string; remark?: string }>,
+  scope: QqbotPanelScope,
+): { id: string; remark: string } | null {
+  const prefix = `${QQBOT_PANEL_REMARK_PREFIX}${scope}:`;
+  const hit = panels.find((p) => typeof p.remark === "string" && p.remark.startsWith(prefix));
+  return hit ? { id: hit.id, remark: hit.remark ?? "" } : null;
+}
+
+/**
+ * 指令面板内容（纯派生：绑定表 → items）。顺序固定，保证同一状态写出的面板文本
+ * 稳定（指纹才有意义，不因 Map 遍历顺序抖动而反复写面板）。
+ */
+export function buildCommandPanelItems(input: {
+  /** 绑定表（route/session/mode）；route `private:<openid>` / `group:<openid>`。 */
+  bindings: ReadonlyArray<{ route: string; session: string; mode?: string }>;
+  /** 完整 session id → 标题（读不到返回空串，调用方回落 id 短串）。 */
+  titleOf: (sessionId: string) => string;
+}): QqbotPanelItem[] {
+  const items: QqbotPanelItem[] = [
+    { type: "command", name: "/绑定", desc: "不带参：查看/绑定当前聊天" },
+    { type: "command", name: "/总结", desc: "把会话最近回复渲染成图片" },
+  ];
+  // 绑定项：同一条 name 不能重复（用户点哪一个都一样，重复没有意义），
+  // 所以按「目标会话」去重，mode 不同的同名会话只留第一条。
+  const seen = new Set<string>();
+  // 上限先扣掉固定的两条（/绑定、/总结）。
+  for (const binding of input.bindings.slice(0, QQBOT_PANEL_MAX_ITEMS - 2)) {
+    const session = String(binding.session ?? "").trim();
+    if (session === "") continue; // 空 session = 未配置/静默（既有语义），不进面板
+    const key = session.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const title = String(input.titleOf(session) ?? "").trim() || session.slice(0, 8);
+    const mode = String(binding.mode ?? "").trim();
+    items.push({
+      type: "command",
+      name: clipPanelText(`/总结 ${title}`, QQBOT_PANEL_NAME_MAX),
+      desc: clipPanelText(mode === "" ? `总结会话「${title}」` : `总结「${title}」（${mode}）`, QQBOT_PANEL_DESC_MAX),
+    });
+    if (items.length >= QQBOT_PANEL_MAX_ITEMS) break;
+  }
+  return items;
+}
+
+/**
+ * `GET /v2/panels` 的返回规范化：只取 id + remark（本插件判「托管面板」只需这两个）。
+ * 官方返回 `{records?: [{panel_id, remark?}], total?}`；缺 records 当空列表，
+ * 单个元素缺 panel_id 的丢弃（不猜 id）。
+ */
+export function parsePanelList(resp: unknown): QqbotPanelListPage {
+  if (!resp || typeof resp !== "object") return { panelIds: [], total: 0, panels: [] };
+  const r = resp as Record<string, unknown>;
+  const list = Array.isArray(r.records) ? r.records : [];
+  const panelIds: string[] = [];
+  const panels: Array<{ id: string; remark?: string }> = [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const o = item as Record<string, unknown>;
+    const id = typeof o.panel_id === "string" ? o.panel_id : "";
+    if (id === "") continue;
+    panelIds.push(id);
+    panels.push({ id, ...(typeof o.remark === "string" ? { remark: o.remark } : {}) });
+  }
+  const total = typeof r.total === "number" && Number.isFinite(r.total) ? r.total : panels.length;
+  return { panelIds, total, panels };
 }
 
 /** 入站附件（官方 attachments[] 投影；只透传元数据，不自动下载）。 */

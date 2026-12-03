@@ -151,6 +151,19 @@ export interface AsOneBotChannelService {
    * null（通道未就绪/查询失败/no_friend）。不抛——调用方按拿不到处理。
    */
   resolveBotIdentity?(kind: "private" | "group", openid: string): Promise<{ nickname: string | null } | null>;
+
+  /**
+   * 同步 QQ 官方「指令面板」（task-71 B 项，用户 m19811 定案）。
+   *
+   * 平台没有「注册单条指令」的接口，只有 `/v2/panels` 指令面板；本方法把
+   * `bot-bindings.json` 派生成的指令表投影成面板（c2c + group 两块）。
+   * 只在用户显式刷新时调用（不轮询、不随启动写），内容没变化（指纹相同）就不
+   * 调写接口。**永不抛**：每块结果都落在返回值里，失败只影响面板外观。
+   * 旧通道实现不提供时下游降级为「不支持」。
+   */
+  syncCommandPanels?(): Promise<
+    Array<{ scope: "c2c" | "group"; status: "updated" | "unchanged" | "failed"; items: number; error?: string }>
+  >;
 }
 
 /** SL 好友（OneBot get_friend_list 规范化）。 */
@@ -197,6 +210,12 @@ export interface AsOneBotConfigService {
    * 旧 bot.owner.qq 仅作一次性兼容回退，不再用于跨会话工具准入。
    */
   notifyTargets(): NotifyTarget[];
+  /**
+   * 指令面板同步开关（task-71 B 项，bot_setting 键 `bot.commandpanel.enabled`）。
+   * 缺省 **开启**：面板只是入口便利，关闭时不影响指令解析；写 '1'|'0'。
+   */
+  isCommandPanelEnabled(): boolean;
+  setCommandPanelEnabled(enabled: boolean): void;
 }
 
 /**
@@ -237,6 +256,12 @@ export const NOTIFY_QQ_SETTING_KEY = "bot.notify.qq";
 
 /** 通知多目标列表（用户 m08493 定案：多项，含群聊）。JSON 数组字符串。 */
 export const NOTIFY_TARGETS_SETTING_KEY = "bot.notify.targets";
+
+/**
+ * 指令面板同步开关（task-71 B 项，用户 m19811 定案）。
+ * 缺省 **开启**（键缺失 = '1'）：面板只是客户端入口便利，关掉不影响指令解析。
+ */
+export const COMMAND_PANEL_SETTING_KEY = "bot.commandpanel.enabled";
 
 /** 一个通知目标（kind 决定私聊/群聊；remark 仅展示）。 */
 export interface NotifyTarget {

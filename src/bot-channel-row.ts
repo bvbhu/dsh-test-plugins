@@ -32,6 +32,9 @@ import type { Context } from "./context-types.js";
 import type { AsOneCoreService } from "./core-service.js";
 
 import { MiniWebSocket } from "./bot-ws-client.js";
+import { ensureCommandPanels } from "./bot-command-panel.js";
+import type { CommandPanelSyncResult } from "./bot-command-panel.js";
+import { QQBOT_PANEL_SCOPES } from "./bot-qqbot-protocol.js";
 import {
   buildHeartbeat,
   buildIdentify,
@@ -85,6 +88,7 @@ import type {
   NotifyTarget,
 } from "./bot-channel-service.js";
 import {
+  COMMAND_PANEL_SETTING_KEY,
   DEFAULT_OWNER_QQ,
   GLOBAL_WAKEUP_SETTING_KEY,
   OWNER_QQ_SETTING_KEY,
@@ -113,8 +117,10 @@ import { renderMarkdownPages } from "./md-image.js";
 import {
   asOneHome,
   BINDINGS_ENV,
+  bindingsFilePath,
   chatKeyOf,
   invalidateBindingsCache,
+  loadBindings,
   parseBindings,
   searchSessions,
   sessionTitleOf,
@@ -174,6 +180,17 @@ function makeConfigService(core: AsOneCoreService): AsOneBotConfigService {
         return [{ kind: "private", id: DEFAULT_OWNER_QQ }];
       }
     },
+    isCommandPanelEnabled(): boolean {
+      try {
+        // 键缺失 = 开启（面板只是入口便利，缺省不打扰用户）。
+        return parseEnabledFlag(botSetting.get(COMMAND_PANEL_SETTING_KEY)?.v);
+      } catch {
+        return true;
+      }
+    },
+    setCommandPanelEnabled(enabled: boolean): void {
+      botSetting.set(COMMAND_PANEL_SETTING_KEY, enabled ? "1" : "0");
+    },
   };
 }
 
@@ -203,6 +220,40 @@ export function resolveQqbotCredential(db: {
     appId: (readBotSetting(db, "bot.channel.qqbot.appId") ?? "").trim(),
     secret: (readBotSetting(db, "bot.channel.qqbot.secret") ?? "").trim(),
   };
+}
+
+// ---------------------------------------------------------------------------
+// 指令面板同步（task-71 B 项，用户 m19811 定案：QQ 客户端要能「看见」指令）
+//
+// 纯逻辑在 bot-command-panel.ts（可单测、不依赖宿主）；这里只负责把「凭据 +
+// access_token + 绑定表 + 标题」这三样宿主侧才有东西接上去，窄投影成
+// `syncCommandPanels()` 挂到 asOneBotChannel，让 bot-notify 行的路由调用。
+// 面板是平台侧状态：失败只 warn，绝不影响消息收发与指令解析。
+// ---------------------------------------------------------------------------
+
+/** 绑定表指纹（mtime+size）：文件不存在返回空串（= 强制重写一次）。 */
+function bindingsFingerprint(): string {
+  try {
+    const file = bindingsFilePath();
+    if (!existsSync(file)) return "";
+    const st = statSync(file);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return "";
+  }
+}
+
+/** 绑定表投影（给面板用；读不到当空表，不抛）。 */
+function panelBindings(): Array<{ route: string; session: string; mode?: string }> {
+  try {
+    return loadBindings().bindings.map((b) => ({
+      route: String(b.route ?? ""),
+      session: String(b.session ?? ""),
+      ...(b.mode ? { mode: String(b.mode) } : {}),
+    }));
+  } catch {
+    return [];
+  }
 }
 
 /** JSON HTTP 请求（fetch + 超时）；非 2xx 也返回解析后的 JSON（由调用方判错码）。 */
@@ -509,7 +560,7 @@ export function backdateInboundForTest(routeKey: string, at: number): void {
 /**
  * 从「引用消息」的文本里提取会话标题（task-66，用户 2026-12-03 21:59 定案 B 方案）。
  *
- * 场景：用户在 QQ 里**引用**「✅ 会话完成：as-one：asone9」这条通知，再发 `#总结`，
+ * 场景：用户在 QQ 里**引用**「✅ 会话完成：as-one：asone9」这条通知，再发 `/总结`，
  * 期望总结标题为 `asone9` 的那条会话（用户定案「直接 b 即可，不需要 a+b 回退，
  * 我的会话标题会避免重复和带冒号」）。
  *
@@ -686,12 +737,12 @@ export function apply(ctx: Context): void {
 
       /**
        * D 节指令绑定（用户 2026-12-01 12:03 定案，m12007 私聊截图 + lead m12026 要求）：
-       * `#绑定 [会话]`，私聊与群@ 都触发，命中后直接 channel.send
+       * `/绑定 [会话]`，私聊与群@ 都触发，命中后直接 channel.send
        * 回执，不 emit `asOne:bot-message`（因此不走 LLM）。
-       * 安全加固（用户 2026-12-01 12:50 定案 ask A）：未认主时仅私聊 `#绑定 <key>`
+       * 安全加固（用户 2026-12-01 12:50 定案 ask A）：未认主时仅私聊 `/绑定 <key>`
        * 且 key 匹配 `process.env.one_api_key` 才能认主；已认主后所有 bind
        * 先校验发指令者 openid === 主人；会话绑定只接受完整 session id（不再模糊搜）。
-       * 用户 m18681 定案（2026-12-03）：`#解绑` / `#状态` 指令移除——面板已覆盖
+       * 用户 m18681 定案（2026-12-03）：解绑 / 状态 指令移除——面板已覆盖
        * （绑定表可解绑、绑定表展示登记态），指令不再识别，普通聊天照常进 LLM。
        * key 只读 env，不落库、不写文件、不进日志/回执；不写 lastPrivate。
        */
@@ -703,7 +754,7 @@ export function apply(ctx: Context): void {
       const readNotifyTargetsRaw = (): NotifyTarget[] => {
         try {
           // 只认真正落盘的内容：缺失时不要套 parseNotifyTargets 的缺省回落，
-          // 否则默认号会被当成「已经登记」，首次 #绑定 会被误判为已有主人。
+          // 否则默认号会被当成「已经登记」，首次 /绑定 会被误判为已有主人。
           return parseStoredNotifyTargets(readSetting(NOTIFY_TARGETS_SETTING_KEY)) ?? [];
         } catch {
           return [];
@@ -766,7 +817,7 @@ export function apply(ctx: Context): void {
         return title !== "" ? title : id;
       };
       /**
-       * #总结（用户 2026-12-03 08:20 定案）：会话日志最后一条 assistant 正文。
+       * /总结（用户 2026-12-03 08:20 定案）：会话日志最后一条 assistant 正文。
        * sessionQuery 由 bot-session-tools 行 inject，本行没有静态依赖——用字符串 get
        * 惰性取（行隔离扫描只禁 row↔row import，不禁宿主服务查询）。
        */
@@ -797,7 +848,7 @@ export function apply(ctx: Context): void {
         }
         return "";
       };
-      /** #总结 同时只处理一条（防重复点击刷屏/并发渲染打满 CPU）。 */
+      /** /总结 同时只处理一条（防重复点击刷屏/并发渲染打满 CPU）。 */
       let summaryBusy = false;
       /**
        * 精确完整 session id 校验（用户 2026-12-01 12:50 定案 ask A）：
@@ -919,7 +970,7 @@ export function apply(ctx: Context): void {
         // member_openid，不是 group_openid。路由登记仍用 route id（群=group_openid）。
         const actorId = String(frame.userId || frame.targetId || "");
 
-        // #总结（用户 2026-12-03 08:20 定案）：Markdown 渲染成图片；
+        // /总结（用户 2026-12-03 08:20 定案）：Markdown 渲染成图片；
         // 用户 2026-12-03 08:34 定案：**不做文本回落，全部大声失败**（错误含真实原因）。
         // 只有主人可用；带参可指定完整 session id；不带参时：**有引用就必须按引用定位**
         // （task-66，用户 2026-12-03 21:59 定案 B 方案，不做 msg_idx 映射表；
@@ -979,7 +1030,7 @@ export function apply(ctx: Context): void {
           } else {
             sessionId = parseBindingsSafe().find((b) => b.route === routeKey)?.session ?? "";
             if (sessionId === "") {
-              commandReply(route, "⚠️ 当前路由未绑定会话，请发 #总结 <完整 session id>");
+              commandReply(route, "⚠️ 当前路由未绑定会话，请发 /总结 <完整 session id>");
               return true;
             }
           }
@@ -992,7 +1043,7 @@ export function apply(ctx: Context): void {
               const summary = lastAssistantTextOf(snapshot.events ?? []);
               if (summary === "") throw new Error("该会话暂无助手回复");
               const title = sessionLabelOf(sessionId);
-              // 助手正文本身可能已经是 Markdown（#总结 按 Markdown 渲染成图，
+              // 助手正文本身可能已经是 Markdown（/总结 按 Markdown 渲染成图，
               // 用户 2026-12-03 08:30 定案）；标题由渲染器画在每张顶部。
               const pngs = await renderMarkdownPages(summary, {
                 width: 760,
@@ -1007,7 +1058,7 @@ export function apply(ctx: Context): void {
             } catch (err) {
               // 用户 2026-12-03 08:34 定案：全部大声失败，四类错误文案含真实原因。
               const reason = err instanceof Error ? err.message : String(err);
-              ctx.logger?.warn?.("[as-one] #总结 失败:", reason);
+              ctx.logger?.warn?.("[as-one] /总结 失败:", reason);
               const unavailable = reason.includes("缺少依赖")
                 ? `❌ 会话总结图片渲染不可用：${reason}`
                 : reason.includes("未找到可用中文字体") || reason.includes("字体注册失败")
@@ -1022,7 +1073,7 @@ export function apply(ctx: Context): void {
           })();
           return true;
         }
-        // batch5 §A1（用户 2026-12-01 晚间定案）：群里 `#绑定` 不再校验发指令者是不是
+        // batch5 §A1（用户 2026-12-01 晚间定案）：群里 `/绑定` 不再校验发指令者是不是
         // 主人（member_openid 与私聊 user_openid 不同源，无法判断），改为向主人私聊
         // 推确认请求；主人回复非拒绝词才写入。已绑定的群拒绝再绑。
         if (group && cmd.kind === "bind") {
@@ -1033,7 +1084,7 @@ export function apply(ctx: Context): void {
           if (cmd.sessionRef !== "") {
             const ownerId = ownerOpenId();
             if (ownerId === "") {
-              commandReply(route, "⚠️ 主人未绑定，无法发起群绑定确认（请先在私聊发 #绑定 <凭证> 认主）");
+              commandReply(route, "⚠️ 主人未绑定，无法发起群绑定确认（请先在私聊发 /绑定 <凭证> 认主）");
               return true;
             }
             if (!exactSessionId(cmd.sessionRef)) {
@@ -1056,7 +1107,7 @@ export function apply(ctx: Context): void {
                 pendingGroupBinds.delete(id);
                 commandReply(
                   { kind: "group", id },
-                  "⏰ 确认超时，绑定请求已失效，请重新发送 #绑定 <完整 session id>",
+                  "⏰ 确认超时，绑定请求已失效，请重新发送 /绑定 <完整 session id>",
                 );
               }, GROUP_BIND_CONFIRM_TTL_MS),
             };
@@ -1073,17 +1124,17 @@ export function apply(ctx: Context): void {
             commandReply(route, "⏳ 已向主人发送确认请求（5 分钟内有效）");
             return true;
           }
-          // 不带 session id 的群 `#绑定`：沿用旧语义（登记通知目标，需主人身份）。
+          // 不带 session id 的群 `/绑定`：沿用旧语义（登记通知目标，需主人身份）。
         }
         const owner = ownerOpenId();
         // 本次是否刚完成首次认主：若认主参数就是凭证 key，不能把它当 session id 绑定。
         let justClaimed = false;
         if (owner === "") {
           // 安全加固（用户 2026-12-01 12:50 定案 ask A）：首次认主必须私聊发
-          // `#绑定 <one_api_key>`，key 来自 env 且不含 key 的明文回执/日志。
+          // `/绑定 <one_api_key>`，key 来自 env 且不含 key 的明文回执/日志。
           // 群里的 member_openid 与私聊 user_openid 不同源，仍只允许私聊认主。
           if (group) {
-            commandReply(route, "⚠️ 请先在私聊里发 #绑定 <凭证> 认主（群里的成员标识与私聊 openid 不同源）");
+            commandReply(route, "⚠️ 请先在私聊里发 /绑定 <凭证> 认主（群里的成员标识与私聊 openid 不同源）");
             return true;
           }
           if (readNotifyTargetsRaw().length > 0) {
@@ -1104,7 +1155,7 @@ export function apply(ctx: Context): void {
           commandReply(route, "⛔ 仅主人可操作");
           return true;
         }
-        // #绑定 [会话]：先登记通知目标（无论是否带会话）。
+        // /绑定 [会话]：先登记通知目标（无论是否带会话）。
         const targets = readNotifyTargetsRaw();
         if (!targets.some((t) => t.kind === kind && t.id === id)) {
           targets.push({ kind, id });
@@ -1674,6 +1725,37 @@ export function apply(ctx: Context): void {
           if (!ready) return null;
           return identityStore.resolveOnce(kind, openid);
         },
+
+        /**
+         * 同步 QQ 官方指令面板（task-71 B 项）。纯逻辑在 bot-command-panel.ts。
+         * 永不抛：拿不到 token / 接口失败都折成每块 status=failed 返回。
+         * 开关在 bot_setting 的 bot.commandpanel.enabled（缺省开启）；关掉直接返回空数组。
+         */
+        async syncCommandPanels(): Promise<CommandPanelSyncResult[]> {
+          if (!botConfig.isCommandPanelEnabled()) return [];
+          let token = "";
+          try {
+            token = await ensureAccessToken();
+          } catch (err) {
+            const reason = `取 access_token 失败：${err instanceof Error ? err.message : String(err)}`;
+            ctx.logger?.warn?.(`[as-one] QQ 指令面板同步跳过（${reason}）`);
+            return QQBOT_PANEL_SCOPES.map((scope) => ({ scope, status: "failed" as const, items: 0, error: reason }));
+          }
+          const results = await ensureCommandPanels({
+            token,
+            bindings: panelBindings(),
+            titleOf: (id) => sessionTitleOf(id, process.env).trim(),
+            fingerprint: bindingsFingerprint(),
+            fetchJson,
+          });
+          const failed = results.filter((r) => r.status === "failed");
+          if (failed.length > 0) {
+            ctx.logger?.warn?.(
+              `[as-one] QQ 指令面板同步部分失败：${failed.map((r) => `${r.scope} ${r.error ?? ""}`).join("；")}`,
+            );
+          }
+          return results;
+        },
       };
 
       // 构造完成：同步 provide 真服务（下游 inject 行拿到真对象，测试也补丁真对象）。
@@ -1740,6 +1822,7 @@ export function apply(ctx: Context): void {
             sendCard: () => Promise.reject(new Error("QQ 通道未就绪（初始化失败，请重启 DSH）")),
             recall: () => Promise.reject(new Error("QQ 通道未就绪（初始化失败，请重启 DSH）")),
             resolveBotIdentity: () => Promise.resolve(null),
+            syncCommandPanels: () => Promise.resolve([]),
           });
         }
         ctx.logger?.warn?.(

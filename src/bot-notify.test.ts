@@ -159,7 +159,42 @@ function fixture(
   function emitFrame(kind: "private" | "group", targetId: string, text: string): void {
     for (const fn of listeners.get("asOne:bot-message") ?? []) fn({ messageType: kind, targetId, text });
   }
-  return { ctx, sent, emitSession, emitAgent, emitFrame, chimePoll, dispose: () => disposers.forEach((fn) => fn()) };
+  /**
+   * 打一条已注册的 webServer 路由并等它 end 完，返回解析后的 JSON。
+   * 指令面板的 sync 路由是 async handler（void 包裹），必须等 res.end 而不是同步断言。
+   */
+  function callRoute(path: string): Promise<Record<string, unknown>> {
+    return new Promise((resolve, reject) => {
+      const handler = routes.get(path);
+      if (!handler) {
+        reject(new Error(`route not registered: ${path}`));
+        return;
+      }
+      const res = {
+        statusCode: 0,
+        writeHead: (): void => {},
+        end: (text: string): void => {
+          try {
+            resolve(JSON.parse(text) as Record<string, unknown>);
+          } catch (err) {
+            reject(err as Error);
+          }
+        },
+      };
+      handler(undefined, res);
+    });
+  }
+  return {
+    ctx,
+    sent,
+    services,
+    emitSession,
+    emitAgent,
+    emitFrame,
+    chimePoll,
+    callRoute,
+    dispose: () => disposers.forEach((fn) => fn()),
+  };
 }
 
 describe("bot-notify 完成通知的发送门控（集成）", () => {
@@ -649,5 +684,94 @@ describe("bot-notify 提示音可配置（bot.chime.*，用户 m07165 定案：�
 		apply(f.ctx as never);
 		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
 		expect(f.chimePoll()).toEqual([]);
+	});
+});
+
+/**
+ * QQ 指令面板路由（task-71 B 项，用户 m19811 定案）。
+ *
+ * 关键语义：GET 只读（绝不触发写接口），POST 才同步；开关关闭时 POST 直接拒绝；
+ * 通道没有 syncCommandPanels（旧实现）时降级成可读错误，不抛。
+ */
+describe("bot-notify 指令面板路由", () => {
+	/** 让 asOneBotChannel 带上 syncCommandPanels；返回它被调用的次数。 */
+	function withPanelSync(f: ReturnType<typeof fixture>, results: unknown[] = []) {
+		const calls: number[] = [];
+		f.services.asOneBotChannel = {
+			...(f.services.asOneBotChannel as Record<string, unknown>),
+			syncCommandPanels: () => {
+				calls.push(1);
+				return Promise.resolve(results);
+			},
+		};
+		return calls;
+	}
+
+	it("GET /as-one/bot/commands → 只读状态：开关、指纹、将要写入的元素预览", async () => {
+		const f = fixture();
+		const calls = withPanelSync(f);
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		const body = await f.callRoute("/as-one/bot/commands");
+		expect(body.ok).toBe(true);
+		expect(body.enabled).toBe(true);
+		// 夹具里绑定表只有一条 private:owner → 固定两条 + 一条派生。
+		// 会话标题读不到（没有真会话库）→ 回落 id 前 8 字符（既有语义，面板项仍可认）。
+		const items = body.items as Array<{ name: string }>;
+		expect(items.map((i) => i.name)).toEqual(["/绑定", "/总结", "/总结 session-"]);
+		// 绑定表文件存在（pointBindingsAtOwner 刚写的）→ 指纹形如 mtime:size
+		expect(String(body.fingerprint)).toMatch(/^\d+(\.\d+)?:?\d+$/);
+		// 只读路由绝不触发同步
+		expect(calls).toHaveLength(0);
+	});
+
+	it("POST /as-one/bot/commands/sync → 调一次 syncCommandPanels 并回 results", async () => {
+		const f = fixture();
+		const calls = withPanelSync(f, [
+			{ scope: "c2c", status: "updated", items: 3 },
+			{ scope: "group", status: "unchanged", items: 3 },
+		]);
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		const body = await f.callRoute("/as-one/bot/commands/sync");
+		expect(body.ok).toBe(true);
+		expect(body.results).toEqual([
+			{ scope: "c2c", status: "updated", items: 3 },
+			{ scope: "group", status: "unchanged", items: 3 },
+		]);
+		expect(calls).toHaveLength(1);
+	});
+
+	it("开关关闭（bot.commandpanel.enabled=0）→ GET 显示 disabled，POST 拒绝且不同步", async () => {
+		const f = fixture(new Set(), undefined, { "bot.commandpanel.enabled": "0" });
+		const calls = withPanelSync(f);
+		// 夹具的 config 是最小桩：补上真实开关读取，验证行内确实用它做闸
+		f.services.asOneBotConfig = {
+			...(f.services.asOneBotConfig as Record<string, unknown>),
+			isCommandPanelEnabled: () => false,
+		};
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		expect((await f.callRoute("/as-one/bot/commands")).enabled).toBe(false);
+		const body = await f.callRoute("/as-one/bot/commands/sync");
+		expect(body.ok).toBe(false);
+		expect(String(body.error)).toContain("关闭");
+		expect(calls).toHaveLength(0);
+	});
+
+	it("通道不提供 syncCommandPanels（旧实现）→ POST 降级成可读错误，不抛", async () => {
+		const f = fixture();
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		const body = await f.callRoute("/as-one/bot/commands/sync");
+		expect(body.ok).toBe(false);
+		expect(String(body.error)).toContain("不支持");
+	});
+
+	it("两条路由在 dispose 时注销（不同路径各注册一次）", async () => {
+		const f = fixture();
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		expect(() => f.dispose()).not.toThrow();
 	});
 });

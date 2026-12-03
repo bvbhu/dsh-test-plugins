@@ -20,7 +20,7 @@
  * 防误解：不做故障降级、不做状态机、不做双向通讯；行间零互 import（只 import type）。
  */
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Context } from "cordis";
@@ -42,14 +42,19 @@ import {
   AS_ONE_HOME_ENV,
   BINDINGS_ENV,
   bindingFor,
+  bindingsFilePath,
   chatKeyOf,
   invalidateBindingsCache,
   loadBindings,
   parseBindings,
   resolveSessionRef,
   searchSessions,
+  sessionTitleOf as bindingSessionTitleOf,
 } from "./bot-bindings.js";
 import type { BotBinding } from "./bot-bindings.js";
+// 面板元素派生是纯函数（bot-qqbot-protocol.ts）：状态接口给出「将会写入什么」，
+// 与真正同步走同一份派生逻辑，避免面板预览与实际写入不一致。
+import { buildCommandPanelItems } from "./bot-qqbot-protocol.js";
 import {
   frameRoute,
   NOTIFY_OPENIDS_SETTING_KEY,
@@ -399,7 +404,7 @@ export function apply(ctx: Context): void {
 					warnedNumericTargets.add(id);
 					ctx.logger?.warn?.(
 						`[as-one] 通知目标 ${id} 是 QQ号，缺少 openid 映射（${NOTIFY_OPENIDS_SETTING_KEY}）：已跳过；` +
-							"私聊机器人发 #绑定 即可登记 openid",
+							"私聊机器人发 /绑定 即可登记 openid",
 					);
 				}
 				continue;
@@ -664,6 +669,85 @@ export function apply(ctx: Context): void {
 			disposePoll();
 		};
 	}, "@bvbhu/as-one/bot-notify: chime routes");
+
+	/**
+	 * QQ 指令面板路由组（task-71 B 项，用户 m19811 定案：「先做，做完一起安装」）。
+	 *
+	 * 平台没有「注册单条指令」的接口，只有 `/v2/panels` 指令面板；面板内容由
+	 * `bot-bindings.json` 派生。写接口 10 QPM 且并发会报 40030009，所以这里
+	 * **只按需同步**（用户点「同步面板」才写），默认路径不发任何写请求：
+	 * - `GET  /as-one/bot/commands`：只读状态（开关、指纹、将会写入的元素预览）；
+	 * - `POST /as-one/bot/commands/sync`：触发一次同步（通道行的 syncCommandPanels）。
+	 * handler 抛错会被宿主 catch 成 400，所以全程 try 兜底成 200 + error 字段。
+	 */
+	ctx.effect(() => {
+		const readState = (): Record<string, unknown> => {
+			const enabled = config?.isCommandPanelEnabled?.() ?? true;
+			let fingerprint = "";
+			try {
+				const file = bindingsFilePath();
+				const st = statSync(file);
+				fingerprint = `${st.mtimeMs}:${st.size}`;
+			} catch { /* 表不存在：指纹空串（= 强制重写一次） */ }
+			let bindings: Array<{ route: string; session: string; mode?: string }> = [];
+			try {
+				bindings = loadBindings().bindings.map((b) => ({
+					route: String(b.route ?? ""),
+					session: String(b.session ?? ""),
+					...(b.mode ? { mode: String(b.mode) } : {}),
+				}));
+			} catch { /* 读不到当空表 */ }
+			const items = buildCommandPanelItems({
+				bindings,
+				titleOf: (id) => bindingSessionTitleOf(id).trim(),
+			});
+			return { enabled, fingerprint, items, bindings: bindings.length };
+		};
+
+		const disposeStatus = ctx.webServer.register({
+			kind: "exact",
+			path: "/as-one/bot/commands",
+			handler: (_req, res) => {
+				try {
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end(JSON.stringify({ ok: true, ...readState() }));
+				} catch (err) {
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end(JSON.stringify({ ok: false, error: String(err) }));
+				}
+			},
+		});
+		const disposeSync = ctx.webServer.register({
+			kind: "exact",
+			path: "/as-one/bot/commands/sync",
+			handler: (_req, res) => {
+				void (async () => {
+					try {
+						if (!bot || typeof bot.syncCommandPanels !== "function") {
+							res.writeHead(200, { "Content-Type": "application/json" });
+							res.end(JSON.stringify({ ok: false, error: "当前通道不支持指令面板同步" }));
+							return;
+						}
+						if (!(config?.isCommandPanelEnabled?.() ?? true)) {
+							res.writeHead(200, { "Content-Type": "application/json" });
+							res.end(JSON.stringify({ ok: false, error: "指令面板同步已关闭", results: [] }));
+							return;
+						}
+						const results = await bot.syncCommandPanels();
+						res.writeHead(200, { "Content-Type": "application/json" });
+						res.end(JSON.stringify({ ok: true, results }));
+					} catch (err) {
+						res.writeHead(200, { "Content-Type": "application/json" });
+						res.end(JSON.stringify({ ok: false, error: String(err) }));
+					}
+				})();
+			},
+		});
+		return () => {
+			disposeSync();
+			disposeStatus();
+		};
+	}, "@bvbhu/as-one/bot-notify: command panel routes");
 
 	/**
 	 * 把主人输入转进会话：steer 优先，followup 兜底；Agent 不接受输入就回话告知。
