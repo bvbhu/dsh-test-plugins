@@ -45,7 +45,7 @@ export interface ReplyChannel {
 	/**
 	 * 模型回复正文专用：除「无格式纯文字且 ≤200 字」外的正文渲染成图片发送
 	 * （用户 2026-12-03 09:24 定案「一律转图」，11:50 调整为短纯文字直接发文字）。
-	 * 只由 tryDeliver 调用；控制器回执（#绑定 等）走 send，不经此路。
+	 * 只由 tryDeliver 调用；控制器回执（/绑定 等）走 send，不经此路。
 	 */
 	sendImage?(route: RelayRoute, png: Uint8Array): Promise<unknown>;
 }
@@ -133,7 +133,7 @@ export async function tryDeliver(sessionId: string, text: string): Promise<Reply
 	const route = { kind: target.kind, id: target.id };
 	// 用户 2026-12-03 09:24 定案「一律转图」→ 11:50 调整为：**无格式纯文字且 ≤200 字直接输出
 	// 文字**，其它一切（Markdown 特征或超长）转图片；空回复走原有逻辑（上面 body==="" 已拦）。
-	// 控制器短回执（#绑定 等）不经 tryDeliver，保持文本。阈值常量在 src/reply-image.ts。
+	// 控制器短回执（/绑定 等）不经 tryDeliver，保持文本。阈值常量在 src/reply-image.ts。
 	const decision = shouldRenderReplyImage(body);
 	if (decision.image) {
 		if (!channel.sendImage) {

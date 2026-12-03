@@ -14,7 +14,7 @@
 import { parseNotifyTargets } from "./bot-channel-service.js";
 import type { NotifyTarget } from "./bot-channel-service.js";
 
-/** 主人 openid（D.3：首次 `#绑定`/`#解绑` 的发指令者自动成为主人）。 */
+/** 主人 openid（D.3：首次 `/绑定`/解绑的发指令者自动成为主人）。 */
 export const OWNER_OPENID_SETTING_KEY = "bot.owner.openid";
 
 /** QQ号 → openid 兼容映射（仅供老配置，指令绑定不再写它）。 */
@@ -27,7 +27,7 @@ export type NotifyRouteKey = `${"private" | "group"}:${string}`;
 export type BindingCommand =
 	| { kind: "none" }
 	| { kind: "bind"; sessionRef: string }
-	/** 用户 2026-12-03 08:20 定案：#总结 [route或sessionId]（可选参数仅主人可用）。 */
+	/** 用户 2026-12-03 08:20 定案：/总结 [route或sessionId]（可选参数仅主人可用）。 */
 	| { kind: "summary"; ref: string };
 
 /** 老配置里的 QQ 号 → openid 映射（由主人手工写入 bot_setting，不猜）。 */
@@ -101,7 +101,7 @@ export function buildGroupBindConfirmText(groupOpenId: string, sessionId: string
 	].join("\n");
 }
 
-/** 中文/ASCII 全半角空格与常见引号都归一，便于 `#绑定　会话` / `#绑定「标题」`。 */
+/** 中文/ASCII 全半角空格与常见引号都归一，便于 `/绑定　会话` / `/绑定「标题」`。 */
 function normalizeArg(raw: string): string {
 	return String(raw ?? "")
 		.replace(/[\uFF01-\uFF5E]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
@@ -110,19 +110,26 @@ function normalizeArg(raw: string): string {
 }
 
 /**
- * 解析指令：**必须**带 `#` 前缀（兼容全角＃）才返回非 none，大小写不敏感；
- * 群聊由调用方要求 atBot。`#绑定 [会话标识]` 不带标识也合法（只登记通知目标）。
+ * 解析指令：**必须**带 `/` 前缀（兼容全角 `／`，以及旧写法 `#` / `＃`）才返回非 none，
+ * 大小写不敏感；群聊由调用方要求 atBot。`/绑定 [会话标识]` 不带标识也合法（只登记通知目标）。
  *
- * 为什么强制 `#`：曾短暂兼容过无前缀的 `bind <key>`，结果 `/^bind.../` 会把
+ * 为什么强制前缀：曾短暂兼容过无前缀的 `bind <key>`，结果 `/^bind.../` 会把
  * 「bind me a coffee」这类普通聊天误判成指令，把正常对话吞掉（用户要求的就是
  * 带前缀写法）。普通聊天一律走 none，照常进 LLM。
+ *
+ * 用户 m19811 定案（2026-12-03）：前缀从 `#` 改为 `/`，对齐 QQ 客户端的 `/` 指令菜单。
+ * - `#` 前缀**继续识别**（同一下文逻辑），只是不再出现在任何回执/面板文案里，
+ *   避免既有用户习惯断裂；两者都是「行首一个符号 + 指令词」，无歧义。
+ * - 新增风险：`/` 在普通聊天里出现概率高于 `#`（如发一个路径 `/home/user/x`），
+ *   但仍要求 **行首** 且紧跟已知指令词、否则回落 none，照常进 LLM；
+ *   `/` 后带空格（`/ 总结`）是容错：QQ 客户端插入指令时会自动补一个空格。
  */
 export function parseBindingCommand(text: string): BindingCommand {
 	const raw = normalizeArg(text);
-	if (!raw.startsWith("#")) return { kind: "none" };
+	if (!(raw.startsWith("/") || raw.startsWith("#"))) return { kind: "none" };
 	const body = raw.slice(1).trim();
 	const lower = body.toLowerCase();
-	// 用户 m18681 定案（2026-12-03）：#解绑 / #状态 指令移除——面板已覆盖
+	// 用户 m18681 定案（2026-12-03）：解绑 / 状态 指令移除——面板已覆盖
 	// （绑定表可解绑、绑定表展示登记态），指令不再识别，普通聊天照常进 LLM。
 	if (lower === "总结" || lower === "summary") return { kind: "summary", ref: "" };
 	const summaryMatch = body.match(/^(?:总结|summary)[\s:：]+(.+)$/i);
@@ -167,7 +174,7 @@ export function resolveNotifyRoutes(
  * 为什么要单独一个函数：`parseNotifyTargets` 在键缺失时会回落到 `bot.owner.qq`
  * 再回落到缺省 3187192488，那是「没配置时也要能通知」的老语义。指令绑定（D 节）
  * 判断「是否首次绑定 / 已登记了哪些」必须看**真实写入过的东西**，否则默认号会被
- * 当成已经登记，首次 `#绑定` 会被误判为「已有主人」。
+ * 当成已经登记，首次 `/绑定` 会被误判为「已有主人」。
  *
  * 返回 `null` = 键缺失/空串/非法 JSON/非数组（视为还没写过）；数组（含 `[]`）原样。
  */

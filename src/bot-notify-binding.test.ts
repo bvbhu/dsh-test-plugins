@@ -40,6 +40,51 @@ describe("parseBindingCommand（用户 2026-12-01 12:03 定案 D）", () => {
     expect(parseBindingCommand("unbind 一下")).toEqual({ kind: "none" });
     expect(parseBindingCommand("status")).toEqual({ kind: "none" });
   });
+
+  // 用户 m19811 定案（2026-12-03 23:xx）：前缀改 `/`，对齐 QQ 客户端 `/` 指令菜单；
+  // 上面整组 `#` 用例即旧写法兼容回归，不要删。
+  describe("/ 前缀（用户 m19811 定案）", () => {
+    it("识别 /绑定（全角 ／、全角空格、大小写、引号）", () => {
+      expect(parseBindingCommand("/绑定 会话")).toEqual({ kind: "bind", sessionRef: "会话" });
+      expect(parseBindingCommand("／绑定　「标题」")).toEqual({ kind: "bind", sessionRef: "标题" });
+      expect(parseBindingCommand("/BIND abc")).toEqual({ kind: "bind", sessionRef: "abc" });
+      expect(parseBindingCommand("/绑定")).toEqual({ kind: "bind", sessionRef: "" });
+    });
+
+    it("带参形态：空格 / 半角冒号 / 全角冒号 / 完整 session id", () => {
+      expect(parseBindingCommand("/绑定 sk-abc123")).toEqual({ kind: "bind", sessionRef: "sk-abc123" });
+      expect(parseBindingCommand("/绑定:sk-abc123")).toEqual({ kind: "bind", sessionRef: "sk-abc123" });
+      expect(parseBindingCommand("/绑定：sk-abc123")).toEqual({ kind: "bind", sessionRef: "sk-abc123" });
+      expect(parseBindingCommand("/bind sk-abc123")).toEqual({ kind: "bind", sessionRef: "sk-abc123" });
+      expect(parseBindingCommand("/绑定 session-abcdef")).toEqual({ kind: "bind", sessionRef: "session-abcdef" });
+    });
+
+    it("/总结 与带参 /总结（全角冒号 / 引用路由）", () => {
+      expect(parseBindingCommand("/总结")).toEqual({ kind: "summary", ref: "" });
+      expect(parseBindingCommand("/SUMMARY")).toEqual({ kind: "summary", ref: "" });
+      expect(parseBindingCommand("/总结 session-1")).toEqual({ kind: "summary", ref: "session-1" });
+      expect(parseBindingCommand("/总结：session-1")).toEqual({ kind: "summary", ref: "session-1" });
+    });
+
+    it("/ 不是指令头的一律 none：路径、斜杠排版、未知指令都不吞普通聊天", () => {
+      // `/home/user/x` 这类路径、未知指令、无斜杠前缀的 bind 都必须回落 none 照常进 LLM。
+      expect(parseBindingCommand("/home/user/x")).toEqual({ kind: "none" });
+      // `/ 总结`（斜杠后带空格）是容错：按「/总结」识别（对应 bot-qqbot-protocol.test.ts:293
+      // 「客户端插入指令自动补空格」的真实报文形态）。
+      expect(parseBindingCommand("/ 总结")).toEqual({ kind: "summary", ref: "" });
+      expect(parseBindingCommand("/")).toEqual({ kind: "none" });
+      expect(parseBindingCommand("/别的")).toEqual({ kind: "none" });
+      // 注意：带前缀的 `/bind ...` 一定按指令处理——这正是强制前缀的意义，
+      // 无前缀的「bind me a coffee」才照常进 LLM（见上方兼容用例）。
+    });
+
+    it("/解绑 与 /状态 已移除（m18681），一律 none", () => {
+      expect(parseBindingCommand("/解绑")).toEqual({ kind: "none" });
+      expect(parseBindingCommand("/状态")).toEqual({ kind: "none" });
+      expect(parseBindingCommand("#解绑")).toEqual({ kind: "none" });
+      expect(parseBindingCommand("#状态")).toEqual({ kind: "none" });
+    });
+  });
 });
 
 describe("isBindingCredentialValid（首次认主凭证，ask A）", () => {

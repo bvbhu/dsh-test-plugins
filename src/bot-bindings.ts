@@ -677,7 +677,7 @@ export function resolveSessionRef(ref: string, env: NodeJS.ProcessEnv = process.
 }
 
 /**
- * 取完整 session id 的标题，仅供 #绑定回执展示（task-43 / 用户 m17240）。
+ * 取完整 session id 的标题，仅供 /绑定回执展示（task-43 / 用户 m17240）。
  * 复用与 searchSessions 同源的 DSH 会话索引（30 秒缓存、无网络）；读不到返回空串，
  * 由调用方回退 id。这里**不做**前缀/标题反查——绑定入参仍只接受完整 id。
  */

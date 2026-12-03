@@ -73,8 +73,7 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).toContain("bindings.errors.length > 0");
     // 顶部指令说明必须存在，明确「此处只读、可解除」。
     expect(panelTs).toContain("绑定关系由聊天指令维护");
-    expect(panelTs).toContain("#绑定 &lt;完整 session id&gt;");
-    expect(panelTs).toContain("#状态");
+    expect(panelTs).toContain("/绑定 &lt;完整 session id&gt;");
     // 追加需求：恢复的唯一写路径是「解除绑定」——按 route 移除该行并整表写回。
     expect(panelTs).toContain("解除绑定");
     expect(panelTs).toContain("binding-unbind");

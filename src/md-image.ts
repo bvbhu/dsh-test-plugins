@@ -1,10 +1,10 @@
 /**
- * Markdown → PNG（用户 2026-12-03 08:30 定案，#总结 渲染成图片规避 3000 字上限）。
+ * Markdown → PNG（用户 2026-12-03 08:30 定案，/总结 渲染成图片规避 3000 字上限）。
  *
  * ## 依赖与大声失败（用户 2026-12-03 08:34 定案，覆盖早先的 fail-open 方案）
  * `@napi-rs/canvas`（预编译原生模块）+ `marked`（md→token AST）放在 optionalDependencies。
  * 依赖缺失 / 原生模块加载失败 / 字体缺失 / 8s 超时 → **抛 MdImageUnavailableError**，
- * 文案带真实原因（依赖名 / 字体路径 / 上游错误原文），由 #总结 原样回给主人，
+ * 文案带真实原因（依赖名 / 字体路径 / 上游错误原文），由 /总结 原样回给主人，
  * 便于第一时间发现环境问题。依赖用「变量拼说明符 + 动态 import」加载，
  * 避免 tsc / esbuild 静态解析可选依赖。
  *
@@ -693,9 +693,9 @@ async function withTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
 }
 
 /**
- * 多页渲染（#总结 接线用）。返回 PNG 数组；不可用/超时/失败 → 抛 MdImageUnavailableError。
+ * 多页渲染（/总结 接线用）。返回 PNG 数组；不可用/超时/失败 → 抛 MdImageUnavailableError。
  * 注入顺序：renderPages → render（单页包一层）→ 默认 canvas 路径。
- * 注意：注入函数抛出的非 MdImageUnavailableError 原样透传，文案由 #总结 接线包一层真实原因。
+ * 注意：注入函数抛出的非 MdImageUnavailableError 原样透传，文案由 /总结 接线包一层真实原因。
  */
 export function renderMarkdownPages(
   md: string,

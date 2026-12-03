@@ -402,7 +402,7 @@ function ProfileCard(props: {
 
 /* 通知接收目标编辑器（人+群）已随全局/Yunzai 两张卡一起下线（用户 2026-12-01
    EditHere 标注 8/3）。bot.notify.targets 与 bot.mhy.notify.targets 仍是后端真源，
-   改由 QQ `#绑定` 命令自动登记，页面不再有编辑入口。 */
+   改由 QQ `/绑定` 命令自动登记，页面不再有编辑入口。 */
 
 /** 密钥输入框（恒为 password 型）—— 机器人账号卡专用。
  *  用户 2026-12-01 定案（EditHere 标注 10/11）：移除「显示」按钮，页面不再有任何
@@ -435,7 +435,7 @@ type BindingDraftRow = BotBindingsRead["bindings"][number] & {
 };
 
 /** 一条绑定：目标/会话只读，**模式可编辑**（用户 2026-12-01 定案 batch5 §E1）。
- *  绑定关系本身由聊天指令（`#绑定` / `#解绑` / `#状态`）维护；页面能改的只有模式这一格，
+ *  绑定关系本身由聊天指令（`/绑定`）维护；页面能改的只有模式这一格，
  *  改动先落草稿、点「保存绑定」才整表写回 bot-bindings.json（沿用既有保存路径）。 */
 function BindingRow(props: {
   row: BindingDraftRow;
@@ -650,7 +650,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   const [bindingsDraft, setBindingsDraft] = React.useState<BindingDraftRow[]>([]);
   const [bindingsMsg, setBindingsMsg] = React.useState("");
   // 新增绑定（lead m10128 / 用户 2026-12-03 定案）：面板内直接建 route → 会话 + 档位
-  // 的绑定，不再依赖 QQ `#绑定` 指令。目标来自 listBotTargets()（昵称显示），
+  // 的绑定，不再依赖 QQ `/绑定` 指令。目标来自 listBotTargets()（昵称显示），
   // 返回空/失败降级手工输入 openid；会话二选一（选已有 / 新建走 createAndBindBotSession）。
   const [newBindingOpen, setAddBindingOpen] = React.useState(false);
   const [targetList, setTargetList] = React.useState<BotTargetList | null>(null);
@@ -695,7 +695,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   const [botFilesMsg, setBotFilesMsg] = React.useState("");
   // 通知接收目标编辑器已从设置页下线（用户 2026-12-01 EditHere 标注 8/3：全局卡
   // 「整体移除」、Yunzai 子块「暂时移除，因为做不了」）。bot.notify.targets /
-  // bot.mhy.notify.targets 仍是后端真源，改由 QQ `#绑定` 命令自动登记，页面不再
+  // bot.mhy.notify.targets 仍是后端真源，改由 QQ `/绑定` 命令自动登记，页面不再
   // 提供入口，也不再提交这两个键。
   // 模式说明编辑面板（批 3，round-004 页 3「能否设计为弹出面板」）：卡片态每模式一行，
   // 点「编辑」弹出 portal 面板；edit 为 null 即收起。保存才写回 botDraft，取消丢弃。
@@ -865,7 +865,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
 
   /** 解除绑定（用户 2026-12-01 追加需求 m06908）：按 route 移除该行后整表写回
    *  bot-bindings.json（服务端复用 normalizeBinding 校验）。这是页面恢复的唯一写路径；
-   *  新增绑定仍只由 QQ `#绑定` 指令做，页面侧的行级增改入口一律不恢复。
+   *  新增绑定仍只由 QQ `/绑定` 指令做，页面侧的行级增改入口一律不恢复。
    *  会话本身不删除，仅解除「路由 → 会话」的映射。 */
   async function unbindBinding(row: BindingDraftRow): Promise<void> {
     if (!window.confirm(`解除绑定「${row.route}」？\n该路由将不再路由任何消息（会话本身不会被删除）。`)) return;
@@ -887,7 +887,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     setBindingsDraft((rows) => rows.map((b) => (b.route === row.route ? { ...b, mode } : b)));
   }
 
-  /** 整表写回绑定草稿（只暴露模式这一格的编辑；新增仍走 QQ `#绑定` 指令）。 */
+  /** 整表写回绑定草稿（只暴露模式这一格的编辑；新增仍走 QQ `/绑定` 指令）。 */
   async function saveBindingModes(): Promise<void> {
     if (!bindings) {
       setBindingsMsg("绑定表尚未读取，无法保存");
@@ -1115,7 +1115,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   async function unbindOwner(): Promise<void> {
     if (
       !window.confirm(
-        "解除主人绑定？\n解除后，下一位在私聊发「#绑定 <one_api_key>」的人将成为新主人；此操作不可撤销。",
+        "解除主人绑定？\n解除后，下一位在私聊发「/绑定 <one_api_key>」的人将成为新主人；此操作不可撤销。",
       )
     ) {
       return;
@@ -1669,7 +1669,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   }
 
   /* 会话绑定编辑辅助（patch / add / remove 三条写路径）已随绑定只读化
-     移除（用户 2026-12-01 批 2）：绑定关系由 `#绑定` / `#解绑` 指令维护。 */
+     移除（用户 2026-12-01 批 2）：绑定关系由 `/绑定` 指令维护。 */
 
   /** 字段行:复用全站 `.kv-grid`(左 140px 标签 / 右控件),紧凑整齐。 */
   function field(section: string, spec: SettingSpec, wide = false): React.JSX.Element {
@@ -2542,7 +2542,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   const codesField = specOf("retry.codes");
   const pinSecondsSpec = specOf("scheduler.pin_seconds");
 
-  /** 主人 openid（batch5 §F；bot.owner.openid，认主由 QQ 私聊 `#绑定` 写入）。 */
+  /** 主人 openid（batch5 §F；bot.owner.openid，认主由 QQ 私聊 `/绑定` 写入）。 */
   const ownerOpenId = (botDraft["bot.owner"]?.["bot.owner.openid"] ?? "").trim();
   /** 主人昵称投影（用户 2026-12-02 23:24 定案）：后端 getBotSettings 下发 owner.label
    *  （昵称优先、回落短标识；查不到为空串）。label 空串不是 nullish，必须先 trim
@@ -2878,7 +2878,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                       </span>
                     </div>
                     <p className="setting-card-intro">
-                      解绑后，下一位在私聊发 <code>#绑定 &lt;one_api_key&gt;</code> 的人即成为新主人（安全校验沿用既有认主流程）。
+                      解绑后，下一位在私聊发 <code>/绑定 &lt;one_api_key&gt;</code> 的人即成为新主人（安全校验沿用既有认主流程）。
                     </p>
                     <div className="card-subhead"><h3>通知接收目标</h3></div>
                     {notifyTargetRows.length > 0 ? (
@@ -2906,7 +2906,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                     </div>
                   </section>
                   {/* 全局通知接收目标卡已整体移除（用户 2026-12-01 EditHere 标注 8）：
-                      bot.notify.targets 仍由后端读取，改由 QQ `#绑定` 命令自动登记。 */}
+                      bot.notify.targets 仍由后端读取，改由 QQ `/绑定` 命令自动登记。 */}
                   {/* Yunzai：托管 + 签到 + 聊天人设/工作区（用户 2026-12-01 定案，
                       docs/bot-settings-page-impl.md「二」）。
                       主人 QQ 行与「通知接收目标（人+群）」子块已按标注 1/3 移除；
@@ -3216,7 +3216,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                   <section id="bot-bindings" className="card setting-card">
                     <div className="card-head"><h2>会话绑定</h2></div>
                     <p className="setting-card-intro">
-                      绑定关系由聊天指令维护：<code>#绑定 &lt;完整 session id&gt;</code> / <code>#状态</code>；此处可改模式、解除绑定。
+                      绑定关系由聊天指令维护：<code>/绑定 &lt;完整 session id&gt;</code>；此处可改模式、解除绑定。
                     </p>
                     {bindings ? (
                       <div className="binding-editor">
@@ -3237,7 +3237,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                             ))}
                           </ul>
                         ) : (
-                          <div className="hint">暂无绑定；用 QQ 聊天指令 <code>#绑定 &lt;session id&gt;</code> 建立。</div>
+                          <div className="hint">暂无绑定；用 QQ 聊天指令 <code>/绑定 &lt;session id&gt;</code> 建立。</div>
                         )}
                         {bindings.bindings.length > 0 ? (
                           <div className="binding-actions">
