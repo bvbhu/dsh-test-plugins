@@ -20,6 +20,7 @@ import { AsOneCurrentModelBadge } from "./client/routeBadge.js";
 import {
   BotMhyRowConfig,
   ExternalPortRowConfig,
+  SubagentRowConfig,
 } from "./client/rowConfig.js";
 import { SubagentModelSelect } from "./client/subagent-model-select.js";
 
@@ -91,6 +92,7 @@ export function apply(ctx: Context, _config: Record<string, unknown> = {}): void
   for (const [rowId, component] of [
     ["as-one-external-port", ExternalPortRowConfig],
     ["as-one-bot-mhy", BotMhyRowConfig],
+    ["as-one-subagent", SubagentRowConfig],
   ] as const) {
     ctx.effect(() =>
       ctx.slots.inject("plugins.row.config", () =>

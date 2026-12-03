@@ -11,6 +11,11 @@ export type AsOneKey =
 	| "nav"
 	| "rowConfig.externalPort"
 	| "rowConfig.botMhy"
+	| "rowConfig.subagent"
+	| "rowConfig.modelMap"
+	| "rowConfig.modelMapHint"
+	| "rowConfig.defaultModel"
+	| "rowConfig.fallbackModel"
 	| "rowConfig.gatewayPort"
 	| "rowConfig.gatewayPortHint"
 	| "rowConfig.yunzaiAutoStart"
@@ -29,6 +34,11 @@ export const zh: Record<AsOneKey, string> = {
 	nav: "As One · 合一",
 	"rowConfig.externalPort": "对外网关端口",
 	"rowConfig.botMhy": "云崽签到",
+	"rowConfig.subagent": "子代理模型映射",
+	"rowConfig.modelMap": "父会话模型 → 子代理模型映射（JSON 数组）",
+	"rowConfig.modelMapHint": '格式：[{"from":"父会话逻辑模型名或 provider/model","to":"目标逻辑模型名"}]，留空=跟随父会话。',
+	"rowConfig.defaultModel": "子代理默认模型（留空=跟随父会话）",
+	"rowConfig.fallbackModel": "并发超限替代模型（留空=不兜底）",
 	"rowConfig.gatewayPort": "网关端口(1-65535)",
 	"rowConfig.gatewayPortHint": "保存后需重载插件(或重启)才生效 —— 端口在启动时监听。",
 	"rowConfig.yunzaiAutoStart": "自动启动云崽",
@@ -48,6 +58,12 @@ export const en: Record<AsOneKey, string> = {
 	nav: "As One · Unity",
 	"rowConfig.externalPort": "External gateway port",
 	"rowConfig.botMhy": "Yunzai sign-in",
+	"rowConfig.subagent": "Subagent model map",
+	"rowConfig.modelMap": "Parent session → subagent model map (JSON array)",
+	"rowConfig.modelMapHint":
+		'Format: [{"from":"parent logical model or provider/model","to":"target logical model"}]; empty = follow parent.',
+	"rowConfig.defaultModel": "Default subagent model (empty = follow parent)",
+	"rowConfig.fallbackModel": "Capacity fallback model (empty = no fallback)",
 	"rowConfig.gatewayPort": "Gateway port (1-65535)",
 	"rowConfig.gatewayPortHint":
 		"Takes effect after reloading the plugin (or restart) — the port listens at startup.",

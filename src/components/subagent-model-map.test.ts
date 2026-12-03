@@ -1,0 +1,200 @@
+import { describe, it, expect, vi } from "vitest";
+import { applySubagentLimit, type SubagentRouteOptions } from "./subagent-limit.js";
+import {
+  applyModelMapFromParent,
+  type ResolvedModel,
+} from "./subagent-limit.js";
+import { parseModelMap, lookupModelMap } from "./subagent-model-map.js";
+
+function execWith(parent?: unknown) {
+  return {
+    name: "subagent",
+    arguments: {} as Record<string, unknown>,
+    agent: parent === undefined ? undefined : { model: { current: () => parent } },
+  };
+}
+
+describe("parseModelMap", () => {
+  it("非法 JSON → 空表 + warn（不抛）", () => {
+    const warn = vi.fn();
+    expect(parseModelMap("{not json", warn)).toEqual([]);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toContain("subagent.model_map 非法 JSON");
+  });
+  it("非数组 → 空表 + warn", () => {
+    const warn = vi.fn();
+    expect(parseModelMap('{"from":"a","to":"b"}', warn)).toEqual([]);
+    expect(warn.mock.calls[0][0]).toContain("必须是 JSON 数组");
+  });
+  it("元素缺 from/to → 丢弃 + warn，空白 trim", () => {
+    const warn = vi.fn();
+    const out = parseModelMap(
+      JSON.stringify([
+        { from: "  auto  ", to: "  fast  " },
+        { from: "bad" },
+        { to: "fast" },
+      ]),
+      warn,
+    );
+    expect(out).toEqual([{ from: "auto", to: "fast" }]);
+    expect(warn).toHaveBeenCalledTimes(2);
+  });
+  it("裸 provider/model 的 to → 丢弃 + warn（只能逻辑模型）", () => {
+    const warn = vi.fn();
+    expect(parseModelMap('[{"from":"auto","to":"p/m"}]', warn)).toEqual([]);
+    expect(warn.mock.calls[0][0]).toContain("不是逻辑模型名");
+  });
+});
+
+describe("lookupModelMap", () => {
+  it("逻辑名与 provider/model 两种写法都命中", () => {
+    const entries = parseModelMap(
+      JSON.stringify([
+        { from: "auto", to: "fast" },
+        { from: "p/auto", to: "cheap" },
+      ]),
+    );
+    expect(lookupModelMap(entries, ["auto", "p/auto"])).toBe("fast");
+    expect(lookupModelMap(entries, ["p/auto"])).toBe("cheap");
+    expect(lookupModelMap(entries, ["other"])).toBeUndefined();
+  });
+});
+
+describe("applyModelMapFromParent 四层优先级", () => {
+  const opts = (over: Partial<SubagentRouteOptions> = {}): SubagentRouteOptions => ({
+    getSetting: (k) =>
+      k === "subagent.model_map"
+        ? JSON.stringify([
+            { from: "auto", to: "fast" },
+            { from: "missing-target", to: "no-member" },
+          ])
+        : null,
+    resolveLogical: (name) =>
+      name === "fast" ? { provider: "p", model: "fast-real" } : null,
+    warn: vi.fn(),
+    ...over,
+  });
+
+  it("① 显式 arguments.model 最高：映射不覆盖", () => {
+    const exec = execWith({ provider: "p", model: "auto" });
+    (exec.arguments as Record<string, unknown>).model = "explicit";
+    expect(applyModelMapFromParent(exec, opts())).toBeNull();
+    expect(exec.arguments).toMatchObject({ model: "explicit" });
+  });
+
+  it("② 父会话模型命中映射 → 注入目标逻辑模型解析出的真实模型", () => {
+    const exec = execWith({ provider: "p", model: "auto" });
+    expect(applyModelMapFromParent(exec, opts())).toEqual({
+      provider: "p",
+      model: "fast-real",
+      source: "parent-map",
+    });
+    expect(exec.arguments).toMatchObject({ provider: "p", model: "fast-real" });
+  });
+
+  it("② 逻辑模型无成员 → 回落下一层 + warn 一次（不抛）", () => {
+    const exec = execWith({ provider: "p", model: "missing-target" });
+    const o = opts();
+    expect(applyModelMapFromParent(exec, o)).toBeNull();
+    expect(o.warn).toHaveBeenCalledTimes(1);
+    expect((o.warn as ReturnType<typeof vi.fn>).mock.calls[0][0]).toContain("无可用成员");
+  });
+
+  it("③ 映射未命中时让位 default_model（applyDefaultModel）", () => {
+    const exec = execWith({ provider: "p", model: "other" });
+    expect(applyModelMapFromParent(exec, opts())).toBeNull();
+    expect(exec.arguments).toEqual({});
+  });
+
+  it("④ 无父会话模型 → 不注入（映射层跳过）", () => {
+    expect(applyModelMapFromParent(execWith(), opts())).toBeNull();
+    expect(applyModelMapFromParent(execWith({ provider: "p" }), opts())).toBeNull();
+  });
+
+  it("空 to → 跟随父会话（命中即停，不套 default_model）", () => {
+    const exec = execWith({ provider: "p", model: "auto" });
+    const o: SubagentRouteOptions = {
+      getSetting: (k) => (k === "subagent.model_map" ? '[{"from":"auto","to":""}]' : null),
+      resolveLogical: () => null,
+      warn: vi.fn(),
+    };
+    expect(applyModelMapFromParent(exec, o)).toEqual({
+      provider: "p",
+      model: "auto",
+      source: "parent-map",
+    });
+    // 未注入 arguments.model：跟随父会话，不被 default_model 覆盖。
+    expect(exec.arguments).toEqual({});
+  });
+});
+
+describe("applySubagentLimit 集成四层顺序", () => {
+  function collect(): {
+    host: { on: (event: string, listener: (exec: unknown, next: () => unknown) => Promise<unknown>) => void };
+    getHandler: () => (exec: unknown, next: () => unknown) => Promise<unknown>;
+  } {
+    let handler: ((exec: unknown, next: () => unknown) => Promise<unknown>) | undefined;
+    const host = {
+      on: (event: string, listener: (exec: unknown, next: () => unknown) => Promise<unknown>) => {
+        if (event === "tools/execute") handler = listener;
+      },
+    };
+    return { host, getHandler: () => handler! };
+  }
+
+  function routeOptions(table: Record<string, string>): SubagentRouteOptions {
+    return {
+      getSetting: (k) => table[k] ?? null,
+      resolveLogical: (name) => (name === "fast" ? { provider: "p", model: "fast-real" } : null),
+      warn: vi.fn(),
+    };
+  }
+
+  it("映射命中优先于 default_model，且按最终模型查并发", async () => {
+    const { host, getHandler } = collect();
+    const capOf = vi.fn((provider?: string, model?: string) =>
+      provider === "p" && model === "fast-real" ? 1 : null,
+    );
+    const capacity = {
+      usage: vi.fn(() => 0),
+      reserve: vi.fn(),
+      unreserve: vi.fn(),
+      reset: vi.fn(),
+    };
+    applySubagentLimit(
+      host as never,
+      capacity as unknown as Parameters<typeof applySubagentLimit>[1],
+      capOf as Parameters<typeof applySubagentLimit>[2],
+      routeOptions({
+        "subagent.model_map": '[{"from":"auto","to":"fast"}]',
+        "subagent.default_model": "other-default",
+      }),
+    );
+    const exec = execWith({ provider: "p", model: "auto" });
+    await getHandler()(exec, () => "ok");
+    expect(exec.arguments).toMatchObject({ provider: "p", model: "fast-real" });
+    expect(capOf).toHaveBeenCalledWith("p", "fast-real");
+  });
+
+  it("映射未命中时 default_model 生效（层③）", async () => {
+    const { host, getHandler } = collect();
+    const capacity = {
+      usage: vi.fn(() => 0),
+      reserve: vi.fn(),
+      unreserve: vi.fn(),
+      reset: vi.fn(),
+    };
+    applySubagentLimit(
+      host as never,
+      capacity as unknown as Parameters<typeof applySubagentLimit>[1],
+      (() => null) as Parameters<typeof applySubagentLimit>[2],
+      routeOptions({
+        "subagent.model_map": '[{"from":"auto","to":"fast"}]',
+        "subagent.default_model": "q/default-real",
+      }),
+    );
+    const exec = execWith({ provider: "p", model: "other" });
+    await getHandler()(exec, () => "ok");
+    expect(exec.arguments).toMatchObject({ provider: "q", model: "default-real" });
+  });
+});

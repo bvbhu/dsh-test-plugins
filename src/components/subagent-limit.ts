@@ -18,6 +18,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Context } from "cordis";
 import type { CapacityView } from "./capacity.js";
+import { lookupModelMap, modelMapOf, type SubagentModelMapEntry } from "./subagent-model-map.js";
 const DEFAULT_TOOL_NAMES = ["subagent", "subagent_fork"];
 
 /**
@@ -51,22 +52,93 @@ export type SubagentCapOf = (
 export interface ResolvedModel {
   provider: string | undefined;
   model: string | undefined;
-  source: "arguments" | "agent.model" | "default" | "fallback";
+  source: "arguments" | "parent-map" | "agent.model" | "default" | "fallback";
 }
 
 /** 逻辑模型名 → 一个具体运行成员（由装配层用 scheduler.chain 解析）。 */
 export type ResolveLogicalModel = (name: string) => { provider: string; model: string } | null;
 
 export interface SubagentRouteOptions {
-  /** 面板设置现读口（`subagent.default_model` 等）。 */
+  /** 面板设置现读口（`subagent.default_model` / `subagent.model_map` 等）。 */
   getSetting?: (key: string) => string | null;
   /** 逻辑模型名 → 具体 provider/model。 */
   resolveLogical?: ResolveLogicalModel;
+  /** 2026-12-03 m12301：纯函数解析映射表（可注入以单测，默认从 getSetting 读）。 */
+  readModelMap?: (getSetting?: (key: string) => string | null) => SubagentModelMapEntry[];
+  /** m12301：解析/解析失败告警口；缺省 console.warn，装配层可换成 ctx.logger。 */
+  warn?: (message: string) => void;
 }
+
 
 function modelNameOf(exec: { arguments?: unknown }): string | undefined {
   const args = exec?.arguments as Record<string, unknown> | undefined;
   return args && typeof args.model === "string" && args.model !== "" ? args.model : undefined;
+}
+
+/** 取父会话模型：逻辑名 + provider/model 两种写法都给映射表匹配（m12301）。 */
+function parentModelKeysOf(exec: {
+  agent?: { model?: { current?: () => unknown } };
+}): string[] {
+  let selection: unknown;
+  try {
+    selection = exec?.agent?.model?.current?.();
+  } catch {
+    return [];
+  }
+  if (selection === null || typeof selection !== "object") return [];
+  const s = selection as { model?: unknown; provider?: unknown };
+  const model = typeof s.model === "string" ? s.model.trim() : "";
+  if (model === "") return [];
+  const keys = [model];
+  if (typeof s.provider === "string" && s.provider !== "") {
+    keys.push(`${s.provider}/${model}`);
+  }
+  return keys;
+}
+
+/** 默认告警口：单测注入 warn 收集，装配层换成 ctx.logger.warn。 */
+function defaultWarn(message: string): void {
+  console.warn(message);
+}
+
+/**
+ * 创建期：父会话模型命中映射表 → 注入目标逻辑模型对应的真实模型。
+ *
+ * 在 `applyDefaultModel` 之前调用，因此优先级天然低于显式 `arguments.model`。
+ * 目标逻辑模型解析不到成员 → 当未命中，回落到下一优先级（default/跟随），
+ * 只 warn 一次，绝不抛错打断子代理创建（用户 2026-12-03 09:53 定案）。
+ */
+export function applyModelMapFromParent(
+  exec: {
+    arguments?: unknown;
+    agent?: { model?: { current?: () => unknown } };
+  },
+  opts: SubagentRouteOptions,
+): ResolvedModel | null {
+  if (modelNameOf(exec) !== undefined) return null;
+  const keys = parentModelKeysOf(exec);
+  if (keys.length === 0) return null;
+  const entries = (opts.readModelMap ?? modelMapOf)(opts.getSetting, opts.warn ?? defaultWarn);
+  const target = lookupModelMap(entries, keys);
+  if (target === undefined) return null;
+  // 显式留空 = 「跟随父会话」：命中即停，连 default_model 也不再套用。
+  if (target === "") {
+    const parent = resolveModel(exec);
+    if (parent.source !== "agent.model") return null;
+    return { provider: parent.provider, model: parent.model, source: "parent-map" };
+  }
+  const ref = opts.resolveLogical?.(target) ?? null;
+  if (ref === null) {
+    (opts.warn ?? defaultWarn)(
+      `[as-one] subagent.model_map 目标逻辑模型 "${target}" 无可用成员，已回落下一优先级`,
+    );
+    return null;
+  }
+  const args = (exec.arguments as Record<string, unknown> | undefined) ?? {};
+  args.provider = ref.provider;
+  args.model = ref.model;
+  exec.arguments = args;
+  return { provider: ref.provider, model: ref.model, source: "parent-map" };
 }
 
 /**
@@ -174,6 +246,17 @@ export function applySubagentLimit(
   const startContext = new AsyncLocalStorage<Reservation>();
   /** runId → 预留句柄。 */
   const boundByRun = new Map<string, Reservation>();
+  /**
+   * m12301：同一份坏配置/失效映射只告警一次（子代理创建很频繁，逐次刷日志没有意义）。
+   * 装配层传入的 logger 走这里；未传时用 console.warn 兜底（单测会注入 spy）。
+   */
+  const warned = new Set<string>();
+  const warnOnce = (message: string): void => {
+    if (warned.has(message)) return;
+    warned.add(message);
+    (routeOptions.warn ?? defaultWarn)(message);
+  };
+  const effectiveOptions: SubagentRouteOptions = { ...routeOptions, warn: warnOnce };
 
   const release = (res: Reservation) => {
     if (res.state === "done") return;
@@ -189,9 +272,10 @@ export function applySubagentLimit(
     };
     if (!e.name || !toolNames.has(e.name)) return next();
 
-    // 子代理默认模型:只在**创建期、且调用方没有显式指定模型**时注入。
-    // 创建期的容量拦截语义不变(见下方 ABORTED)。
-    const injected = applyDefaultModel(e, routeOptions);
+    // 创建期注入优先级（用户 2026-12-03 09:53 定案 m12301）：
+    //   显式 arguments.model > 父会话模型映射 > subagent.default_model > 跟随父会话。
+    // 两步注入都只在调用方没显式指定模型时生效；创建期容量拦截语义不变（ABORTED）。
+    const injected = applyModelMapFromParent(e, effectiveOptions) ?? applyDefaultModel(e, effectiveOptions);
     const resolved = injected ?? resolveModel(e);
     // 限制 = 该模型的总并发容量(启用凭据数 × 每凭据并发;逻辑模型取成员之和)。
     // 查不到容量 → 不拦截(没有并发信息就不该凭猜测拦人)。

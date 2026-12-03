@@ -58,6 +58,8 @@ export function apply(ctx: Context): void {
       const disposeSubagentLimit = applySubagentLimit(ctx, capacity, runtime.subagentCapOf, {
         getSetting: runtime.getSetting,
         resolveLogical: resolveLogicalModel,
+        // m12301：映射表解析/解析失败的告警走行日志，不污染 console。
+        warn: (message) => ctx.logger?.warn?.(message),
       });
 
       const disposers: (() => void)[] = [];

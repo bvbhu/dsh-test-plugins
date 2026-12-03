@@ -2279,6 +2279,38 @@ body {
 .sched-sep-add {
   margin-left: auto;
 }
+/* ── 子代理模型映射（m12301）：父会话模型 → 子代理逻辑模型 ─────────────
+ * 结构与调度规则行同款（.rowCard + 横排 field + 行尾删除），
+ * 但不支持拖动排序（映射顺序无意义，按 from 精确匹配）。 */
+.model-map-rows {
+  gap: 8px;
+}
+.model-map-row {
+  padding: 8px 10px;
+}
+.model-map-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.model-map-line .settings-select,
+.model-map-line .settings-suggestion {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.model-map-arrow {
+  flex: none;
+  color: var(--dim);
+  font-size: 13px;
+}
+.model-map-remove {
+  flex: none;
+}
+.model-map-empty {
+  margin: 8px 0 0;
+}
+
 /* 一条规则 = 常展开的一行:⠿ + 供应商 + 模型 + 到期 + 时段 + 删除。 */
 .ruleRowCard {
   padding: 8px 10px 8px 6px;

@@ -52,7 +52,7 @@ function RowConfigForm({
   applyHint,
 }: {
   t: T;
-  fields: Array<{ key: string; label: string; kind: "text" | "int" | "bool" }>;
+  fields: Array<{ key: string; label: string; kind: "text" | "int" | "bool" | "textarea" }>;
   load: () => Promise<{ values: Record<string, string> }>;
   save: (values: Record<string, string>) => Promise<unknown>;
   applyHint?: string;
@@ -107,6 +107,13 @@ function RowConfigForm({
               checked={state.values[f.key] === "1"}
               onChange={(e) => setField(f.key, e.target.checked ? "1" : "0")}
             />
+          ) : f.kind === "textarea" ? (
+            <textarea
+              rows={7}
+              style={{ ...inputStyle, resize: "vertical", fontFamily: "monospace", lineHeight: 1.5 }}
+              value={state.values[f.key] ?? ""}
+              onChange={(e) => setField(f.key, e.target.value)}
+            />
           ) : (
             <input
               type={f.kind === "int" ? "number" : "text"}
@@ -149,6 +156,25 @@ export function ExternalPortRowConfig({ t, view }: RowProps): React.JSX.Element 
       save={(v) => savePanelSettings({ "gateway.port": v["gateway.port"] ?? "" })}
       fields={[{ key: "gateway.port", label: t("rowConfig.gatewayPort"), kind: "int" }]}
       applyHint={t("rowConfig.gatewayPortHint")}
+    />
+  );
+}
+
+/** subagent 行:子代理模型映射 + 默认/兜底模型(bot_setting 表)。 */
+export function SubagentRowConfig({ t, view }: RowProps): React.JSX.Element {
+  if (view === "summary") return <>{t("rowConfig.subagent")}</>;
+  const load = (): Promise<PanelBotSettingsRead> => fetchBotSettings();
+  return (
+    <RowConfigForm
+      t={t}
+      load={load}
+      save={saveBotSettings}
+      fields={[
+        { key: "subagent.model_map", label: t("rowConfig.modelMap"), kind: "textarea" },
+        { key: "subagent.default_model", label: t("rowConfig.defaultModel"), kind: "text" },
+        { key: "subagent.fallback_model", label: t("rowConfig.fallbackModel"), kind: "text" },
+      ]}
+      applyHint={t("rowConfig.modelMapHint")}
     />
   );
 }

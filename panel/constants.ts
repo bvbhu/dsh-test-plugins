@@ -433,6 +433,16 @@ export const SETTING_FIELDS: SettingFieldSpec[] = [
     kind: "str",
     label: "子代理并发超限替代模型（留空=不兜底）",
   },
+  {
+    // 用户 2026-12-03 09:53 定案（m12301）：父会话模型命中映射表时优先于默认模型。
+    // 值是 JSON 数组字符串：[{"from":"父会话逻辑模型名或 provider/model","to":"目标逻辑模型名"}]
+    // 「面板子页」与「as-one-subagent 行配置」共用这一个 bot_setting 键，不引入第二真源。
+    key: "subagent.model_map",
+    def: "",
+    kind: "str",
+    section: "subagent",
+    label: "子代理模型映射（JSON：from=父会话模型，to=目标逻辑模型）",
+  },
   // ── 嵌入式组件:压缩增强(src/components/compaction) ───────────────────
   //
   // ⚠️ 2026-11 用户定案:压缩增强**不再是独立卡片**,只保留「压缩模式」一个下拉,

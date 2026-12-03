@@ -2200,6 +2200,103 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   }
 
   /**
+   * 子代理模型映射卡（用户 2026-12-03 09:53 定案 m12301）。
+   *
+   * 语义：子代理创建时按**父会话当前模型**路由到指定逻辑模型。
+   * 四层优先级：显式 arguments.model > 本映射 > subagent.default_model > 跟随父会话。
+   * 唯一真源是 bot_setting 的 `subagent.model_map`（JSON 数组字符串），
+   * 本卡与 as-one-subagent 行内文本框共用该键，走 setBotValue 草稿通道，不引入第二真源。
+   * 右列只能选 as-one 逻辑模型（空值 = 跟随会话模型），裸 provider/model 会被后端丢弃。
+   */
+  function subagentModelMapCard(): React.JSX.Element | null {
+    const spec = botSpec("subagent.model_map");
+    if (spec === undefined) return null;
+    const raw = botDraft["subagent"]?.["subagent.model_map"] ?? "";
+    // 宽容解析：草稿在编辑途中可能是半截 JSON；解析失败按空表渲染，不阻断页面。
+    let rows: Array<{ from: string; to: string }> = [];
+    if (raw.trim() !== "") {
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          rows = parsed.map((item) => {
+            const r = (item !== null && typeof item === "object" ? item : {}) as Record<string, unknown>;
+            return {
+              from: typeof r["from"] === "string" ? r["from"] : "",
+              to: typeof r["to"] === "string" ? r["to"] : "",
+            };
+          });
+        }
+      } catch {
+        rows = [];
+      }
+    }
+    const names = logicalModels.map((m) => m.model).filter((m) => m !== "").sort();
+    const labelOf = (name: string): string => {
+      const hit = logicalModels.find((m) => m.model === name);
+      return hit?.display_name && hit.display_name !== name ? `${hit.display_name}(${name})` : name;
+    };
+    const commit = (next: Array<{ from: string; to: string }>): void => {
+      setBotValue("subagent", spec, JSON.stringify(next));
+    };
+    const patch = (index: number, key: "from" | "to", value: string): void => {
+      commit(rows.map((row, i) => (i === index ? { ...row, [key]: value } : row)));
+    };
+    return (
+      <section key="subagent-model-map" className="card setting-card" id="bot-subagent-model-map">
+        <div className="card-head">
+          <h2>子代理模型映射</h2>
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={busy}
+            onClick={() => commit([...rows, { from: "", to: "" }])}
+          >
+            ＋ 添加映射
+          </button>
+        </div>
+        <ul className="rows model-map-rows">
+          {rows.map((row, i) => (
+            <li key={i} className="rowCard model-map-row">
+              <div className="model-map-line">
+                <SuggestionInput
+                  label="父会话模型"
+                  value={row.from}
+                  busy={busy}
+                  popoverClassName="bot-popover"
+                  placeholder="父会话逻辑模型名或 provider/model"
+                  suggestions={names.map((name) => ({ value: name, label: labelOf(name) }))}
+                  onChange={(next) => patch(i, "from", next)}
+                />
+                <span className="model-map-arrow">→</span>
+                <SettingsSelect
+                  label="子代理模型"
+                  value={row.to}
+                  busy={busy}
+                  emptyLabel="跟随会话模型"
+                  popoverClassName="bot-popover"
+                  options={names.map((name) => ({ value: name, label: labelOf(name) }))}
+                  onChange={(next) => patch(i, "to", next)}
+                />
+                <button
+                  type="button"
+                  className="rowBtn danger model-map-remove"
+                  disabled={busy}
+                  onClick={() => commit(rows.filter((_, j) => j !== i))}
+                >
+                  删除
+                </button>
+              </div>
+            </li>
+          ))}
+        </ul>
+        {rows.length === 0 ? (
+          <p className="hint model-map-empty">未配置时子代理一律跟随父会话模型。</p>
+        ) : null}
+      </section>
+    );
+  }
+
+  /**
    * 冷却卡 —— 供应商级冷却覆盖 + 逻辑模型成员（冷却分钟），合成一张。
    *
    * 2026-11 用户定案:
@@ -2462,6 +2559,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
               <>
                 {schedulerPanels()}
                 {profilesCard()}
+                {subagentModelMapCard()}
                 {miscSchedCard()}
               </>
             ) : null}

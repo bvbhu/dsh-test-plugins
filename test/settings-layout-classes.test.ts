@@ -749,6 +749,30 @@ describe("设置页长标签卡片布局类", () => {
     expect(css).toContain(".settings-suggestion-group {");
   });
 
+  it("子代理模型映射（m12301）：调度子页可视化卡 + 行内 JSON 文本框 + 设置项", () => {
+    const constants = readFileSync(join(here, "..", "panel", "constants.ts"), "utf8");
+    // 唯一真源设置项（str，JSON 数组字符串）。
+    expect(constants).toContain('key: "subagent.model_map"');
+    // 调度子页可视化卡：左父模型 / 右逻辑模型 + 跟随空值 + 空表灰字。
+    expect(panelTs).toContain("function subagentModelMapCard");
+    expect(panelTs).toContain("子代理模型映射");
+    expect(panelTs).toContain("未配置时子代理一律跟随父会话模型。");
+    expect(panelTs).toContain('emptyLabel="跟随会话模型"');
+    expect(panelTs).toContain('setBotValue("subagent", spec, JSON.stringify(next))');
+    // 行内设置：多行 textarea 直接编辑同一份 JSON（不引入第二真源）。
+    const rowConfigTs = readFileSync(join(here, "..", "src", "client", "rowConfig.tsx"), "utf8");
+    expect(rowConfigTs).toContain("export function SubagentRowConfig");
+    expect(rowConfigTs).toContain('kind: "textarea"');
+    expect(rowConfigTs).toContain('key: "subagent.model_map"');
+    expect(rowConfigTs).toContain('t("rowConfig.modelMapHint")');
+    // client 注册子代理行配置入口（key 与 cordis.patch.yml 的 as-one-subagent 一致）。
+    const clientTs = readFileSync(join(here, "..", "src", "client.ts"), "utf8");
+    expect(clientTs).toContain('["as-one-subagent", SubagentRowConfig]');
+    // CSS：映射行横排 + 空态说明。
+    expect(css).toContain(".model-map-line {");
+    expect(css).toContain(".model-map-empty {");
+  });
+
   it("面板新增绑定（lead m10128 / 用户 2026-12-03 定案）：目标选择器 + 会话二选一 + 档位", () => {
     // 入口与表单：按钮展开内联表单（不弹模态）；目标/会话/档位三段。
     expect(panelTs).toContain("新增绑定");
