@@ -48,6 +48,18 @@ describe("shouldRenderReplyImage", () => {
 		expect(shouldRenderReplyImage("   \n  ")).toEqual({ image: false, reason: null });
 	});
 
+	it("Tab 缩进代码块命中转图片（行首锚定）", () => {
+		// 单行 Tab 开头 → 缩进代码块特征。
+		expect(shouldRenderReplyImage("\t缩进代码")).toEqual({ image: true, reason: "markdown" });
+		// 多行里任一行 Tab 开头即命中（实现按行拆分逐行判定，非只看首行）。
+		expect(shouldRenderReplyImage("正常文本\n\tTab 开头第二行")).toEqual({
+			image: true,
+			reason: "markdown",
+		});
+		// Tab 出现在行中不是代码块（不误判）。
+		expect(shouldRenderReplyImage("句子中间的\tTab")).toEqual({ image: false, reason: null });
+	});
+
 	it("hasMarkdownFeatures 单独导出可用", () => {
 		expect(hasMarkdownFeatures("## 标题")).toBe(true);
 		expect(hasMarkdownFeatures("普通一句话")).toBe(false);
