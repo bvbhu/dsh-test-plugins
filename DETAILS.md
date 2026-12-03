@@ -68,6 +68,21 @@ dsh plugin --profile <name> add github:bvbhu/dsh-test-plugins#dsh-as-one
   可寻址占位（不读像素、不发 base64），因此不会占用用户会话的亲和 pin。
 - 配了但库里没有该模型：该次请求**回落原模型并告警**，不产生「半个重路由」。
 
+### 调度档位（P0–P4）
+
+调度规则按档位分五个设置键（`scheduler.rules_p1` … `rules_p4`、`rules_p0`），档序 `T1 免费档` < `T2 赠送额度` < `T3 消耗档` < `T4 高峰期降级`（`core/scheduler/engine-constants.ts:55-63`）。
+**档位只对 `due-first` 生效**：档位是排序第一关键字，到期时间只排同档内；其余策略不看档位，
+只把降级成员沉到链末（`core/scheduler/engine.ts:782-837`）。
+
+- **P1 允许只填供应商**：模型留空（设置页「— 全部模型 —」）= 该供应商全部模型进免费档，
+  引擎落成 `model: "*"`（`core/scheduler/engine.ts:295-338`）；此前这类条目被静默丢弃、全家桶当成消耗档。
+- **P1 内部按成员表序排，不按到期时间**：位次取 `logical_model.members` 的顺序
+  （`core/scheduler/engine.ts:434-438` `_freeRankOf`），所以**调成员顺序才能调免费档优先级**；
+  设置页 P1 卡片里的行序**不决定** T1 内部先后。**P1 条目到期后不再算免费档**。
+- 实测（2026-12-03）：`scheduler.rules_p1` 行序以 `hy4flash-free` 开头，但实际 T1 首位是
+  `mrouter/…` —— 与 `auto` 成员表序一致，跟规则行序无关。
+- `P2` 按到期时间排；`P3` 是基线档（无规则命中即 P3，界面无 P3 卡片）；`P0` 禁用（整条剔除）、`P4` 降级（留在链里但排到链末）。
+
 ## 子代理
 
 DSH 的子代理（subagent）是「由主会话派生出去执行任务的另一个会话」。as-one 不实现子代理本身，

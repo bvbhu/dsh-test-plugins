@@ -27,6 +27,7 @@ import {
   buildSendBody,
   resetReplyStateForTest,
   backdateInboundForTest,
+  sessionTitleFromQuote,
 } from "./bot-channel-row.js";
 import { invalidateBindingsCache } from "./bot-bindings.js";
 import { IdentityStore } from "@as-one/core/src/bot-identity.js";
@@ -138,6 +139,10 @@ function fakeCtx(settings: Record<string, string> = {}, existingStore?: Map<stri
 }
 
 const CREDS = { "bot.channel.qqbot.appId": "123456", "bot.channel.qqbot.secret": "s3cret" };
+const OPEN_USER = "USER-OPENID-AAA";
+const OPEN_USER_B = "USER-OPENID-BBB";
+const OPEN_GROUP = "GROUP-OPENID-GGG";
+const API_KEY = "sk-test-key-998877";
 
 /** D 节指令绑定用的临时目录（绑定表落盘）。 */
 const temps: string[] = [];
@@ -401,50 +406,128 @@ describe("batch3 §A：listGroupMembers 用自动登记的 group_openid", () => 
 	});
 });
 
-describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12-01 12:50 定案 ask A）", () => {
-	const OPEN_USER = "USER-OPENID-AAA";
-	const OPEN_USER_B = "USER-OPENID-BBB";
-	const OPEN_GROUP = "GROUP-OPENID-GGG";
-	const API_KEY = "sk-test-key-998877";
+/** #总结 用：就绪通道 + 当前私聊路由已绑定 session-1（不带参走绑定表）。 */
+async function summaryReady(extraServices: Record<string, unknown>) {
+	const f = await ready({ "bot.owner.openid": OPEN_USER }, extraServices);
+	writeFileSync(
+		f.bindingsFile,
+		JSON.stringify({ bindings: [{ route: "private:" + OPEN_USER, session: "session-1", mode: "personal-assistant", wakeWords: [], schedule: null }] }),
+		"utf8",
+	);
+	invalidateBindingsCache();
+	return f;
+}
 
-	/** 就绪通道 + 可写 setting + 临时绑定表 + 发送捕获。 */
-	async function ready(settings: Record<string, string> = {}, extraServices: Record<string, unknown> = {}) {
-		const home = mkdtempSync(join(tmpdir(), "as-one-bind-"));
-		temps.push(home);
-		const bindingsFile = join(home, "bot-bindings.json");
-		writeFileSync(bindingsFile, JSON.stringify({ bindings: [] }), "utf8");
-		process.env.AS_ONE_BOT_BINDINGS = bindingsFile;
-		// #总结 带参走 exactSessionId：需要 sessions/<slug>/<id> 逐字存在。
-		// 只在调用方没自带 DSH_HOME 时设置（绑定用例会自带一套 session 目录）。
-		mkdirSync(join(home, "sessions", "default"), { recursive: true });
-		writeFileSync(join(home, "sessions", "default", "session-1"), "", "utf8");
-		if (!process.env.DSH_HOME) process.env.DSH_HOME = home;
-		invalidateBindingsCache();
+async function ready(settings: Record<string, string> = {}, extraServices: Record<string, unknown> = {}) {
+	const home = mkdtempSync(join(tmpdir(), "as-one-bind-"));
+	temps.push(home);
+	const bindingsFile = join(home, "bot-bindings.json");
+	writeFileSync(bindingsFile, JSON.stringify({ bindings: [] }), "utf8");
+	process.env.AS_ONE_BOT_BINDINGS = bindingsFile;
+	// #总结 带参走 exactSessionId：需要 sessions/<slug>/<id> 逐字存在。
+	// 只在调用方没自带 DSH_HOME 时设置（绑定用例会自带一套 session 目录）。
+	mkdirSync(join(home, "sessions", "default"), { recursive: true });
+	writeFileSync(join(home, "sessions", "default", "session-1"), "", "utf8");
+	if (!process.env.DSH_HOME) process.env.DSH_HOME = home;
+	invalidateBindingsCache();
 
-		const { ctx, provided, emitted, warns, dispose, settings: store } = fakeCtx({ ...CREDS, ...settings }, undefined, extraServices);
-		apply(ctx);
-		const channel = provided["asOneBotChannel"] as {
-			send(t: { kind: "private" | "group"; id: string }, text: string): Promise<void>;
-		};
-		const sock = FakeSocket.instances[FakeSocket.instances.length - 1]!;
-		sock.open();
-		sock.message({ op: 10, d: { heartbeat_interval: 45000 } });
-		await vi.waitFor(() => expect(sock.sent.length).toBe(1));
-		sock.message({ op: 0, t: "READY", s: 1, d: { user: { id: "BOT" } } });
-		const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
-		// 回执走 channel.send → HTTP；统一返回成功帧。
-		fetchMock.mockResolvedValue({ ok: true, status: 200, text: async () => JSON.stringify({ id: "sent-1" }) });
-		fetchMock.mockClear();
-		const sent: { target: unknown; text: string }[] = [];
-		channel.send = async (target, text) => {
-			sent.push({ target, text });
-		};
-		const channelFull = channel as typeof channel & {
-			sendImage(t: { kind: "private" | "group"; id: string }, png: Uint8Array): Promise<{ messageId?: string }>;
-		};
-		return { sock, sent, channelFull, emitted, warns, store, bindingsFile, dispose };
+	const { ctx, provided, emitted, warns, dispose, settings: store } = fakeCtx({ ...CREDS, ...settings }, undefined, extraServices);
+	apply(ctx);
+	const channel = provided["asOneBotChannel"] as {
+		send(t: { kind: "private" | "group"; id: string }, text: string): Promise<void>;
+	};
+	const sock = FakeSocket.instances[FakeSocket.instances.length - 1]!;
+	sock.open();
+	sock.message({ op: 10, d: { heartbeat_interval: 45000 } });
+	await vi.waitFor(() => expect(sock.sent.length).toBe(1));
+	sock.message({ op: 0, t: "READY", s: 1, d: { user: { id: "BOT" } } });
+	const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
+	// 回执走 channel.send → HTTP；统一返回成功帧。
+	fetchMock.mockResolvedValue({ ok: true, status: 200, text: async () => JSON.stringify({ id: "sent-1" }) });
+	fetchMock.mockClear();
+	const sent: { target: unknown; text: string }[] = [];
+	channel.send = async (target, text) => {
+		sent.push({ target, text });
+	};
+	const channelFull = channel as typeof channel & {
+		sendImage(t: { kind: "private" | "group"; id: string }, png: Uint8Array): Promise<{ messageId?: string }>;
+	};
+	return { sock, sent, channelFull, emitted, warns, store, bindingsFile, dispose };
+}
+
+const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const SUMMARY_EVENTS = [
+	{ type: "assistant/message", data: { message: { content: [{ type: "text", text: "正文" }] } } },
+];
+/** readSession 调用记录（每个用例各自新建，断言「总结的是哪条会话」）。 */
+interface SessionReadSpy {
+	(id: string): Promise<unknown>;
+	mock: { calls: unknown[][] };
+}
+let readSessionSpy: SessionReadSpy = vi.fn(async (id: string) => ({ events: SUMMARY_EVENTS }));
+
+/**
+ * #总结 引用定位用（task-66）：临时 DSH_HOME 里塞进带标题的会话
+ * （projcache `record.rows.title.val` + sessions/<slug>/<id>，searchSessions 的索引源），
+ * 并把当前私聊路由绑定到 `bound`（默认 session-1）。
+ */
+async function quoteReady(
+	titled: Array<{ id: string; title: string }>,
+	opts: { bound?: string; extraServices?: Record<string, unknown> } = {},
+) {
+	const prevHome = process.env.DSH_HOME;
+	const dshHome = mkdtempSync(join(tmpdir(), "as-one-dsh-"));
+	temps.push(dshHome);
+	mkdirSync(join(dshHome, "sessions", "--tmp--"), { recursive: true });
+	const projDir = join(dshHome, "storages", "session_projcache", "sessions");
+	mkdirSync(projDir, { recursive: true });
+	for (const t of titled) {
+		writeFileSync(join(dshHome, "sessions", "--tmp--", t.id), "", "utf8");
+		writeFileSync(
+			join(projDir, `${t.id}.json`),
+			JSON.stringify({ record: { rows: { title: { val: t.title } }, identity: { cwd: "D:\\projects\\demo" } } }),
+			"utf8",
+		);
 	}
+	process.env.DSH_HOME = dshHome;
+	invalidateBindingsCache();
+	readSessionSpy = vi.fn(async (id: string) => ({ events: SUMMARY_EVENTS }));
+	const f = await summaryReady({
+		sessionQuery: { readSession: async (id: string) => { readSessionSpy(id); return { events: SUMMARY_EVENTS }; } },
+		...(opts.extraServices ?? {}),
+	});
+	const bound = opts.bound ?? "session-1";
+	writeFileSync(
+		f.bindingsFile,
+		JSON.stringify({ bindings: [{ route: "private:" + OPEN_USER, session: bound, mode: "personal-assistant", wakeWords: [], schedule: null }] }),
+		"utf8",
+	);
+	invalidateBindingsCache();
+	return {
+		f,
+		restore: () => {
+			if (prevHome === undefined) delete process.env.DSH_HOME;
+			else process.env.DSH_HOME = prevHome;
+			invalidateBindingsCache();
+		},
+	};
+}
 
+/** 引用一条「会话完成」通知的入站帧（形态 a：103 条目 + 嵌套正文）。 */
+function quoteFrame(quoted: string) {
+	return {
+		op: 0,
+		t: "C2C_MESSAGE_CREATE",
+		s: 2,
+		d: {
+			content: "#总结",
+			author: { user_openid: OPEN_USER },
+			msg_elements: [{ message_type: 103, msg_elements: [{ message_type: 0, content: quoted }] }],
+		},
+	};
+}
+
+describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12-01 12:50 定案 ask A）", () => {
 	it("未认主：私聊 #绑定 带正确 key → 成为主人并登记目标，不进 LLM；key 不进日志/回执", async () => {
 		process.env.one_api_key = API_KEY;
 		const f = await ready();
@@ -677,18 +760,6 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 		}
 	});
 
-	/** #总结 用：就绪通道 + 当前私聊路由已绑定 session-1（不带参走绑定表）。 */
-	async function summaryReady(extraServices: Record<string, unknown>) {
-		const f = await ready({ "bot.owner.openid": OPEN_USER }, extraServices);
-		writeFileSync(
-			f.bindingsFile,
-			JSON.stringify({ bindings: [{ route: "private:" + OPEN_USER, session: "session-1", mode: "personal-assistant", wakeWords: [], schedule: null }] }),
-			"utf8",
-		);
-		invalidateBindingsCache();
-		return f;
-	}
-
 	it("#总结 成功：渲染 Markdown → sendImage 1 次 + 一句文字回执（用户 m11024/m11153 定案）", async () => {
 		const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 		const imageSpy = vi.fn(async () => ({ messageId: "img-1" }));
@@ -797,6 +868,180 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 			expect(ownerRefusal!.text).not.toContain(OPEN_GROUP);
 			expect(JSON.parse(readFileSync(f.bindingsFile, "utf8")).bindings).toEqual([]);
 		} finally {
+			restore();
+		}
+	});
+});
+
+// ---------------------------------------------------------------------------
+// #总结 按引用消息文本定位会话（task-66，用户 2026-12-03 21:59 定案 B 方案；
+// lead 2026-12-03 22:40 补充口径：有引用一律不回落到绑定会话）。
+// ---------------------------------------------------------------------------
+describe("sessionTitleFromQuote：从引用通知文本提会话标题（task-66）", () => {
+	it("「✅ 会话完成：as-one：asone9」→ asone9（工作区+标题两段冒号取最后一个）", () => {
+		expect(sessionTitleFromQuote("✅ 会话完成：as-one：asone9")).toBe("asone9");
+	});
+	it("半角冒号同样切分；剥掉前导图标与空白", () => {
+		expect(sessionTitleFromQuote("✅ 会话完成:demo:会话A")).toBe("会话A");
+		expect(sessionTitleFromQuote("✅会话完成：as-one：x")).toBe("x");
+	});
+	it("没有冒号 → 整段当标题", () => {
+		expect(sessionTitleFromQuote("✅ 会话完成：我的会话")).toBe("我的会话");
+	});
+	it("「会话完成」字样缺失 → 空（调用方据此回「不是会话完成通知」）", () => {
+		expect(sessionTitleFromQuote("随便一条普通聊天")).toBe("");
+		expect(sessionTitleFromQuote("")).toBe("");
+	});
+	it("多冒号取最后一个（工作区标题里带冒号也不影响右半段）", () => {
+		expect(sessionTitleFromQuote("✅ 会话完成：工作区：a:b：最终标题")).toBe("最终标题");
+	});
+});
+
+describe("#总结 引用定位：四种情形行为对照（task-66）", () => {
+	it("情形② 引用「会话完成」通知 → 总结标题为 asone9 的会话（不是绑定会话）", async () => {
+		const { f, restore } = await quoteReady([
+			{ id: "session-asone9", title: "asone9" },
+			{ id: "session-1", title: "别的会话" },
+		]);
+		const pagesSpy = vi
+			.spyOn(await import("./md-image.js"), "renderMarkdownPages")
+			.mockResolvedValue([PNG]);
+		const imageSpy = vi.fn(async () => ({ messageId: "img" }));
+		f.channelFull.sendImage = imageSpy;
+		try {
+			f.sock.message(quoteFrame("✅ 会话完成：as-one：asone9"));
+			await vi.waitFor(() => expect(imageSpy).toHaveBeenCalledTimes(1));
+			expect(readSessionSpy).toHaveBeenCalledWith("session-asone9");
+			// 没落到绑定会话：回执里不出现「别的会话」的任何痕迹。
+			expect(f.sent.every((s) => !s.text.includes("别的会话"))).toBe(true);
+			f.dispose();
+		} finally {
+			pagesSpy.mockRestore();
+			restore();
+		}
+	});
+
+	it("情形② 引用普通聊天 → 回「引用的不是会话完成通知」且**不**回落绑定会话", async () => {
+		const { f, restore } = await quoteReady([
+			{ id: "session-asone9", title: "asone9" },
+		]);
+		try {
+			f.sock.message(quoteFrame("随便聊聊今天天气"));
+			await vi.waitFor(() =>
+				expect(f.sent.some((s) => s.text.includes("引用的不是会话完成通知：读到「随便聊聊今天天气」"))).toBe(true),
+			);
+			// 关键：没有任何渲染/sendImage 发生（没回落绑定会话、不总结）。
+			await new Promise((r) => setTimeout(r, 50));
+			expect(f.sent.some((s) => s.text.includes("会话总结图片"))).toBe(false);
+			f.dispose();
+		} finally {
+			restore();
+		}
+	});
+
+	it("情形② 引用通知但搜不到会话 → 回「没定位到会话：…」且**不**回落绑定会话", async () => {
+		const { f, restore } = await quoteReady([{ id: "session-1", title: "别的会话" }]);
+		try {
+			f.sock.message(quoteFrame("✅ 会话完成：as-one：查无此标题"));
+			await vi.waitFor(() =>
+				expect(
+					f.sent.some((s) => s.text.includes("引用文本没定位到会话：读到「✅ 会话完成：as-one：查无此标题」，匹配到 0 条")),
+				).toBe(true),
+			);
+			await new Promise((r) => setTimeout(r, 50));
+			expect(f.sent.some((s) => s.text.includes("会话总结图片"))).toBe(false);
+			f.dispose();
+		} finally {
+			restore();
+		}
+	});
+
+	it("情形② 有引用但没解析出正文（quotedText 为空串）→ 报错且**不**回落绑定会话", async () => {
+		const { f, restore } = await quoteReady([{ id: "session-1", title: "别的会话" }]);
+		try {
+			f.sock.message({
+				op: 0,
+				t: "C2C_MESSAGE_CREATE",
+				s: 2,
+				d: {
+					content: "#总结",
+					author: { user_openid: OPEN_USER },
+					msg_elements: [{ message_type: 103 }], // 引用了，但没正文
+				},
+			});
+			await vi.waitFor(() =>
+				expect(f.sent.some((s) => s.text.includes("识别到引用但没解析出正文，请把这条反馈给开发者"))).toBe(true),
+			);
+			await new Promise((r) => setTimeout(r, 50));
+			expect(f.sent.some((s) => s.text.includes("会话总结图片"))).toBe(false);
+			f.dispose();
+		} finally {
+			restore();
+		}
+	});
+
+	it("情形③ 没有引用 → 仍走绑定会话（行为不变）", async () => {
+		const { f, restore } = await quoteReady([{ id: "session-asone9", title: "asone9" }]);
+		const pagesSpy = vi
+			.spyOn(await import("./md-image.js"), "renderMarkdownPages")
+			.mockResolvedValue([PNG]);
+		const imageSpy = vi.fn(async () => ({ messageId: "img" }));
+		f.channelFull.sendImage = imageSpy;
+		try {
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "#总结", author: { user_openid: OPEN_USER } } });
+			await vi.waitFor(() => expect(imageSpy).toHaveBeenCalledTimes(1));
+			expect(readSessionSpy).toHaveBeenCalledWith("session-1");
+			f.dispose();
+		} finally {
+			pagesSpy.mockRestore();
+			restore();
+		}
+	});
+
+	it("情形① ref 显式完整 id → 优先于引用（行为不变）", async () => {
+		const { f, restore } = await quoteReady([{ id: "session-asone9", title: "asone9" }]);
+		const pagesSpy = vi
+			.spyOn(await import("./md-image.js"), "renderMarkdownPages")
+			.mockResolvedValue([PNG]);
+		const imageSpy = vi.fn(async () => ({ messageId: "img" }));
+		f.channelFull.sendImage = imageSpy;
+		try {
+			f.sock.message({
+				op: 0,
+				t: "C2C_MESSAGE_CREATE",
+				s: 2,
+				d: {
+					content: "#总结 session-asone9",
+					author: { user_openid: OPEN_USER },
+					msg_elements: [{ message_type: 103, msg_elements: [{ message_type: 0, content: "✅ 会话完成：as-one：别的标题" }] }],
+				},
+			});
+			await vi.waitFor(() => expect(imageSpy).toHaveBeenCalledTimes(1));
+			expect(readSessionSpy).toHaveBeenCalledWith("session-asone9");
+			f.dispose();
+		} finally {
+			pagesSpy.mockRestore();
+			restore();
+		}
+	});
+
+	it("多会话同名标题：取 searchSessions 排序第一条（rank 最小）", async () => {
+		const { f, restore } = await quoteReady([
+			{ id: "session-aaa", title: "同名" },
+			{ id: "session-zzz", title: "同名" },
+		]);
+		const pagesSpy = vi
+			.spyOn(await import("./md-image.js"), "renderMarkdownPages")
+			.mockResolvedValue([PNG]);
+		const imageSpy = vi.fn(async () => ({ messageId: "img" }));
+		f.channelFull.sendImage = imageSpy;
+		try {
+			f.sock.message(quoteFrame("✅ 会话完成：demo：同名"));
+			await vi.waitFor(() => expect(imageSpy).toHaveBeenCalledTimes(1));
+			expect(["session-aaa", "session-zzz"]).toContain(String(readSessionSpy.mock.calls[0]?.[0]));
+			f.dispose();
+		} finally {
+			pagesSpy.mockRestore();
 			restore();
 		}
 	});

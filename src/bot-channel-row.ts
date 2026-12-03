@@ -116,6 +116,7 @@ import {
   chatKeyOf,
   invalidateBindingsCache,
   parseBindings,
+  searchSessions,
   sessionTitleOf,
 } from "./bot-bindings.js";
 import type { BotBindMode } from "./bot-bindings.js";
@@ -506,6 +507,44 @@ export function backdateInboundForTest(routeKey: string, at: number): void {
 }
 
 /**
+ * 从「引用消息」的文本里提取会话标题（task-66，用户 2026-12-03 21:59 定案 B 方案）。
+ *
+ * 场景：用户在 QQ 里**引用**「✅ 会话完成：as-one：asone9」这条通知，再发 `#总结`，
+ * 期望总结标题为 `asone9` 的那条会话（用户定案「直接 b 即可，不需要 a+b 回退，
+ * 我的会话标题会避免重复和带冒号」）。
+ *
+ * 通知文案形状（`formatCompletionLabel` + `sendOwner` 前缀，见 bot-notify-row.ts）：
+ * `✅ 会话完成：<工作区标题>：<会话标题>`（全角冒号；工作区标题缺失时为「未关联工作区」）。
+ * 提取口径：剥掉状态图标与「会话完成」及紧随的冒号后，按**最后一个**冒号（全角/半角）
+ * 切开取右半段；整段没有冒号就把整段当标题。
+ *
+ * 触发条件刻意只是 `/会话完成/` 命中（与任务口径一致）：真正的防误用靠调用方
+ * 「提取出的标题必须与 searchSessions 命中项的标题**全等**」这道校验 —— 引用一条
+ * 普通聊天不会因为这里宽松而总结到别处。
+ */
+export function sessionTitleFromQuote(raw: string): string {
+	const text = String(raw ?? "").trim();
+	if (text === "" || !text.includes("会话完成")) return "";
+	// 剥掉「会话完成」字样与其后的分隔冒号（图标/空白一并 trim 掉）。
+	let rest = text
+		.replace(/会话完成/g, " ")
+		.replace(/^[\s✅☑️✔️·•\-—]+/u, "")
+		.trim();
+	rest = rest.replace(/^[：:\s]+/, "").trim();
+	if (rest === "") return "";
+	const cut = Math.max(rest.lastIndexOf("："), rest.lastIndexOf(":"));
+	return (cut < 0 ? rest : rest.slice(cut + 1)).trim();
+}
+
+/** 回执里引用文本的截断（task-66）：60 字上限，超出加省略号，避免刷屏。 */
+function clipQuoteText(text: string, max = 60): string {
+	const t = String(text ?? "")
+		.replace(/\s+/g, " ")
+		.trim();
+	return t.length <= max ? t : `${t.slice(0, max)}…`;
+}
+
+/**
  * 插件 apply：不接收 schemastery Volatile config（用户 m02265/m02331 定案：
  * 全部配置从 bot_setting 表读取）。通道只有 QQ 官方机器人一种实现。
  */
@@ -882,7 +921,10 @@ export function apply(ctx: Context): void {
 
         // #总结（用户 2026-12-03 08:20 定案）：Markdown 渲染成图片；
         // 用户 2026-12-03 08:34 定案：**不做文本回落，全部大声失败**（错误含真实原因）。
-        // 只有主人可用；带参可指定完整 session id，不带参用当前路由绑定。
+        // 只有主人可用；带参可指定完整 session id；不带参时：**有引用就必须按引用定位**
+        // （task-66，用户 2026-12-03 21:59 定案 B 方案，不做 msg_idx 映射表；
+        // lead 2026-12-03 22:40 补充：有引用时一律不回落到绑定会话，让失败可诊断），
+        // 只有**没有引用**才回落当前路由绑定会话。
         if (cmd.kind === "summary") {
           if (ownerOpenId() === "" || !isOwner(actorId)) {
             commandReply(route, "⛔ 仅主人可操作");
@@ -893,14 +935,53 @@ export function apply(ctx: Context): void {
             return true;
           }
           const ref = cmd.ref.trim();
-          const sessionId = ref !== "" && exactSessionId(ref)
-            ? ref
-            : ref === ""
-              ? parseBindingsSafe().find((b) => b.route === routeKey)?.session ?? ""
-              : "";
-          if (sessionId === "") {
-            commandReply(route, ref === "" ? "⚠️ 当前路由未绑定会话，请发 #总结 <完整 session id>" : "⚠️ 未找到该完整 session id");
-            return true;
+          // 会话定位（task-66，用户 2026-12-03 21:59 定案 B 方案；lead 2026-12-03
+          // 22:40 补充口径：**按「这条消息有没有引用」分流**）：
+          // ① ref 是完整 id → 用它（行为不变）；
+          // ② **有引用**（quotedText 字段出现；= 帧上 msg_elements 里有 103 条目或
+          //    message_scene.ext 带 ref_msg_idx）→ **必须**从引用文本定位会话，
+          //    **一律不回落到绑定会话** —— 否则「QQ 压根不下发 msg_elements」时用户
+          //    看到的还是同一个错误结果、零提示，永远不知道是解析失败还是匹配失败；
+          // ③ **没有引用** → 取绑定会话（唯一保留回落的路径，行为不变）。
+          // 三种失败各自回一条自证回执（把实际读到的东西截断写出来）。
+          let sessionId = "";
+          if (ref !== "") {
+            sessionId = exactSessionId(ref) ? ref : "";
+            if (sessionId === "") {
+              commandReply(route, "⚠️ 未找到该完整 session id");
+              return true;
+            }
+          } else if (typeof frame.quotedText === "string") {
+            // 注意判别方式：quotedText **undefined = 没引用**，**"" = 有引用但
+            // 没解析出正文** —— 两者必须区分开（别用 quotedText === "" 兼表两义）。
+            const quotedText = String(frame.quotedText).trim();
+            if (quotedText === "") {
+              commandReply(route, "⚠️ 识别到引用但没解析出正文，请把这条反馈给开发者");
+              return true;
+            }
+            const title = sessionTitleFromQuote(quotedText);
+            if (title === "") {
+              commandReply(route, `⚠️ 引用的不是会话完成通知：读到「${clipQuoteText(quotedText)}」`);
+              return true;
+            }
+            const hits = searchSessions(title, process.env);
+            const top = hits[0];
+            // searchSessions 同时匹配会话 id；只有标题**全等**（大小写不敏感）
+            // 才算命中，避免 id 命中或子串命中把总结引到别的会话。
+            if (!top || top.title.trim().toLowerCase() !== title.toLowerCase()) {
+              commandReply(
+                route,
+                `⚠️ 引用文本没定位到会话：读到「${clipQuoteText(quotedText)}」，匹配到 ${hits.length} 条`,
+              );
+              return true;
+            }
+            sessionId = top.id;
+          } else {
+            sessionId = parseBindingsSafe().find((b) => b.route === routeKey)?.session ?? "";
+            if (sessionId === "") {
+              commandReply(route, "⚠️ 当前路由未绑定会话，请发 #总结 <完整 session id>");
+              return true;
+            }
           }
           summaryBusy = true;
           void (async () => {

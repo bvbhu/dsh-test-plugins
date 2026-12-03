@@ -207,6 +207,132 @@ export function resolveFaceTags(text: string): string {
     });
 }
 
+// ---------------------------------------------------------------------------
+// 引用消息解析（task-66，用户 2026-12-03 21:59 定案 B 方案）。
+//
+// 官方文档（https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/c2c_message_create.html）：
+// `d.msg_elements[]` 元素含 `msg_idx` / `message_type` / `content`，且可嵌套
+// `msg_elements`；`message_type`：0=纯文本、3=ARK、101=并行、102=聊天记录、
+// 103=**引用消息**。被引用正文在 `content`；`message_scene.ext` 是 URL 编码的
+// `k=v&k=v` 串（含 msg_idx / ref_msg_idx / auth_token），**不含正文**，只用来
+// 确认「这条消息确实是引用消息」。官方不给被引用消息的发送者与时间戳。
+//
+// 真实 payload 形状尚未经真机验证（拿不到生产流量），所以三种形态都兜：
+//   (a) 103 条目的嵌套 msg_elements 里带正文（文档推荐形态）；
+//   (b) 103 条目自身 content 就是正文；
+//   (c) 顶层 msg_elements 直接是被引用正文（无 103 条目，但 message_scene.ext
+//       带 ref_msg_idx —— 没有这个标记就绝不敢用，否则会把用户自己这条消息
+//       当成引用内容）。
+// 取不到一律返回空，绝不抛。
+// ---------------------------------------------------------------------------
+
+/** 官方 message_type：纯文本 / 引用消息。 */
+const MSG_TYPE_TEXT = 0;
+const MSG_TYPE_QUOTE = 103;
+
+/** message_type 可能是数字也可能是字符串（官方两种都出现过），统一比对。 */
+function msgTypeIs(raw: unknown, want: number): boolean {
+  return raw === want || raw === String(want);
+}
+
+/** 元素数组里 text 段拼接：message_type=0（或字段缺省）且 content 是字符串。 */
+function elementText(list: unknown): string {
+  if (!Array.isArray(list)) return "";
+  const parts: string[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const el = item as Record<string, unknown>;
+    const content = typeof el.content === "string" ? el.content : "";
+    if (content === "") continue;
+    if (el.message_type !== undefined && !msgTypeIs(el.message_type, MSG_TYPE_TEXT)) continue;
+    parts.push(content);
+  }
+  return parts.join("");
+}
+
+/** 取节点下的 msg_elements（非数组按空处理）。 */
+function elementsOf(node: Record<string, unknown>): unknown[] {
+  return Array.isArray(node.msg_elements) ? node.msg_elements : [];
+}
+
+/** message_scene.ext 里是否带 ref_msg_idx（= 这条消息引用了别人）。 */
+function hasRefMsgIdx(scene: unknown): boolean {
+  if (!scene || typeof scene !== "object") return false;
+  const ext = (scene as Record<string, unknown>).ext;
+  if (typeof ext !== "string" || ext === "") return false;
+  let decoded = ext;
+  try {
+    decoded = decodeURIComponent(ext);
+  } catch {
+    // 编码坏掉就按原串搜，不影响判断。
+  }
+  return /(?:^|&)ref_msg_idx=[^&]+/.test(decoded);
+}
+
+/** 引用消息解析结果：quoted=false 表示这条消息没引用别人。 */
+export interface ParsedQuote {
+  /** 是否是一条引用消息（103 条目，或 message_scene.ext 带 ref_msg_idx）。 */
+  quoted: boolean;
+  /** 被引用消息的纯文本；引用了但读不到正文时为空串。 */
+  text: string;
+  /** 被引用消息的发送者 openid（官方通常不给，取不到为空串，不编）。 */
+  userId: string;
+}
+
+/**
+ * 解析入站消息的引用部分（纯函数，无 I/O，不抛）。
+ *
+ * 注意 `quotedText` 在 AsOneBotFrame 上的语义（task-66 起）：**字段出现**即表示
+ * 「这条消息引用了别人」，值为空串表示「引用了但没读到正文」——下游据此把
+ * 「QQ 没下发引用内容」和「根本没引用」区分开，回执才能自证。
+ */
+export function parseQuoted(d: unknown): ParsedQuote {
+  const none: ParsedQuote = { quoted: false, text: "", userId: "" };
+  if (!d || typeof d !== "object") return none;
+  const node = d as Record<string, unknown>;
+  const top = elementsOf(node);
+  const quoteEl = top.find((it) => {
+    if (!it || typeof it !== "object") return false;
+    return msgTypeIs((it as Record<string, unknown>).message_type, MSG_TYPE_QUOTE);
+  }) as Record<string, unknown> | undefined;
+  if (quoteEl) {
+    // 形态 (a)：嵌套 msg_elements 里的正文；形态 (b)：103 条目自身 content。
+    const nested = elementText(elementsOf(quoteEl)).trim();
+    const own = typeof quoteEl.content === "string" ? quoteEl.content.trim() : "";
+    const text = nested !== "" ? nested : own;
+    let userId = "";
+    const author = quoteEl.author;
+    if (author && typeof author === "object") {
+      const a = author as Record<string, unknown>;
+      for (const key of ["user_openid", "member_openid", "id"]) {
+        const v = a[key];
+        if (typeof v === "string" && v !== "") {
+          userId = v;
+          break;
+        }
+      }
+    }
+    if (userId === "" && typeof quoteEl.user_id === "string") userId = quoteEl.user_id;
+    return { quoted: true, text, userId };
+  }
+  // 形态 (c)：顶层 msg_elements 直接就是被引用正文 —— 仅当 message_scene.ext
+  // 确认这是引用消息时才用（防误把用户本条消息当引用）。
+  if (hasRefMsgIdx(node.message_scene)) {
+    return { quoted: true, text: elementText(top).trim(), userId: "" };
+  }
+  return none;
+}
+
+/** 被引用消息的纯文本（引用了但读不到 → 空串）。 */
+export function parseQuotedText(d: unknown): string {
+  return parseQuoted(d).text;
+}
+
+/** 被引用消息的发送者（官方通常拿不到 → 空串）。 */
+export function parseQuotedUserId(d: unknown): string {
+  return parseQuoted(d).userId;
+}
+
 /**
  * 把官方网关下行 payload 映射为下游统一帧 `AsOneBotFrame`；非消息事件返回 null。
  *
@@ -258,9 +384,15 @@ export function parseGatewayEvent(payload: unknown, opts?: ParseGatewayOptions):
   // 能力拓展（用户 2026-12-01 定案）：附件只透传元数据（URL/MIME/文件名），不下载。
   const attachments = parseAttachments(d.attachments);
   const messageId = typeof d.id === "string" && d.id !== "" ? d.id : undefined;
+  // 引用消息（task-66，用户 2026-12-03 21:59 定案）：官方通道此前完全不读
+  // msg_elements，quotedText 恒空 —— #总结 只能总结绑定会话。这里解析出来，
+  // **字段出现即表示引用了别人**（空串 = 引用了但没读到正文，回执据此自证）。
+  const quote = parseQuoted(d);
   const extras = {
     ...(attachments.length > 0 ? { attachments } : {}),
     ...(messageId !== undefined ? { messageId } : {}),
+    ...(quote.quoted ? { quotedText: quote.text } : {}),
+    ...(quote.userId !== "" ? { quotedUserId: quote.userId } : {}),
   };
 
   if (p.t === "C2C_MESSAGE_CREATE") {

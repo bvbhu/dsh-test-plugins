@@ -12,6 +12,9 @@ import {
   buildIdentify,
   parseAccessTokenResponse,
   parseGatewayEvent,
+  parseQuoted,
+  parseQuotedText,
+  parseQuotedUserId,
   parseSendResponse,
   QQBOT_INTENTS,
   QQBOT_SUBSCRIBE_INTENTS,
@@ -270,5 +273,184 @@ describe("parseAccessTokenResponse", () => {
   it("缺 token 抛错；expires_in 非法回落 7200", () => {
     expect(() => parseAccessTokenResponse({ message: "denied" })).toThrow(/denied/);
     expect(parseAccessTokenResponse({ access_token: "t", expires_in: "bad" }).expiresInSec).toBe(7200);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 引用消息解析（task-66，用户 2026-12-03 21:59 定案 B 方案）。
+// 真实 payload 形状尚未真机验证 → 三种形态都要兜；取不到返回空、绝不抛。
+// ---------------------------------------------------------------------------
+describe("parseQuoted：引用消息解析（task-66）", () => {
+  it("形态 (a)：103 条目的嵌套 msg_elements 里带正文", () => {
+    const d = {
+      content: "#总结",
+      msg_elements: [
+        {
+          msg_idx: "1",
+          message_type: 103,
+          msg_elements: [{ msg_idx: "0", message_type: 0, content: "✅ 会话完成：as-one：asone9" }],
+        },
+        { msg_idx: "2", message_type: 0, content: "#总结" },
+      ],
+    };
+    expect(parseQuoted(d)).toEqual({ quoted: true, text: "✅ 会话完成：as-one：asone9", userId: "" });
+    expect(parseQuotedText(d)).toBe("✅ 会话完成：as-one：asone9");
+  });
+
+  it("形态 (b)：103 条目自身带 content（嵌套缺失时）", () => {
+    const d = {
+      msg_elements: [{ message_type: 103, content: "被引用的正文" }],
+    };
+    expect(parseQuotedText(d)).toBe("被引用的正文");
+  });
+
+  it("形态 (a) 优先于 (b)：两者都有时取嵌套正文", () => {
+    const d = {
+      msg_elements: [
+        {
+          message_type: 103,
+          content: "103 自带（不该用）",
+          msg_elements: [{ message_type: 0, content: "嵌套正文" }],
+        },
+      ],
+    };
+    expect(parseQuotedText(d)).toBe("嵌套正文");
+  });
+
+  it("嵌套里多段 text 按顺序拼接；非文本类型跳过", () => {
+    const d = {
+      msg_elements: [
+        {
+          message_type: 103,
+          msg_elements: [
+            { message_type: 0, content: "甲" },
+            { message_type: 3, content: "ARK 不该进" },
+            { message_type: 0, content: "乙" },
+          ],
+        },
+      ],
+    };
+    expect(parseQuotedText(d)).toBe("甲乙");
+  });
+
+  it("message_type 是字符串（'103' / '0'）同样识别", () => {
+    const d = {
+      msg_elements: [
+        { message_type: "103", msg_elements: [{ message_type: "0", content: "字符串类型正文" }] },
+      ],
+    };
+    expect(parseQuotedText(d)).toBe("字符串类型正文");
+  });
+
+  it("元素缺 message_type 但 content 是字符串 → 当正文（官方字段可能省略）", () => {
+    const d = { msg_elements: [{ message_type: 103, msg_elements: [{ content: "无类型字段" }] }] };
+    expect(parseQuotedText(d)).toBe("无类型字段");
+  });
+
+  it("引用了但读不到正文 → quoted=true 且 text 为空（不能当没引用）", () => {
+    const d = { msg_elements: [{ message_type: 103, msg_idx: "9" }] };
+    expect(parseQuoted(d)).toEqual({ quoted: true, text: "", userId: "" });
+  });
+
+  it("形态 (c)：顶层 msg_elements 就是正文，且 message_scene.ext 带 ref_msg_idx", () => {
+    const d = {
+      msg_elements: [{ message_type: 0, content: "✅ 会话完成：as-one：asone9" }],
+      message_scene: { ext: "msg_idx=1&ref_msg_idx=2&auth_token=xxx" },
+    };
+    expect(parseQuotedText(d)).toBe("✅ 会话完成：as-one：asone9");
+  });
+
+  it("没有 ref_msg_idx 时绝不把本条消息当引用内容（防误判）", () => {
+    const d = {
+      msg_elements: [{ message_type: 0, content: "用户本条消息" }],
+      message_scene: { ext: "msg_idx=1&auth_token=xxx" },
+    };
+    expect(parseQuoted(d)).toEqual({ quoted: false, text: "", userId: "" });
+  });
+
+  it("非引用消息 / 无 msg_elements → quoted=false、空串", () => {
+    expect(parseQuoted({ content: "普通消息" })).toEqual({ quoted: false, text: "", userId: "" });
+    expect(parseQuoted({ msg_elements: [] })).toEqual({ quoted: false, text: "", userId: "" });
+    expect(parseQuoted({ msg_elements: [{ message_type: 0, content: "只有自己" }] })).toEqual({
+      quoted: false,
+      text: "",
+      userId: "",
+    });
+  });
+
+  it("脏数据不抛：非对象 / 元素是 null / ext 编码坏掉", () => {
+    expect(parseQuotedText(null)).toBe("");
+    expect(parseQuotedText("bad")).toBe("");
+    expect(parseQuotedText({ msg_elements: [null, 42, "x"] })).toBe("");
+    expect(
+      parseQuotedText({
+        msg_elements: [{ message_type: 0, content: "正文" }],
+        message_scene: { ext: "%E0%A4%A&ref_msg_idx=2" },
+      }),
+    ).toBe("正文");
+  });
+
+  it("quotedUserId：作者在 103 条目里才填，拿不到留空（不编）", () => {
+    expect(
+      parseQuotedUserId({
+        msg_elements: [
+          { message_type: 103, author: { user_openid: "QUOTED-U" }, msg_elements: [{ message_type: 0, content: "x" }] },
+        ],
+      }),
+    ).toBe("QUOTED-U");
+    expect(parseQuotedUserId({ msg_elements: [{ message_type: 103, content: "x" }] })).toBe("");
+  });
+});
+
+describe("parseGatewayEvent：引用字段落到 AsOneBotFrame（task-66）", () => {
+  it("C2C 引用通知 → extras 带 quotedText（值 = 被引用正文）", () => {
+    const frame = parseGatewayEvent({
+      op: 0,
+      t: "C2C_MESSAGE_CREATE",
+      d: {
+        id: "m1",
+        content: "#总结",
+        author: { user_openid: "U1" },
+        msg_elements: [
+          { message_type: 103, msg_elements: [{ message_type: 0, content: "✅ 会话完成：as-one：asone9" }] },
+        ],
+      },
+    })!;
+    expect(frame.text).toBe("#总结");
+    expect(frame.quotedText).toBe("✅ 会话完成：as-one：asone9");
+  });
+
+  it("群@ 引用同样带 quotedText", () => {
+    const frame = parseGatewayEvent({
+      op: 0,
+      t: "GROUP_AT_MESSAGE_CREATE",
+      d: {
+        content: "#总结",
+        group_openid: "G1",
+        author: { member_openid: "M1" },
+        msg_elements: [{ message_type: 103, content: "群里的被引用正文" }],
+      },
+    })!;
+    expect(frame.quotedText).toBe("群里的被引用正文");
+  });
+
+  it("引用了但没读到正文 → quotedText 是**空串字段**（区分「没读到」与「没引用」）", () => {
+    const frame = parseGatewayEvent({
+      op: 0,
+      t: "C2C_MESSAGE_CREATE",
+      d: { content: "#总结", author: { user_openid: "U1" }, msg_elements: [{ message_type: 103 }] },
+    })!;
+    expect("quotedText" in frame).toBe(true);
+    expect(frame.quotedText).toBe("");
+  });
+
+  it("没引用 → 帧上不出现 quotedText 字段（老行为不变）", () => {
+    const frame = parseGatewayEvent({
+      op: 0,
+      t: "C2C_MESSAGE_CREATE",
+      d: { content: "#总结", author: { user_openid: "U1" } },
+    })!;
+    expect("quotedText" in frame).toBe(false);
+    expect("quotedUserId" in frame).toBe(false);
   });
 });
