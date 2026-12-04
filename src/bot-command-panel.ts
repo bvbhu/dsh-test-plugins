@@ -73,25 +73,36 @@ export async function ensureCommandPanels(deps: {
   const items = buildCommandPanelItems({ bindings: deps.bindings, titleOf: deps.titleOf });
 
   // 先列一遍现有面板：既拿「托管面板 id」，也判断是否撞 20 个上限。
-  // 列表接口失败 = 整轮不可用，两块都记 failed（不猜 id、不盲写）。
-  let page: ReturnType<typeof parsePanelList>;
-  try {
-    const listResp = await deps.fetchJson(panelListUrl(), {
-      method: "GET",
-      headers: { Authorization: `QQBot ${deps.token}` },
-    });
-    const listErr = panelErrorOf(listResp);
-    if (listErr !== null) {
-      throw new Error(`面板列表接口错误 ${listErr.code} ${listErr.message}`.trim());
+  // 官方列表接口 scope 必传（task-84 实测漏传 40030011），所以按每个 scope 单独查。
+  const pages = new Map<QqbotPanelScope, ReturnType<typeof parsePanelList> | null>();
+  const failedListReason = new Map<QqbotPanelScope, string>();
+  for (const scope of scopes) {
+    try {
+      const listResp = await deps.fetchJson(panelListUrl(scope), {
+        method: "GET",
+        headers: { Authorization: `QQBot ${deps.token}` },
+      });
+      const listErr = panelErrorOf(listResp);
+      if (listErr !== null) {
+        throw new Error(`面板列表接口错误 ${listErr.code} ${listErr.message}`.trim());
+      }
+      pages.set(scope, parsePanelList(listResp));
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      // 单个 scope 列表失败只影响自己，另一个 scope 照常同步（官方按 scope 过滤）。
+      pages.set(scope, null);
+      failedListReason.set(scope, reason);
     }
-    page = parsePanelList(listResp);
-  } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err);
-    return scopes.map((scope) => ({ scope, status: "failed" as const, items: items.length, error: reason }));
   }
 
   const results: CommandPanelSyncResult[] = [];
   for (const scope of scopes) {
+    const listError = failedListReason.get(scope);
+    if (listError !== undefined) {
+      results.push({ scope, status: "failed", items: items.length, error: listError });
+      continue;
+    }
+    const page = pages.get(scope)!;
     const remark = panelRemark(scope, deps.fingerprint);
     const managed = pickManagedPanel(page.panels, scope);
     try {

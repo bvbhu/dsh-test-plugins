@@ -84,9 +84,11 @@ describe("clipPanelText（按 code point 截断）", () => {
 });
 
 describe("URL 构造", () => {
-  it("创建/列表同址，单个面板带 id 且做 encode", () => {
+  it("列表 URL 必须带 ?scope=（官方必传，漏传 40030011）；创建同址但不带参", () => {
     expect(panelCreateUrl()).toBe(`${QQBOT_API_BASE}/v2/panels`);
-    expect(panelListUrl()).toBe(`${QQBOT_API_BASE}/v2/panels`);
+    expect(panelListUrl("c2c")).toBe(`${QQBOT_API_BASE}/v2/panels?scope=c2c`);
+    expect(panelListUrl("c2c")).toContain("?scope=c2c");
+    expect(panelListUrl("group")).toBe(`${QQBOT_API_BASE}/v2/panels?scope=group`);
     expect(panelUrl("p 1/2")).toBe(`${QQBOT_API_BASE}/v2/panels/p%201%2F2`);
   });
 });
@@ -281,9 +283,24 @@ describe("parsePanelList（GET /v2/panels 规范化）", () => {
     expect(parsePanelList({ records: "not-array" })).toEqual({ panelIds: [], total: 0, panels: [] });
   });
 
-  it("缺 total → 回落 records 条数", () => {
+  it("缺 total → 回落 records 条数（官方文档根本不给 total）", () => {
     const page = parsePanelList({ records: [{ panel_id: "a" }, { panel_id: "b" }] });
     expect(page.total).toBe(2);
+  });
+
+  it("remark 嵌在 records[].panel.remark（官方形状）也能认领（task-84）", () => {
+    const page = parsePanelList({
+      records: [
+        { panel_id: "p1", panel: { remark: "as-one:commands:group:7:9" } },
+        { panel_id: "p2", remark: "平铺兼容" },
+      ],
+      next_cursor: "",
+      is_end: true,
+    });
+    expect(page.panels).toEqual([
+      { id: "p1", remark: "as-one:commands:group:7:9" },
+      { id: "p2", remark: "平铺兼容" },
+    ]);
   });
 
   it("total 非数字 → 回落条数（不把 NaN 传给上限判断）", () => {

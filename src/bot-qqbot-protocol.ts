@@ -714,11 +714,15 @@ export interface QqbotPanelItem {
   desc: string;
 }
 
-/** 面板查询列表接口的返回（官方分页只给 records/total，不保证给 next_cursor）。 */
+/**
+ * 面板查询列表接口的返回。官方文档（2026-08-13 版）响应体只有
+ * `records` / `next_cursor` / `is_end`，**没有 total**；这里 total 是本地对
+ * records 长度的兜底（用于「最多 20 个面板」的前置判断），不冒充官方字段。
+ */
 export interface QqbotPanelListPage {
   /** 所有面板 id（保持接口顺序）。 */
   panelIds: string[];
-  /** 官方 total（缺失时回落 records 条数）。 */
+  /** 本插件派生的总条数：官方无 total，缺省回落 records 条数。 */
   total: number;
   /** id + remark（判「本插件托管」用；remark 缺省即 undefined）。 */
   panels: Array<{ id: string; remark?: string }>;
@@ -735,9 +739,12 @@ export function panelCreateUrl(): string {
   return `${QQBOT_API_BASE}/v2/panels`;
 }
 
-/** `GET /v2/panels` 的 URL（列表查询；服务端按 scope 过滤后本地再筛一遍）。 */
-export function panelListUrl(): string {
-  return `${QQBOT_API_BASE}/v2/panels`;
+/**
+ * `GET /v2/panels` 的 URL。官方要求 scope 必传（task-84：漏传会 40030011
+ * 「生效场景不合法」，连列表都拿不到，更不会去创建面板），本地再按 remark 筛一遍。
+ */
+export function panelListUrl(scope: QqbotPanelScope): string {
+  return `${QQBOT_API_BASE}/v2/panels?scope=${scope}`;
 }
 
 /** `PUT/DELETE /v2/panels/{panel_id}` 的 URL。 */
@@ -835,8 +842,9 @@ export function buildCommandPanelItems(input: {
 
 /**
  * `GET /v2/panels` 的返回规范化：只取 id + remark（本插件判「托管面板」只需这两个）。
- * 官方返回 `{records?: [{panel_id, remark?}], total?}`；缺 records 当空列表，
- * 单个元素缺 panel_id 的丢弃（不猜 id）。
+ * 官方返回 `{records?: [{panel_id, remark?, panel?: {remark?}}], next_cursor?, is_end?}`；
+ * remark 实际嵌在 records[].panel.remark（列表响应示例同形），同时兼容平铺 remark。
+ * 缺 records 当空列表，单个元素缺 panel_id 的丢弃（不猜 id）。
  */
 export function parsePanelList(resp: unknown): QqbotPanelListPage {
   if (!resp || typeof resp !== "object") return { panelIds: [], total: 0, panels: [] };
@@ -850,7 +858,9 @@ export function parsePanelList(resp: unknown): QqbotPanelListPage {
     const id = typeof o.panel_id === "string" ? o.panel_id : "";
     if (id === "") continue;
     panelIds.push(id);
-    panels.push({ id, ...(typeof o.remark === "string" ? { remark: o.remark } : {}) });
+    const embedded = o.panel !== null && typeof o.panel === "object" ? (o.panel as Record<string, unknown>) : null;
+    const remark = typeof o.remark === "string" ? o.remark : embedded && typeof embedded.remark === "string" ? embedded.remark : undefined;
+    panels.push({ id, ...(remark !== undefined ? { remark } : {}) });
   }
   const total = typeof r.total === "number" && Number.isFinite(r.total) ? r.total : panels.length;
   return { panelIds, total, panels };

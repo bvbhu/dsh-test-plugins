@@ -76,6 +76,8 @@ interface FakeCtx {
 	provided: Record<string, unknown>;
 	emitted: unknown[];
 	warns: string[];
+	/** task-84：入站诊断日志（脱敏），断言日志不泄漏全量 openid。 */
+	infos: string[];
 	/** 可写 bot_setting 替身（读回行内写入的值，如群登记表）。 */
 	settings: Map<string, string>;
 	dispose: () => void;
@@ -86,6 +88,7 @@ function fakeCtx(settings: Record<string, string> = {}, existingStore?: Map<stri
 	const provided: Record<string, unknown> = {};
 	const emitted: unknown[] = [];
 	const warns: string[] = [];
+	const infos: string[] = [];
 	const disposers: Array<() => void> = [];
 	/**
 	 * 可写 bot_setting 替身（群登记表要读回自己写进去的值）。
@@ -115,7 +118,9 @@ function fakeCtx(settings: Record<string, string> = {}, existingStore?: Map<stri
 	};
 	const ctx = {
 		logger: {
-			info: (): void => {},
+			info: (msg: string): void => {
+				infos.push(String(msg));
+			},
 			warn: (msg: string): void => {
 				warns.push(String(msg));
 			},
@@ -135,7 +140,7 @@ function fakeCtx(settings: Record<string, string> = {}, existingStore?: Map<stri
 			emitted.push({ event, payload });
 		},
 	} as unknown as Context;
-	return { ctx, provided, emitted, warns, settings: store, dispose: () => disposers.splice(0).forEach((d) => d()) };
+	return { ctx, provided, emitted, warns, infos, settings: store, dispose: () => disposers.splice(0).forEach((d) => d()) };
 }
 
 const CREDS = { "bot.channel.qqbot.appId": "123456", "bot.channel.qqbot.secret": "s3cret" };
@@ -431,7 +436,7 @@ async function ready(settings: Record<string, string> = {}, extraServices: Recor
 	if (!process.env.DSH_HOME) process.env.DSH_HOME = home;
 	invalidateBindingsCache();
 
-	const { ctx, provided, emitted, warns, dispose, settings: store } = fakeCtx({ ...CREDS, ...settings }, undefined, extraServices);
+	const { ctx, provided, emitted, warns, infos, dispose, settings: store } = fakeCtx({ ...CREDS, ...settings }, undefined, extraServices);
 	apply(ctx);
 	const channel = provided["asOneBotChannel"] as {
 		send(t: { kind: "private" | "group"; id: string }, text: string): Promise<void>;
@@ -452,7 +457,7 @@ async function ready(settings: Record<string, string> = {}, extraServices: Recor
 	const channelFull = channel as typeof channel & {
 		sendImage(t: { kind: "private" | "group"; id: string }, png: Uint8Array): Promise<{ messageId?: string }>;
 	};
-	return { sock, sent, channelFull, emitted, warns, store, bindingsFile, dispose };
+	return { sock, sent, channelFull, emitted, warns, infos, store, bindingsFile, dispose };
 }
 
 const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -599,6 +604,66 @@ describe("/通知 管理通知目标（用户 m20822 定案：与 /绑定 彻底
 		await vi.waitFor(() => expect(f.sent.length).toBe(1));
 		expect(f.sent[0]!.text).toContain("请发 /绑定 <完整 session id>");
 		expect(f.store.get("bot.notify.targets")).toBeUndefined();
+		f.dispose();
+	});
+
+	it("task-84：向主人私聊发确认请求同步抛错 → 群内仍收到失败回执，不假成功、不静默", async () => {
+		const f = await ready({ "bot.owner.openid": OPEN_USER });
+		const channel = f.channelFull as typeof f.channelFull;
+		// 模拟非好友/宿主代理：私聊目标抛同步异常，群目标正常回执。
+		channel.send = ((target: { kind: string }, text: string) => {
+			if (target.kind === "private" && text.includes("群通知目标登记请求")) {
+				throw new Error("no friend");
+			}
+			f.sent.push({ target, text });
+			return Promise.resolve();
+		}) as typeof channel.send;
+		f.sock.message({
+			op: 0,
+			t: "GROUP_AT_MESSAGE_CREATE",
+			s: 2,
+			d: { content: "/通知 开", group_openid: OPEN_GROUP, author: { member_openid: OPEN_USER_B } },
+		});
+		await vi.waitFor(() => expect(f.sent.length).toBe(1));
+		expect(f.sent[0]!.target).toMatchObject({ kind: "group" });
+		expect(f.sent[0]!.text).toContain("无法向主人发送确认请求");
+		expect(f.sent[0]!.text).not.toContain("已向主人发送");
+		expect(f.warns.join("\n")).toContain("群操作确认请求发送失败");
+		// 确认请求失败不应留下待确认项（避免主人后来回「确认」误写目标）。
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "确认", author: { user_openid: OPEN_USER } } });
+		await new Promise((r) => setTimeout(r, 10));
+		expect(f.store.get("bot.notify.targets")).toBeUndefined();
+		f.dispose();
+	});
+
+	it("task-84：入站诊断日志打尾 6 位 + 截断文本 + 指令 kind，不打全量 openid", async () => {
+		const f = await ready({ "bot.owner.openid": OPEN_USER });
+		f.sock.message({
+			op: 0,
+			t: "GROUP_AT_MESSAGE_CREATE",
+			s: 2,
+			d: { content: "/通知 开", group_openid: OPEN_GROUP, author: { member_openid: OPEN_USER_B } },
+		});
+		await vi.waitFor(() => expect(f.sent.length).toBe(2));
+		const log = f.infos.join("\n");
+		expect(log).toContain("入站 messageType=group");
+		expect(log).toContain("targetId尾6=" + OPEN_GROUP.slice(-6));
+		expect(log).toContain('text="/通知 开"');
+		expect(log).toContain("解析=notify");
+		expect(log).not.toContain(OPEN_GROUP);
+		f.dispose();
+	});
+
+	it("task-84：指令回执 send 同步抛错 → 被 catch 吞掉，不抛穿 WebSocket 回调", async () => {
+		const f = await ready({ "bot.owner.openid": OPEN_USER });
+		const channel = f.channelFull as typeof f.channelFull;
+		channel.send = (() => {
+			throw new Error("send sync boom");
+		}) as typeof channel.send;
+		const warnsBefore = f.warns.length;
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/通知", author: { user_openid: OPEN_USER } } });
+		await vi.waitFor(() => expect(f.warns.length).toBeGreaterThan(warnsBefore));
+		expect(f.warns.join("\n")).toContain("指令绑定回执发送失败");
 		f.dispose();
 	});
 });

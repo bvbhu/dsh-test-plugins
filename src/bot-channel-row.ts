@@ -749,9 +749,41 @@ export function apply(ctx: Context): void {
        * key 只读 env，不落库、不写文件、不进日志/回执；不写 lastPrivate。
        */
       const commandReply = (route: { kind: "private" | "group"; id: string }, text: string): void => {
-        void Promise.resolve(channel!.send(route, text)).catch((err: unknown) => {
-          ctx.logger?.warn?.("[as-one] 指令绑定回执发送失败:", err);
-        });
+        // task-84：`channel.send` 虽是 async，但 fake channel / 宿主代理可能同步抛；
+        // `Promise.resolve(channel.send(...))` 会在调用 Promise.resolve **之前**求值，
+        // 同步 throw 就绕过 .catch 抛穿指令处理器 → 群里一条回执都看不到。
+        // 用微任务边界统一把同步/异步异常都收进 catch，绝不静默。
+        void Promise.resolve()
+          .then(() => channel!.send(route, text))
+          .catch((err: unknown) => {
+            ctx.logger?.warn?.("[as-one] 指令绑定回执发送失败:", err);
+          });
+      };
+      /**
+       * task-84：向主人私聊发群操作确认请求。**成败都要在群里回执**：
+       * 私聊发不出去（非好友/通道错）时不能回「已发送」假成功，必须给可操作的失败提示。
+       */
+      const CONFIRM_SEND_FAILED_TEXT =
+        "⚠️ 无法向主人发送确认请求（对方未添加机器人为好友？）；如已加好友请稍后重试";
+      const sendGroupConfirm = (
+        route: { kind: "private" | "group"; id: string },
+        ownerId: string,
+        confirmText: string,
+        successText: string,
+      ): void => {
+        void Promise.resolve()
+          .then(() => channel!.send({ kind: "private", id: ownerId }, confirmText, { replyTo: "none" }))
+          .then(() => commandReply(route, successText))
+          .catch((err: unknown) => {
+            ctx.logger?.warn?.("[as-one] 群操作确认请求发送失败:", err);
+            // 私聊没发出去：撤掉刚登记的待确认项，免得主人之后回「确认」被误消费。
+            const pending = pendingGroupBinds.get(route.id);
+            if (pending !== undefined) {
+              clearTimeout(pending.timer);
+              pendingGroupBinds.delete(route.id);
+            }
+            commandReply(route, CONFIRM_SEND_FAILED_TEXT);
+          });
       };
       const readNotifyTargetsRaw = (): NotifyTarget[] => {
         try {
@@ -940,14 +972,19 @@ export function apply(ctx: Context): void {
          * warn 一次 —— 回执绝不因一条 msg_id 丢掉。
          */
         const replyOwnerReceipt = (text: string): void => {
-          if (!picked.groupMsgId) {
+          const groupMsgId = picked.groupMsgId;
+          if (groupMsgId === undefined) {
             commandReply(ownerRoute, text);
             return;
           }
-          void Promise.resolve(channel!.send(ownerRoute, text, { replyTo: { msgId: picked.groupMsgId } }))
+          // task-84：同步抛错也要进 catch 才能回落主动消息；不能让一条回执丢在通道里。
+          void Promise.resolve()
+            .then(() => channel!.send(ownerRoute, text, { replyTo: { msgId: groupMsgId } }))
             .catch((err: unknown) => {
               ctx.logger?.warn?.("[as-one] 群绑定私聊回执被动回复失败，回落主动消息:", err);
-              void Promise.resolve(channel!.send(ownerRoute, text)).catch(() => {});
+              void Promise.resolve()
+                .then(() => channel!.send(ownerRoute, text))
+                .catch(() => {});
             });
         };
         if (isGroupBindRefusal(String(frame.text ?? ""))) {
@@ -1177,14 +1214,12 @@ export function apply(ctx: Context): void {
             };
             entry.timer.unref?.();
             pendingGroupBinds.set(id, entry);
-            void Promise.resolve(
-              channel!.send({ kind: "private", id: ownerId }, buildGroupNotifyConfirmText(id, cmd.action), {
-                replyTo: "none",
-              }),
-            ).catch((err: unknown) => {
-              ctx.logger?.warn?.("[as-one] 群通知目标确认请求发送失败:", err);
-            });
-            commandReply(route, "⏳ 已向主人发送确认请求（5 分钟内有效）");
+            sendGroupConfirm(
+              route,
+              ownerId,
+              buildGroupNotifyConfirmText(id, cmd.action),
+              "⏳ 已向主人发送确认请求（5 分钟内有效）",
+            );
             return true;
           }
           if (cmd.action === "on" && !inList) targets.push({ kind, id });
@@ -1250,15 +1285,13 @@ export function apply(ctx: Context): void {
             };
             entry.timer.unref?.();
             pendingGroupBinds.set(id, entry);
-            void Promise.resolve(
-              // 主动推送（replyTo "none"）：确认请求不是对某条消息的回复，不能挂 msg_id。
-              channel!.send({ kind: "private", id: ownerId }, buildGroupBindConfirmText(id, cmd.sessionRef), {
-                replyTo: "none",
-              }),
-            ).catch((err: unknown) => {
-              ctx.logger?.warn?.("[as-one] 群绑定确认请求发送失败:", err);
-            });
-            commandReply(route, "⏳ 已向主人发送确认请求（5 分钟内有效）");
+            // 主动推送（replyTo "none"）：确认请求不是对某条消息的回复，不能挂 msg_id。
+            sendGroupConfirm(
+              route,
+              ownerId,
+              buildGroupBindConfirmText(id, cmd.sessionRef),
+              "⏳ 已向主人发送确认请求（5 分钟内有效）",
+            );
             return true;
           }
           // 不带 session id 的群 `/绑定`：m20822 后只提示用完整 session id，绝不写通知目标。
@@ -1562,6 +1595,14 @@ export function apply(ctx: Context): void {
         // 其余 op=0 事件：消息就 emit，非消息（GUILD_* 等）忽略。
         const frame = parseGatewayEvent(obj, { logger: ctx.logger });
         if (frame) {
+          // task-84：每个入站帧一条脱敏诊断日志——只留 openid 尾 6 位与正文前 40 字，
+          // 不写全量 openid、不写引用正文全文；用户报「发了没反应」时据此一眼定位。
+          // 放在 enrichFrameImages 之前：即使图片富化异步失败，也能留下这一帧的痕迹。
+          const inboundCommand = parseBindingCommand(String(frame.text ?? ""));
+          ctx.logger?.info?.(
+            `[as-one] 入站 messageType=${frame.messageType} targetId尾6=${frame.targetId.slice(-6)} ` +
+              `atBot=${frame.atBot} text="${String(frame.text ?? "").slice(0, 40)}" 解析=${inboundCommand.kind}`,
+          );
           recordSeen(frame);
           // 被动回复（replyTo）：emit 前记录入站 msg_id（TTL 60 分钟，Map 上限 200）。
           // 必须在任何 await 之前同步执行——onMessage 是 async，下游（LLM/回执）可能在
@@ -1577,8 +1618,19 @@ export function apply(ctx: Context): void {
           // 留存策略从 bot_setting 读（用户 2026-12-02 定案），只在有下载成功后清理一次。
           await enrichFrameImages(frame, { keep: mediaKeep(), logger: ctx.logger });
           // batch5 §A1：主人私聊回复 → 确认/拒绝群绑定请求（先于普通指令判断）。
-          if (handleGroupBindConfirmation(frame)) return;
-          if (handleBindingCommand(frame)) return; // 指令命中：只回执，不进 LLM（用户 2026-12-01 定案 D）
+          try {
+            if (handleGroupBindConfirmation(frame)) return;
+            if (handleBindingCommand(frame)) return; // 指令命中：只回执，不进 LLM（用户 2026-12-01 定案 D）
+          } catch (err) {
+            // task-84 纪律：绝不静默失败——任何同步异常都要在群里自证 + 记日志。
+            const reason = err instanceof Error ? err.message : String(err);
+            ctx.logger?.warn?.("[as-one] 指令处理失败:", reason);
+            commandReply(
+              { kind: frame.messageType, id: String(frame.targetId ?? "") },
+              `❌ 指令处理失败：${reason.slice(0, 120)}`,
+            );
+            return;
+          }
           // 群绑定私聊回执挂的是**发起请求那条群消息**的 msg_id（handleGroupBindConfirmation 内）。
           emitter.emit("asOne:bot-message", frame);
           return;
