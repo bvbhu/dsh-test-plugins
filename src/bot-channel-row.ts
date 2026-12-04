@@ -103,6 +103,7 @@ import {
 } from "@as-one/core/src/bot-identity.js";
 import {
   buildGroupBindConfirmText,
+  buildGroupNotifyConfirmText,
   frameRoute,
   GROUP_BIND_CONFIRM_TTL_MS,
   isBindingCredentialValid,
@@ -120,6 +121,7 @@ import {
   bindingsFilePath,
   chatKeyOf,
   invalidateBindingsCache,
+  isSubagentSession,
   loadBindings,
   parseBindings,
   searchSessions,
@@ -884,6 +886,11 @@ export function apply(ctx: Context): void {
        * 键 = group_openid；同一群重复发起会覆盖（旧定时器清掉）。
        */
       interface PendingGroupBind {
+        /**
+         * 用户 m20822 定案：同一张待确认表服务两种意图，不另开并行表。
+         * session = 绑会话（原语义）；notifyOn/notifyOff = 群通知目标增删。
+         */
+        intent: "session" | "notifyOn" | "notifyOff";
         sessionId: string;
         actorId: string;
         expiresAt: number;
@@ -944,8 +951,39 @@ export function apply(ctx: Context): void {
             });
         };
         if (isGroupBindRefusal(String(frame.text ?? ""))) {
-          commandReply(groupRoute, "❌ 主人拒绝了群绑定请求");
-          replyOwnerReceipt(`❌ 已拒绝群绑定请求（群 ${groupTail}）`);
+          commandReply(groupRoute, "❌ 主人拒绝了群请求");
+          replyOwnerReceipt(`❌ 已拒绝群请求（群 ${groupTail}）`);
+          return true;
+        }
+        if (picked.intent !== "session") {
+          // 用户 m20822 定案：/通知 走同一张待确认表，只改通知目标、不碰绑定表。
+          const targets = readNotifyTargetsRaw();
+          const exists = targets.some((t) => t.kind === "group" && t.id === pickedKey);
+          if (picked.intent === "notifyOn" && !exists) targets.push({ kind: "group", id: pickedKey });
+          if (picked.intent === "notifyOff") {
+            const next = targets.filter((t) => !(t.kind === "group" && t.id === pickedKey));
+            if (next.length === targets.length) {
+              // 本来就不在列表里：明确回报，绝不静默成功。
+              commandReply(groupRoute, "⚠️ 本群当前不在通知目标里");
+              replyOwnerReceipt(`⚠️ 群 ${groupTail} 当前不在通知目标里`);
+              return true;
+            }
+            targets.length = 0;
+            targets.push(...next);
+          }
+          // writeSetting 内部吞错，这里先记下是否真的写进去：失败要大声报错。
+          const before = readSetting(NOTIFY_TARGETS_SETTING_KEY);
+          writeNotifyTargets(targets);
+          const after = readSetting(NOTIFY_TARGETS_SETTING_KEY);
+          const verb = picked.intent === "notifyOn" ? "登记" : "移除";
+          if (after !== renderNotifyTargets(targets) && before === after) {
+            commandReply(groupRoute, `❌ ${verb}通知目标失败（写库失败，请查看日志）`);
+            replyOwnerReceipt(`❌ 群 ${groupTail} ${verb}通知目标失败（写库失败，请查看日志）`);
+            ctx.logger?.warn?.(`[as-one] 群通知目标${verb}失败：写库未生效`);
+            return true;
+          }
+          commandReply(groupRoute, `✅ 已${verb}本群通知目标`);
+          replyOwnerReceipt(`✅ 群 ${groupTail} 通知目标已${verb}`);
           return true;
         }
         writeBindings(chatKeyOf("group", pickedKey), picked.sessionId, "group-assistant");
@@ -1016,17 +1054,33 @@ export function apply(ctx: Context): void {
               return true;
             }
             const hits = searchSessions(title, process.env);
-            const top = hits[0];
-            // searchSessions 同时匹配会话 id；只有标题**全等**（大小写不敏感）
-            // 才算命中，避免 id 命中或子串命中把总结引到别的会话。
-            if (!top || top.title.trim().toLowerCase() !== title.toLowerCase()) {
+            // 用户 m20800 实证：三个会话同标题，hits[0] 落在子代理上。
+            // 不改 searchSessions 语义（别处也在用），只在引用定位处按 projcache 的
+            // rows.subagent.val.identity 排除子代理会话（实测 335 条里 334 条一致）。
+            const candidates = hits.filter((h) => !isSubagentSession(h.id));
+            const exact = candidates.filter((h) => h.title.trim().toLowerCase() === title.toLowerCase());
+            if (exact.length === 0) {
+              const subagentTitles = hits.filter((h) => h.title.trim().toLowerCase() === title.toLowerCase());
               commandReply(
                 route,
-                `⚠️ 引用文本没定位到会话：读到「${clipQuoteText(quotedText)}」，匹配到 ${hits.length} 条`,
+                subagentTitles.length > 0
+                  ? `⚠️ 只找到同名的子代理会话，请用完整 session id 指定：${clipQuoteText(quotedText)}`
+                  : `⚠️ 引用文本没定位到会话：读到「${clipQuoteText(quotedText)}」，匹配到 ${hits.length} 条`,
               );
               return true;
             }
-            sessionId = top.id;
+            if (exact.length > 1) {
+              // 去掉子代理后仍多条：绝不替用户猜第一条。
+              commandReply(
+                route,
+                `⚠️ 引用文本匹配到 ${exact.length} 个同名会话，请用完整 session id 指定：${exact
+                  .slice(0, 5)
+                  .map((h) => h.id)
+                  .join("、")}`,
+              );
+              return true;
+            }
+            sessionId = exact[0]!.id;
           } else {
             sessionId = parseBindingsSafe().find((b) => b.route === routeKey)?.session ?? "";
             if (sessionId === "") {
@@ -1054,7 +1108,8 @@ export function apply(ctx: Context): void {
               const bot = channel;
               if (!bot?.sendImage) throw new Error("QQ 通道未就绪（无法发送图片）");
               for (const png of pngs) await bot.sendImage(route, png);
-              commandReply(route, "📄 已生成会话总结图片");
+              // 用户 m20530 定案：图片发成功后就够了，不再补「📄 已生成会话总结图片」文字回执。
+              // 失败路径的自证回执（❌ …渲染失败/发送失败/不可用）全部保留。
             } catch (err) {
               // 用户 2026-12-03 08:34 定案：全部大声失败，四类错误文案含真实原因。
               const reason = err instanceof Error ? err.message : String(err);
@@ -1073,12 +1128,93 @@ export function apply(ctx: Context): void {
           })();
           return true;
         }
+        /**
+         * 用户 m20822 定案：会话绑定与通知目标彻底解耦。
+         * `/通知` 只改 bot.notify.targets；群里同样走 pendingGroupBinds 那张表
+         * （加 intent 区分），绝不并行开第二张。
+         */
+        if (cmd.kind === "notify") {
+          const targets = readNotifyTargetsRaw();
+          const inList = targets.some((t) => t.kind === kind && t.id === id);
+          // 查看：谁发都给只读状态；openid 只露首尾各 4 位（不长全量）。
+          const mask = (openid: string): string =>
+            openid.length > 8 ? `${openid.slice(0, 4)}…${openid.slice(-4)}` : openid;
+          if (cmd.action === "list") {
+            const list = targets.map((t) => `${t.kind === "group" ? "群" : "私聊"} ${mask(t.id)}`).join("、");
+            commandReply(
+              route,
+              `📋 通知目标：${targets.length} 个（${list || "无"}）；当前聊天${inList ? "在内" : "不在内"}`,
+            );
+            return true;
+          }
+          // 私聊只有主人能写；别人的私聊目标根本不可能存在。
+          if (!group && !isOwner(actorId)) {
+            commandReply(route, "⛔ 仅主人可操作");
+            return true;
+          }
+          if (group) {
+            const ownerId = ownerOpenId();
+            if (ownerId === "") {
+              commandReply(route, "⚠️ 主人未绑定，无法发起通知目标确认（请先在私聊发 /绑定 <凭证> 认主）");
+              return true;
+            }
+            const prev = pendingGroupBinds.get(id);
+            if (prev) clearTimeout(prev.timer);
+            const intent = cmd.action === "on" ? "notifyOn" : "notifyOff";
+            const entry: PendingGroupBind = {
+              intent,
+              sessionId: "",
+              actorId,
+              expiresAt: Date.now() + GROUP_BIND_CONFIRM_TTL_MS,
+              createdAt: Date.now(),
+              groupMsgId: frame.messageId,
+              timer: setTimeout(() => {
+                const cur = pendingGroupBinds.get(id);
+                if (cur !== entry) return;
+                pendingGroupBinds.delete(id);
+                commandReply({ kind: "group", id }, "⏰ 确认超时，通知目标请求已失效，请重新发送 /通知");
+              }, GROUP_BIND_CONFIRM_TTL_MS),
+            };
+            entry.timer.unref?.();
+            pendingGroupBinds.set(id, entry);
+            void Promise.resolve(
+              channel!.send({ kind: "private", id: ownerId }, buildGroupNotifyConfirmText(id, cmd.action), {
+                replyTo: "none",
+              }),
+            ).catch((err: unknown) => {
+              ctx.logger?.warn?.("[as-one] 群通知目标确认请求发送失败:", err);
+            });
+            commandReply(route, "⏳ 已向主人发送确认请求（5 分钟内有效）");
+            return true;
+          }
+          if (cmd.action === "on" && !inList) targets.push({ kind, id });
+          if (cmd.action === "off") {
+            const next = targets.filter((t) => !(t.kind === kind && t.id === id));
+            if (next.length === targets.length) {
+              commandReply(route, "⚠️ 当前聊天不在通知目标里");
+              return true;
+            }
+            targets.length = 0;
+            targets.push(...next);
+          }
+          const before = readSetting(NOTIFY_TARGETS_SETTING_KEY);
+          writeNotifyTargets(targets);
+          const after = readSetting(NOTIFY_TARGETS_SETTING_KEY);
+          if (before === after && after !== renderNotifyTargets(targets)) {
+            ctx.logger?.warn?.("[as-one] /通知 写通知目标失败：写库未生效");
+            commandReply(route, "❌ 通知目标写库失败，请查看日志");
+            return true;
+          }
+          commandReply(route, `✅ 已${cmd.action === "on" ? "登记" : "移除"}当前聊天通知目标`);
+          return true;
+        }
         // batch5 §A1（用户 2026-12-01 晚间定案）：群里 `/绑定` 不再校验发指令者是不是
         // 主人（member_openid 与私聊 user_openid 不同源，无法判断），改为向主人私聊
         // 推确认请求；主人回复非拒绝词才写入。已绑定的群拒绝再绑。
         if (group && cmd.kind === "bind") {
-          if (parseBindingsSafe().some((b) => b.route === routeKey)) {
-            commandReply(route, "⛔ 该群已绑定会话，如需更换请在 DSH 设置页解绑");
+          // m20822：只有真要换绑才拦；不带参的 /绑定 现在是纯会话提示，不写目标。
+          if (cmd.sessionRef !== "" && parseBindingsSafe().some((b) => b.route === routeKey)) {
+            commandReply(route, "⛔ 该群已绑定会话，如需更换请先在 DSH 设置页解绑，或用 /通知 管理通知目标");
             return true;
           }
           if (cmd.sessionRef !== "") {
@@ -1095,6 +1231,7 @@ export function apply(ctx: Context): void {
             const prev = pendingGroupBinds.get(id);
             if (prev) clearTimeout(prev.timer);
             const entry: PendingGroupBind = {
+              intent: "session",
               sessionId: cmd.sessionRef,
               actorId,
               expiresAt: Date.now() + GROUP_BIND_CONFIRM_TTL_MS,
@@ -1124,7 +1261,7 @@ export function apply(ctx: Context): void {
             commandReply(route, "⏳ 已向主人发送确认请求（5 分钟内有效）");
             return true;
           }
-          // 不带 session id 的群 `/绑定`：沿用旧语义（登记通知目标，需主人身份）。
+          // 不带 session id 的群 `/绑定`：m20822 后只提示用完整 session id，绝不写通知目标。
         }
         const owner = ownerOpenId();
         // 本次是否刚完成首次认主：若认主参数就是凭证 key，不能把它当 session id 绑定。
@@ -1151,19 +1288,26 @@ export function apply(ctx: Context): void {
           }
           writeSetting(OWNER_OPENID_SETTING_KEY, actorId);
           justClaimed = true;
+          // 用户 m20798 认可的默认：认主这一次顺带登记主人私聊为通知目标。
+          // 这是**唯一**一次 /绑定 写 targets，其余 /绑定 一律不碰（m20822 解耦）。
+          const claimTargets = readNotifyTargetsRaw();
+          if (!claimTargets.some((t) => t.kind === "private" && t.id === actorId)) {
+            claimTargets.push({ kind: "private", id: actorId });
+            writeNotifyTargets(claimTargets);
+          }
         } else if (!isOwner(actorId)) {
           commandReply(route, "⛔ 仅主人可操作");
           return true;
         }
-        // /绑定 [会话]：先登记通知目标（无论是否带会话）。
-        const targets = readNotifyTargetsRaw();
-        if (!targets.some((t) => t.kind === kind && t.id === id)) {
-          targets.push({ kind, id });
+        // 用户 m20822 定案：/绑定 只管会话。首次认主的 target 写入已在上面完成；
+        // 这里绝不再写 bot.notify.targets（通知目标归 /通知 管）。
+        if (justClaimed) {
+          // 首次认主指令里的参数是凭证，不是会话 id —— 不尝试绑定会话。
+          commandReply(route, "✅ 已认主并登记私聊通知目标，请用 /绑定 <完整 session id> 绑定会话");
+          return true;
         }
-        writeNotifyTargets(targets);
-        if (cmd.sessionRef === "" || justClaimed) {
-          // 首次认主指令里的参数是凭证，不是会话 id —— 只登记目标，不尝试绑定会话。
-          commandReply(route, "✅ 已登记通知目标（未绑定会话）");
+        if (cmd.sessionRef === "") {
+          commandReply(route, "⚠️ 请发 /绑定 <完整 session id>；通知目标请用 /通知 管理");
           return true;
         }
         // 带参只接受精确完整 session id（标题/前缀一律拒），避免误绑到别的会话。

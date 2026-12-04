@@ -28,7 +28,12 @@ export type BindingCommand =
 	| { kind: "none" }
 	| { kind: "bind"; sessionRef: string }
 	/** 用户 2026-12-03 08:20 定案：/总结 [route或sessionId]（可选参数仅主人可用）。 */
-	| { kind: "summary"; ref: string };
+	| { kind: "summary"; ref: string }
+	/**
+	 * 用户 m20822 定案：/通知 管通知目标，与 /绑定（只绑会话）彻底解耦。
+	 * 三类动作都由调用方按消息类型做身份/确认校验（这里只做文本解析）。
+	 */
+	| { kind: "notify"; action: "list" | "on" | "off" };
 
 /** 老配置里的 QQ 号 → openid 映射（由主人手工写入 bot_setting，不猜）。 */
 export type NotifyOpenIdMap = Readonly<Record<string, string>>;
@@ -101,6 +106,18 @@ export function buildGroupBindConfirmText(groupOpenId: string, sessionId: string
 	].join("\n");
 }
 
+/**
+ * 用户 m20822 定案：/通知 的群操作也走同一张待确认表，需要单独的确认文案。
+ * 这里只产出文本，发确认请求与主人回复分流都在 bot-channel 行里。
+ */
+export function buildGroupNotifyConfirmText(groupOpenId: string, action: "on" | "off"): string {
+	return [
+		`🔐 群通知目标${action === "on" ? "登记" : "移除"}请求`,
+		`群 openid：${groupOpenId}`,
+		`请回复本消息确认${action === "on" ? "登记" : "移除"}通知目标（回复任意内容，拒绝请回复「拒绝」）`,
+	].join("\n");
+}
+
 /** 中文/ASCII 全半角空格与常见引号都归一，便于 `/绑定　会话` / `/绑定「标题」`。 */
 function normalizeArg(raw: string): string {
 	return String(raw ?? "")
@@ -137,6 +154,13 @@ export function parseBindingCommand(text: string): BindingCommand {
 	if (lower === "绑定" || lower === "bind") return { kind: "bind", sessionRef: "" };
 	const m = body.match(/^(?:绑定|bind)[\s:：]+(.+)$/i);
 	if (m?.[1]) return { kind: "bind", sessionRef: normalizeArg(m[1]) };
+	// /通知 [开|关]：只解析动作；谁有权写、要不要主人确认由行文件按会话类型决定。
+	if (lower === "通知" || lower === "notify") return { kind: "notify", action: "list" };
+	const notifyAction = body.match(/^(?:通知|notify)[\s:：]*(开|关|on|off)$/i);
+	if (notifyAction?.[1]) {
+		const action = notifyAction[1].toLowerCase();
+		return { kind: "notify", action: action === "开" || action === "on" ? "on" : "off" };
+	}
 	return { kind: "none" };
 }
 

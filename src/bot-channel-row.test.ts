@@ -470,10 +470,11 @@ let readSessionSpy: SessionReadSpy = vi.fn(async (id: string) => ({ events: SUMM
  * #总结 引用定位用（task-66）：临时 DSH_HOME 里塞进带标题的会话
  * （projcache `record.rows.title.val` + sessions/<slug>/<id>，searchSessions 的索引源），
  * 并把当前私聊路由绑定到 `bound`（默认 session-1）。
+ * subagentIds：projcache 里带 rows.subagent.val.identity 的子代理会话（task-81）。
  */
 async function quoteReady(
 	titled: Array<{ id: string; title: string }>,
-	opts: { bound?: string; extraServices?: Record<string, unknown> } = {},
+	opts: { bound?: string; subagentIds?: string[]; extraServices?: Record<string, unknown> } = {},
 ) {
 	const prevHome = process.env.DSH_HOME;
 	const dshHome = mkdtempSync(join(tmpdir(), "as-one-dsh-"));
@@ -483,9 +484,11 @@ async function quoteReady(
 	mkdirSync(projDir, { recursive: true });
 	for (const t of titled) {
 		writeFileSync(join(dshHome, "sessions", "--tmp--", t.id), "", "utf8");
+		const rows: Record<string, unknown> = { title: { val: t.title } };
+		if (opts.subagentIds?.includes(t.id)) rows.subagent = { val: { identity: { name: "compact-fix" } } };
 		writeFileSync(
 			join(projDir, `${t.id}.json`),
-			JSON.stringify({ record: { rows: { title: { val: t.title } }, identity: { cwd: "D:\\projects\\demo" } } }),
+			JSON.stringify({ record: { rows, identity: { cwd: "D:\\projects\\demo" } } }),
 			"utf8",
 		);
 	}
@@ -527,6 +530,79 @@ function quoteFrame(quoted: string) {
 	};
 }
 
+describe("/通知 管理通知目标（用户 m20822 定案：与 /绑定 彻底解耦）", () => {
+	it("私聊 /通知 开 / 关：只有主人能写，列表脱敏，失败大声报错", async () => {
+		const f = await ready({ "bot.owner.openid": OPEN_USER });
+		// 他人私聊写：拒绝且不写 targets。
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/通知 开", author: { user_openid: OPEN_USER_B } } });
+		await vi.waitFor(() => expect(f.sent.length).toBe(1));
+		expect(f.sent[0]!.text).toContain("仅主人可操作");
+		expect(f.store.get("bot.notify.targets")).toBeUndefined();
+		// 主人开：登记当前私聊。
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/通知 开", author: { user_openid: OPEN_USER } } });
+		await vi.waitFor(() => expect(f.sent.length).toBe(2));
+		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([{ kind: "private", id: OPEN_USER }]);
+		expect(f.sent[1]!.text).toContain("已登记当前聊天通知目标");
+		// 查看：谁发都能看，openid 只露首尾各 4 位。
+		const count = f.sent.length;
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/通知", author: { user_openid: OPEN_USER_B } } });
+		await vi.waitFor(() => expect(f.sent.length).toBe(count + 1));
+		expect(f.sent[count]!.text).toContain("1 个");
+		expect(f.sent[count]!.text).toContain("USER…-AAA"); // USER-OPENID-AAA 前后各 4 位（末 4 位含连字符）
+		expect(f.sent[count]!.text).not.toContain(OPEN_USER);
+		// 主人关：移除当前私聊。
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/通知 关", author: { user_openid: OPEN_USER } } });
+		await vi.waitFor(() => expect(f.sent.length).toBe(count + 2));
+		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([]);
+		f.dispose();
+	});
+
+	it("群 /通知 开：走主人私聊确认（同一张 pending 表），确认后写目标、不写绑定", async () => {
+		const f = await ready({ "bot.owner.openid": OPEN_USER });
+		f.sock.message({
+			op: 0,
+			t: "GROUP_AT_MESSAGE_CREATE",
+			s: 2,
+			d: { content: "/通知 开", group_openid: OPEN_GROUP, author: { member_openid: OPEN_USER_B } },
+		});
+		await vi.waitFor(() => expect(f.sent.length).toBe(2));
+		expect(f.sent.some((m) => (m.target as { kind: string }).kind === "private" && m.text.includes("群通知目标登记请求"))).toBe(true);
+		expect(f.sent.some((m) => (m.target as { kind: string }).kind === "group" && m.text.includes("已向主人发送确认请求"))).toBe(true);
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "确认", author: { user_openid: OPEN_USER } } });
+		await vi.waitFor(() => expect(f.sent.length).toBe(4));
+		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([{ kind: "group", id: OPEN_GROUP }]);
+		expect(JSON.parse(readFileSync(f.bindingsFile, "utf8")).bindings).toEqual([]);
+		f.dispose();
+	});
+
+	it("群 /通知 关：主人拒绝则不动目标（同一张 pending 表消费）", async () => {
+		const f = await ready({
+			"bot.owner.openid": OPEN_USER,
+			"bot.notify.targets": JSON.stringify([{ kind: "group", id: OPEN_GROUP }]),
+		});
+		f.sock.message({
+			op: 0,
+			t: "GROUP_AT_MESSAGE_CREATE",
+			s: 2,
+			d: { content: "/通知 关", group_openid: OPEN_GROUP, author: { member_openid: OPEN_USER_B } },
+		});
+		await vi.waitFor(() => expect(f.sent.length).toBe(2));
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "拒绝", author: { user_openid: OPEN_USER } } });
+		await vi.waitFor(() => expect(f.sent.length).toBe(4));
+		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([{ kind: "group", id: OPEN_GROUP }]);
+		f.dispose();
+	});
+
+	it("/绑定 只绑会话：不带 session id 不写 targets（m20822 解耦）", async () => {
+		const f = await ready({ "bot.owner.openid": OPEN_USER });
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/绑定", author: { user_openid: OPEN_USER } } });
+		await vi.waitFor(() => expect(f.sent.length).toBe(1));
+		expect(f.sent[0]!.text).toContain("请发 /绑定 <完整 session id>");
+		expect(f.store.get("bot.notify.targets")).toBeUndefined();
+		f.dispose();
+	});
+});
+
 describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12-01 12:50 定案 ask A）", () => {
 	it("未认主：私聊 #绑定 带正确 key → 成为主人并登记目标，不进 LLM；key 不进日志/回执", async () => {
 		process.env.one_api_key = API_KEY;
@@ -535,7 +611,7 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 		await vi.waitFor(() => expect(f.sent.length).toBe(1));
 		expect(f.store.get("bot.owner.openid")).toBe(OPEN_USER);
 		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([{ kind: "private", id: OPEN_USER }]);
-		expect(f.sent[0]!.text).toContain("已登记通知目标");
+		expect(f.sent[0]!.text).toContain("已认主并登记私聊通知目标");
 		expect(f.sent[0]!.text).not.toContain(API_KEY);
 		expect(f.warns.join("\n")).not.toContain(API_KEY);
 		expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(0);
@@ -599,7 +675,7 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 		f.dispose();
 	});
 
-	it("群 @ 的 #绑定（主人已定）以 group_openid 登记通知目标，且不进 LLM", async () => {
+	it("群 @ 的 #绑定（主人已定、不带参）m20822 后只提示用完整 session id，不写通知目标", async () => {
 		const f = await ready({ "bot.owner.openid": OPEN_USER });
 		f.sock.message({
 			op: 0,
@@ -609,7 +685,8 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 		});
 		await vi.waitFor(() => expect(f.sent.length).toBe(1));
 		expect(f.sent[0]!.target).toEqual({ kind: "group", id: OPEN_GROUP });
-		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([{ kind: "group", id: OPEN_GROUP }]);
+		expect(f.sent[0]!.text).toContain("请发 /绑定 <完整 session id>");
+		expect(f.store.get("bot.notify.targets")).toBeUndefined();
 		expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(0);
 		f.dispose();
 	});
@@ -705,8 +782,8 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 			expect(f.sent[0]!.text).toContain("未找到该完整 session id");
 			const bindings = JSON.parse(readFileSync(f.bindingsFile, "utf8")) as { bindings: unknown[] };
 			expect(bindings.bindings).toEqual([]);
-			// 通知目标仍登记（D.2 语义：先登记目标）
-			expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([{ kind: "private", id: OPEN_USER }]);
+			// m20822 后 /绑定 只管会话：失败也不写通知目标（归 /通知 管）。
+			expect(f.store.get("bot.notify.targets")).toBeUndefined();
 			f.dispose();
 		} finally {
 			if (prevHome === undefined) delete process.env.DSH_HOME;
@@ -760,7 +837,7 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 		}
 	});
 
-	it("#总结 成功：渲染 Markdown → sendImage 1 次 + 一句文字回执（用户 m11024/m11153 定案）", async () => {
+	it("#总结 成功：渲染 Markdown → sendImage 1 次，**不再**发文字回执（用户 m20530 定案）", async () => {
 		const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 		const imageSpy = vi.fn(async () => ({ messageId: "img-1" }));
 		const readSession = vi.fn(async () => ({
@@ -781,7 +858,9 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 			});
 			await vi.waitFor(() => expect(imageSpy).toHaveBeenCalledTimes(1));
 			expect(readSession).toHaveBeenCalledWith("session-1");
-			await vi.waitFor(() => expect(f.sent.some((s) => s.text.includes("会话总结图片"))).toBe(true));
+			// 图片发成功即结束：不再补「📄 已生成会话总结图片」文字。
+			await vi.waitFor(() => expect(f.sent.some((s) => s.text.includes("会话总结图片"))).toBe(false));
+			expect(f.sent).toHaveLength(0);
 			expect(f.sent.every((s) => !s.text.includes("# 标题"))).toBe(true);
 			f.dispose();
 		} finally {
@@ -812,7 +891,8 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 				d: { content: "#总结", author: { user_openid: OPEN_USER } },
 			});
 			await vi.waitFor(() => expect(imageSpy).toHaveBeenCalledTimes(3));
-			expect(f.sent.some((s) => s.text.includes("会话总结图片"))).toBe(true);
+			expect(f.sent.some((s) => s.text.includes("会话总结图片"))).toBe(false);
+			expect(f.sent).toHaveLength(0);
 			f.dispose();
 		} finally {
 			pagesSpy.mockRestore();
@@ -881,13 +961,13 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 		await vi.waitFor(() => expect(f.sent.length).toBe(1));
 		expect(f.store.get("bot.owner.openid")).toBe(OPEN_USER);
 		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([{ kind: "private", id: OPEN_USER }]);
-		expect(f.sent[0]!.text).toContain("已登记通知目标");
+		expect(f.sent[0]!.text).toContain("已认主并登记私聊通知目标");
 		expect(f.sent[0]!.text).not.toContain(API_KEY);
 		expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(0);
 		f.dispose();
 	});
 
-	it("/总结 前缀端到端：渲染 Markdown → sendImage 1 次 + 文字回执", async () => {
+	it("/总结 前缀端到端：渲染 Markdown → sendImage 1 次，不再发文字回执", async () => {
 		const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 		const imageSpy = vi.fn(async () => ({ messageId: "img-1" }));
 		const readSession = vi.fn(async () => ({ events: SUMMARY_EVENTS }));
@@ -900,7 +980,9 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/总结", author: { user_openid: OPEN_USER } } });
 			await vi.waitFor(() => expect(imageSpy).toHaveBeenCalledTimes(1));
 			expect(readSession).toHaveBeenCalledWith("session-1");
-			await vi.waitFor(() => expect(f.sent.some((s) => s.text.includes("会话总结图片"))).toBe(true));
+			// 成功路径只发图，不再补「已生成会话总结图片」文字。
+			await vi.waitFor(() => expect(f.sent.some((s) => s.text.includes("会话总结图片"))).toBe(false));
+			expect(f.sent).toHaveLength(0);
 			// 指令不能被当成普通聊天转发给 LLM。
 			expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(0);
 			f.dispose();
@@ -1062,23 +1144,59 @@ describe("#总结 引用定位：四种情形行为对照（task-66）", () => {
 		}
 	});
 
-	it("多会话同名标题：取 searchSessions 排序第一条（rank 最小）", async () => {
+	it("多会话同名标题（去掉子代理后仍多条）→ 回候选列表，不猜第一条", async () => {
 		const { f, restore } = await quoteReady([
 			{ id: "session-aaa", title: "同名" },
 			{ id: "session-zzz", title: "同名" },
 		]);
+		try {
+			f.sock.message(quoteFrame("✅ 会话完成：demo：同名"));
+			await vi.waitFor(() =>
+				expect(f.sent.some((s) => s.text.includes("匹配到 2 个同名会话，请用完整 session id 指定"))).toBe(true),
+			);
+			expect(readSessionSpy.mock.calls).toHaveLength(0);
+			f.dispose();
+		} finally {
+			restore();
+		}
+	});
+
+	it("同名会话排除子代理：只总结用户真会话（用户 m20800 asone9 实证）", async () => {
+		const { f, restore } = await quoteReady(
+			[
+				{ id: "session-sub1", title: "asone9" },
+				{ id: "session-user", title: "asone9" },
+			],
+			{ subagentIds: ["session-sub1"] },
+		);
 		const pagesSpy = vi
 			.spyOn(await import("./md-image.js"), "renderMarkdownPages")
 			.mockResolvedValue([PNG]);
 		const imageSpy = vi.fn(async () => ({ messageId: "img" }));
 		f.channelFull.sendImage = imageSpy;
 		try {
-			f.sock.message(quoteFrame("✅ 会话完成：demo：同名"));
+			f.sock.message(quoteFrame("✅ 会话完成：as-one：asone9"));
 			await vi.waitFor(() => expect(imageSpy).toHaveBeenCalledTimes(1));
-			expect(["session-aaa", "session-zzz"]).toContain(String(readSessionSpy.mock.calls[0]?.[0]));
+			expect(readSessionSpy).toHaveBeenCalledWith("session-user");
 			f.dispose();
 		} finally {
 			pagesSpy.mockRestore();
+			restore();
+		}
+	});
+
+	it("同名全是子代理 → 明确提示「只找到同名的子代理会话」", async () => {
+		const { f, restore } = await quoteReady([{ id: "session-sub1", title: "asone9" }], {
+			subagentIds: ["session-sub1"],
+		});
+		try {
+			f.sock.message(quoteFrame("✅ 会话完成：as-one：asone9"));
+			await vi.waitFor(() =>
+				expect(f.sent.some((s) => s.text.includes("只找到同名的子代理会话，请用完整 session id 指定"))).toBe(true),
+			);
+			expect(readSessionSpy.mock.calls).toHaveLength(0);
+			f.dispose();
+		} finally {
 			restore();
 		}
 	});

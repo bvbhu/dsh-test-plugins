@@ -9,6 +9,29 @@ import {
   resolveNotifyRoutes,
 } from "./bot-notify-binding.js";
 
+describe("/通知 指令解析（用户 m20822 定案：通知目标彻底解耦）", () => {
+  it("/通知 /notify 查看，兼容全角 ／ 与旧 # 前缀", () => {
+    expect(parseBindingCommand("/通知")).toEqual({ kind: "notify", action: "list" });
+    expect(parseBindingCommand("/notify")).toEqual({ kind: "notify", action: "list" });
+    expect(parseBindingCommand("／通知")).toEqual({ kind: "notify", action: "list" });
+    expect(parseBindingCommand("#通知")).toEqual({ kind: "notify", action: "list" });
+  });
+
+  it("/通知 开 / 关（含 /notify on|off、全角空格冒号）", () => {
+    expect(parseBindingCommand("/通知 开")).toEqual({ kind: "notify", action: "on" });
+    expect(parseBindingCommand("／通知　关")).toEqual({ kind: "notify", action: "off" });
+    expect(parseBindingCommand("/notify on")).toEqual({ kind: "notify", action: "on" });
+    expect(parseBindingCommand("/notify:off")).toEqual({ kind: "notify", action: "off" });
+    expect(parseBindingCommand("#通知 开")).toEqual({ kind: "notify", action: "on" });
+  });
+
+  it("未知 /通知 参数仍回落 none，不吞普通聊天", () => {
+    expect(parseBindingCommand("/通知 开启")).toEqual({ kind: "none" });
+    expect(parseBindingCommand("/通知 some/group")).toEqual({ kind: "none" });
+    expect(parseBindingCommand("通知 开")).toEqual({ kind: "none" });
+  });
+});
+
 describe("parseBindingCommand（用户 2026-12-01 12:03 定案 D）", () => {
 	it("识别 #绑定（全角空格、大小写、引号）", () => {
 		expect(parseBindingCommand("#绑定 会话")).toEqual({ kind: "bind", sessionRef: "会话" });

@@ -621,6 +621,26 @@ export function listWorkspaces(env: NodeJS.ProcessEnv = process.env): string[] {
 	return out.sort((a, b) => a.localeCompare(b));
 }
 
+/**
+ * 会话是否为子代理（用户 m20800 实证：三个同标题会话里 hits[0] 落到子代理）。
+ * 依据 = projcache 的 rows.subagent.val.identity —— 335 个真实会话里 334 个
+ * 与会话头 `origin:"subagent"` / `delegationDepth>0` 一致；不解压每个会话文件，
+ * 只查已有缓存的索引，给调用方（不改 searchSessions 语义）做精排过滤。
+ */
+export function isSubagentSession(id: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const key = String(id ?? "").trim();
+  if (key === "") return false;
+  try {
+    const dir = join(String(env.DSH_HOME ?? "").trim() || join(homedir(), ".dsh"), "storages", "session_projcache", "sessions");
+    const raw = readFileSync(join(dir, `${key}.json`), "utf8");
+    const rec = JSON.parse(raw) as { record?: { rows?: { subagent?: { val?: { identity?: unknown } } } } };
+    return rec?.record?.rows?.subagent?.val?.identity !== undefined;
+  } catch {
+    // 缺索引即无从判定：按普通会话处理，不误伤。
+    return false;
+  }
+}
+
 /** 标题/ID 子串搜索：全等 → 前缀 → 子串，按命中质量排序。 */
 export function searchSessions(
 	query: string,
