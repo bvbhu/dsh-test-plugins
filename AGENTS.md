@@ -68,6 +68,21 @@
 - 改源码后**必须重新 `pnpm build` 并把 `lib/` 产物一并提交**——安装端加载的是 `lib/`，只提交源码不提交产物会让安装态与源码不一致。
 - `lib/` 构建会自清孤儿产物（`scripts/bundle-host.mjs`），不要手工删改 `lib/` 内容。
 
+### 构建失败护栏（用户 m26000 定案）
+
+为什么要单列：`scripts/bundle-host.mjs` 是**先清 `lib/`、再跑 esbuild**（`scripts/bundle-host.mjs:54-59`，
+只保留 `client.js` / `client.js.map` / `index.d.ts` / `client.d.ts`）。所以**build 中途失败 = `lib/` 当场只剩这几件**，
+而 `lib/` 已纳入版本控制、正是安装端真正加载的产物 —— 此时提交或安装，安装态直接崩。
+2026-12-04 实测发生过：首次 build 因两个已删源文件的 entry 没清理而失败，`lib/` 只剩 4 个文件，
+靠 `git checkout -- lib` 还原了 78 个。
+
+- **build 前**先记基线：`git status --porcelain -- lib` 应为空；不为空说明动手前就有未提交产物，先弄清楚来源。
+- **build 失败后立即** `git checkout -- lib` 还原，**不要**带着残缺 `lib/` 继续任何后续操作（包括 install、打包、再 build）。
+- **提交/安装前核对 `lib/` 变更**：`git diff --cached --name-only` 里 `lib/` 的每一项都应是本次的预期产物；
+  **绝不允许出现「`lib/` 只剩少数文件」的形态**（那是 build 失败的残留）；被删除的产物只能对应本次真正删掉的源文件。
+- **不改 `bundle-host.mjs` 去做「先构建到临时目录再替换」**：用户不要求，且 `lib/` 在版本控制下，
+  一次核对（`git status` 一眼可见）的成本远低于改构建脚本引入的风险。
+
 ## 边界
 
 **✅ Always do**
