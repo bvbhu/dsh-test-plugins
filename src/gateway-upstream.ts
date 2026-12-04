@@ -482,8 +482,30 @@ const BILI_PROBE: BiliLivenessProbe = {
   codeartsMatchPrefix: () => DEFAULT_CODEARTS_MATCH,
 };
 
-/** 「重签臂已启用」日志只打一次（避免每请求刷屏）。 */
-let biliResignNoted = false;
+/**
+ * 重签臂判定日志节流（task-89 现场诊断：静态条件全过但实际未带 x-bili-resign* 头）。
+ * 按 `${raw}|${available}|${reason}` 去重，最多 16 种组合，避免每请求刷屏；
+ * reason 来自 core/bili-resign，已脱敏（不含 AK/SK/token），这里只拼字符串不再读凭据。
+ */
+const biliResignDecisionSeen = new Set<string>();
+const BILI_RESIGN_DECISION_LOG_LIMIT = 16;
+/** 仅供测试清空去重状态（生产不调用）。 */
+export function resetBiliResignDecisionLog(): void {
+  biliResignDecisionSeen.clear();
+}
+export function logBiliResignDecisionOnce(
+  raw: string | null | undefined,
+  available: boolean,
+  reason: string,
+): void {
+  const key = `${raw ?? ""}|${available}|${reason}`;
+  if (biliResignDecisionSeen.has(key)) return;
+  if (biliResignDecisionSeen.size >= BILI_RESIGN_DECISION_LOG_LIMIT) return;
+  biliResignDecisionSeen.add(key);
+  console.info(
+    `[as-one] bili 重签臂判定: 设置=${String(raw ?? "")} available=${available} reason=${reason}`,
+  );
+}
 
 /** 工厂:gateway 每次调用(每个请求)都会调 resolveUpstream(model)。 */
 export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) => Upstream | undefined {
@@ -531,15 +553,14 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
    * 只有链上真的会出现 codearts 端点时才探（避免给纯 openai 请求做无谓 IO）。
    */
   const biliResignForChain = async (chain: readonly RouterChainItem[]): Promise<boolean> => {
-    if (!chain.some((item) => item.endpoint.protocol === "codearts")) return false;
-    const status = await resolveBiliResign(
-      runtime.getSetting?.("codearts.bili_resign") ?? null,
-      BILI_PROBE,
-    );
-    if (status.available && !biliResignNoted) {
-      biliResignNoted = true;
-      console.info(`[as-one] CodeArts bili 重签臂已启用：${status.reason}`);
+    const raw = runtime.getSetting?.("codearts.bili_resign") ?? null;
+    if (!chain.some((item) => item.endpoint.protocol === "codearts")) {
+      logBiliResignDecisionOnce(raw, false, "codearts-in-chain=false");
+      return false;
     }
+    const status = await resolveBiliResign(raw, BILI_PROBE);
+    // 合并原「重签臂已启用」日志：同一节流函数按 reason 去重，成功/失败都留痕。
+    logBiliResignDecisionOnce(raw, status.available, status.reason);
     return status.available;
   };
 
