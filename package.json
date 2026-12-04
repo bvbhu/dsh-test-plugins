@@ -17,9 +17,7 @@
     "./bot-channel": "./lib/bot-channel.js",
     "./bot-mhy": "./lib/bot-mhy.js",
     "./bot-chat": "./lib/bot-chat.js",
-    "./bot-assistant": "./lib/bot-assistant.js",
     "./bot-persona": "./lib/bot-persona.js",
-    "./bot-mode-policy": "./lib/bot-mode-policy.js",
     "./bot-session-tools": "./lib/bot-session-tools.js",
     "./bot-notify": "./lib/bot-notify.js",
     "./channel-trae": "./lib/channel-trae.js",
@@ -39,7 +37,6 @@
     "./bot-channel/locale/*.json": "./locale/bot-channel/*.json",
     "./bot-mhy/locale/*.json": "./locale/bot-mhy/*.json",
     "./bot-chat/locale/*.json": "./locale/bot-chat/*.json",
-    "./bot-assistant/locale/*.json": "./locale/bot-assistant/*.json",
     "./bot-session-tools/locale/*.json": "./locale/bot-session-tools/*.json",
     "./bot-notify/locale/*.json": "./locale/bot-notify/*.json"
   },

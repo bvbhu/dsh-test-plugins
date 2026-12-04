@@ -269,6 +269,70 @@ function hasRefMsgIdx(scene: unknown): boolean {
   return /(?:^|&)ref_msg_idx=[^&]+/.test(decoded);
 }
 
+/**
+ * `message_scene.ext` 里本插件关心的键（task-102 G 项，用户 m25000 定案）。
+ *
+ * 官方语义（lead 已核对，勿凭记忆改）：
+ * - 用户在自定义菜单里切换 `switch` 类型菜单项后，QQ 会**发一条消息**给机器人，
+ *   其 `message_scene.ext` 里带 `<switch_id>=1`；
+ * - 关闭该 switch 时**不携带**这个键（即「缺失 = 关闭」）。
+ *
+ * ext 本身是 URL 编码的 `k=v&k=v` 串，**同时也带平台自己的键**（`msg_idx` /
+ * `ref_msg_idx` / `auth_token` 等），所以不能把所有 `=1` 都当开关 —— 必须限定在
+ * 本插件登记的 switch_id 白名单里，否则 `msg_idx=1` 会被误判成开关事件。
+ */
+export const QQBOT_MENU_SWITCH_IDS = ["notify"] as const;
+
+export interface ParsedSceneExt {
+  /**
+   * `notify=1` 是否出现。
+   * **注意语义**：官方只会在「开启」时带该键，因此 `false` 既可能是「本次是关闭动作」
+   * 也可能是「这条消息根本不是菜单 switch 触发的」——调用方要结合 `isSwitchEvent`
+   * 区分（后者不能当成用户关了通知）。
+   */
+  notify: boolean;
+  /** ext 里命中的 switch_id 白名单项（`=1` 才算；`msg_idx` 之类平台键不收）。 */
+  switches: string[];
+  /** 是否像「菜单 switch 触发的消息」：ext 里出现本插件认识的 switch 键。 */
+  isSwitchEvent: boolean;
+}
+
+/** 解码 message_scene.ext（URL 编码坏掉时按原串解析，绝不抛）。 */
+function decodeSceneExt(scene: unknown): string {
+  if (!scene || typeof scene !== "object") return "";
+  const ext = (scene as Record<string, unknown>).ext;
+  if (typeof ext !== "string" || ext === "") return "";
+  try {
+    return decodeURIComponent(ext);
+  } catch {
+    return ext;
+  }
+}
+
+/** 解析 `message_scene.ext` 成开关投影（纯函数，无 I/O，不抛）。 */
+export function parseSceneExt(scene: unknown): ParsedSceneExt {
+  const decoded = decodeSceneExt(scene);
+  if (decoded === "") return { notify: false, switches: [], isSwitchEvent: false };
+  const on = new Set<string>();
+  for (const pair of decoded.split("&")) {
+    const eq = pair.indexOf("=");
+    if (eq <= 0) continue;
+    const key = pair.slice(0, eq).trim();
+    const value = pair.slice(eq + 1).trim();
+    // 官方用 `=1` 表示「开」；其他值（含空）一律不当作开启。
+    if (value !== "1" || key === "") continue;
+    on.add(key);
+  }
+  const switches = QQBOT_MENU_SWITCH_IDS.filter((id) => on.has(id));
+  return {
+    notify: switches.includes("notify"),
+    switches,
+    // 只要出现本插件认识的 switch 键，就算菜单开关事件
+    // （将来加别的 switch_id 时在 QQBOT_MENU_SWITCH_IDS 里登记即可）。
+    isSwitchEvent: switches.length > 0,
+  };
+}
+
 /** 引用消息解析结果：quoted=false 表示这条消息没引用别人。 */
 export interface ParsedQuote {
   /** 是否是一条引用消息（103 条目，或 message_scene.ext 带 ref_msg_idx）。 */
@@ -388,11 +452,16 @@ export function parseGatewayEvent(payload: unknown, opts?: ParseGatewayOptions):
   // msg_elements，quotedText 恒空 —— /总结 只能总结绑定会话。这里解析出来，
   // **字段出现即表示引用了别人**（空串 = 引用了但没读到正文，回执据此自证）。
   const quote = parseQuoted(d);
+  // 自定义菜单 switch 回传（task-102 G 项）：官方只在「开启」时带 `notify=1`，
+  // 关闭不携带。`menuSwitch` 用来把「本次是菜单开关动作」与「普通消息没带该键」区分开。
+  const scene = parseSceneExt(d.message_scene);
   const extras = {
     ...(attachments.length > 0 ? { attachments } : {}),
     ...(messageId !== undefined ? { messageId } : {}),
     ...(quote.quoted ? { quotedText: quote.text } : {}),
     ...(quote.userId !== "" ? { quotedUserId: quote.userId } : {}),
+    // 开关事件才带这两项，避免给所有帧塞无意义字段。
+    ...(scene.isSwitchEvent ? { switches: scene.switches, notify: scene.notify } : {}),
   };
 
   if (p.t === "C2C_MESSAGE_CREATE") {
@@ -675,53 +744,38 @@ export function recallUrl(target: BotTarget, messageId: string, hideTip = false)
 
 /**
  * 指令面板（task-71 B 项）：`/绑定`、`/总结` 等指令想在 QQ 客户端里被**看见并一键填入**
- * （用户 m19811 定案「让 QQ 指令面板显示 / 指令」），只能用官方「指令面板」接口。
+ * （用户 m19811 定案「让 QQ 指令面板显示 / 指令」），当年只能用官方「指令面板」接口。
  * 出处：<https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_panels.post.html>
  *
- * 关键官方事实（照抄文档，别凭记忆改）：
- * - `POST /v2/panels`，body `{ scope, target_type, panel: { items: [{ type: "command",
- *   name, desc }] } }`；scope 只接受 `c2c` / `group` / `channel` / `dm`；
- * - `name` **最多 14 字符（约 7 个汉字）**，`desc` 最多 30 字符（约 15 汉字）；
- * - 一个机器人最多 **20 个面板**，单个面板最多 20 个元素，接口限 10 QPM；
- * - 平台没有「注册单条指令」的接口，只有面板；面板元素只是**点击后把文字填进输入框**，
- *   真正的解析仍在 bot-channel 行（`parseBindingCommand`）。
+ * **2026-12-04 用户 m25000 定案：面板全部删除、改自定义菜单。** 本段只剩
+ * 「把自己当年建的面板清理掉」这一条用途（`bot-menu.deleteManagedPanels`）：
+ * 列 panel → 按 remark 前缀认领 → `DELETE /v2/panels/{id}`。创建/修改入口
+ * （`panelCreateUrl` / `panelBody`）与内容派生（`buildCommandPanelItems`）
+ * 已随 task-103 一并删除，**不要再加回来**。
  *
- * 面板内容由绑定表 + 会话标题**派生**，浏览器一打开（`GET /as-one/bot/commands`）
- * 就按需同步一次：靠 `remark` 记下本插件托管的面板 id，只改自己创建的那块，
- * 绝不碰用户在开放平台后台手工配的菜单/面板。
+ * 保留的关键官方事实（删面板时仍要遵守）：
+ * - `GET /v2/panels` **必须带 scope**（漏传 40030011「生效场景不合法”，连列表都拿不到）；
+ * - scope 只接受 `c2c` / `group` / `channel` / `dm`；
+ * - remark 最多 255 字符、不对用户展示，是我们认清「这是自己托管的那块」的唯一依据；
+ * - 官方没有「按 remark 删」的接口，只能先列再按 id 删。
  *
  * 2026-12-04 lead 真实 API 实测：提交 `name:"/绑定"` 回读是 `"绑定"`——平台会吞掉
  * name 开头的 `/`（HTTP 200，正常行为）。不要试图塞两个斜杠补救，解析仍在
  * `parseBindingCommand` 侧按 `/` 或 `#` 前缀识别。
  */
 
-/** 指令面板作用域（官方四种；本插件只同步常用的单聊/群聊）。 */
+/** 指令面板作用域（官方四种；本插件只清理常用的单聊/群聊）。 */
 export const QQBOT_PANEL_SCOPES = ["c2c", "group"] as const;
 export type QqbotPanelScope = (typeof QQBOT_PANEL_SCOPES)[number];
 
-/** 官方限额（逐条对应上面文档，超出会被 40030013 拒）。 */
-export const QQBOT_PANEL_MAX_PANELS = 20;
-export const QQBOT_PANEL_MAX_ITEMS = 20;
-/**
- * `name` / `desc` 的**显示宽度**上限，不是 code point 数：ASCII/半角宽 1，CJK/全角宽 2。
- * 2026-12-04 lead 用真实 `POST /v2/panels` 逐项打点实测：15 个汉字 desc OK、16 个 → 40030013；
- * 7 个汉字 name OK、8 个 → 40030013。官方文档写「30/14 字符（约 15/7 汉字）」，
- * 实际按显示宽度算，所以这里数值不变、语义必须是宽度。
- */
-export const QQBOT_PANEL_NAME_MAX = 14;
-export const QQBOT_PANEL_DESC_MAX = 30;
 /**
  * remark 前缀（开发者侧标记，最多 255 字符、不对用户展示）：用来在
- * `GET /v2/panels` 列表里认出「这是我们托管的面板」，从而只改自己的那块。
+ * `GET /v2/panels` 列表里认出「这是我们托管的面板」，从而只删自己的那块。
+ *
+ * 顺带被菜单指纹复用（{@link menuRemark}）：两种托管物共用同一个命名空间前缀，
+ * 认领逻辑按 `${前缀}${scope}:` / `${前缀}menu:` 区分。
  */
 export const QQBOT_PANEL_REMARK_PREFIX = "as-one:commands:";
-
-/** 指令面板元素（官方 PanelItem；本插件只用 type=command）。 */
-export interface QqbotPanelItem {
-  type: "command";
-  name: string;
-  desc: string;
-}
 
 /**
  * 面板查询列表接口的返回。官方文档（2026-08-13 版）响应体只有
@@ -771,46 +825,17 @@ export function panelTextWidth(text: string): number {
   return Array.from(String(text ?? "")).reduce((sum, c) => sum + panelCharWidth(c), 0);
 }
 
-/** `POST /v2/panels` 的 URL。 */
-export function panelCreateUrl(): string {
-  return `${QQBOT_API_BASE}/v2/panels`;
-}
-
 /**
  * `GET /v2/panels` 的 URL。官方要求 scope 必传（task-84：漏传会 40030011
- * 「生效场景不合法」，连列表都拿不到，更不会去创建面板），本地再按 remark 筛一遍。
+ * 「生效场景不合法」，连列表都拿不到，更不会去删除面板），本地再按 remark 筛一遍。
  */
 export function panelListUrl(scope: QqbotPanelScope): string {
   return `${QQBOT_API_BASE}/v2/panels?scope=${scope}`;
 }
 
-/** `PUT/DELETE /v2/panels/{panel_id}` 的 URL。 */
+/** `DELETE /v2/panels/{panel_id}` 的 URL（创建/修改入口已随用户 m25000 定案删除）。 */
 export function panelUrl(panelId: string): string {
   return `${QQBOT_API_BASE}/v2/panels/${encodeURIComponent(panelId)}`;
-}
-
-/**
- * 创建/修改面板的 body（官方两个接口的请求体形状一致，只差 URL 与方法）。
- * `target_type` 固定 `all`：面板要对**所有**和机器人说话的人生效，不是只对主人生效；
- * `name`/`desc` 再按显示宽度上限截断一次（上层的 items 已截过，这里防调用方手工构造漏截）。
- */
-export function panelBody(
-  scope: QqbotPanelScope,
-  items: readonly QqbotPanelItem[],
-  remark: string,
-): Record<string, unknown> {
-  return {
-    scope,
-    target_type: "all",
-    panel: {
-      items: items.slice(0, QQBOT_PANEL_MAX_ITEMS).map((item) => ({
-        type: "command",
-        name: clipPanelText(item.name, QQBOT_PANEL_NAME_MAX),
-        desc: clipPanelText(item.desc, QQBOT_PANEL_DESC_MAX),
-      })),
-      remark: clipPanelText(remark, 255),
-    },
-  };
 }
 
 /** 官方 err_code/errcode（未置于 2xx 时也可能带，统一取）。 */
@@ -822,15 +847,6 @@ export function panelErrorOf(resp: unknown): { code: number; message: string } |
   return { code, message: typeof r.err_message === "string" ? r.err_message : typeof r.message === "string" ? r.message : "" };
 }
 
-/**
- * 面板备注：带上同步时的绑定指纹（`bot-bindings.json` 的 mtime+size）。
- * 指纹没变就不重复写面板——官方修改面板接口 10 QPM、且「操作进行中」会报
- * 40030009，页面刷新一次就写一次会把额度烧在没变化的内容上。
- */
-export function panelRemark(scope: QqbotPanelScope, fingerprint: string): string {
-  return `${QQBOT_PANEL_REMARK_PREFIX}${scope}:${clipPanelText(fingerprint, 64)}`;
-}
-
 /** 从列表面板里挑出「本插件托管、且属于 scope」的那块。 */
 export function pickManagedPanel(
   panels: ReadonlyArray<{ id: string; remark?: string }>,
@@ -839,42 +855,6 @@ export function pickManagedPanel(
   const prefix = `${QQBOT_PANEL_REMARK_PREFIX}${scope}:`;
   const hit = panels.find((p) => typeof p.remark === "string" && p.remark.startsWith(prefix));
   return hit ? { id: hit.id, remark: hit.remark ?? "" } : null;
-}
-
-/**
- * 指令面板内容（纯派生：绑定表 → items）。顺序固定，保证同一状态写出的面板文本
- * 稳定（指纹才有意义，不因 Map 遍历顺序抖动而反复写面板）。
- */
-export function buildCommandPanelItems(input: {
-  /** 绑定表（route/session/mode）；route `private:<openid>` / `group:<openid>`。 */
-  bindings: ReadonlyArray<{ route: string; session: string; mode?: string }>;
-  /** 完整 session id → 标题（读不到返回空串，调用方回落 id 短串）。 */
-  titleOf: (sessionId: string) => string;
-}): QqbotPanelItem[] {
-  const items: QqbotPanelItem[] = [
-    { type: "command", name: "/绑定", desc: "不带参：查看/绑定当前聊天" },
-    { type: "command", name: "/总结", desc: "把会话最近回复渲染成图片" },
-  ];
-  // 绑定项：同一条 name 不能重复（用户点哪一个都一样，重复没有意义），
-  // 所以按「目标会话」去重，mode 不同的同名会话只留第一条。
-  const seen = new Set<string>();
-  // 上限先扣掉固定的两条（/绑定、/总结）。
-  for (const binding of input.bindings.slice(0, QQBOT_PANEL_MAX_ITEMS - 2)) {
-    const session = String(binding.session ?? "").trim();
-    if (session === "") continue; // 空 session = 未配置/静默（既有语义），不进面板
-    const key = session.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const title = String(input.titleOf(session) ?? "").trim() || session.slice(0, 8);
-    const mode = String(binding.mode ?? "").trim();
-    items.push({
-      type: "command",
-      name: clipPanelText(`/总结 ${title}`, QQBOT_PANEL_NAME_MAX),
-      desc: clipPanelText(mode === "" ? `总结会话「${title}」` : `总结「${title}」（${mode}）`, QQBOT_PANEL_DESC_MAX),
-    });
-    if (items.length >= QQBOT_PANEL_MAX_ITEMS) break;
-  }
-  return items;
 }
 
 /**
@@ -975,4 +955,99 @@ export function parseInteractionEvent(payload: unknown): QqbotInteraction | null
     targetId,
     messageType,
   };
+}
+
+// ---------------------------------------------------------------------------
+// 自定义菜单 `PUT /v2/menu`（task-102 G 项，用户 m25000 定案）
+//
+// 官方事实（lead 已核对，勿凭记忆改）：
+// - body `{menu: {items: [...]}}`，**items 最多 10 项**（5 QPM）；
+// - MenuItem：`name`（**≤10 字符，中文算 2**）、`type` ∈
+//   `switch` | `send_message` | `link` | `menu`；
+// - `send_message` = 点击后把内容填进输入框（本次用它承载 `/list` `/总结`）；
+// - `switch: {switch_id, default}` = 平台级开关，切换后 QQ 发消息、`message_scene.ext`
+//   带 `<switch_id>=1`（关闭不携带）；
+// - `sub_menu_items`（仅 type=menu，最多 5）只支持 send_message / link —— 本次不用；
+// - 错误码 40030013 超数量 / 40030014 类型非法 / 40030016 必填缺失 / 40030020 内容安全；
+// - **全局生效，不支持按用户区分**。
+//
+// 与指令面板（/v2/panels）的区别：菜单是「输入框上方的快捷入口」，不占面板额度，
+// 也不需要在每个 scope 各注册一份。用户 m25000 定案：单聊改用菜单，面板全部删除。
+// ---------------------------------------------------------------------------
+
+/** 自定义菜单最多 10 项（40030013）。 */
+export const QQBOT_MENU_MAX_ITEMS = 10;
+/** 菜单名显示宽度上限：官方文档「10 字符，中文算 2」。 */
+export const QQBOT_MENU_NAME_MAX = 10;
+
+/** 菜单项类型（官方四种；本次只用 switch 与 send_message）。 */
+export type QqbotMenuItemType = "switch" | "send_message" | "link" | "menu";
+
+/** 自定义菜单项（本插件投影；`data` 与 `switch:false` 互斥，见 buildGatewayMenu）。 */
+export interface QqbotMenuItem {
+  type: QqbotMenuItemType;
+  name: string;
+  /** type=send_message：点击后填进输入框的文本。 */
+  data?: string;
+  /** type=switch：开关定义。 */
+  switch?: { switch_id: string; default: boolean };
+}
+
+/** `PUT /v2/menu` 的 URL（官方是 PUT，同一个接口覆盖整份菜单）。 */
+export function menuUrl(): string {
+  return `${QQBOT_API_BASE}/v2/menu`;
+}
+
+/**
+ * 菜单 body：`{menu: {items: [...]}}`。
+ * `name` 按显示宽度（中文算 2）截断到 10，防止 40030013/40030020；
+ * 只输出官方认识的字段，`data` 与 `switch` 按 type 二选一（多发字段会被 40030014 拒）。
+ */
+export function menuBody(items: readonly QqbotMenuItem[]): Record<string, unknown> {
+  return {
+    menu: {
+      items: items.slice(0, QQBOT_MENU_MAX_ITEMS).map((item) => {
+        const name = clipPanelText(item.name, QQBOT_MENU_NAME_MAX);
+        if (item.type === "switch") {
+          return {
+            type: "switch",
+            name,
+            switch: {
+              switch_id: String(item.switch?.switch_id ?? "notify"),
+              default: item.switch?.default === true,
+            },
+          };
+        }
+        if (item.type === "send_message") {
+          return { type: "send_message", name, send_message: { content: String(item.data ?? "") } };
+        }
+        return { type: item.type, name };
+      }),
+    },
+  };
+}
+
+/**
+ * 菜单指纹：菜单内容 + 绑定指纹一起算。绑定变了不用重写菜单（菜单项是固定三条），
+ * 但仍带上绑定指纹，方便面板「同步」按钮在绑定变更后也能给出一致的 updated/unchanged 判定。
+ */
+export function menuRemark(fingerprint: string): string {
+  return `${QQBOT_PANEL_REMARK_PREFIX}menu:${clipPanelText(fingerprint, 64)}`;
+}
+
+/**
+ * 本插件的固定菜单（用户 m25000 定案：三条）。
+ * 名字都控制在显示宽度 10 以内（中文 4 字 = 8 宽）。
+ */
+export function buildGatewayMenu(): QqbotMenuItem[] {
+  return [
+    { type: "send_message", name: "会话列表", data: "/list" },
+    { type: "send_message", name: "总结", data: "/总结" },
+    { type: "switch", name: "接收通知", switch: { switch_id: "notify", default: false } },
+  ];
+}
+
+/** 菜单接口错误帧（与面板同形：err_code/errcode + err_message/message）。 */
+export function menuErrorOf(resp: unknown): { code: number; message: string } | null {
+  return panelErrorOf(resp);
 }

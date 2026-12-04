@@ -126,8 +126,9 @@ function fakeCtx(settings: Record<string, string> = {}, existingStore?: Map<stri
 			},
 			debug: (): void => {},
 		},
-		get: (name: string): unknown =>
-			name === "asOneCore" ? core : name === "sessionQuery" ? extraServices[name] : undefined,
+		// 宿主服务窄投影：asOneCore 固定，其余（sessionQuery / agents …）由 extraServices 注入。
+		// task-102 起 /投递 需要 ctx.get("agents")，所以这里放行任意注入名。
+		get: (name: string): unknown => (name === "asOneCore" ? core : extraServices[name]),
 		effect: (fn: () => unknown): Promise<() => void> =>
 			Promise.resolve(fn()).then((dispose) => {
 				disposers.push(() => (dispose as (() => void) | undefined)?.());
@@ -411,12 +412,18 @@ describe("batch3 §A：listGroupMembers 用自动登记的 group_openid", () => 
 	});
 });
 
-/** #总结 用：就绪通道 + 当前私聊路由已绑定 session-1（不带参走绑定表）。 */
+/**
+ * #总结 用：就绪通道 + 当前私聊路由已绑定 session-1（不带参走绑定表）。
+ *
+ * task-103 C 项：夹具不再写历史的 `mode` 字段 —— 用户 m25000 定案删档位后它
+ * 已无语义，留着会让读者误以为还有档位分支；旧文件带 `mode` 仍能加载的兼容性
+ * 由 `src/bot-bindings.test.ts`（「旧文件里的 mode 字段被忽略」）专门覆盖。
+ */
 async function summaryReady(extraServices: Record<string, unknown>) {
 	const f = await ready({ "bot.owner.openid": OPEN_USER }, extraServices);
 	writeFileSync(
 		f.bindingsFile,
-		JSON.stringify({ bindings: [{ route: "private:" + OPEN_USER, session: "session-1", mode: "personal-assistant", wakeWords: [], schedule: null }] }),
+		JSON.stringify({ bindings: [{ route: "private:" + OPEN_USER, session: "session-1", wakeWords: [], schedule: null }] }),
 		"utf8",
 	);
 	invalidateBindingsCache();
@@ -456,6 +463,12 @@ async function ready(settings: Record<string, string> = {}, extraServices: Recor
 	};
 	const channelFull = channel as typeof channel & {
 		sendImage(t: { kind: "private" | "group"; id: string }, png: Uint8Array): Promise<{ messageId?: string }>;
+		// task-102 B：/list 按钮卡片走 sendWithButtons（通道支持时用它，不支持则降级纯文本）。
+		sendWithButtons?(
+			t: { kind: "private" | "group"; id: string },
+			text: string,
+			buttons: Array<{ id: string; label: string; data: string; style?: 0 | 1 }>,
+		): Promise<{ messageId?: string }>;
 	};
 	return { sock, sent, channelFull, emitted, warns, infos, store, bindingsFile, dispose };
 }
@@ -507,7 +520,8 @@ async function quoteReady(
 	const bound = opts.bound ?? "session-1";
 	writeFileSync(
 		f.bindingsFile,
-		JSON.stringify({ bindings: [{ route: "private:" + OPEN_USER, session: bound, mode: "personal-assistant", wakeWords: [], schedule: null }] }),
+		// 同 summaryReady：不写已删除的历史 mode 字段（兼容性见 bot-bindings.test.ts）。
+		JSON.stringify({ bindings: [{ route: "private:" + OPEN_USER, session: bound, wakeWords: [], schedule: null }] }),
 		"utf8",
 	);
 	invalidateBindingsCache();
@@ -535,8 +549,8 @@ function quoteFrame(quoted: string) {
 	};
 }
 
-describe("/通知 管理通知目标（用户 m20822 定案：与 /绑定 彻底解耦）", () => {
-	it("task-94：群 /通知（查看）只读脱敏，并提示群内修改需主人确认", async () => {
+describe("/通知 只读查看（task-102 E 项：开关写入改菜单 switch）", () => {
+	it("群 /通知（查看）→ 群聊不再放行任何非绑定指令（task-102 A 项）", async () => {
 		const f = await ready({
 			"bot.owner.openid": OPEN_USER,
 			"bot.notify.targets": JSON.stringify([{ kind: "group", id: OPEN_GROUP }]),
@@ -548,41 +562,35 @@ describe("/通知 管理通知目标（用户 m20822 定案：与 /绑定 彻底
 			d: { content: "/通知", group_openid: OPEN_GROUP, author: { member_openid: OPEN_USER_B } },
 		});
 		await vi.waitFor(() => expect(f.sent.length).toBe(1));
-		expect(f.sent[0]!.text).toContain("1 个");
-		expect(f.sent[0]!.text).toContain("GROU…-GGG"); // GROUP-OPENID-GGG 首尾各 4 位（末 4 位含连字符）
-		expect(f.sent[0]!.text).not.toContain(OPEN_GROUP);
-		expect(f.sent[0]!.text).toContain("群内修改请用 /通知 开/关，需主人确认");
+		// task-102：群里只允许 /绑定，其余指令（含只读 /通知）一律回不可用说明。
+		expect(f.sent[0]!.text).toContain("仅限私聊使用");
+		expect(f.sent[0]!.text).toContain("/绑定");
 		expect(f.store.get("bot.notify.targets")).toBe(JSON.stringify([{ kind: "group", id: OPEN_GROUP }]));
 		f.dispose();
 	});
 
-	it("私聊 /通知 开 / 关：只有主人能写，列表脱敏，失败大声报错", async () => {
+	it("私聊 /通知：只读查看（脱敏）；/通知 开|关 已停用、绝不写库", async () => {
 		const f = await ready({ "bot.owner.openid": OPEN_USER });
-		// 他人私聊写：拒绝且不写 targets。
-		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/通知 开", author: { user_openid: OPEN_USER_B } } });
-		await vi.waitFor(() => expect(f.sent.length).toBe(1));
-		expect(f.sent[0]!.text).toContain("仅主人可操作");
-		expect(f.store.get("bot.notify.targets")).toBeUndefined();
-		// 主人开：登记当前私聊。
+		// task-102 E：`/通知 开` 不再是写入口，回「请用菜单开关」且不写 targets。
 		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/通知 开", author: { user_openid: OPEN_USER } } });
-		await vi.waitFor(() => expect(f.sent.length).toBe(2));
-		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([{ kind: "private", id: OPEN_USER }]);
-		expect(f.sent[1]!.text).toContain("已登记当前聊天通知目标");
+		await vi.waitFor(() => expect(f.sent.length).toBe(1));
+		expect(f.sent[0]!.text).toContain("已停用");
+		expect(f.sent[0]!.text).toContain("接收通知");
+		expect(f.store.get("bot.notify.targets")).toBeUndefined();
 		// 查看：谁发都能看，openid 只露首尾各 4 位。
-		const count = f.sent.length;
 		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/通知", author: { user_openid: OPEN_USER_B } } });
-		await vi.waitFor(() => expect(f.sent.length).toBe(count + 1));
-		expect(f.sent[count]!.text).toContain("1 个");
-		expect(f.sent[count]!.text).toContain("USER…-AAA"); // USER-OPENID-AAA 前后各 4 位（末 4 位含连字符）
-		expect(f.sent[count]!.text).not.toContain(OPEN_USER);
-		// 主人关：移除当前私聊。
+		await vi.waitFor(() => expect(f.sent.length).toBe(2));
+		expect(f.sent[1]!.text).toContain("📋 通知目标");
+		expect(f.sent[1]!.text).toContain("接收通知");
+		// `/通知 关` 同样停用。
 		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/通知 关", author: { user_openid: OPEN_USER } } });
-		await vi.waitFor(() => expect(f.sent.length).toBe(count + 2));
-		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([]);
+		await vi.waitFor(() => expect(f.sent.length).toBe(3));
+		expect(f.sent[2]!.text).toContain("已停用");
+		expect(f.store.get("bot.notify.targets")).toBeUndefined();
 		f.dispose();
 	});
 
-	it("群 /通知 开：走主人私聊确认（同一张 pending 表），确认后写目标、不写绑定", async () => {
+	it("群 /通知 开 → 群聊不再走确认流程（task-102 A：群里只留 /绑定）", async () => {
 		const f = await ready({ "bot.owner.openid": OPEN_USER });
 		f.sock.message({
 			op: 0,
@@ -590,17 +598,15 @@ describe("/通知 管理通知目标（用户 m20822 定案：与 /绑定 彻底
 			s: 2,
 			d: { content: "/通知 开", group_openid: OPEN_GROUP, author: { member_openid: OPEN_USER_B } },
 		});
-		await vi.waitFor(() => expect(f.sent.length).toBe(2));
-		expect(f.sent.some((m) => (m.target as { kind: string }).kind === "private" && m.text.includes("群通知目标登记请求"))).toBe(true);
-		expect(f.sent.some((m) => (m.target as { kind: string }).kind === "group" && m.text.includes("已向主人发送确认请求"))).toBe(true);
-		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "确认", author: { user_openid: OPEN_USER } } });
-		await vi.waitFor(() => expect(f.sent.length).toBe(4));
-		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([{ kind: "group", id: OPEN_GROUP }]);
-		expect(JSON.parse(readFileSync(f.bindingsFile, "utf8")).bindings).toEqual([]);
+		await vi.waitFor(() => expect(f.sent.length).toBe(1));
+		expect(f.sent[0]!.text).toContain("仅限私聊使用");
+		// 关键：没有向主人私聊发确认请求，也没有待确认项。
+		expect(f.sent.some((m) => (m.target as { kind: string }).kind === "private")).toBe(false);
+		expect(f.store.get("bot.notify.targets")).toBeUndefined();
 		f.dispose();
 	});
 
-	it("群 /通知 关：主人拒绝则不动目标（同一张 pending 表消费）", async () => {
+	it("群 /通知 关 → 同样被群聊限制拦住，不动目标", async () => {
 		const f = await ready({
 			"bot.owner.openid": OPEN_USER,
 			"bot.notify.targets": JSON.stringify([{ kind: "group", id: OPEN_GROUP }]),
@@ -611,9 +617,8 @@ describe("/通知 管理通知目标（用户 m20822 定案：与 /绑定 彻底
 			s: 2,
 			d: { content: "/通知 关", group_openid: OPEN_GROUP, author: { member_openid: OPEN_USER_B } },
 		});
-		await vi.waitFor(() => expect(f.sent.length).toBe(2));
-		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "拒绝", author: { user_openid: OPEN_USER } } });
-		await vi.waitFor(() => expect(f.sent.length).toBe(4));
+		await vi.waitFor(() => expect(f.sent.length).toBe(1));
+		expect(f.sent[0]!.text).toContain("仅限私聊使用");
 		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([{ kind: "group", id: OPEN_GROUP }]);
 		f.dispose();
 	});
@@ -627,33 +632,45 @@ describe("/通知 管理通知目标（用户 m20822 定案：与 /绑定 彻底
 		f.dispose();
 	});
 
-	it("task-84：向主人私聊发确认请求同步抛错 → 群内仍收到失败回执，不假成功、不静默", async () => {
+	it("task-84：群绑定确认请求私聊发送抛错 → 群内仍收到失败回执，不假成功、不静默", async () => {
+		// 需要 DSH_HOME 里存在合法 session id（exactSessionId 校验）。
+		const prevHome = process.env.DSH_HOME;
+		const dshHome = mkdtempSync(join(tmpdir(), "as-one-dsh-"));
+		temps.push(dshHome);
+		mkdirSync(join(dshHome, "sessions", "--tmp--"), { recursive: true });
+		writeFileSync(join(dshHome, "sessions", "--tmp--", "session-aaa1111"), "", "utf8");
+		process.env.DSH_HOME = dshHome;
 		const f = await ready({ "bot.owner.openid": OPEN_USER });
-		const channel = f.channelFull as typeof f.channelFull;
-		// 模拟非好友/宿主代理：私聊目标抛同步异常，群目标正常回执。
-		channel.send = ((target: { kind: string }, text: string) => {
-			if (target.kind === "private" && text.includes("群通知目标登记请求")) {
-				throw new Error("no friend");
-			}
-			f.sent.push({ target, text });
-			return Promise.resolve();
-		}) as typeof channel.send;
-		f.sock.message({
-			op: 0,
-			t: "GROUP_AT_MESSAGE_CREATE",
-			s: 2,
-			d: { content: "/通知 开", group_openid: OPEN_GROUP, author: { member_openid: OPEN_USER_B } },
-		});
-		await vi.waitFor(() => expect(f.sent.length).toBe(1));
-		expect(f.sent[0]!.target).toMatchObject({ kind: "group" });
-		expect(f.sent[0]!.text).toContain("无法向主人发送确认请求");
-		expect(f.sent[0]!.text).not.toContain("已向主人发送");
-		expect(f.warns.join("\n")).toContain("群操作确认请求发送失败");
-		// 确认请求失败不应留下待确认项（避免主人后来回「确认」误写目标）。
-		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "确认", author: { user_openid: OPEN_USER } } });
-		await new Promise((r) => setTimeout(r, 10));
-		expect(f.store.get("bot.notify.targets")).toBeUndefined();
-		f.dispose();
+		try {
+			const channel = f.channelFull as typeof f.channelFull;
+			// 模拟非好友/宿主代理：私聊目标抛同步异常，群目标正常回执。
+			channel.send = ((target: { kind: string }, text: string) => {
+				if (target.kind === "private" && text.includes("群绑定请求")) {
+					throw new Error("no friend");
+				}
+				f.sent.push({ target, text });
+				return Promise.resolve();
+			}) as typeof channel.send;
+			f.sock.message({
+				op: 0,
+				t: "GROUP_AT_MESSAGE_CREATE",
+				s: 2,
+				d: { content: "#绑定 session-aaa1111", group_openid: OPEN_GROUP, author: { member_openid: OPEN_USER_B } },
+			});
+			await vi.waitFor(() => expect(f.sent.length).toBe(1));
+			expect(f.sent[0]!.target).toMatchObject({ kind: "group" });
+			expect(f.sent[0]!.text).toContain("无法向主人发送确认请求");
+			expect(f.sent[0]!.text).not.toContain("已向主人发送");
+			expect(f.warns.join("\n")).toContain("群操作确认请求发送失败");
+			// 确认请求失败不应留下待确认项（避免主人后来回「确认」误绑）。
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "确认", author: { user_openid: OPEN_USER } } });
+			await new Promise((r) => setTimeout(r, 10));
+			expect(JSON.parse(readFileSync(f.bindingsFile, "utf8")).bindings).toEqual([]);
+		} finally {
+			f.dispose();
+			if (prevHome === undefined) delete process.env.DSH_HOME;
+			else process.env.DSH_HOME = prevHome;
+		}
 	});
 
 	it("task-84：入站诊断日志打尾 6 位 + 截断文本 + 指令 kind，不打全量 openid", async () => {
@@ -664,7 +681,7 @@ describe("/通知 管理通知目标（用户 m20822 定案：与 /绑定 彻底
 			s: 2,
 			d: { content: "/通知 开", group_openid: OPEN_GROUP, author: { member_openid: OPEN_USER_B } },
 		});
-		await vi.waitFor(() => expect(f.sent.length).toBe(2));
+		await vi.waitFor(() => expect(f.sent.length).toBe(1));
 		const log = f.infos.join("\n");
 		expect(log).toContain("入站 messageType=group");
 		expect(log).toContain("targetId尾6=" + OPEN_GROUP.slice(-6));
@@ -815,7 +832,8 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 			await vi.waitFor(() => expect(f.sent.length).toBe(1));
 			expect(f.sent[0]!.text).toBe("✅ 已绑定会话：我的会话（消息会直接转发到该会话）");
 			const bindings = JSON.parse(readFileSync(f.bindingsFile, "utf8")) as { bindings: Array<{ route: string; session: string }> };
-			expect(bindings.bindings).toEqual([{ route: "private:" + OPEN_USER, session: "session-aaa1111", mode: "personal-assistant", wakeWords: [], schedule: null }]);
+			// 用户 2026-12-04 m25000 定案移除档位：绑定里不再写 mode 字段。
+			expect(bindings.bindings).toEqual([{ route: "private:" + OPEN_USER, session: "session-aaa1111", wakeWords: [], schedule: null }]);
 			f.dispose();
 		} finally {
 			if (prevHome === undefined) delete process.env.DSH_HOME;
@@ -913,9 +931,10 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 			expect(ownerAck!.text).toContain("session-aaa1111");
 			expect(ownerAck!.text).toContain(OPEN_GROUP.slice(-6));
 			expect(ownerAck!.text).not.toContain(OPEN_GROUP);
-			expect(ownerAck!.text).toContain("档位：群助理");
+			// 档位已随 m25000 移除：回执不再带「档位：…」，绑定里也不写 mode。
+			expect(ownerAck!.text).not.toContain("档位");
 			const bindings = JSON.parse(readFileSync(f.bindingsFile, "utf8")) as { bindings: Array<{ route: string; session: string }> };
-			expect(bindings.bindings).toEqual([{ route: "group:" + OPEN_GROUP, session: "session-aaa1111", mode: "group-assistant", wakeWords: [], schedule: null }]);
+			expect(bindings.bindings).toEqual([{ route: "group:" + OPEN_GROUP, session: "session-aaa1111", wakeWords: [], schedule: null }]);
 			expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(0);
 		} finally {
 			restore();
@@ -1382,23 +1401,32 @@ describe("apply：send 与本地缓存上限", () => {
 			s: 2,
 			d: { id: "INBOUND-1", content: "在吗", author: { user_openid: "U1" } },
 		});
+		// task-102 H：非指令消息会先发一条「收到」（fire-and-forget），让它落地再断言，
+		// 否则它和下面两条 send 抢 msg_seq，断言会抖。
+		await new Promise((r) => setTimeout(r, 30));
 		await channel.send({ kind: "private", id: "U1" }, "在的");
 		await channel.send({ kind: "private", id: "U1" }, "在的（第二条）");
 
 		// fetch 里混着 bot_identity 回查（入站触发 registerInbound，db 桩无行 →
-		// 回查 /v2/users/U1/info，GET 无 body）；两条 send 是 POST，按 method 挑出来。
+		// 回查 /v2/users/U1/info，GET 无 body）；send 是 POST，按 content 挑出来。
 		const posts = fetchMock.mock.calls.filter(
 			(c) => (c[1] as { method?: string } | undefined)?.method === "POST",
 		);
-		expect(fetchMock).toHaveBeenCalledTimes(3);
-		expect(posts).toHaveLength(2);
-		const sendBody = (init: { body: string }) =>
-			JSON.parse(init.body) as { msg_id?: string; msg_seq?: number };
-		const body1 = sendBody(posts[0]![1] as { body: string });
-		const body2 = sendBody(posts[1]![1] as { body: string });
-		expect(body1).toEqual({ msg_type: 0, content: "在的", msg_id: "INBOUND-1", msg_seq: 1 });
+		const bodyOf = (init: { body: string }) =>
+			JSON.parse(init.body) as { content?: string; msg_id?: string; msg_seq?: number };
+		// 「收到」回执也走被动回复（同一 inbound msg_id），所以 POST 共 3 条。
+		const ackPost = posts.find((c) => bodyOf(c[1] as { body: string }).content === "收到");
+		expect(ackPost).toBeDefined();
+		expect(bodyOf(ackPost![1] as { body: string }).msg_id).toBe("INBOUND-1");
+		const sends = posts.filter((c) => bodyOf(c[1] as { body: string }).content !== "收到");
+		expect(sends).toHaveLength(2);
+		const body1 = bodyOf(sends[0]![1] as { body: string });
+		const body2 = bodyOf(sends[1]![1] as { body: string });
+		// seq 在「收到」之后继续递增：同一条 inbound msg_id 的所有被动回复共享序列。
+		expect(body1.msg_id).toBe("INBOUND-1");
 		expect(body2.msg_id).toBe("INBOUND-1");
-		expect(body2.msg_seq).toBe(2);
+		expect(body2.msg_seq!).toBe(body1.msg_seq! + 1);
+		expect(bodyOf(ackPost![1] as { body: string }).msg_seq!).toBe(body1.msg_seq! - 1);
 		dispose();
 	});
 
@@ -1742,4 +1770,286 @@ describe("replyTo 被动回复", () => {
   it("buildSendBody：无 reply 时就是纯文本主动消息体", () => {
     expect(buildSendBody("hello", {})).toEqual({ msg_type: 0, content: "hello" });
   });
+});
+
+/**
+ * task-102（用户 m25000 定案）：群聊指令收敛 / /list 按钮卡片 / /投递 / 菜单 switch / 「收到」回执。
+ */
+
+describe("task-102 A：群聊只留 /绑定", () => {
+	it("群里 /总结、/list、/投递、/通知 一律回「仅限私聊使用」，不进 LLM", async () => {
+		const f = await ready({ "bot.owner.openid": OPEN_USER });
+		for (const text of ["/总结", "/list", "/投递 session-1", "/通知"]) {
+			f.sock.message({
+				op: 0,
+				t: "GROUP_AT_MESSAGE_CREATE",
+				s: 2,
+				d: { content: text, group_openid: OPEN_GROUP, author: { member_openid: OPEN_USER_B } },
+			});
+		}
+		await vi.waitFor(() => expect(f.sent.length).toBe(4));
+		for (const m of f.sent) {
+			expect(m.text).toContain("仅限私聊使用");
+			expect(m.text).toContain("/绑定");
+		}
+		// 关键：一条都没进 LLM（否则会被当成普通聊天回复）。
+		expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(0);
+		f.dispose();
+	});
+});
+
+describe("task-102 B/C：/list 会话列表与 /投递", () => {
+	it("/list 非主人 → 仅主人可操作", async () => {
+		const { f, restore } = await quoteReady([{ id: "session-a", title: "甲" }]);
+		try {
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/list", author: { user_openid: OPEN_USER_B } } });
+			await vi.waitFor(() => expect(f.sent.length).toBe(1));
+			expect(f.sent[0]!.text).toContain("仅主人可操作");
+		} finally {
+			f.dispose();
+			restore();
+		}
+	});
+
+	it("/list 无会话 → 「当前没有可用会话」", async () => {
+		const { f, restore } = await quoteReady([]);
+		try {
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/list", author: { user_openid: OPEN_USER } } });
+			await vi.waitFor(() => expect(f.sent.length).toBe(1));
+			expect(f.sent[0]!.text).toContain("当前没有可用会话");
+		} finally {
+			f.dispose();
+			restore();
+		}
+	});
+
+	it("/list 有会话 → 一行一个会话，每行两个按钮（标题=获取总结 / 投递）", async () => {
+		const { f, restore } = await quoteReady([
+			{ id: "session-a", title: "甲" },
+			{ id: "session-b", title: "乙" },
+		]);
+		try {
+			const cards: Array<{ text: string; buttons: Array<{ label: string; data: string }> }> = [];
+			f.channelFull.sendWithButtons = (async (_t: unknown, text: string, buttons: unknown) => {
+				cards.push({ text, buttons: buttons as Array<{ label: string; data: string }> });
+				return { messageId: "card-1" };
+			}) as typeof f.channelFull.sendWithButtons;
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/list", author: { user_openid: OPEN_USER } } });
+			await vi.waitFor(() => expect(cards.length).toBe(1));
+			const { text, buttons } = cards[0]!;
+			expect(text).toContain("会话列表");
+			expect(buttons.map((b) => b.label)).toEqual(["甲", "投递", "乙", "投递"]);
+			expect(buttons[0]!.data).toBe("/总结 session-a");
+			expect(buttons[1]!.data).toBe("/投递 session-a");
+			expect(buttons[2]!.data).toBe("/总结 session-b");
+			expect(buttons[3]!.data).toBe("/投递 session-b");
+		} finally {
+			f.dispose();
+			restore();
+		}
+	});
+
+	it("/list 超过 4 个会话 → 分页，只有「下一页」（第一页）", async () => {
+		const many = Array.from({ length: 6 }, (_, i) => ({ id: `session-${i}`, title: `会话${i}` }));
+		const { f, restore } = await quoteReady(many);
+		try {
+			const cards: Array<{ buttons: Array<{ label: string; data: string }> }> = [];
+			f.channelFull.sendWithButtons = (async (_t: unknown, _text: string, buttons: unknown) => {
+				cards.push({ buttons: buttons as Array<{ label: string; data: string }> });
+				return { messageId: "card-1" };
+			}) as typeof f.channelFull.sendWithButtons;
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/list", author: { user_openid: OPEN_USER } } });
+			await vi.waitFor(() => expect(cards.length).toBe(1));
+			const labels = cards[0]!.buttons.map((b) => b.label);
+			// 每页 4 个会话 = 8 个按钮 + 下一页 1 个。
+			expect(labels.filter((l) => l === "投递")).toHaveLength(4);
+			expect(labels).toContain("下一页");
+			expect(labels).not.toContain("上一页");
+		} finally {
+			f.dispose();
+			restore();
+		}
+	});
+
+	it("/投递 <id> → 回执「下一条消息将投递到…」，下一条消息转进该会话（结果不自动回）", async () => {
+		// 投递需要宿主 agents 服务：注入一个记录 steer 的假 agent。
+		const steered: unknown[] = [];
+		const { f, restore } = await quoteReady([{ id: "session-a", title: "甲" }], {
+			extraServices: {
+				agents: {
+					get: (id: string) =>
+						id === "session-a" ? { steer: (m: unknown) => steered.push(m) } : undefined,
+				},
+			},
+		});
+		try {
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/投递 session-a", author: { user_openid: OPEN_USER } } });
+			await vi.waitFor(() => expect(f.sent.length).toBe(1));
+			expect(f.sent[0]!.text).toContain("下一条消息将投递到");
+			expect(f.sent[0]!.text).toContain("甲");
+			expect(f.sent[0]!.text).toContain("结果不自动回");
+			// 下一条普通消息被投递模式吃掉（不进当前聊天流）。
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "帮我看看", author: { user_openid: OPEN_USER } } });
+			await vi.waitFor(() => expect(f.sent.length).toBe(2));
+			expect(f.sent[1]!.text).toContain("已投递到");
+			// 关键：消息真的进了目标会话，且不进当前聊天流（结果不自动回）。
+			expect(steered).toHaveLength(1);
+			expect(JSON.stringify(steered[0])).toContain("帮我看看");
+			expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(0);
+		} finally {
+			f.dispose();
+			restore();
+		}
+	});
+
+	it("/投递 目标会话没打开 → 明确报错（不静默丢弃）", async () => {
+		const { f, restore } = await quoteReady([{ id: "session-a", title: "甲" }]);
+		try {
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/投递 session-a", author: { user_openid: OPEN_USER } } });
+			await vi.waitFor(() => expect(f.sent.length).toBe(1));
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "帮我看看", author: { user_openid: OPEN_USER } } });
+			await vi.waitFor(() => expect(f.sent.length).toBe(2));
+			expect(f.sent[1]!.text).toContain("现在没打开");
+		} finally {
+			f.dispose();
+			restore();
+		}
+	});
+
+	it("/投递 未知 session id → 报错且不进入投递模式（下一条消息照常进 LLM）", async () => {
+		const { f, restore } = await quoteReady([{ id: "session-a", title: "甲" }]);
+		try {
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/投递 nope", author: { user_openid: OPEN_USER } } });
+			await vi.waitFor(() => expect(f.sent.length).toBe(1));
+			expect(f.sent[0]!.text).toContain("未找到该完整 session id");
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "普通聊天", author: { user_openid: OPEN_USER } } });
+			await vi.waitFor(() =>
+				expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(1),
+			);
+		} finally {
+			f.dispose();
+			restore();
+		}
+	});
+});
+
+describe("task-102 F/G：菜单 switch 开关通知", () => {
+	it("notify=1 → 登记当前私聊为目标，并回「已开启」", async () => {
+		const f = await ready({ "bot.owner.openid": OPEN_USER });
+		f.sock.message({
+			op: 0,
+			t: "C2C_MESSAGE_CREATE",
+			s: 2,
+			d: { content: "", author: { user_openid: OPEN_USER }, message_scene: { ext: "notify=1" } },
+		});
+		await vi.waitFor(() => expect(f.sent.length).toBe(1));
+		expect(f.sent[0]!.text).toContain("已开启");
+		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([{ kind: "private", id: OPEN_USER }]);
+		f.dispose();
+	});
+
+	it("目标已在列表里再 notify=1 → 幂等（不重复登记，照常回执）", async () => {
+		const f = await ready({
+			"bot.owner.openid": OPEN_USER,
+			"bot.notify.targets": JSON.stringify([{ kind: "private", id: OPEN_USER }]),
+		});
+		f.sock.message({
+			op: 0,
+			t: "C2C_MESSAGE_CREATE",
+			s: 2,
+			d: { content: "", author: { user_openid: OPEN_USER }, message_scene: { ext: "notify=1" } },
+		});
+		await vi.waitFor(() => expect(f.sent.length).toBe(1));
+		expect(f.sent[0]!.text).toContain("已开启");
+		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([{ kind: "private", id: OPEN_USER }]);
+		f.dispose();
+	});
+
+	it("普通消息不带 message_scene → 不进入开关处理，目标不被误删", async () => {
+		const f = await ready({
+			"bot.owner.openid": OPEN_USER,
+			"bot.notify.targets": JSON.stringify([{ kind: "private", id: OPEN_USER }]),
+		});
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "普通聊天", author: { user_openid: OPEN_USER } } });
+		await vi.waitFor(() =>
+			expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(1),
+		);
+		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([{ kind: "private", id: OPEN_USER }]);
+		f.dispose();
+	});
+});
+
+describe("task-102 H：「收到」回执 + 60 秒撤回", () => {
+	/** 在 fetch mock 里找「收到」那条 POST 的 body。 */
+	function ackBodies(fetchMock: ReturnType<typeof vi.fn>): Array<{ content?: string; msg_id?: string; msg_seq?: number }> {
+		return fetchMock.mock.calls
+			.map((c) => (c[1] as { body?: string } | undefined)?.body)
+			.filter((b): b is string => typeof b === "string")
+			.map((b) => {
+				try {
+					return JSON.parse(b) as { content?: string };
+				} catch {
+					return {};
+				}
+			})
+			.filter((b) => b.content === "收到") as Array<{ content?: string; msg_id?: string; msg_seq?: number }>;
+	}
+
+	it("非指令私聊消息 → 发「收到」走被动回复（挂 inbound msg_id）", async () => {
+		const f = await ready({ "bot.owner.openid": OPEN_USER });
+		const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
+		fetchMock.mockClear();
+		fetchMock.mockResolvedValue({ ok: true, status: 200, text: async () => JSON.stringify({ id: "ack-1" }) });
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { id: "IN-1", content: "随便聊聊", author: { user_openid: OPEN_USER } } });
+		await vi.waitFor(() => {
+			const acks = ackBodies(fetchMock);
+			expect(acks).toHaveLength(1);
+			expect(acks[0]!.msg_id).toBe("IN-1");
+		});
+		f.dispose();
+	});
+
+	it("群里 @ 的非指令消息同样发「收到」（同样是被动回复）", async () => {
+		const f = await ready({ "bot.owner.openid": OPEN_USER });
+		const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
+		fetchMock.mockClear();
+		fetchMock.mockResolvedValue({ ok: true, status: 200, text: async () => JSON.stringify({ id: "ack-2" }) });
+		f.sock.message({
+			op: 0,
+			t: "GROUP_AT_MESSAGE_CREATE",
+			s: 2,
+			d: { id: "IN-2", content: "大家好", group_openid: OPEN_GROUP, author: { member_openid: OPEN_USER_B } },
+		});
+		await vi.waitFor(() => {
+			const acks = ackBodies(fetchMock);
+			expect(acks).toHaveLength(1);
+			expect(acks[0]!.msg_id).toBe("IN-2");
+		});
+		f.dispose();
+	});
+
+	it("指令消息不发「收到」（只回指令回执）", async () => {
+		const f = await ready({ "bot.owner.openid": OPEN_USER });
+		const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
+		fetchMock.mockClear();
+		fetchMock.mockResolvedValue({ ok: true, status: 200, text: async () => JSON.stringify({ id: "x" }) });
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { id: "IN-3", content: "/绑定", author: { user_openid: OPEN_USER } } });
+		await vi.waitFor(() => expect(f.sent.length).toBe(1));
+		await new Promise((r) => setTimeout(r, 30));
+		expect(ackBodies(fetchMock)).toHaveLength(0);
+		f.dispose();
+	});
+
+	it("「收到」发送失败只 warn，消息本身照常投递（不静默、不阻断）", async () => {
+		const f = await ready({ "bot.owner.openid": OPEN_USER });
+		const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
+		fetchMock.mockClear();
+		fetchMock.mockResolvedValue({ ok: false, status: 500, text: async () => JSON.stringify({ err_code: 500, err_message: "boom" }) });
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { id: "IN-4", content: "随便聊聊", author: { user_openid: OPEN_USER } } });
+		await vi.waitFor(() =>
+			expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(1),
+		);
+		await vi.waitFor(() => expect(f.warns.join("\n")).toContain("「收到」回执发送失败"));
+		f.dispose();
+	});
 });

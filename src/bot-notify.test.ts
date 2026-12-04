@@ -90,6 +90,8 @@ function fixture(
   pointBindingsAtOwner(OWNER_OPENID); // 缺省 owner：让 sendOwner 的 bindings 门控放行
   const listeners = new Map<string, ((...args: unknown[]) => void)[]>();
   const sent: string[] = [];
+  /** task-102 H：完成推送的总结图片目标（只记目标，不记字节）。 */
+  const images: unknown[] = [];
   // 行内 queuedInputCountOf 拿不到 inbox 会返回 undefined（保守跳过），
   // 所以正常完成的夹具必须给一个空队列的 agent，才能走到发送分支。
   const agent = { inbox: inbox ?? { nextTurn: [], nextStep: [] } };
@@ -98,6 +100,12 @@ function fixture(
       send: (_target: unknown, text: string) => {
         sent.push(text);
         return Promise.resolve();
+      },
+      // task-102 H：会话完成会把总结图片直接推到绑定目标（renderMarkdownPages + sendImage）。
+      // 夹具给一个假实现，避免「通道未就绪」把完成通知变成「推送失败」文案。
+      sendImage: (_target: unknown, _png: Uint8Array) => {
+        images.push(_target);
+        return Promise.resolve({ messageId: "img-1" });
       },
     },
     asOneBotConfig: { isWakeupGloballyEnabled: () => true, notifyTargets: () => [{ kind: "private", id: OWNER_OPENID }] },
@@ -187,6 +195,7 @@ function fixture(
   return {
     ctx,
     sent,
+    images,
     services,
     emitSession,
     emitAgent,
@@ -688,63 +697,56 @@ describe("bot-notify 提示音可配置（bot.chime.*，用户 m07165 定案：�
 });
 
 /**
- * QQ 指令面板路由（task-71 B 项，用户 m19811 定案）。
+ * QQ 自定义菜单路由（task-102 G 项，用户 m25000 定案：**取代指令面板**）。
  *
  * 关键语义：GET 只读（绝不触发写接口），POST 才同步；开关关闭时 POST 直接拒绝；
- * 通道没有 syncCommandPanels（旧实现）时降级成可读错误，不抛。
+ * 通道没有 syncBotMenu（旧实现）时降级成可读错误，不抛。
  */
-describe("bot-notify 指令面板路由", () => {
-	/** 让 asOneBotChannel 带上 syncCommandPanels；返回它被调用的次数。 */
-	function withPanelSync(f: ReturnType<typeof fixture>, results: unknown[] = []) {
+describe("bot-notify 自定义菜单路由", () => {
+	/** 让 asOneBotChannel 带上 syncBotMenu；返回它被调用的次数。 */
+	function withMenuSync(f: ReturnType<typeof fixture>, result: unknown = { status: "updated", items: 3 }) {
 		const calls: number[] = [];
 		f.services.asOneBotChannel = {
 			...(f.services.asOneBotChannel as Record<string, unknown>),
-			syncCommandPanels: () => {
+			syncBotMenu: () => {
 				calls.push(1);
-				return Promise.resolve(results);
+				return Promise.resolve(result);
 			},
 		};
 		return calls;
 	}
 
-	it("GET /as-one/bot/commands → 只读状态：开关、指纹、将要写入的元素预览", async () => {
+	it("GET /as-one/bot/commands → 只读状态：开关、指纹、自定义菜单项预览", async () => {
 		const f = fixture();
-		const calls = withPanelSync(f);
+		const calls = withMenuSync(f);
 		const { apply } = await import("./bot-notify-row.js");
 		apply(f.ctx as never);
 		const body = await f.callRoute("/as-one/bot/commands");
 		expect(body.ok).toBe(true);
 		expect(body.enabled).toBe(true);
-		// 夹具里绑定表只有一条 private:owner → 固定两条 + 一条派生。
-		// 会话标题读不到（没有真会话库）→ 回落 id 前 8 字符（既有语义，面板项仍可认）。
+		// task-102：入口从「指令面板元素」改为「三条固定自定义菜单项」。
 		const items = body.items as Array<{ name: string }>;
-		expect(items.map((i) => i.name)).toEqual(["/绑定", "/总结", "/总结 session-"]);
+		expect(items.map((i) => i.name)).toEqual(["会话列表", "总结", "接收通知"]);
 		// 绑定表文件存在（pointBindingsAtOwner 刚写的）→ 指纹形如 mtime:size
 		expect(String(body.fingerprint)).toMatch(/^\d+(\.\d+)?:?\d+$/);
 		// 只读路由绝不触发同步
 		expect(calls).toHaveLength(0);
 	});
 
-	it("POST /as-one/bot/commands/sync → 调一次 syncCommandPanels 并回 results", async () => {
+	it("POST /as-one/bot/commands/sync → 调一次 syncBotMenu 并回 results", async () => {
 		const f = fixture();
-		const calls = withPanelSync(f, [
-			{ scope: "c2c", status: "updated", items: 3 },
-			{ scope: "group", status: "unchanged", items: 3 },
-		]);
+		const calls = withMenuSync(f, { status: "updated", items: 3 });
 		const { apply } = await import("./bot-notify-row.js");
 		apply(f.ctx as never);
 		const body = await f.callRoute("/as-one/bot/commands/sync");
 		expect(body.ok).toBe(true);
-		expect(body.results).toEqual([
-			{ scope: "c2c", status: "updated", items: 3 },
-			{ scope: "group", status: "unchanged", items: 3 },
-		]);
+		expect(body.results).toEqual([{ status: "updated", items: 3 }]);
 		expect(calls).toHaveLength(1);
 	});
 
 	it("开关关闭（bot.commandpanel.enabled=0）→ GET 显示 disabled，POST 拒绝且不同步", async () => {
 		const f = fixture(new Set(), undefined, { "bot.commandpanel.enabled": "0" });
-		const calls = withPanelSync(f);
+		const calls = withMenuSync(f);
 		// 夹具的 config 是最小桩：补上真实开关读取，验证行内确实用它做闸
 		f.services.asOneBotConfig = {
 			...(f.services.asOneBotConfig as Record<string, unknown>),
@@ -759,7 +761,7 @@ describe("bot-notify 指令面板路由", () => {
 		expect(calls).toHaveLength(0);
 	});
 
-	it("通道不提供 syncCommandPanels（旧实现）→ POST 降级成可读错误，不抛", async () => {
+	it("通道不提供 syncBotMenu（旧实现）→ POST 降级成可读错误，不抛", async () => {
 		const f = fixture();
 		const { apply } = await import("./bot-notify-row.js");
 		apply(f.ctx as never);
@@ -773,5 +775,80 @@ describe("bot-notify 指令面板路由", () => {
 		const { apply } = await import("./bot-notify-row.js");
 		apply(f.ctx as never);
 		expect(() => f.dispose()).not.toThrow();
+	});
+});
+
+/**
+ * task-102 H 项（用户 m25000 定案）：会话完成 → 直接把总结推到绑定目标。
+ *
+ * 语义：
+ * - 「总结」走现有 md 图片管线（renderMarkdownPages），发的是图片不是文字；
+ * - 只推给**有显式绑定**的路由（没绑定无处可推，不算错误）；
+ * - 本轮没有助手正文 → 静默跳过（不是失败，不制造噪音）；
+ * - 渲染/发送失败 → 必须回明确文案，不静默。
+ */
+describe("task-102 H：完成时直接推送总结图片", () => {
+	it("有绑定 + 有助手正文 → sendImage 推到绑定路由", async () => {
+		// 真渲染需要 @napi-rs/canvas + marked（可选依赖，测试环境不装）。
+		// 这里只验证「完成 → 渲染 → 发图」这条接线，所以把渲染器换成假实现。
+		const md = await import("./md-image.js");
+		const pagesSpy = vi.spyOn(md, "renderMarkdownPages").mockResolvedValue([
+			new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
+		]);
+		try {
+			const f = fixture();
+			const { apply } = await import("./bot-notify-row.js");
+			apply(f.ctx as never);
+			// 先让行收集到本轮助手正文（完成推送用它渲染）。
+			f.emitSession({ header: { id: "session-a" } }, {
+				type: "assistant/message",
+				data: { message: { content: [{ type: "text", text: "# 结论\n一切都好" }] } },
+			});
+			f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+			// 等 fire-and-forget 的渲染 + 发送完成。
+			await vi.waitFor(() => expect(f.images).toHaveLength(1));
+			expect(f.images[0]).toMatchObject({ kind: "private", id: OWNER_OPENID });
+			// 渲染用的是本轮助手正文（不是「没有助手回复」的兜底文案）。
+			expect(pagesSpy).toHaveBeenCalledTimes(1);
+			expect(String(pagesSpy.mock.calls[0]![0])).toContain("一切都好");
+		} finally {
+			pagesSpy.mockRestore();
+		}
+	});
+
+	it("渲染失败 → 回明确文案（不静默）", async () => {
+		const md = await import("./md-image.js");
+		const pagesSpy = vi
+			.spyOn(md, "renderMarkdownPages")
+			.mockRejectedValue(new Error("缺少依赖：@napi-rs/canvas"));
+		try {
+			const f = fixture();
+			const { apply } = await import("./bot-notify-row.js");
+			apply(f.ctx as never);
+			f.emitSession({ header: { id: "session-a" } }, {
+				type: "assistant/message",
+				data: { message: { content: [{ type: "text", text: "正文" }] } },
+			});
+			f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+			await vi.waitFor(() => expect(f.sent.some((t) => t.includes("推送失败"))).toBe(true));
+			const failed = f.sent.find((t) => t.includes("推送失败"))!;
+			expect(failed).toContain("缺少依赖");
+			expect(failed).toContain("/总结");
+		} finally {
+			pagesSpy.mockRestore();
+		}
+	});
+
+	it("没有助手正文 → 只发完成通知，不推图片、也不报错", async () => {
+		const f = fixture();
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		await new Promise((r) => setTimeout(r, 30));
+		expect(f.sent).toHaveLength(1);
+		expect(f.sent[0]).toContain("✅ 会话完成");
+		expect(f.images).toHaveLength(0);
+		// 关键：没有「推送失败」噪音。
+		expect(f.sent.join("\n")).not.toContain("推送失败");
 	});
 });

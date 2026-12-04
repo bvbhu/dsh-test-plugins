@@ -82,6 +82,17 @@ export interface AsOneBotFrame {
   quotedUserId?: string;
   /** 被引用消息所在群号（私聊引用时为 undefined）。 */
   quotedGroupId?: string;
+  /**
+   * 自定义菜单 switch 回传（task-102 G 项，用户 m25000 定案）：本次消息是用户在
+   * 菜单里切换开关触发的，值为 ext 里出现 `=1` 的 switch_id 列表（如 `["notify"]`）。
+   * **只在是开关事件时出现**，普通消息不带该字段。
+   */
+  switches?: string[];
+  /**
+   * 开关状态（仅 `switches` 存在时有意义）：`true` = ext 带了 `notify=1`（开启），
+   * `false` = 官方语义下的「关闭」（关闭时 ext 不携带该键）。
+   */
+  notify?: boolean;
 }
 
 /** 一条聊天记录消息（OneBot 历史消息规范化结果；移植自旧桥 lib/history.js）。 */
@@ -153,17 +164,16 @@ export interface AsOneBotChannelService {
   resolveBotIdentity?(kind: "private" | "group", openid: string): Promise<{ nickname: string | null } | null>;
 
   /**
-   * 同步 QQ 官方「指令面板」（task-71 B 项，用户 m19811 定案）。
+   * 同步 QQ 官方「自定义菜单」（task-102 G 项，用户 m25000 定案）。
    *
-   * 平台没有「注册单条指令」的接口，只有 `/v2/panels` 指令面板；本方法把
-   * `bot-bindings.json` 派生成的指令表投影成面板（c2c + group 两块）。
-   * 只在用户显式刷新时调用（不轮询、不随启动写），内容没变化（指纹相同）就不
-   * 调写接口。**永不抛**：每块结果都落在返回值里，失败只影响面板外观。
-   * 旧通道实现不提供时下游降级为「不支持」。
+   * 取代旧的指令面板：`PUT /v2/menu`，四条固定入口（会话列表 /list、总结 /总结、
+   * 接收通知 switch）。**同时会先删掉本插件托管过的旧指令面板**（用户定案
+   * 「面板全部删除、不再注册」）。
+   *
+   * 只在用户显式点「同步自定义菜单」时调用（不轮询、不随启动写）；指纹没变就跳过
+   * 写请求。**永不抛**：失败原因落在返回值里。旧通道实现不提供时下游降级为「不支持」。
    */
-  syncCommandPanels?(): Promise<
-    Array<{ scope: "c2c" | "group"; status: "updated" | "unchanged" | "failed"; items: number; error?: string }>
-  >;
+  syncBotMenu?(): Promise<{ status: "updated" | "unchanged" | "failed"; items: number; error?: string }>;
 }
 
 /** SL 好友（OneBot get_friend_list 规范化）。 */

@@ -77,7 +77,7 @@ export function apply(ctx: Context): void {
       // agents.createSession（只收 cwd，title 被静默丢弃，工作区从未真正挂载）。
       // 服务缺失时 host 逻辑如实报「能力不可用」，绝不假成功、绝不磁盘扫描冒充。
       const hostDeps: {
-        createSession?: (a: { workspaceId?: string; cwd?: string }) => Promise<{ ok: boolean; sessionId?: string; error?: string }>;
+        createSession?: (a: { workspaceId?: string; cwd?: string; agentPreset?: string }) => Promise<{ ok: boolean; sessionId?: string; error?: string }>;
         renameSession?: (a: { sessionId: string; title: string }) => Promise<{ ok: boolean; error?: string }>;
         findWorkspaceByPath?: (path: string) => { id: string; name: string; path: string } | undefined;
         listWorkspaces?: () => Array<{ id: string; name: string; path: string }>;
@@ -85,7 +85,7 @@ export function apply(ctx: Context): void {
       ctx.inject(["sessionController", "workspaceRegistry"], (child) => {
         const sessionController = child.get("sessionController") as
           | {
-              create: (req: { workspaceId?: string; cwd?: string }) => Promise<{ sessionId: string }>;
+              create: (req: { workspaceId?: string; cwd?: string; agentPreset?: string }) => Promise<{ sessionId: string }>;
               rename: (req: { sessionId: string; title: string }) => Promise<void>;
             }
           | undefined;
@@ -123,9 +123,10 @@ export function apply(ctx: Context): void {
       });
       // 面板要先建出来 —— 预热门要借它的 `syncAllQuota(true)` 打真实探针。
       const panelRoutes = buildPanelRoutes(runtime, {
+        // 面板建会话不走预设（用户手动选位置），agentPreset 只由 QQ 侧显式传。
         createBotSession: (a) =>
           createBotSessionViaHost(
-            { mode: a.mode, location: a.location, title: a.title },
+            { location: a.location, title: a.title },
             hostDeps,
           ),
         listWorkspaces: () => hostDeps.listWorkspaces?.() ?? [],

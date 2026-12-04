@@ -4,7 +4,7 @@
  * 覆盖：
  * 1. 最小鉴权：非回环 → 403；配置 token 后缺失/错误 → 401；正确 → 放行。
  * 2. 方法与报文校验：GET → 405；坏 JSON → 400；非法字段 → 400。
- * 3. 会话解析：未绑定且无 workspace → 404；非聊天档 → 409。
+ * 3. 会话解析：未绑定且无 workspace → 404（m25000 删档位后不再有 409 分支）。
  * 4. 正常路径：投递成功 → 200 + 回复文本（本回合 assistant/message）。
  * 5. 双机器人会话隔离：dsh 与 yunzai 同目标 → 各自独立自动会话（键含 bot）。
  *
@@ -248,16 +248,18 @@ describe("聊天 HTTP 接口：会话解析", () => {
     expect(String(r.json.error)).toContain("未绑定");
   });
 
-  it("绑定为非聊天档 → 409", async () => {
-    fixture([{ route: "private:10001", session: "s1", mode: "personal-assistant" }]);
+  it("绑定表损坏读不到 rows 时按未绑定告知（不会误判成别的状态码）", async () => {
+    // m25000 删档位后不再有「非聊天档 → 409」分支，HTTP 只有
+    // 400 报文 / 404 未绑定 / 502 投递失败 / 500 内部错误。
+    fixture([]);
     const { route } = run();
     const r = await callApi(route, { bot: "yunzai", target: { kind: "private", id: "10001" }, text: "hi" });
-    expect(r.status).toBe(409);
-    expect(String(r.json.error)).toContain("不是聊天档");
+    expect(r.status).toBe(404);
+    expect(String(r.json.error)).toContain("未绑定");
   });
 
   it("正常路径：投递后本回合 assistant/message → 200 + reply", async () => {
-    fixture([{ route: "private:10001", session: "session-aaaa1111", mode: "chat" }]);
+    fixture([{ route: "private:10001", session: "session-aaaa1111" }]);
     const home = process.env.DSH_HOME!;
     mkdirSync(join(home, "sessions", "slug", "session-aaaa1111"), { recursive: true });
     const { ctx, route, live } = run();
@@ -276,7 +278,7 @@ describe("聊天 HTTP 接口：会话解析", () => {
 
 describe("双机器人会话隔离", () => {
   it("同目标不同 bot → 各自独立自动会话（键含 bot，不串）", async () => {
-    fixture([{ route: "private:10001", session: "", mode: "chat" }]);
+    fixture([{ route: "private:10001", session: "" }]);
     const { route, created } = run({ "bot.mhy.workspace": "D:\\ws" });
     // 两次请求都用同一目标，但来源 bot 不同 → 应建两个会话。
     void callApi(route, { bot: "yunzai", target: { kind: "private", id: "10001" }, text: "a" });

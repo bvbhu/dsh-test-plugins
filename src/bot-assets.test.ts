@@ -33,7 +33,6 @@ function binding(overrides: Partial<BotBinding> = {}): BotBinding {
 	return {
 		route: "private:123",
 		session: "session-a",
-		mode: "chat",
 		wakeWords: [],
 		schedule: null,
 		...overrides,
@@ -74,8 +73,9 @@ describe("bindingPromptPrefixOf", () => {
 			expect(ownPersona).toContain("自定义人设");
 			expect(ownPersona).not.toContain("全局人设");
 
-			// 稳定键 mode:chat 与缺省同义（设置页显式选择内置说明）。
-			expect(bindingPromptPrefixOf(binding({ modePromptPath: "mode:chat" }), opts)).toBe(both);
+			// 用户 2026-12-04 m25000 删档位后不再支持 "mode:<m>" 稳定键：
+			// 这类值现在按普通文件名去读文件，读不到即视为无模式说明（只有人设段）。
+			expect(bindingPromptPrefixOf(binding({ modePromptPath: "mode:chat" }), opts)).toBe(globalPersona);
 		} finally {
 			if (prev === undefined) delete process.env.AS_ONE_HOME;
 			else process.env.AS_ONE_HOME = prev;
@@ -92,7 +92,7 @@ describe("统一文件库", () => {
 		expect(listBotFiles("persona", env)).toHaveLength(1);
 
 		writeFileSync(join(home, "bot-bindings.json"), JSON.stringify({
-			bindings: [{ route: "private:1", session: "s", mode: "chat", personaPath: botFileRelName("persona", "a.md") }],
+			bindings: [{ route: "private:1", session: "s", personaPath: botFileRelName("persona", "a.md") }],
 		}), "utf8");
 		expect(renameBotFile("persona", "a.md", "b.md", env).ok).toBe(true);
 		const doc = JSON.parse(readFileSync(join(home, "bot-bindings.json"), "utf8")) as { bindings: Array<Record<string, unknown>> };

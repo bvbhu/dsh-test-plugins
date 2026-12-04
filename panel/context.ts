@@ -111,13 +111,12 @@ export interface PanelContext {
    * 可选：纯面板测试 / 老装配点没有它，相关方法返回明确的「能力不可用」。
    */
   botBindings?: {
-    load(): { file: string; bindings: Array<{ route: string; session: string; mode: "chat" | "group-assistant" | "personal-assistant"; workspace?: string; wakeWords: string[]; schedule: { everySeconds: number; prompt: string } | null; personaPath?: string; modePromptPath?: string }>; errors: string[] };
+    load(): { file: string; bindings: Array<{ route: string; session: string; workspace?: string; wakeWords: string[]; schedule: { everySeconds: number; prompt: string } | null; personaPath?: string; modePromptPath?: string }>; errors: string[] };
     save(rawBindings: unknown[]): { ok: boolean; message: string; errors?: string[] };
     searchSessions(query: string, limit?: number): Array<{ id: string; title: string; workspace: string }>;
     /** 一键创建并只绑定当前 route；未注入/创建/绑定失败均如实返回。 */
     createAndBindSession(a: {
       title?: string;
-      mode: "chat" | "group-assistant" | "personal-assistant";
       location: { kind: "workspace" | "cwd"; path: string; workspaceId?: string };
       binding: unknown;
       route?: string;
@@ -158,20 +157,23 @@ export interface PanelContext {
    */
   botIdentityRefresh?: () => Promise<{ ok: boolean; refreshed: number; failed: number }>;
   /**
-   * QQ 指令面板（task-80 / 用户 m20069 定案）：只读状态（开关/绑定表指纹/将会
-   * 写入的元素预览）+ 触发一次同步。平台写接口限 10 QPM 且并发会报 40030009，
-   * 所以同步只由用户点「同步指令面板」触发，默认路径不发任何写请求。宿主
-   * （bot-channel 行）注入通道服务；未注入时面板如实返回 ok:false + 明确错误。
+   * QQ 自定义菜单（task-102 G 项，用户 m25000 定案：**取代指令面板**）：只读状态
+   * （开关/绑定表指纹/菜单项预览）+ 触发一次同步。平台写接口限 5 QPM，所以同步
+   * 只由用户点「同步自定义菜单」触发，默认路径不发任何写请求。宿主（bot-channel 行）
+   * 注入通道服务；未注入时面板如实返回 ok:false + 明确错误。
+   *
+   * 契约保持不变（面板 UI 按数组渲染 results），单条结果包一层；
+   * `scope` 字段在菜单场景没有意义，返回固定 "c2c"（菜单是全局的）。
    */
   commandPanel?: {
-    /** 只读状态：开关、绑定表指纹、将会写入的元素数与绑定条数。 */
+    /** 只读状态：开关、绑定表指纹、菜单项数、绑定条数。 */
     state(): {
       enabled: boolean;
       fingerprint: string;
       items: number;
       bindings: number;
     };
-    /** 触发一轮同步（c2c + group）；失败只落进结果，不抛。 */
+    /** 触发一轮菜单同步；失败只落进结果，不抛。 */
     sync(): Promise<
       Array<{
         scope: "c2c" | "group";

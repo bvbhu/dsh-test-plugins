@@ -60,7 +60,6 @@ import type {
   BotFileEntry,
   BotFileKind,
   BotSettingsRead,
-  BotSessionMode,
   BotTargetList,
   BotWorkspaceEntry,
   CommandPanelStateRead,
@@ -436,15 +435,13 @@ type BindingDraftRow = BotBindingsRead["bindings"][number] & {
   modePromptPath?: string;
 };
 
-/** 一条绑定：目标/会话只读，**模式可编辑**（用户 2026-12-01 定案 batch5 §E1）。
- *  绑定关系本身由聊天指令（`/绑定`）维护；页面能改的只有模式这一格，
- *  改动先落草稿、点「保存绑定」才整表写回 bot-bindings.json（沿用既有保存路径）。 */
+/** 一条绑定：目标/会话只读，无档位（用户 2026-12-04 m25000 定案移除档位概念）。
+ *  绑定关系本身由聊天指令（`/绑定`）维护；页面只保留「解除绑定」这一条改动路径。 */
 function BindingRow(props: {
   row: BindingDraftRow;
   /** 会话标题（任务 B）：由 loadSessionTitles 经 searchBotSessions 补全，取不到为空串。 */
   sessionTitle?: string;
   onUnbind: (row: BindingDraftRow) => void;
-  onModeChange: (row: BindingDraftRow, mode: BindingDraftRow["mode"]) => void;
   onCopyError?: (message: string) => void;
 }): React.JSX.Element {
   const row = props.row;
@@ -456,8 +453,6 @@ function BindingRow(props: {
   // 长 id 收敛为前 8 位 + …；完整值放 title 属性，复制按钮复制原值。
   const shortSession = session === "" ? "" : session.length > 8 ? `${session.slice(0, 8)}…` : session;
   const title = session === "" ? "" : (props.sessionTitle ?? "");
-  const modeLabel =
-    row.mode === "chat" ? "聊天" : row.mode === "group-assistant" ? "助理" : "超级助理";
   return (
     <li className="binding-row binding-row-readonly">
       <div className="binding-readonly-grid">
@@ -485,18 +480,18 @@ function BindingRow(props: {
           </div>
         </div>
         <div className="binding-readonly-cell">
-          <span className="binding-readonly-label">模式</span>
-          <span className="binding-mode-select">
-            <SettingsSelect
-              label="模式"
-              value={row.mode}
-              busy={false}
-              popoverClassName="bot-popover"
-              emptyLabel={modeLabel}
-              options={BINDING_MODE_OPTIONS}
-              onChange={(next) => props.onModeChange(row, next as BindingDraftRow["mode"])}
-            />
-          </span>
+          {/* task-102 I 项：这一格显示的是**人设前缀**（内置默认 / 不注入 / 文件名），
+              原先标成「模式说明」与实际内容对不上。 */}
+          <span className="binding-readonly-label">人设前缀</span>
+          <div className="binding-readonly-value-row">
+            <span className="binding-readonly-value" title={row.personaPath ?? ""}>
+              {row.personaPath === undefined
+                ? "内置默认"
+                : row.personaPath === ""
+                  ? "不注入"
+                  : row.personaPath}
+            </span>
+          </div>
         </div>
       </div>
       {/* 解除绑定只移除该 route 的绑定行，不动会话本身（用户 2026-12-01 追加需求 m06908）。 */}
@@ -506,13 +501,6 @@ function BindingRow(props: {
     </li>
   );
 }
-
-/** 绑定模式下拉键值（batch5 §E1：聊天/助理/超级助理）。 */
-const BINDING_MODE_OPTIONS: Array<{ value: string; label: string }> = [
-  { value: "chat", label: "聊天" },
-  { value: "group-assistant", label: "助理" },
-  { value: "personal-assistant", label: "超级助理" },
-];
 
 /** 复制小按钮（任务 B，lead m09058）：navigator.clipboard 优先，失败降级
  *  document.execCommand；成功后 1.2 秒内按钮文案变「已复制」。
@@ -568,10 +556,11 @@ function CopyButton(props: { value: string; onError?: (message: string) => void 
 }
 
 /**
- * QQ 指令面板同步区（task-80 / 用户 m20069 定案「加按钮 + 开关」）：
- * 只读状态（开关/绑定表指纹/将会写入的元素预览）+「同步指令面板」按钮。
- * 平台写接口 10 QPM 且并发会报 40030009，同步只由按钮触发，默认路径不发
- * 任何写请求；开关切换后重拉只读状态；失败如实显示后端原文，不吞不假成功。
+ * QQ 自定义菜单同步区（task-102 G 项，用户 m25000 定案：**取代指令面板**）。
+ * 只读状态（开关/绑定表指纹/菜单项预览）+「同步自定义菜单」按钮。
+ * 平台写接口 5 QPM，同步只由按钮触发，默认路径不发任何写请求；
+ * 同步时会顺带删除本插件托管过的旧指令面板（面板已废弃）。
+ * 开关切换后重拉只读状态；失败如实显示后端原文，不吞不假成功。
  */
 function CommandPanelSyncSection(props: { enabled: boolean }): React.JSX.Element {
   const [state, setState] = React.useState<CommandPanelStateRead | null>(null);
@@ -583,7 +572,7 @@ function CommandPanelSyncSection(props: { enabled: boolean }): React.JSX.Element
     try {
       setState(await rendererApi.commandPanelState());
     } catch {
-      setState({ ok: false, error: "读取指令面板状态失败" });
+      setState({ ok: false, error: "读取自定义菜单状态失败" });
     }
   }
 
@@ -611,15 +600,13 @@ function CommandPanelSyncSection(props: { enabled: boolean }): React.JSX.Element
     }
   }
 
-  const scopeLabel = (scope: "c2c" | "group"): string =>
-    scope === "c2c" ? "单聊" : "群聊";
   return (
     <div className="command-panel-sync">
       <p className="setting-card-intro">
         {state === null
           ? "读取中…"
           : state.ok
-            ? `指令面板同步：${state.enabled ? "已开启" : "已关闭"} · 当前绑定 ${state.bindings} 条 · 将写入 ${state.items} 项`
+            ? `自定义菜单同步：${state.enabled ? "已开启" : "已关闭"} · 当前绑定 ${state.bindings} 条 · 将写入 ${state.items} 项`
             : `读取失败：${state.error}`}
         {state !== null && state.ok && state.fingerprint !== ""
           ? `（绑定表指纹 ${state.fingerprint}）`
@@ -632,7 +619,7 @@ function CommandPanelSyncSection(props: { enabled: boolean }): React.JSX.Element
           disabled={syncing || !state?.ok}
           onClick={() => void syncNow()}
         >
-          {syncing ? "同步中…" : "同步指令面板"}
+          {syncing ? "同步中…" : "同步自定义菜单"}
         </button>
       </div>
       {syncMsg !== "" ? (
@@ -646,7 +633,7 @@ function CommandPanelSyncSection(props: { enabled: boolean }): React.JSX.Element
                 r.status === "failed" ? "ui-err command-panel-result" : "command-panel-result"
               }
             >
-              {scopeLabel(r.scope)}：
+              {/* 菜单是全局的（不分单聊/群聊），所以不再显示 scope 前缀。 */}
               {r.status === "updated"
                 ? `已更新（${r.items} 项）`
                 : r.status === "unchanged"
@@ -686,32 +673,6 @@ function firstLineSummary(s: string): string {
   const line = s.trim().split("\n")[0]?.trim() ?? "";
   if (line.length > 40) return `${line.slice(0, 40)}…`;
   return line;
-}
-
-/** 模式说明卡的一行（批 3，round-004 页 3「弹出面板」）：模式名 + 说明首行摘要
- *  + 注入人设状态 + 右侧「编辑」入口；点编辑弹出 portal 面板编辑全文。 */
-function ModeRow(props: {
-  name: string;
-  desc: string;
-  injectOn: boolean | null;
-  onEdit: (ref: React.RefObject<HTMLButtonElement>) => void;
-}): React.JSX.Element {
-  const anchorRef = React.useRef<HTMLButtonElement>(null);
-  const summary = firstLineSummary(props.desc);
-  return (
-    <div className="modes-row">
-      <span className="modes-name">{props.name}</span>
-      <span className="modes-summary">
-        {summary ? summary : <span className="modes-placeholder">未填写</span>}
-      </span>
-      <span className="modes-inject">
-        {props.injectOn === null ? "—" : props.injectOn ? "注入人设：开" : "注入人设：关"}
-      </span>
-      <button type="button" className="rowBtn modes-edit" ref={anchorRef} onClick={() => props.onEdit(anchorRef)}>
-        编辑
-      </button>
-    </div>
-  );
 }
 
 export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.Element {
@@ -760,7 +721,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   const [newLocationKind, setNewLocationKind] = React.useState<"workspace" | "cwd">("cwd");
   const [newPath, setNewPath] = React.useState("");
   const [workspaces, setWorkspaces] = React.useState<BotWorkspaceEntry[]>([]);
-  const [addMode, setAddMode] = React.useState<BotSessionMode>("chat");
   const [creating, setCreating] = React.useState(false);
   const [newBindingMsg, setAddBindingMsg] = React.useState("");
   // 昵称刷新（用户 2026-12-02 23:24 定案）：refreshBotIdentities 强制回查已知
@@ -791,17 +751,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   // 「整体移除」、Yunzai 子块「暂时移除，因为做不了」）。bot.notify.targets /
   // bot.mhy.notify.targets 仍是后端真源，改由 QQ `/绑定` 命令自动登记，页面不再
   // 提供入口，也不再提交这两个键。
-  // 模式说明编辑面板（批 3，round-004 页 3「能否设计为弹出面板」）：卡片态每模式一行，
-  // 点「编辑」弹出 portal 面板；edit 为 null 即收起。保存才写回 botDraft，取消丢弃。
-  const [modeEdit, setModeEdit] = React.useState<null | {
-    anchor: React.RefObject<HTMLButtonElement>;
-    chat: string;
-    assistant: string;
-    super: string;
-    assistantInject: boolean;
-    superInject: boolean;
-  }>(null);
-
   /* ── 数据加载 ── */
 
   async function load(): Promise<void> {
@@ -945,10 +894,10 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
       // 用户 2026-12-01 定案：绑定区重做前先填 3–4 条测试数据供查看。
       // 只进 UI 草稿（未写 bot-bindings.json）；页面已只读，不会再保存。
       const samples: BindingDraftRow[] = [
-        { route: "private:10001", session: "", mode: "chat", wakeWords: [], schedule: null },
-        { route: "group:20002", session: "", mode: "chat", wakeWords: [], schedule: null },
-        { route: "private:10003", session: "", mode: "personal-assistant", wakeWords: [], schedule: null },
-        { route: "group:20004", session: "", mode: "group-assistant", wakeWords: [], schedule: null },
+        { route: "private:10001", session: "", wakeWords: [], schedule: null },
+        { route: "group:20002", session: "", wakeWords: [], schedule: null },
+        { route: "private:10003", session: "", wakeWords: [], schedule: null },
+        { route: "group:20004", session: "", wakeWords: [], schedule: null },
       ];
       setBindingsDraft(samples);
       setBindingsMsg("以下为 4 条测试绑定（仅界面示例，未写入 bot-bindings.json）。");
@@ -973,32 +922,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     } catch (e) {
       await loadBindings();
       setBindingsMsg(`解除失败:${errText(e)}`);
-    }
-  }
-
-  /** 绑定模式改动只落草稿（batch5 §E1）：点「保存绑定」才整表写回。 */
-  function setBindingMode(row: BindingDraftRow, mode: BindingDraftRow["mode"]): void {
-    setBindingsDraft((rows) => rows.map((b) => (b.route === row.route ? { ...b, mode } : b)));
-  }
-
-  /** 整表写回绑定草稿（只暴露模式这一格的编辑；新增仍走 QQ `/绑定` 指令）。 */
-  async function saveBindingModes(): Promise<void> {
-    if (!bindings) {
-      setBindingsMsg("绑定表尚未读取，无法保存");
-      return;
-    }
-    const samples = bindings.bindings.length === 0;
-    if (samples) {
-      setBindingsMsg("暂无真实绑定（当前 4 行为界面示例），没有可保存的改动");
-      return;
-    }
-    try {
-      const r = await rendererApi.saveBotBindings(bindingsDraft);
-      if (!r.ok) throw new Error(r.message || "保存失败");
-      await loadBindings();
-      setBindingsMsg(r.message || "已保存绑定模式");
-    } catch (e) {
-      setBindingsMsg(`保存失败:${errText(e)}`);
     }
   }
 
@@ -1029,7 +952,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     setExistingSessionId("");
     setNewTitle("");
     setNewPath("");
-    setAddMode("chat");
     void loadNewBindingData();
   }
 
@@ -1076,17 +998,16 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
       setAddBindingMsg("请填写会话位置（已有目录）");
       return;
     }
-    const binding = { route, mode: addMode };
     setCreating(true);
     setAddBindingMsg("");
     try {
+      const binding = { route };
       let r;
       if (addSessionSource === "existing") {
         r = await rendererApi.bindBotSession({ sessionId: existingSessionId.trim(), binding, route });
       } else {
         r = await rendererApi.createAndBindBotSession({
           title: newTitle.trim() || undefined,
-          mode: addMode,
           location: { kind: newLocationKind, path: newPath.trim() },
           binding,
           route,
@@ -2882,13 +2803,13 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                     <p className="setting-card-intro">
                       空 = 不自动建会话；填了根目录后，未绑定的聊天会按 <code>&lt;根&gt;/dsh</code>、<code>&lt;根&gt;/yunzai</code> 自动建会话。
                     </p>
-                    {/* QQ 指令面板（task-80 / 用户 m20069 定案「加按钮 + 开关」）：
-                        平台没有「注册单条指令」的接口，只有 /v2/panels 指令面板，
-                        内容由 bot-bindings.json 派生。写接口 10 QPM 且并发会报
-                        40030009，所以同步只由「同步指令面板」按钮触发，默认路径
-                        不发任何写请求；只读状态（开关/指纹/元素预览）先展示，
+                    {/* QQ 自定义菜单（task-102 G 项，用户 m25000 定案：**取代指令面板**）：
+                        单聊走 PUT /v2/menu 的三条固定入口（会话列表 / 总结 / 接收通知 switch），
+                        旧的 /v2/panels 指令面板在同步时会被删除、不再注册。
+                        写接口 5 QPM，所以同步只由「同步自定义菜单」按钮触发，默认路径
+                        不发任何写请求；只读状态（开关/指纹/菜单项）先展示，
                         让用户点之前知道会同步成什么样。开关与按钮同卡就近放置。 */}
-                    <div className="card-subhead"><h3>指令面板</h3></div>
+                    <div className="card-subhead"><h3>自定义菜单</h3></div>
                     <div className="kv-grid">
                       {botSpec("bot.commandpanel.enabled") ? botField("bot.commandpanel", botSpec("bot.commandpanel.enabled")!) : null}
                     </div>
@@ -3148,155 +3069,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                       {signinMsg !== "" ? <div className="hint">{signinMsg}</div> : null}
                     </div>
                   </section>
-                  {/* 模式说明（用户 2026-12-01 定案；批 3 round-004 页 3 改为弹出面板）：
-                      卡片态每模式一行（说明首行摘要 + 注入人设状态 + 编辑入口）；
-                      点「编辑」弹出 portal 面板编辑全文与注入开关，保存才写回。 */}
-                  <section id="bot-modes" className="card setting-card">
-                    <div className="card-head"><h2>模式说明</h2></div>
-                    <div className="modes-list">
-                      <ModeRow
-                        name="聊天"
-                        desc={botDraft["bot.mode"]?.["bot.mode.chat.desc"] ?? ""}
-                        injectOn={null}
-                        onEdit={(ref) =>
-                          setModeEdit({
-                            anchor: ref,
-                            chat: botDraft["bot.mode"]?.["bot.mode.chat.desc"] ?? "",
-                            assistant: botDraft["bot.mode"]?.["bot.mode.assistant.desc"] ?? "",
-                            super: botDraft["bot.mode"]?.["bot.mode.super.desc"] ?? "",
-                            assistantInject: botDraft["bot.mode"]?.["bot.mode.assistant.personaInject"] === "true",
-                            superInject: botDraft["bot.mode"]?.["bot.mode.super.personaInject"] === "true",
-                          })
-                        }
-                      />
-                      <ModeRow
-                        name="助理"
-                        desc={botDraft["bot.mode"]?.["bot.mode.assistant.desc"] ?? ""}
-                        injectOn={botDraft["bot.mode"]?.["bot.mode.assistant.personaInject"] === "true"}
-                        onEdit={(ref) =>
-                          setModeEdit({
-                            anchor: ref,
-                            chat: botDraft["bot.mode"]?.["bot.mode.chat.desc"] ?? "",
-                            assistant: botDraft["bot.mode"]?.["bot.mode.assistant.desc"] ?? "",
-                            super: botDraft["bot.mode"]?.["bot.mode.super.desc"] ?? "",
-                            assistantInject: botDraft["bot.mode"]?.["bot.mode.assistant.personaInject"] === "true",
-                            superInject: botDraft["bot.mode"]?.["bot.mode.super.personaInject"] === "true",
-                          })
-                        }
-                      />
-                      <ModeRow
-                        name="超级助理"
-                        desc={botDraft["bot.mode"]?.["bot.mode.super.desc"] ?? ""}
-                        injectOn={botDraft["bot.mode"]?.["bot.mode.super.personaInject"] === "true"}
-                        onEdit={(ref) =>
-                          setModeEdit({
-                            anchor: ref,
-                            chat: botDraft["bot.mode"]?.["bot.mode.chat.desc"] ?? "",
-                            assistant: botDraft["bot.mode"]?.["bot.mode.assistant.desc"] ?? "",
-                            super: botDraft["bot.mode"]?.["bot.mode.super.desc"] ?? "",
-                            assistantInject: botDraft["bot.mode"]?.["bot.mode.assistant.personaInject"] === "true",
-                            superInject: botDraft["bot.mode"]?.["bot.mode.super.personaInject"] === "true",
-                          })
-                        }
-                      />
-                    </div>
-                    {modeEdit ? (
-                      <PopoverField
-                        open
-                        anchorRef={modeEdit.anchor}
-                        labelId="modes-edit-label"
-                        ariaLabel="编辑模式说明"
-                        role="dialog"
-                        closeOnTab={false}
-                        onClose={() => setModeEdit(null)}
-                        className="bot-popover modes-popover"
-                        minWidth={560}
-                        maxHeight={Math.max(320, Math.round(window.innerHeight * 0.8))}
-                      >
-                        <div className="modes-form">
-                          {/* 任务 A（lead m09058）：内容区独立滚动，按钮区常驻底部不随滚动。 */}
-                          <div className="modes-scroll">
-                            <label className="modes-field">
-                              <span>聊天 · 说明（{modeEdit.chat.length} 字）</span>
-                            <textarea
-                              className="input"
-                              rows={4}
-                              value={modeEdit.chat}
-                              onChange={(ev) =>
-                                setModeEdit((e) => (e ? { ...e, chat: ev.target.value } : e))
-                              }
-                            />
-                          </label>
-                          <label className="modes-field">
-                            <span>助理 · 说明（{modeEdit.assistant.length} 字）</span>
-                            <textarea
-                              className="input"
-                              rows={4}
-                              value={modeEdit.assistant}
-                              onChange={(ev) =>
-                                setModeEdit((e) => (e ? { ...e, assistant: ev.target.value } : e))
-                              }
-                            />
-                          </label>
-                          <label className="modes-field">
-                            <span>超级助理 · 说明（{modeEdit.super.length} 字）</span>
-                            <textarea
-                              className="input"
-                              rows={4}
-                              value={modeEdit.super}
-                              onChange={(ev) =>
-                                setModeEdit((e) => (e ? { ...e, super: ev.target.value } : e))
-                              }
-                            />
-                          </label>
-                          <div className="modes-checks">
-                            <label className="setting-check">
-                              <input
-                                type="checkbox"
-                                className="checkInput"
-                                checked={modeEdit.assistantInject}
-                              onChange={(ev) =>
-                                setModeEdit((e) => (e ? { ...e, assistantInject: ev.target.checked } : e))
-                              }
-                            />
-                            助理 · 注入人设
-                          </label>
-                          <label className="setting-check">
-                            <input
-                              type="checkbox"
-                              className="checkInput"
-                              checked={modeEdit.superInject}
-                              onChange={(ev) =>
-                                setModeEdit((e) => (e ? { ...e, superInject: ev.target.checked } : e))
-                              }
-                            />
-                            超级助理 · 注入人设
-                          </label>
-                          </div>
-                          </div>
-                          <div className="modes-actions">
-                            <button type="button" className="rowBtn" onClick={() => setModeEdit(null)}>
-                              取消
-                            </button>
-                            <button
-                              type="button"
-                              className="primaryButton"
-                              onClick={() => {
-                                setBotValue("bot.mode", { key: "bot.mode.chat.desc", kind: "str", label: "聊天 · 说明" } as SettingSpec, modeEdit.chat);
-                                setBotValue("bot.mode", { key: "bot.mode.assistant.desc", kind: "str", label: "助理 · 说明" } as SettingSpec, modeEdit.assistant);
-                                setBotValue("bot.mode", { key: "bot.mode.super.desc", kind: "str", label: "超级助理 · 说明" } as SettingSpec, modeEdit.super);
-                                setBotValue("bot.mode", { key: "bot.mode.assistant.personaInject", kind: "bool", label: "助理 · 注入人设" } as SettingSpec, modeEdit.assistantInject);
-                                setBotValue("bot.mode", { key: "bot.mode.super.personaInject", kind: "bool", label: "超级助理 · 注入人设" } as SettingSpec, modeEdit.superInject);
-                                setModeEdit(null);
-                              }}
-                            >
-                              保存
-                            </button>
-                          </div>
-                        </div>
-                      </PopoverField>
-                    ) : null}
-                  </section>
                   {/* 提示音：总开关 + 事件→音效映射（用户 m04768 定案，bot_setting 键 bot.chime.*）
                       ⚠️ 本卡片标签带「（内置名或音频文件路径）」长说明，比常规标签长
                       得多；全局标签列 172px + nowrap 会让长标签横向溢出压到右侧
@@ -3319,11 +3091,11 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                     onRename={(kind, oldName, newName) => void handleBotFileRename(kind, oldName, newName)}
                     onDelete={(kind, name) => void handleBotFileDelete(kind, name)}
                   />
-                  {/* 会话绑定：目标/会话只读，模式可编辑（batch5 §E1）；每行仍可「解除绑定」。 */}
+                  {/* 会话绑定：目标/会话只读（用户 2026-12-04 m25000 删档位后不再有可编辑格）；每行可「解除绑定」。 */}
                   <section id="bot-bindings" className="card setting-card">
                     <div className="card-head"><h2>会话绑定</h2></div>
                     <p className="setting-card-intro">
-                      绑定关系由聊天指令维护：<code>/绑定 &lt;完整 session id&gt;</code>；此处可改模式、解除绑定。
+                      绑定关系由聊天指令维护：<code>/绑定 &lt;完整 session id&gt;</code>；此处可解除绑定。
                     </p>
                     {bindings ? (
                       <div className="binding-editor">
@@ -3338,7 +3110,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                                 row={row}
                                 sessionTitle={sessionTitles[row.session.trim()] ?? ""}
                                 onUnbind={(r) => void unbindBinding(r)}
-                                onModeChange={setBindingMode}
                                 onCopyError={(message) => setBindingsMsg(message)}
                               />
                             ))}
@@ -3348,9 +3119,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                         )}
                         {bindings.bindings.length > 0 ? (
                           <div className="binding-actions">
-                            <button type="button" className="primaryButton" disabled={busy} onClick={() => void saveBindingModes()}>
-                              保存绑定模式
-                            </button>
                             <button type="button" className="rowBtn" onClick={openNewBinding}>
                               新增绑定
                             </button>
@@ -3486,14 +3254,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                               )}
                             </div>
                             <div className="binding-add-head">
-                              <span>档位</span>
-                              <SettingsSelect
-                                label="档位"
-                                value={addMode}
-                                className="binding-add-mode-select"
-                                options={BINDING_MODE_OPTIONS}
-                                onChange={(next) => setAddMode(next as BotSessionMode)}
-                              />
                               <button type="button" className="rowBtn" onClick={closeAddBinding} disabled={creating}>
                                 取消
                               </button>
@@ -3512,8 +3272,8 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                   </section>
                   {/* 旧「人设」卡已移除（用户 2026-12-01 第三批定案，截图要求删除）：
                       bot.persona.path 不再投影到设置页（后端仍读该键作历史兜底）。
-                      人设能力现由「机器人账号」卡的两个聊天人设下拉 +
-                      「模式说明」卡的助理/超级助理注入开关承担。 */}
+                      人设能力现只由「机器人账号」卡的两个聊天人设下拉承担；
+                      用户 m25000 定案删档位后，助理/超级助理的注入开关随「模式说明」卡一并移除。 */}
                 </div>
               ) : null
             ) : null}

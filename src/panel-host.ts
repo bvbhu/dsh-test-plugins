@@ -35,7 +35,7 @@ import {
   sessionTitleOf,
 } from "./bot-bindings.js";
 import type { BotWorkspaceEntry } from "./bot-session-host.js";
-import { buildCommandPanelItems } from "./bot-qqbot-protocol.js";
+import { buildGatewayMenu } from "./bot-qqbot-protocol.js";
 import {
   deleteBotFile,
   importBotFile,
@@ -62,7 +62,6 @@ export interface PanelHostOptions {
    */
   createBotSession?: (a: {
     title?: string;
-    mode: "chat" | "group-assistant" | "personal-assistant";
     location: { kind: "workspace" | "cwd"; path: string; workspaceId?: string };
   }) => Promise<{ ok: boolean; sessionId?: string; error?: string; warning?: string }>;
   /**
@@ -80,9 +79,13 @@ export interface PanelHost {
   bundle: PanelBundle;
 }
 
-/** 一键创建位置校验：路径必须已存在；助理档必须在真实工作区列表中（真实 id 来自 workspaceRegistry）。 */
+/**
+ * 一键创建位置校验：路径必须已存在；kind=workspace 必须在真实工作区列表中（真实 id 来自 workspaceRegistry）。
+ *
+ * 原本还按「助理档」要求必须选真实工作区；用户 2026-12-04 m25000 定案删档位后，
+ * 选 workspace 就是显式要求必须是真工作区，选 cwd 则放行任意已有目录。
+ */
 export async function validateBotSessionLocation(
-	mode: "chat" | "group-assistant" | "personal-assistant",
 	location: { kind: "workspace" | "cwd"; path: string } | undefined,
 	deps: { listWorkspaces: () => BotWorkspaceEntry[] } = { listWorkspaces: () => [] },
 ): Promise<{ ok: true; location: { kind: "workspace" | "cwd"; path: string } } | { ok: false; error: string }> {
@@ -95,11 +98,11 @@ export async function validateBotSessionLocation(
 	let st;
 	try { st = statSync(expanded); } catch { return { ok: false, error: `会话目录不存在：${expanded}` }; }
 	if (!st.isDirectory()) return { ok: false, error: `会话位置不是目录：${expanded}` };
-	if (mode === "group-assistant") {
+	if (location.kind === "workspace") {
 		const workspaces = deps.listWorkspaces();
 		const matches = workspaces.some((workspace) => resolve(workspace.path) === resolve(expanded));
-		if (location.kind !== "workspace" || !matches) {
-			return { ok: false, error: "助理档必须选择列表中的真实 DSH 工作区，不能使用普通目录或自报工作区" };
+		if (!matches) {
+			return { ok: false, error: "必须选择列表中的真实 DSH 工作区，不能使用普通目录或自报工作区" };
 		}
 	}
 	return { ok: true, location: { kind: location.kind, path: resolve(expanded) } };
@@ -109,7 +112,6 @@ export async function validateBotSessionLocation(
 export async function createAndBindBotSession(
 	a: {
 		title?: string;
-		mode: "chat" | "group-assistant" | "personal-assistant";
 		location: { kind: "workspace" | "cwd"; path: string; workspaceId?: string };
 		binding: unknown;
 		route?: string;
@@ -125,11 +127,10 @@ export async function createAndBindBotSession(
 	if (!/^(private|group):.+$/.test(route)) return { ok: false, error: "当前绑定 route 无效" };
 	const normalized = normalizeBinding({ ...(a.binding as Record<string, unknown>), route }, 0);
 	if (!normalized.binding) return { ok: false, error: normalized.error };
-	const location = await validateBotSessionLocation(a.mode, a.location, { listWorkspaces: deps.listWorkspaces ?? (() => []) });
+	const location = await validateBotSessionLocation(a.location, { listWorkspaces: deps.listWorkspaces ?? (() => []) });
 	if (!location.ok) return location;
 	const created = await createSession({
 		title: a.title,
-		mode: a.mode,
 		location: { ...location.location, ...(a.location.workspaceId ? { workspaceId: a.location.workspaceId } : {}) },
 	});
 	if (!created.ok || !created.sessionId) return created;
@@ -137,7 +138,6 @@ export async function createAndBindBotSession(
 	const next: Record<string, unknown> = {
 		route: b.route,
 		session: created.sessionId,
-		mode: b.mode,
 		...(b.workspace !== undefined && b.workspace !== "" ? { workspace: b.workspace } : {}),
 		...(b.wakeWords.length > 0 ? { wakeWords: b.wakeWords } : {}),
 		...(b.schedule ? { schedule: { every: formatInterval(b.schedule.everySeconds), prompt: b.schedule.prompt } } : {}),
@@ -164,7 +164,6 @@ export async function bindBotSession(
 	const next: Record<string, unknown> = {
 		route: b.route,
 		session: sessionId,
-		mode: b.mode,
 		...(b.workspace !== undefined && b.workspace !== "" ? { workspace: b.workspace } : {}),
 		...(b.wakeWords.length > 0 ? { wakeWords: b.wakeWords } : {}),
 		...(b.schedule ? { schedule: { every: formatInterval(b.schedule.everySeconds), prompt: b.schedule.prompt } } : {}),
@@ -191,7 +190,7 @@ function readBindingRows(): Array<Record<string, unknown>> | null {
 }
 
 /** 已知绑定字段（全量替换用）：未知扩展字段保留，已知字段按 normalized binding 重写。 */
-const BINDING_KNOWN_KEYS = ["route", "session", "mode", "workspace", "wakeWords", "schedule", "personaPath", "modePromptPath"] as const;
+const BINDING_KNOWN_KEYS = ["route", "session", "workspace", "wakeWords", "schedule", "personaPath", "modePromptPath"] as const;
 
 function upsertCurrentBinding(rows: Array<Record<string, unknown>>, route: string, next: Record<string, unknown>): Array<Record<string, unknown>> {
 	const index = rows.findIndex((row) => row.route === route);
@@ -282,7 +281,6 @@ export function createPanelHost(rt: AsOneRuntime, options: PanelHostOptions = {}
           normalized.push({
             route: b.route,
             session: b.session,
-            mode: b.mode,
             ...(b.workspace !== undefined && b.workspace !== "" ? { workspace: b.workspace } : {}),
             ...(b.wakeWords.length > 0 ? { wakeWords: b.wakeWords } : {}),
             ...(b.schedule
@@ -342,7 +340,6 @@ export function createPanelHost(rt: AsOneRuntime, options: PanelHostOptions = {}
     /** 创建成功只绑定当前 route：持久化文件中的其它 dirty 草稿不得被顺手带回。 */
     createAndBindSession: (a: {
       title?: string;
-      mode: "chat" | "group-assistant" | "personal-assistant";
       location: { kind: "workspace" | "cwd"; path: string; workspaceId?: string };
       binding: unknown;
       route?: string;
@@ -447,10 +444,10 @@ export function createPanelHost(rt: AsOneRuntime, options: PanelHostOptions = {}
           },
         }
       : {}),
-    // QQ 指令面板（task-80 / 用户 m20069 定案）：通道服务的只读状态与同步触发
-    // 窄投影到面板，与 botTargets 同款。状态与通道行 readState() 同口径
-    // （开关读 bot_setting、指纹取绑定表 mtime:size、元素预览派生）；
-    // 通道行没挂 syncCommandPanels（老装配/测试宿主）时 sync 抛明确错误，
+    // QQ 自定义菜单（task-102 G 项，用户 m25000 定案：**取代指令面板**）：
+    // 通道服务的只读状态与同步触发窄投影到面板，与 botTargets 同款。
+    // 状态与通道行 readState() 同口径（开关读 bot_setting、指纹取绑定表 mtime:size、
+    // 菜单项预览派生）；通道行没挂 syncBotMenu（老装配/测试宿主）时 sync 抛明确错误，
     // 面板层 catch 成 { ok:false, error }，与 webServer 路由同文案。
     ...(rt.botChannel
       ? {
@@ -464,22 +461,21 @@ export function createPanelHost(rt: AsOneRuntime, options: PanelHostOptions = {}
                 fingerprint = `${st.mtimeMs}:${st.size}`;
               } catch { /* 绑定表文件不存在：指纹空串（= 强制重写一次） */ }
               const bindings = loadBindings().bindings;
-              const items = buildCommandPanelItems({
-                bindings,
-                titleOf: (id) => sessionTitleOf(id).trim(),
-              });
-              return { enabled, fingerprint, items: items.length, bindings: bindings.length };
+              // task-102：入口从「指令面板元素」改为「自定义菜单项」（三条固定）。
+              const menu = buildGatewayMenu();
+              return { enabled, fingerprint, items: menu.length, bindings: bindings.length };
             },
             async sync() {
               const svc = rt.botChannel as {
-                syncCommandPanels?(): Promise<
-                  Array<{ scope: "c2c" | "group"; status: "updated" | "unchanged" | "failed"; items: number; error?: string }>
-                >;
+                syncBotMenu?(): Promise<{ status: "updated" | "unchanged" | "failed"; items: number; error?: string }>;
               };
-              if (typeof svc.syncCommandPanels !== "function") {
-                throw new Error("当前通道不支持指令面板同步");
+              if (typeof svc.syncBotMenu !== "function") {
+                throw new Error("当前通道不支持自定义菜单同步");
               }
-              return svc.syncCommandPanels();
+              // 面板层契约仍是数组（UI 按 results 渲染）；单条结果包一层。
+              // 菜单是全局的（不分 c2c/group），scope 固定 "c2c" 只为满足既有契约。
+              const one = await svc.syncBotMenu();
+              return [{ scope: "c2c" as const, ...one }];
             },
           },
         }

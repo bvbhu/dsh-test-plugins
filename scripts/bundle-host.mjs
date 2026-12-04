@@ -8,7 +8,6 @@
 //   src/bot-channel-row.ts   → lib/bot-channel.js   (bot channel row)
 //   src/bot-mhy-row.ts       → lib/bot-mhy.js       (Yunzai host row)
 //   src/bot-chat-row.ts      → lib/bot-chat.js      (bound chat row)
-//   src/bot-assistant-row.ts → lib/bot-assistant.js (bound assistant row)
 //   src/bot-session-tools.ts  → lib/bot-session-tools.js (chat/assistant shared tools)
 //   src/bot-notify-row.ts    → lib/bot-notify.js    (owner notify row)
 //   src/channel-trae-row.ts  → lib/channel-trae.js  (trae channel sub-row)
@@ -71,9 +70,7 @@ const entries = [
   { entry: "src/bot-channel-row.ts", out: "bot-channel.js" },
   { entry: "src/bot-mhy-row.ts", out: "bot-mhy.js" },
   { entry: "src/bot-chat-row.ts", out: "bot-chat.js" },
-  { entry: "src/bot-assistant-row.ts", out: "bot-assistant.js" },
   { entry: "src/bot-session-tools.ts", out: "bot-session-tools.js" },
-  { entry: "src/bot-mode-policy-row.ts", out: "bot-mode-policy.js" },
   { entry: "src/bot-notify-row.ts", out: "bot-notify.js" },
   { entry: "src/bot-persona-row.ts", out: "bot-persona.js" },
   { entry: "src/channel-trae-row.ts", out: "channel-trae.js" },

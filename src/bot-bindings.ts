@@ -8,7 +8,7 @@
  * 格式：
  * {
  *   "bindings": [
- *     { "route": "private:10001", "session": "session-4ead55ce", "mode": "chat",
+ *     { "route": "private:10001", "session": "session-4ead55ce",
  *       "wakeWords": ["爱莉", "爱莉希雅"], "schedule": { "every": "30m", "prompt": "主动说一句" } }
  *   ]
  * }
@@ -18,44 +18,22 @@
  *   session  可选，会话 ID（可只写前 8 位以上的唯一前缀）或会话标题；**允许为空**
  *            （用户 m08493 定案：空 = 该路由未配置/静默，等效于没有这一行，
  *            不能唤醒、不能定时、不能跨会话；运行期消费方一律按未绑定处理）
- *   mode     'chat'（聊天档，缺省）| 'group-assistant'（群助理档）| 'personal-assistant'（个人助理档；
- *            旧值 'assistant' 按个人助理档迁移）
  *   workspace 可选，绑定会话的工作区（projcache cwd 或 slug）；面板显示「工作区短名/标题」用
  *   wakeWords 可选，聊天档群聊唤醒词；缺省用默认词表
  *   schedule 可选，定时唤醒：字符串间隔（如 "30m"）或 { every: "30m", prompt: "..." }
  *   personaPath 可选，人设文件（用户 2026-11-30 定案）：缺省 = 继承全局默认人设
- *            （bot.persona.path，chat 档旧行为）；"" = 显式不注入；非空 = 该绑定
- *            自己的文件（三档模式均可选，下一条消息热切换）。库内文件存相对名，
+ *            （bot.persona.path）；"" = 显式不注入；非空 = 该绑定
+ *            自己的文件（下一条消息热切换）。库内文件存相对名，
  *            绝对路径原样；重命名由文件库同步更新本字段。
- *   modePromptPath 可选，模式说明：缺省 = 内置默认模式说明（见 DEFAULT_MODE_PROMPTS）；
- *            "" = 显式不注入；"mode:<m>" = 指定内置说明；文件名 = 文件内容替换内置
- *            文案。与人设卡两段独立。
+ *   modePromptPath 可选，模式说明：缺省 = 内置默认模式说明；"" = 显式不注入；
+ *            文件名 = 文件内容替换内置文案。与人设卡两段独立。
+ *            （用户 2026-12-04 m25000 定案：档位概念移除后不再支持 "mode:<m>" 选内置文案。）
  *
  * 读取按 mtime 缓存：改文件后下一条消息即生效，无需重启。
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
-
-/** 绑定档位（用户 m04768 定案：聊天 / 群助理 / 个人助理三档；旧 'assistant' 迁移为 personal-assistant）。 */
-export type BotBindMode = "chat" | "group-assistant" | "personal-assistant";
-
-/**
- * 档位用户可见显示名（用户 m08547 定案统一文案；机器 mode 值保持稳定不迁移，
- * 避免破坏既有绑定）：chat→聊天 / Chat，group-assistant→助理 / Assistant，
- * personal-assistant→超级助理 / Super Assistant。旧称「群助理 / 个人助理」
- * 仅存在于历史注释，新文案一律用新称。
- */
-export function modeDisplayName(mode: BotBindMode): string {
-	switch (mode) {
-		case "chat":
-			return "聊天 / Chat";
-		case "group-assistant":
-			return "助理 / Assistant";
-		case "personal-assistant":
-			return "超级助理 / Super Assistant";
-	}
-}
 
 /** 默认唤醒词（与旧版角色卡一致；群聊命中任一即唤醒）。 */
 export const DEFAULT_WAKE_WORDS = ["爱莉", "爱莉希雅", "昔涟", "elysia", "cyrene"];
@@ -65,30 +43,19 @@ export const DEFAULT_SCHEDULE_PROMPT = "（定时唤醒）现在主动说一句�
 
 /**
  * 内置默认模式说明（用户 2026-11-30 定案：两段提示词之一，与人设卡独立）。
- * 每条投递前拼在入站文本前，告诉会话「这是 QQ 转发来的任务」以及各档位的行为约定。
+ * 每条投递前拼在入站文本前，告诉会话「这是 QQ 转发来的任务」以及行为约定。
  * modePromptPath 非空时文件内容替换本文案。
+ *
+ * 用户 2026-12-04 m25000 定案「移除档位概念，只按绑定会话的预设」：三档
+ * （chat / group-assistant / personal-assistant）合并为一套，这里只剩一份文案；
+ * 档位键 `bot.mode.*.desc` 一并删除，设置页不再有这段配置入口。
  */
-export const DEFAULT_MODE_PROMPTS: Record<BotBindMode, string> = {
-	chat: [
-		"你正在通过 QQ 与真人对话：消息由 bot 转发而来，可能带引用上下文与群聊来源标记。",
-		"回复要口语化、简短自然，像聊天；不必复述模式说明本身。",
-		"工具调用结果照常汇报，不要向用户解释内部机制。",
-		"",
-	].join("\n"),
-	"group-assistant": [
-		"你是一个群助理：消息来自 QQ 群聊转发（可能带发送者与群号标记）。",
-		"面向群里多位成员发言，回复简洁得体；被点名时优先回应点名者。",
-		"工具调用结果照常汇报；不确定时先问再做，不要臆测群成员意图。",
-		"",
-	].join("\n"),
-	"personal-assistant": [
-		"你是一个超级助理：消息来自 QQ 私聊转发，服务对象是单一主人。",
-		"可以主动安排与跟进事项；遇到需要其他会话/专门对话处理的任务，",
-		"优先建议主人转交对应会话，而不是在本会话硬做完。",
-		"工具调用结果照常汇报；回复自然、像私人助手。",
-		"",
-	].join("\n"),
-};
+export const DEFAULT_MODE_PROMPT = [
+	"你正在通过 QQ 与真人对话：消息由 bot 转发而来，可能带引用上下文与群聊来源标记。",
+	"回复要口语化、简短自然，像聊天；不必复述模式说明本身。",
+	"工具调用结果照常汇报，不要向用户解释内部机制。",
+	"",
+].join("\n");
 
 /** 人设段落头（与 bot-persona 行同款：让会话明确这是设定而非用户发言）。 */
 const PERSONA_HEADER = "【人设】";
@@ -127,15 +94,14 @@ export function personaPrefixOf(text: string): string {
 	return `${PERSONA_HEADER}\n${t}\n\n`;
 }
 
-/** bindingPromptPrefixOf 的注入选项（全局默认人设回落 + bot_setting 模式说明/人设）。 */
+/** bindingPromptPrefixOf 的注入选项（全局默认人设回落 + 绑定级两段提示词）。 */
 export interface BindingPromptOptions {
 	/** 全局默认人设前缀（bot.persona.path 启用时的 personaPrefix()）；缺省视为无。 */
 	globalPersonaPrefix?: () => string;
 	/**
-	 * bot_setting 读取器（用户 2026-12-01 定案，docs/bot-settings-page-impl.md §三.5）：
-	 * 模式说明读 `bot.mode.*.desc`，人设读 `bot.mhy.persona` /
-	 * `bot.mode.assistant.persona` / `bot.mode.super.persona`。
-	 * 缺省（undefined）时全部回落到内置默认/全局人设，行为不变。
+	 * bot_setting 读取器（用户 2026-12-01 定案，docs/bot-settings-page-impl.md §三.5）。
+	 * 用户 2026-12-04 m25000 定案删掉档位后，这里只用于测试/兼容透传，
+	 * 不再读 `bot.mode.*`（那些键已从设置页移除）。
 	 */
 	settings?: (key: string) => string | undefined;
 	/** 人设文件目录（缺省 ~/.as-one/personas；文件库里的相对名落这里）。 */
@@ -153,79 +119,32 @@ export interface BindingPromptOptions {
 }
 
 /**
- * 模式 → 设置页「模式说明」键（用户 2026-12-01 定案）。
+ * 绑定级两段提示词前缀（用户 2026-11-30 定案：模式说明 + 人设卡，独立可配）。
  *
- * 2026-12-02 修复（task-52，用户 m17388 截图）：这里曾直接拼 `bot.mode.${mode}.desc`，
- * 而 BotBindMode 的值是 group-assistant / personal-assistant，拼出
- * `bot.mode.group-assistant.desc` / `bot.mode.personal-assistant.desc` ——
- * 设置页（panel/constants.ts）与 DB 实际写的是 `bot.mode.assistant.desc` /
- * `bot.mode.super.desc`，用户配置永远读不到、一直回落内置默认。
- * 与 modePersonaKeyOf 同口径特判；设置页键名不动，以它为准。
- */
-export function modeDescKeyOf(mode: BotBindMode): string {
-	if (mode === "group-assistant") return "bot.mode.assistant.desc";
-	if (mode === "personal-assistant") return "bot.mode.super.desc";
-	return `bot.mode.${mode}.desc`;
-}
-
-/** 模式 → 设置页「人设」键（聊天按来源 bot 选键；助理/超级助理按模式分列）。 */
-export function modePersonaKeyOf(mode: BotBindMode, bot: "dsh" | "yunzai" = "dsh"): string {
-	if (mode === "chat") return bot === "yunzai" ? "bot.mhy.persona" : "bot.channel.qqbot.persona";
-	return mode === "group-assistant" ? "bot.mode.assistant.persona" : "bot.mode.super.persona";
-}
-
-/** 人设文件目录：调用方注入优先，缺省 <as-one 根目录>/personas。 */
-function personasDirOf(opts: BindingPromptOptions | undefined): string {
-	const injected = String(opts?.personasDir ?? "").trim();
-	return injected !== "" ? injected : join(asOneHome(), "personas");
-}
-
-/**
- * 模式说明文本（用户 2026-12-01 定案）：`bot.mode.*.desc` 非空优先；
- * 未配置 → 回落内置 DEFAULT_MODE_PROMPTS（保持旧行为）。
- */
-export function modeDescTextOf(mode: BotBindMode, opts?: BindingPromptOptions): string {
-	const raw = String(opts?.settings?.(modeDescKeyOf(mode)) ?? "").trim();
-	return raw !== "" ? raw : (DEFAULT_MODE_PROMPTS[mode] ?? "");
-}
-
-/** 模式人设段落：文件名（含扩展名）→ 内容 → 【人设】段落；未配置/读不到 → 空串。 */
-export function modePersonaPrefixOf(mode: BotBindMode, opts?: BindingPromptOptions): string {
-	const name = String(opts?.settings?.(modePersonaKeyOf(mode, opts?.bot ?? "dsh")) ?? "").trim();
-	if (name === "") return "";
-	return personaPrefixOf(readPromptFile(resolveBindingPath(join(personasDirOf(opts), name))));
-}
-
-/**
- * 绑定级两段提示词前缀（用户 2026-11-30 定案：模式说明 + 人设卡，独立可配；
- * 2026-12-01 修订：模式说明改读 bot.mode.*.desc、人设改读 bot.mhy.persona /
- * bot.mode.assistant.persona / bot.mode.super.persona，绑定级字段仍最高优先）。
+ * 用户 2026-12-04 m25000 定案「移除档位概念，只按绑定会话的预设」：
+ * 模式说明不再按档位读 `bot.mode.*.desc`（设置项已删），只剩两条来源 ——
+ * 绑定 `modePromptPath` 指的文件 → 内置 DEFAULT_MODE_PROMPT。
  *
- * - 模式说明：绑定 modePromptPath 定义时按绑定（undefined=设置页 desc / 内置、
- *   ""=不注入、"mode:<m>"=指定内置、非空=读文件）；未定义 → 设置页 desc → 内置；
+ * - 模式说明：绑定 modePromptPath 定义时按绑定（undefined=内置、""=不注入、
+ *   非空=读文件）；
  * - 人设卡：绑定 personaPath 定义时按绑定（""=不注入、非空=本绑定文件）；
- *   未定义 → 模式人设键（bot.mhy.persona / bot.mode.*.persona）→ 全局默认；
+ *   未定义 → 调用方给出的 personaSegmentOverride → 全局默认；
  * - 两段各自为空则不拼；文件按 mtime 缓存，下一条消息热切换。
  */
 export function bindingPromptPrefixOf(binding: BotBinding, opts?: BindingPromptOptions): string {
-	// undefined 与 "" 语义不同：undefined=继承设置页/内置说明，""=显式不注入模式段。
+	// undefined 与 "" 语义不同：undefined=内置说明，""=显式不注入模式段。
 	const customMode = binding.modePromptPath === undefined ? undefined : String(binding.modePromptPath).trim();
 	const modeText = customMode === undefined
-		? modeDescTextOf(binding.mode, opts)
+		? DEFAULT_MODE_PROMPT
 		: customMode === ""
 			? ""
-			: customMode.startsWith("mode:")
-				? (DEFAULT_MODE_PROMPTS[customMode.slice(5) as BotBindMode] ?? DEFAULT_MODE_PROMPTS[binding.mode] ?? "")
-				: readPromptFile(resolveBindingPath(customMode));
+			: readPromptFile(resolveBindingPath(customMode));
 	const modeSegment = modeText !== "" ? `【模式说明】\n${modeText}\n\n` : "";
 	let personaSegment = "";
 	if (binding.personaPath === undefined) {
 		// 用户 2026-12-01 定案：「完整注入一次」由调用方按会话指纹控制，提供
-		// personaSegmentOverride 时直接采用（空串 = 本次不注入）；未提供才走内部来源。
-		personaSegment =
-			opts?.personaSegmentOverride !== undefined
-				? opts.personaSegmentOverride
-				: modePersonaPrefixOf(binding.mode, opts) || (opts?.globalPersonaPrefix?.() ?? "");
+		// personaSegmentOverride 时直接采用（空串 = 本次不注入）；未提供才走全局默认。
+		personaSegment = opts?.personaSegmentOverride ?? (opts?.globalPersonaPrefix?.() ?? "");
 	} else if (binding.personaPath !== "") {
 		personaSegment = personaPrefixOf(readPromptFile(resolveBindingPath(binding.personaPath)));
 	}
@@ -237,7 +156,6 @@ export interface BotBinding {
 	route: string;
 	/** 文件里写的原值（ID / 前缀 / 标题）。 */
 	session: string;
-	mode: BotBindMode;
 	/**
 	 * 绑定会话的工作区（projcache record.identity.cwd，回退 slug 目录名）。
 	 * 面板显示「工作区短名/标题」用；旧绑定缺省时由 workspaceOfSession 兜底解析。
@@ -248,13 +166,13 @@ export interface BotBinding {
 	/**
 	 * 人设文件（用户 2026-11-30 定案）：缺省 = 继承全局默认人设；"" = 显式不注入；
 	 * 非空 = 本绑定自己的文件（相对名按 ~/.as-one/ 解析，绝对路径原样）。
-	 * 三档模式均可选，运行时按 mtime 缓存读取，下一条消息热切换。
+	 * 运行时按 mtime 缓存读取，下一条消息热切换。
 	 */
 	personaPath?: string;
 	/**
 	 * 模式说明文件（用户 2026-11-30 定案）：undefined = 内置默认模式说明；
-	 * "" = 显式不注入模式段；"mode:<m>" = 指定内置说明；非空 = 文件内容替换内置
-	 * 文案。与人设卡两段独立、各自可编辑。
+	 * "" = 显式不注入模式段；非空 = 文件内容替换内置文案。
+	 * 与人设卡两段独立、各自可编辑。
 	 */
 	modePromptPath?: string;
 }
@@ -292,13 +210,12 @@ export const BINDINGS_TEMPLATE = {
 		"改完保存即生效（按文件修改时间热读，无需重启）。",
 		"route: private:<QQ号> 或 group:<群号>；未列出的聊天不会唤醒任何会话（消息直接丢弃）。",
 		"session: DSH 会话 ID（可写前 8 位以上的唯一前缀）或会话标题；留空 = 该路由静默（未配置，不能唤醒/定时/跨会话，用户 m08493 定案）。",
-		"mode: chat（聊天 / Chat：私聊视为 @ 全部唤醒；群聊需 @ 或命中唤醒词）| group-assistant（助理 / Assistant：群聊需 @ 或命中唤醒词）| personal-assistant（超级助理 / Super Assistant：私聊唤醒、群聊仅 @；旧值 assistant 按此档迁移）。",
+		"唤醒规则：私聊视为 @ 全部唤醒；群聊需 @ 或命中唤醒词；schedule 另计。",
 		"wakeWords / schedule 可选；schedule 支持 \"30m\" 或 { \"every\": \"30m\", \"prompt\": \"...\" }。",
 	],
 	_示例: {
 		route: "private:<QQ号>" /* 如 private:10001 */,
 		session: "session-xxxxxxxx（会话 ID 前缀或标题）",
-		mode: "chat",
 		wakeWords: ["爱莉", "爱莉希雅"],
 		schedule: { every: "30m", prompt: "主动说一句话" },
 	},
@@ -389,7 +306,7 @@ export function normalizeBinding(raw: unknown, index: number): { binding: BotBin
 	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
 		return { binding: null, error: `bindings[${index}] 不是对象` };
 	}
-	const entry = raw as { route?: unknown; session?: unknown; mode?: unknown; workspace?: unknown; wakeWords?: unknown; schedule?: unknown; personaPath?: unknown; modePromptPath?: unknown };
+	const entry = raw as { route?: unknown; session?: unknown; workspace?: unknown; wakeWords?: unknown; schedule?: unknown; personaPath?: unknown; modePromptPath?: unknown };
 	const route = String(entry.route ?? "").trim();
 	const session = String(entry.session ?? "").trim();
 	if (!/^(private|group):.+$/.test(route)) {
@@ -398,12 +315,8 @@ export function normalizeBinding(raw: unknown, index: number): { binding: BotBin
 	// 用户 m08493 定案：session 允许为空 —— 语义 = 该路由未配置/静默（等效于
 	// 没有这一行）：不能唤醒、不能定时、不能跨会话。运行期所有消费方按
 	// resolveSessionRef("") === "" 判未绑定，无需特判。
-	// 三档解析：旧 'assistant' 迁移为 personal-assistant；其余未知值落回 chat（聊天档）。
-	const modeRaw = String(entry.mode ?? "").trim();
-	const mode: BotBindMode =
-		modeRaw === "group-assistant" || modeRaw === "personal-assistant" || modeRaw === "assistant"
-			? modeRaw === "assistant" ? "personal-assistant" : modeRaw as BotBindMode
-			: "chat";
+	// 用户 2026-12-04 m25000 定案移除档位：旧文件里的 `mode` 字段直接忽略（不再读出），
+	// 这样用户现存的 bot-bindings.json 不必手工清理也能照常加载。
 	const workspace = typeof entry.workspace === "string" ? entry.workspace.trim() : "";
 	const wakeWords = parseWakeWords(entry.wakeWords);
 	// 人设/模式说明文件名（用户 2026-11-30 定案）：只接受纯文件名 ——
@@ -429,7 +342,6 @@ export function normalizeBinding(raw: unknown, index: number): { binding: BotBin
 		binding: {
 			route,
 			session,
-			mode,
 			...(workspace !== "" ? { workspace } : {}),
 			wakeWords,
 			schedule,
@@ -505,11 +417,84 @@ export function bindingFor(bindings: BotBinding[], route: string): BotBinding | 
 }
 
 /**
- * 聊天档唤醒语义：chat 与 group-assistant 共用 bot-chat 行的群唤醒规则
- * （群聊 @ 或命中唤醒词 + 定时唤醒）；personal-assistant 走 bot-assistant 行。
+ * 写一条绑定（用户 2026-12-04 m25000 定案「未绑定自动建会话」用；
+ * task-103 B 项起也是 `/绑定` 指令的唯一写入口）。
+ *
+ * 语义是 **upsert**：
+ * - 同 route 的旧行**保留其已有字段**（wakeWords / schedule / personaPath /
+ *   modePromptPath / workspace …），只把 `session` 换成新值 —— 重新绑定会话不该
+ *   顺手清掉用户给这条路由配的唤醒词与定时任务；
+ * - 新 route 写最小完整行 `{route, session, wakeWords: [], schedule: null}`
+ *   （与模板同形，缺省值显式落地，避免读的时候靠 normalize 兜底）；
+ * - 其它行与文档里 `_说明`/`_示例` 等字段原样保留（按原始行对象写回，不做
+ *   normalizeBinding 重写，避免把用户手写的扩展字段洗掉）；
+ * - 写成功清空加载缓存，下一条消息立刻读到。
+ *
+ * 失败（读不出/解析不了/写不进）一律如实返回 error，由调用方降级——
+ * **绝不**在解析失败时用空表覆盖，那样会丢掉用户全部绑定。
  */
-export function isChatWakeMode(mode: BotBindMode): boolean {
-	return mode === "chat" || mode === "group-assistant";
+export function upsertBinding(
+	route: string,
+	sessionId: string,
+	env: NodeJS.ProcessEnv = process.env,
+): { ok: boolean; error?: string } {
+	const key = String(route ?? "").trim();
+	const session = String(sessionId ?? "").trim();
+	if (!/^(private|group):.+$/.test(key)) return { ok: false, error: `route 无效：${key}` };
+	if (session === "") return { ok: false, error: "session 不能为空" };
+	const file = bindingsFilePath(env);
+	let doc: Record<string, unknown> = { ...BINDINGS_TEMPLATE };
+	if (existsSync(file)) {
+		try {
+			const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
+			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+				doc = { ...(parsed as Record<string, unknown>) };
+			} else {
+				return { ok: false, error: `绑定表结构不是对象，未写入 ${file}` };
+			}
+		} catch (err) {
+			return { ok: false, error: `绑定表解析失败（不覆盖）：${(err as Error).message}` };
+		}
+	}
+	const rows = Array.isArray(doc.bindings)
+		? (doc.bindings as unknown[]).filter((row): row is Record<string, unknown> => !!row && typeof row === "object" && !Array.isArray(row))
+		: [];
+	const kept: Array<Record<string, unknown>> = [];
+	/** 同 route 的旧行：保留它的字段，只换 session（见上面「不清掉唤醒词」注释）。 */
+	let previous: Record<string, unknown> | undefined;
+	for (const row of rows) {
+		if (String(row.route ?? "").trim() === key) {
+			previous ??= row;
+			continue;
+		}
+		kept.push(row);
+	}
+	kept.push({
+		wakeWords: [],
+		schedule: null,
+		...(previous ?? {}),
+		route: key,
+		session,
+	});
+	try {
+		mkdirSync(dirname(file), { recursive: true });
+		writeFileSync(file, `${JSON.stringify({ ...doc, bindings: kept }, null, 2)}\n`, "utf8");
+		invalidateBindingsCache();
+		return { ok: true };
+	} catch (err) {
+		return { ok: false, error: `绑定表写入失败：${(err as Error).message}` };
+	}
+}
+
+/**
+ * 聊天唤醒语义：用户 2026-12-04 m25000 定案移除档位后，所有绑定都走同一套
+ * 唤醒规则 —— 私聊视为 @ 全部唤醒；群聊需 @ 或命中唤醒词；定时唤醒另计。
+ *
+ * 本函数保留为「只有一个答案」的显式说明位（调用方仍在用），避免将来有人
+ * 误以为漏写了档位分支；返回常量 true。
+ */
+export function isChatWakeMode(): boolean {
+	return true;
 }
 
 /** 会话 id / 前缀 / 标题解析缓存（按 DSH_HOME 分键，30 秒）。 */
@@ -666,6 +651,31 @@ export function searchSessions(
 	}
 	out.sort((a, b) => a.rank - b.rank);
 	return out.slice(0, Math.max(1, Math.min(100, limit))).map(({ id, title, workspace }) => ({ id, title, workspace }));
+}
+
+/**
+ * 全部会话（task-102 B 项，用户 m25000 定案 `/list` 用）。
+ *
+ * 与 {@link searchSessions} 的差别：那个按标题/ID **匹配**查询串，空串返回空表；
+ * `/list` 要的是「全部」，所以这里直接投影索引（同一份 30 秒缓存，不发网络）。
+ * 有标题的按标题排序（无标题的按 id 排到末尾），保证分页顺序稳定 ——
+ * 否则同一批会话每次 /list 顺序不同，用户翻页会看到重复/遗漏。
+ */
+export function listAllSessions(env: NodeJS.ProcessEnv = process.env): SessionSummary[] {
+	refreshSessionIndex(env);
+	const out: SessionSummary[] = [];
+	for (const id of resolveCache.ids) {
+		const title = resolveCache.titles.get(id) ?? "";
+		out.push({ id, title, workspace: resolveCache.workspaces.get(id) ?? "" });
+	}
+	out.sort((a, b) => {
+		const at = a.title.trim();
+		const bt = b.title.trim();
+		if (at !== "" && bt === "") return -1;
+		if (at === "" && bt !== "") return 1;
+		return at !== bt ? at.localeCompare(bt) : a.id.localeCompare(b.id);
+	});
+	return out;
 }
 
 /**

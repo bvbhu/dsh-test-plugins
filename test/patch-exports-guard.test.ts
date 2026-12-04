@@ -41,9 +41,9 @@ describe("cordis.patch.yml ↔ package.json exports ↔ lib/ 产物一致性（�
 
 	it("解析到 patch 行（防止正则失配时测试空跑）", () => {
 		expect(rows.length).toBeGreaterThan(0);
-		// 定案根因涉及的两行必须在覆盖范围内。
+		// 定案根因涉及的两行必须在覆盖范围内（bot-mode-policy 已按 m25000 删档位移除）。
 		expect(rows.map((r) => r.sub)).toContain("bot-persona");
-		expect(rows.map((r) => r.sub)).toContain("bot-mode-policy");
+		expect(rows.map((r) => r.sub)).toContain("bot-chat");
 	});
 
 	for (const { id, sub } of rows) {

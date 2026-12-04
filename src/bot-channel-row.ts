@@ -32,9 +32,9 @@ import type { Context } from "./context-types.js";
 import type { AsOneCoreService } from "./core-service.js";
 
 import { MiniWebSocket } from "./bot-ws-client.js";
-import { ensureCommandPanels } from "./bot-command-panel.js";
-import type { CommandPanelSyncResult } from "./bot-command-panel.js";
-import { QQBOT_PANEL_SCOPES } from "./bot-qqbot-protocol.js";
+import { ensureGatewayMenu, deleteManagedPanels } from "./bot-menu.js";
+import type { MenuSyncResult } from "./bot-menu.js";
+import { clipPanelText } from "./bot-qqbot-protocol.js";
 import {
   buildHeartbeat,
   buildIdentify,
@@ -103,7 +103,6 @@ import {
 } from "@as-one/core/src/bot-identity.js";
 import {
   buildGroupBindConfirmText,
-  buildGroupNotifyConfirmText,
   frameRoute,
   GROUP_BIND_CONFIRM_TTL_MS,
   isBindingCredentialValid,
@@ -120,14 +119,15 @@ import {
   BINDINGS_ENV,
   bindingsFilePath,
   chatKeyOf,
-  invalidateBindingsCache,
   isSubagentSession,
+  listAllSessions,
   loadBindings,
   parseBindings,
   searchSessions,
   sessionTitleOf,
+  upsertBinding,
 } from "./bot-bindings.js";
-import type { BotBindMode } from "./bot-bindings.js";
+import type { BindingCommand } from "./bot-notify-binding.js";
 
 export const name = "as-one-bot-channel";
 export const inject = ["webServer", "asOneCore"];
@@ -225,12 +225,12 @@ export function resolveQqbotCredential(db: {
 }
 
 // ---------------------------------------------------------------------------
-// 指令面板同步（task-71 B 项，用户 m19811 定案：QQ 客户端要能「看见」指令）
+// 自定义菜单同步（task-102 G 项，用户 m25000 定案：**取代指令面板**）
 //
-// 纯逻辑在 bot-command-panel.ts（可单测、不依赖宿主）；这里只负责把「凭据 +
-// access_token + 绑定表 + 标题」这三样宿主侧才有东西接上去，窄投影成
-// `syncCommandPanels()` 挂到 asOneBotChannel，让 bot-notify 行的路由调用。
-// 面板是平台侧状态：失败只 warn，绝不影响消息收发与指令解析。
+// 纯逻辑在 bot-menu.ts（可单测、不依赖宿主）；这里只负责把「凭据 + access_token +
+// 绑定表指纹」这些宿主侧才有的东西接上去，窄投影成 `syncBotMenu()` 挂到
+// asOneBotChannel，让 bot-notify 行的路由与面板调用。
+// 菜单是平台侧状态：失败只 warn，绝不影响消息收发与指令解析。
 // ---------------------------------------------------------------------------
 
 /** 绑定表指纹（mtime+size）：文件不存在返回空串（= 强制重写一次）。 */
@@ -245,13 +245,18 @@ function bindingsFingerprint(): string {
   }
 }
 
-/** 绑定表投影（给面板用；读不到当空表，不抛）。 */
-function panelBindings(): Array<{ route: string; session: string; mode?: string }> {
+/**
+ * 自定义菜单上次写成功时的指纹（task-102 G 项）。
+ * 纯 bot_setting 键，不进 panel/constants.ts 的可见设置项（开发者侧记账，不面向用户）。
+ */
+const MENU_FP_SETTING_KEY = "bot.menu.fingerprint";
+
+/** 绑定表投影（给面板/菜单派生用；读不到当空表，不抛）。 */
+function panelBindings(): Array<{ route: string; session: string }> {
   try {
     return loadBindings().bindings.map((b) => ({
       route: String(b.route ?? ""),
       session: String(b.session ?? ""),
-      ...(b.mode ? { mode: String(b.mode) } : {}),
     }));
   } catch {
     return [];
@@ -806,33 +811,20 @@ export function apply(ctx: Context): void {
         const override = String(process.env[BINDINGS_ENV] ?? "").trim();
         return override !== "" ? override : join(asOneHome(process.env), "bot-bindings.json");
       };
-      const writeBindings = (routeKey: string, sessionId: string | null, mode: BotBindMode = "chat"): void => {
-        try {
-          const file = bindingsPath();
-          let raw: unknown = {};
-          try {
-            raw = JSON.parse(readFileSync(file, "utf8")) as unknown;
-          } catch { /* 不存在/格式坏：重建最小文档 */ }
-          const parsed = parseBindings(raw);
-          const list = parsed.bindings.filter((b) => b.route !== routeKey);
-          if (sessionId !== null && sessionId !== "") {
-            list.push({
-              route: routeKey,
-              session: sessionId,
-              // batch5 §E2（用户 2026-12-01 定案）：默认模式按绑定场景定，
-              // 不再硬编码 "chat"：主人私聊 → personal-assistant；
-              // 他人私聊 / 群（经主人确认）→ group-assistant。
-              mode,
-              wakeWords: [],
-              schedule: null,
-            });
-          }
-          writeFileSync(file, JSON.stringify({ ...(raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}), bindings: list }, null, 2), "utf8");
-          invalidateBindingsCache();
-        } catch (err) {
-          ctx.logger?.warn?.(
-            `[as-one] 指令绑定写 bindings 失败：${err instanceof Error ? err.message : String(err)}`,
-          );
+      /**
+       * 写一条绑定（task-103 B 项：收敛到 bot-bindings 的 `upsertBinding`）。
+       *
+       * 语义与原私有实现对齐，且**不退化**：
+       * - 只改目标 route，其它绑定行与它们的手写扩展字段（wakeWords/schedule/…）原样保留；
+       * - 解析失败**拒绝写入**并保留原文件（原来手搓 JSON 那版会静默重建文档，
+       *   一次坏的手写 JSON 就把用户整张绑定表洗掉）；
+       * - 写成功由 `upsertBinding` 内部 `invalidateBindingsCache()`。
+       * 失败只 warn，不让指令回执中断。
+       */
+      const writeBindings = (routeKey: string, sessionId: string): void => {
+        const result = upsertBinding(routeKey, sessionId, process.env);
+        if (!result.ok) {
+          ctx.logger?.warn?.(`[as-one] 指令绑定写 bindings 失败：${result.error ?? "未知原因"}`);
         }
       };
       const parseBindingsSafe = (): Array<{ route: string; session: string }> => {
@@ -913,6 +905,121 @@ export function apply(ctx: Context): void {
         }
         return false;
       };
+      /** 指令名（回执用中文名，群聊限制文案：「⛔ /列表 仅限私聊使用」）。 */
+      const commandWordOf = (cmd: BindingCommand): string => {
+        switch (cmd.kind) {
+          case "summary":
+            return "总结";
+          case "list":
+            return "列表";
+          case "deliver":
+            return "投递";
+          case "notify":
+            return "通知";
+          case "bind":
+            return "绑定";
+          default:
+            return "该指令";
+        }
+      };
+      /**
+       * `/list` 按钮卡片（task-102 B 项，用户 m25000 定案）。
+       *
+       * 排版契约（用户定案「每页 4 个会话，一行一个」）：
+       * - 每个会话占**一行**，行内两个按钮：`[标题（=获取总结）]` `[投递]`；
+       * - 最后一行 `[上一页]` `[下一页]`；
+       * - 合计最多 5 行（QQ 键盘单行 ≤5 按钮、最多 5 行）。
+       * - 每页 4 条 → 4 行会话 + 1 行翻页 = 5 行，正好顶满。
+       *
+       * 按钮 `action.data` 直接是内部指令文本：`/总结 <id>` / `/投递 <id>` / `/list <page>`。
+       * 官方对按钮 label 没有硬限制，但太长会撑破气泡，这里截到 18 个显示宽度。
+       */
+      const SESSION_PAGE_SIZE = 4;
+      /** 按钮 label 的显示宽度上限（中文按 2 算；太长的标题让按钮撑破气泡）。 */
+      const BUTTON_LABEL_MAX = 18;
+      const clipLabel = (text: string): string => clipPanelText(text, BUTTON_LABEL_MAX);
+      const sendSessionListCard = (route: { kind: "private" | "group"; id: string }, page: number): void => {
+        let sessions: Array<{ id: string; title: string }> = [];
+        try {
+          // 「全部非子代理会话」：searchSessions("") 返回空（它按标题/ID 匹配），
+          // 这里改用索引全量 —— 复用 searchSessions 的同一份缓存，传空串拿不到，
+          // 所以按 projcache 目录扫一遍标题。见 listAllSessions()。
+          sessions = listAllSessions().filter((s) => !isSubagentSession(s.id));
+        } catch (err) {
+          ctx.logger?.warn?.("[as-one] /list 读取会话列表失败:", err);
+          commandReply(route, "❌ 读取会话列表失败，请查看日志");
+          return;
+        }
+        if (sessions.length === 0) {
+          commandReply(route, "当前没有可用会话");
+          return;
+        }
+        const totalPages = Math.max(1, Math.ceil(sessions.length / SESSION_PAGE_SIZE));
+        const safePage = Math.min(Math.max(1, page), totalPages);
+        const slice = sessions.slice((safePage - 1) * SESSION_PAGE_SIZE, safePage * SESSION_PAGE_SIZE);
+        const buttons: Array<{ id: string; label: string; data: string; style?: 0 | 1 }> = [];
+        for (const s of slice) {
+          const title = (s.title || s.id.slice(0, 8)).trim();
+          buttons.push({
+            id: `sum-${s.id}`.slice(0, 40),
+            label: clipLabel(title),
+            data: `/总结 ${s.id}`,
+            style: 1,
+          });
+          buttons.push({
+            id: `deliver-${s.id}`.slice(0, 40),
+            label: "投递",
+            data: `/投递 ${s.id}`,
+          });
+        }
+        // 翻页行：只在有多页时给（单页时按钮点了没意义，还会误导）。
+        if (totalPages > 1) {
+          if (safePage > 1) {
+            buttons.push({ id: "prev", label: "上一页", data: `/list ${safePage - 1}` });
+          }
+          if (safePage < totalPages) {
+            buttons.push({ id: "next", label: "下一页", data: `/list ${safePage + 1}` });
+          }
+        }
+        const head = `📋 会话列表（第 ${safePage}/${totalPages} 页，共 ${sessions.length} 个）`;
+        const bot = channel;
+        if (!bot?.sendWithButtons) {
+          // 通道不支持按钮（老装配/测试宿主）：退化成纯文本列表，绝不静默。
+          const lines = slice.map((s, i) => `${(safePage - 1) * SESSION_PAGE_SIZE + i + 1}. ${clipLabel(s.title || s.id)}`);
+          commandReply(route, `${head}\n${lines.join("\n")}\n（当前通道不支持按钮，请用 /总结 <session id>）`);
+          return;
+        }
+        void Promise.resolve()
+          .then(() => bot.sendWithButtons!(route, head, buttons))
+          .catch((err: unknown) => {
+            ctx.logger?.warn?.("[as-one] /list 按钮卡片发送失败:", err);
+            commandReply(route, `❌ 会话列表卡片发送失败：${err instanceof Error ? err.message : String(err)}`);
+          });
+      };
+      /**
+       * 一次性投递模式（task-102 C 项，用户 m25000 定案）：`/投递 <sessionId>` 之后
+       * 的**下一条**消息转进该会话，**结果不自动回**（要看结果用 /总结）。
+       * - 只对当前 route 生效；
+       * - 5 分钟未投递自动失效（避免隔天发一句话莫名进了某个会话）；
+       * - 再次 /投递 直接覆盖。
+       */
+      interface DeliverModeEntry {
+        sessionId: string;
+        expiresAt: number;
+      }
+      const deliverMode = new Map<string, DeliverModeEntry>();
+      /** 投递模式有效期（用户定案「如 5 分钟未投递」）。 */
+      const DELIVER_MODE_TTL_MS = 5 * 60_000;
+      const enterDeliverMode = (routeKey: string, sessionId: string): void => {
+        deliverMode.set(routeKey, { sessionId, expiresAt: Date.now() + DELIVER_MODE_TTL_MS });
+      };
+      /** 取当前 route 的投递目标（过期即清掉），没有则空串。 */
+      const takeDeliverTarget = (routeKey: string): string => {
+        const entry = deliverMode.get(routeKey);
+        if (entry === undefined) return "";
+        deliverMode.delete(routeKey); // 一次性：取走即失效
+        return entry.expiresAt > Date.now() ? entry.sessionId : "";
+      };
       /**
        * 待确认的群绑定请求（batch5 §A1）：进程内 Map（5 分钟短命，不落库）。
        * 键 = group_openid；同一群重复发起会覆盖（旧定时器清掉）。
@@ -920,9 +1027,13 @@ export function apply(ctx: Context): void {
       interface PendingGroupBind {
         /**
          * 用户 m20822 定案：同一张待确认表服务两种意图，不另开并行表。
-         * session = 绑会话（原语义）；notifyOn/notifyOff = 群通知目标增删。
+         * session = 绑会话（原语义）。
+         *
+         * task-102 E 项：`notifyOn/notifyOff` 两个意图**已删除** —— 群里的
+         * `/通知 开|关` 被群聊限制拦住（群只留 /绑定），通知开关改由自定义菜单
+         * switch 直接写（见 handleMenuSwitch，不需要主人确认）。
          */
-        intent: "session" | "notifyOn" | "notifyOff";
+        intent: "session";
         sessionId: string;
         actorId: string;
         expiresAt: number;
@@ -992,40 +1103,164 @@ export function apply(ctx: Context): void {
           replyOwnerReceipt(`❌ 已拒绝群请求（群 ${groupTail}）`);
           return true;
         }
-        if (picked.intent !== "session") {
-          // 用户 m20822 定案：/通知 走同一张待确认表，只改通知目标、不碰绑定表。
-          const targets = readNotifyTargetsRaw();
-          const exists = targets.some((t) => t.kind === "group" && t.id === pickedKey);
-          if (picked.intent === "notifyOn" && !exists) targets.push({ kind: "group", id: pickedKey });
-          if (picked.intent === "notifyOff") {
-            const next = targets.filter((t) => !(t.kind === "group" && t.id === pickedKey));
-            if (next.length === targets.length) {
-              // 本来就不在列表里：明确回报，绝不静默成功。
-              commandReply(groupRoute, "⚠️ 本群当前不在通知目标里");
-              replyOwnerReceipt(`⚠️ 群 ${groupTail} 当前不在通知目标里`);
-              return true;
-            }
-            targets.length = 0;
-            targets.push(...next);
+        // task-102 E 项：待确认表只剩「绑会话」一种意图，通知目标增删的
+        // notifyOn/notifyOff 分支已随 /通知 开|关 一起删除。
+        writeBindings(chatKeyOf("group", pickedKey), picked.sessionId);
+        commandReply(groupRoute, `✅ 已绑定会话：${sessionLabelOf(picked.sessionId)}（消息会直接转发到该会话）`);
+        replyOwnerReceipt(`✅ 群绑定成功：${sessionLabelOf(picked.sessionId)}（群 ${groupTail}）`);
+        return true;
+      };
+      /**
+       * 「收到」回执 + 60 秒撤回（task-102 H 项，用户 m25000 定案）。
+       *
+       * 用户原话：收到任意（群里 @ / 私聊）**非指令**消息 → 先回一条「收到」，
+       * 用**被动回复**（`replyTo: "auto"`，群聊也一样，不占主动额度），
+       * 记录回执消息 id，60 秒后 `channel.recall` 撤回；撤回失败只 warn。
+       *
+       * 为什么不 `"none"`：群主动消息会被 QQ 40034105 拒（lead 明确提醒过），
+       * 被动回复挂 inbound msg_id 才走得通。
+       *
+       * 为什么不用 `channel.send`：它返回 void，拿不到回执的消息 id 就没法撤回。
+       * 这里直发一次并解析 id（与 channel.send 同一条路径，只是把 id 带回来），
+       * 完全不改跨行服务契约（别的行正在并行改）。
+       */
+      const ACK_RECALL_DELAY_MS = 60_000;
+      const ACK_TEXT = "收到";
+      /** 直发一条文本并返回 messageId（被动回复优先）；未就绪/失败返回 undefined。 */
+      const sendTextWithReceipt = async (target: BotTarget, text: string): Promise<string | undefined> => {
+        if (!ready || !socket || socket.readyState !== SOCKET_OPEN) return undefined;
+        const reply = resolveReply({ replyTo: "auto" }, inboundKeyOf(target.kind, target.id), ctx.logger);
+        const token = await ensureAccessToken();
+        const body = JSON.stringify(
+          reply.msgId !== undefined
+            ? { msg_type: 0, content: text, msg_id: reply.msgId, msg_seq: reply.seq }
+            : sendBody(text),
+        );
+        const resp = await fetchJson(sendUrl(target), {
+          method: "POST",
+          headers: {
+            Authorization: `QQBot ${token}`,
+            "X-Union-Appid": credential.appId,
+            "Content-Type": "application/json",
+          },
+          body,
+        });
+        parseSendResponse(resp);
+        const id = parseSentMessageId(resp);
+        if (id !== undefined) rememberSent(id);
+        return id;
+      };
+      const ackReceived = async (frame: AsOneBotFrame): Promise<void> => {
+        const route = { kind: frame.messageType, id: String(frame.targetId ?? "") } as const;
+        if (route.id === "") return;
+        let messageId: string | undefined;
+        try {
+          messageId = await sendTextWithReceipt(route, ACK_TEXT);
+        } catch (err) {
+          // 回执失败不静默：warn 一次，消息本身照常投递。
+          ctx.logger?.warn?.("[as-one] 「收到」回执发送失败:", err);
+          return;
+        }
+        if (messageId === undefined) return; // 未就绪/无 id：发不出去或撤不回，直接放弃
+        const timer = setTimeout(() => {
+          void Promise.resolve()
+            .then(() => channel!.recall?.({ ...route }, messageId))
+            .catch((err: unknown) => {
+              // 撤回失败只 warn（官方撤回限 2 分钟，超时/已删都算正常）。
+              ctx.logger?.warn?.("[as-one] 「收到」回执撤回失败:", err);
+            });
+        }, ACK_RECALL_DELAY_MS);
+        timer.unref?.();
+      };
+      /**
+       * 一次性投递（task-102 C 项，用户 m25000 定案）：把消息转进目标会话。
+       *
+       * 与 bot-notify 的 deliverToSession 同一套宿主契约（agent.steer 优先、
+       * followup 兜底、buildUserMessage 形状），但**本行不 import bot-relay**
+       * （行间零互 import 纪律），所以这里只做惰性 ctx.get("agents") + 最小实现。
+       * 结果**不自动回**（用户定案：「要看结果用获取总结或 /总结」）。
+       */
+      const deliverToSession = (sessionId: string, text: string, frame: AsOneBotFrame): void => {
+        const route = { kind: frame.messageType, id: String(frame.targetId ?? "") } as const;
+        const agents = (() => {
+          try {
+            return (ctx as unknown as { get(name: string): unknown }).get("agents") as
+              | { get?(id: string): unknown }
+              | undefined;
+          } catch {
+            return undefined;
           }
-          // writeSetting 内部吞错，这里先记下是否真的写进去：失败要大声报错。
-          const before = readSetting(NOTIFY_TARGETS_SETTING_KEY);
-          writeNotifyTargets(targets);
-          const after = readSetting(NOTIFY_TARGETS_SETTING_KEY);
-          const verb = picked.intent === "notifyOn" ? "登记" : "移除";
-          if (after !== renderNotifyTargets(targets) && before === after) {
-            commandReply(groupRoute, `❌ ${verb}通知目标失败（写库失败，请查看日志）`);
-            replyOwnerReceipt(`❌ 群 ${groupTail} ${verb}通知目标失败（写库失败，请查看日志）`);
-            ctx.logger?.warn?.(`[as-one] 群通知目标${verb}失败：写库未生效`);
-            return true;
+        })();
+        const entry = agents?.get?.(sessionId);
+        const agent = (entry && typeof entry === "object" && "agent" in (entry as Record<string, unknown>)
+          ? (entry as { agent?: unknown }).agent
+          : entry) as Record<string, unknown> | undefined;
+        if (!agent || typeof agent !== "object") {
+          commandReply(route, `⚠️ 会话「${sessionLabelOf(sessionId)}」现在没打开，投不进去：先在 DSH 里打开它再投递`);
+          return;
+        }
+        // 宿主校验要求 user/message 事件带 id + role=user（bot-relay 的注释记录过这个坑），
+        // 所以这里手工拼同样的形状，不 import 那个模块。
+        const message = {
+          id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+          role: "user" as const,
+          content: [{ type: "text" as const, text }],
+          source: { kind: "user" as const },
+        };
+        try {
+          // steer 优先（打断当前回合、立刻进上下文）；不支持则 followup（排队）。
+          const steer = agent.steer;
+          if (typeof steer === "function") {
+            (steer as (m: unknown) => unknown).call(agent, message);
+          } else if (typeof agent.followup === "function") {
+            (agent.followup as (m: unknown) => unknown).call(agent, message);
+          } else {
+            throw new Error("该会话不接受输入（steer/followup 都不可用）");
           }
-          commandReply(groupRoute, `✅ 已${verb}本群通知目标`);
-          replyOwnerReceipt(`✅ 群 ${groupTail} 通知目标已${verb}`);
+          commandReply(route, `📮 已投递到「${sessionLabelOf(sessionId)}」（结果不自动回，看结果请用 /总结）`);
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : String(err);
+          ctx.logger?.warn?.(`[as-one] /投递 失败（${sessionId}）:`, reason);
+          commandReply(route, `❌ 投递失败：${reason.slice(0, 120)}`);
+        }
+      };
+      /**
+       * 自定义菜单 switch 回传处理（task-102 F/G 项，用户 m25000 定案）。
+       *
+       * 官方语义：用户在菜单里切换 `notify` 开关后，QQ 会**发一条消息**，
+       * `message_scene.ext` 里带 `notify=1`（开启）；**关闭时不携带**。
+       * 因此 `frame.switches` 存在 = 这是开关事件，`frame.notify` 就是目标状态。
+       *
+       * 写入范围：**当前 route 的通知目标**（私聊 = 该用户；群 = 该群）。
+       * 群里开关不需要主人确认——菜单是平台级、只对自己那条会话生效，
+       * 与 `/绑定` 那种改全局绑定的写操作不同（用户 m25000 定案「通知开关只用菜单」）。
+       *
+       * 返回 true = 本帧已消费（不再进 LLM，也不发「收到」）。
+       */
+      const handleMenuSwitch = (frame: AsOneBotFrame): boolean => {
+        if (frame.switches === undefined) return false;
+        const kind = frame.messageType;
+        const id = String(frame.targetId ?? "");
+        if (id === "") return false;
+        const want = frame.notify === true;
+        const route = { kind, id } as const;
+        const targets = readNotifyTargetsRaw();
+        const inList = targets.some((t) => t.kind === kind && t.id === id);
+        if (want === inList) {
+          // 幂等：状态没变就只回一句确认，不重复写库（菜单重复点击很常见）。
+          commandReply(route, `✅ 通知已${want ? "开启" : "关闭"}（当前聊天）`);
           return true;
         }
-        writeBindings(chatKeyOf("group", pickedKey), picked.sessionId, "group-assistant");
-        commandReply(groupRoute, `✅ 已绑定会话：${sessionLabelOf(picked.sessionId)}（消息会直接转发到该会话）`);
-        replyOwnerReceipt(`✅ 群绑定成功：${sessionLabelOf(picked.sessionId)}（群 ${groupTail}，档位：群助理）`);
+        const next = want ? [...targets, { kind, id }] : targets.filter((t) => !(t.kind === kind && t.id === id));
+        const before = readSetting(NOTIFY_TARGETS_SETTING_KEY);
+        writeNotifyTargets(next);
+        const after = readSetting(NOTIFY_TARGETS_SETTING_KEY);
+        if (before === after && after !== renderNotifyTargets(next)) {
+          ctx.logger?.warn?.("[as-one] 菜单开关写通知目标失败：写库未生效");
+          commandReply(route, "❌ 通知开关写库失败，请查看日志");
+          return true;
+        }
+        commandReply(route, `✅ 已${want ? "开启" : "关闭"}当前聊天的通知`);
         return true;
       };
       /**
@@ -1034,13 +1269,16 @@ export function apply(ctx: Context): void {
        * | 指令               | 私聊                    | 群聊                                   |
        * | ------------------ | ----------------------- | -------------------------------------- |
        * | /总结              | 主人可用                | **禁止**（member_openid 与主人不同源） |
+       * | /list [页]         | 主人可用（按钮卡片）    | **禁止**                               |
+       * | /投递 <session>    | 主人可用（一次性）      | **禁止**                               |
        * | /绑定 <session>    | 主人可用                | 主人私聊确认后执行                     |
        * | /绑定（不带参）    | 提示用法                | 提示用法（纯提示，不写状态）           |
-       * | /通知 开/关        | 主人可用                | 主人私聊确认后执行                     |
-       * | /通知（查看）      | 任何人（只读、脱敏）    | 任何人（只读、脱敏）                   |
+       * | /通知（只读查看）  | 任何人（脱敏）          | 任何人（脱敏）                         |
+       * | /通知 开/关        | **已停用**（改菜单）    | **已停用**（改菜单）                   |
        *
-       * 群内写 bot_setting / bot-bindings / notify.targets 的路径必须走
-       * pendingGroupBinds 主人确认；只读指令不在此列。
+       * task-102（用户 m25000 定案）：群里**只允许 /绑定**，其余指令在函数开头统一拦截。
+       * 群内写 bot_setting / bot-bindings 的路径必须走 pendingGroupBinds 主人确认；
+       * 通知开关改由自定义菜单 switch 回传（见 handleMenuSwitch，无需确认）。
        */
       const handleBindingCommand = (frame: AsOneBotFrame): boolean => {
         const group = frame.messageType === "group";
@@ -1058,6 +1296,43 @@ export function apply(ctx: Context): void {
         // 主人身份永远按「人」算 = 发指令者的 openid（frame.userId）；群聊里那是
         // member_openid，不是 group_openid。路由登记仍用 route id（群=group_openid）。
         const actorId = String(frame.userId || frame.targetId || "");
+
+        /**
+         * 群聊指令收敛（task-102 A 项，用户 m25000 定案）：
+         * **群里只允许 `/绑定 <session>`**，其余指令一律回不可用说明。
+         * 这里放在最前面统一拦截 —— 各分支内部原本的「仅限私聊」判断保留（双保险），
+         * 但新指令（/list、/投递）不必再各写一遍。
+         */
+        if (group && cmd.kind !== "bind") {
+          commandReply(route, `⛔ /${commandWordOf(cmd)} 仅限私聊使用，群聊只支持 /绑定 <session id>`);
+          return true;
+        }
+
+        // /list（task-102 B 项，用户 m25000 定案）：私聊按钮卡片列举会话。
+        if (cmd.kind === "list") {
+          if (ownerOpenId() === "" || !isOwner(actorId)) {
+            commandReply(route, "⛔ 仅主人可操作");
+            return true;
+          }
+          sendSessionListCard(route, cmd.page);
+          return true;
+        }
+
+        // /投递（task-102 C 项，用户 m25000 定案）：进入一次性投递模式。
+        if (cmd.kind === "deliver") {
+          if (ownerOpenId() === "" || !isOwner(actorId)) {
+            commandReply(route, "⛔ 仅主人可操作");
+            return true;
+          }
+          const target = cmd.sessionRef.trim();
+          if (target === "" || !exactSessionId(target)) {
+            commandReply(route, "⚠️ 未找到该完整 session id");
+            return true;
+          }
+          enterDeliverMode(routeKey, target);
+          commandReply(route, `📮 下一条消息将投递到「${sessionLabelOf(target)}」（只转发，结果不自动回）`);
+          return true;
+        }
 
         // /总结（用户 2026-12-03 08:20 定案）：Markdown 渲染成图片；
         // 用户 2026-12-03 08:34 定案：**不做文本回落，全部大声失败**（错误含真实原因）。
@@ -1188,8 +1463,13 @@ export function apply(ctx: Context): void {
         }
         /**
          * 用户 m20822 定案：会话绑定与通知目标彻底解耦。
-         * `/通知` 只改 bot.notify.targets；群里同样走 pendingGroupBinds 那张表
-         * （加 intent 区分），绝不并行开第二张。
+         * `/通知` 只读查看通知目标。
+         *
+         * **task-102 E 项（用户 m25000 定案）：删除 `/通知 开|关` 的写入路径。**
+         * 开关写入改为「自定义菜单 switch」（`message_scene.ext` 回传 `notify=1`，
+         * 见 bot-qqbot-protocol 的 parseSceneExt 与下方 handleMenuSwitch）。
+         * 老用户手打 `开`/`关` 仍解析出来（不静默当聊天），但一律回「请用菜单开关」，
+         * 绝不写库 —— 两条真源会打架。
          */
         if (cmd.kind === "notify") {
           const targets = readNotifyTargetsRaw();
@@ -1199,76 +1479,21 @@ export function apply(ctx: Context): void {
             openid.length > 8 ? `${openid.slice(0, 4)}…${openid.slice(-4)}` : openid;
           if (cmd.action === "list") {
             const list = targets.map((t) => `${t.kind === "group" ? "群" : "私聊"} ${mask(t.id)}`).join("、");
-            // 用户 m23000：群里只读查看保持开放（openid 已脱敏），但要明确告诉
-            // 群成员「改状态」必须走确认流程，避免把查看回执误当权限授权。
-            const groupHint = group ? "（群内修改请用 /通知 开/关，需主人确认）" : "";
             commandReply(
               route,
-              `📋 通知目标：${targets.length} 个（${list || "无"}）；当前聊天${inList ? "在内" : "不在内"}${groupHint}`,
+              `📋 通知目标：${targets.length} 个（${list || "无"}）；当前聊天${inList ? "在内" : "不在内"}` +
+                "（开关请用输入框上方的「接收通知」菜单）",
             );
             return true;
           }
-          // 私聊只有主人能写；别人的私聊目标根本不可能存在。
-          if (!group && !isOwner(actorId)) {
-            commandReply(route, "⛔ 仅主人可操作");
-            return true;
-          }
-          if (group) {
-            const ownerId = ownerOpenId();
-            if (ownerId === "") {
-              commandReply(route, "⚠️ 主人未绑定，无法发起通知目标确认（请先在私聊发 /绑定 <凭证> 认主）");
-              return true;
-            }
-            const prev = pendingGroupBinds.get(id);
-            if (prev) clearTimeout(prev.timer);
-            const intent = cmd.action === "on" ? "notifyOn" : "notifyOff";
-            const entry: PendingGroupBind = {
-              intent,
-              sessionId: "",
-              actorId,
-              expiresAt: Date.now() + GROUP_BIND_CONFIRM_TTL_MS,
-              createdAt: Date.now(),
-              groupMsgId: frame.messageId,
-              timer: setTimeout(() => {
-                const cur = pendingGroupBinds.get(id);
-                if (cur !== entry) return;
-                pendingGroupBinds.delete(id);
-                commandReply({ kind: "group", id }, "⏰ 确认超时，通知目标请求已失效，请重新发送 /通知");
-              }, GROUP_BIND_CONFIRM_TTL_MS),
-            };
-            entry.timer.unref?.();
-            pendingGroupBinds.set(id, entry);
-            sendGroupConfirm(
-              route,
-              ownerId,
-              buildGroupNotifyConfirmText(id, cmd.action),
-              "⏳ 已向主人发送确认请求（5 分钟内有效）",
-            );
-            return true;
-          }
-          if (cmd.action === "on" && !inList) targets.push({ kind, id });
-          if (cmd.action === "off") {
-            const next = targets.filter((t) => !(t.kind === kind && t.id === id));
-            if (next.length === targets.length) {
-              commandReply(route, "⚠️ 当前聊天不在通知目标里");
-              return true;
-            }
-            targets.length = 0;
-            targets.push(...next);
-          }
-          const before = readSetting(NOTIFY_TARGETS_SETTING_KEY);
-          writeNotifyTargets(targets);
-          const after = readSetting(NOTIFY_TARGETS_SETTING_KEY);
-          if (before === after && after !== renderNotifyTargets(targets)) {
-            ctx.logger?.warn?.("[as-one] /通知 写通知目标失败：写库未生效");
-            commandReply(route, "❌ 通知目标写库失败，请查看日志");
-            return true;
-          }
-          commandReply(route, `✅ 已${cmd.action === "on" ? "登记" : "移除"}当前聊天通知目标`);
+          // 写入已被菜单 switch 取代：明确拒绝，不做任何写库。
+          commandReply(
+            route,
+            "⚠️ /通知 开/关 已停用：请在输入框上方「接收通知」菜单里切换（菜单开关即时生效）",
+          );
           return true;
         }
-        // batch5 §A1（用户 2026-12-01 晚间定案）：群里 `/绑定` 不再校验发指令者是不是
-        // 主人（member_openid 与私聊 user_openid 不同源，无法判断），改为向主人私聊
+        // batch5 §A1（用户 2026-12-01 晚间定案）：群里 `/绑定` 不再校验发指令者是不是        // 主人（member_openid 与私聊 user_openid 不同源，无法判断），改为向主人私聊
         // 推确认请求；主人回复非拒绝词才写入。已绑定的群拒绝再绑。
         if (group && cmd.kind === "bind") {
           // m20822：只有真要换绑才拦；不带参的 /绑定 现在是纯会话提示，不写目标。
@@ -1372,13 +1597,7 @@ export function apply(ctx: Context): void {
           commandReply(route, "⚠️ 未找到该完整 session id");
           return true;
         }
-        // batch5 §E2：默认模式按场景定（主人私聊 → 超级助理；他人/群 → 助理）。
-        const defaultMode: BotBindMode = group
-          ? "group-assistant"
-          : isOwner(actorId)
-            ? "personal-assistant"
-            : "group-assistant";
-        writeBindings(routeKey, cmd.sessionRef, defaultMode);
+        writeBindings(routeKey, cmd.sessionRef);
         commandReply(route, `✅ 已绑定会话：${sessionLabelOf(cmd.sessionRef)}（消息会直接转发到该会话）`);
         return true;
       };
@@ -1644,6 +1863,9 @@ export function apply(ctx: Context): void {
           // batch5 §A1：主人私聊回复 → 确认/拒绝群绑定请求（先于普通指令判断）。
           try {
             if (handleGroupBindConfirmation(frame)) return;
+            // task-102 F/G：菜单 switch 回传（message_scene.ext 带 notify=1 / 不带）。
+            // 放在指令判断**之前**：开关事件的消息正文是空的，别让它掉进「收到」回执。
+            if (handleMenuSwitch(frame)) return;
             if (handleBindingCommand(frame)) return; // 指令命中：只回执，不进 LLM（用户 2026-12-01 定案 D）
           } catch (err) {
             // task-84 纪律：绝不静默失败——任何同步异常都要在群里自证 + 记日志。
@@ -1655,8 +1877,20 @@ export function apply(ctx: Context): void {
             );
             return;
           }
+          // task-102 C：一次性投递模式——本帧转进目标会话（结果不自动回）。
+          // 必须在 emit 之前拦下：投递的语义是「这条消息不进当前绑定的聊天流」。
+          const deliverRouteKey = frameRoute(frame.messageType, frame.targetId, frame.userId);
+          const deliverTarget = takeDeliverTarget(deliverRouteKey);
+          if (deliverTarget !== "") {
+            deliverToSession(deliverTarget, String(frame.text ?? ""), frame);
+            return;
+          }
           // 群绑定私聊回执挂的是**发起请求那条群消息**的 msg_id（handleGroupBindConfirmation 内）。
           emitter.emit("asOne:bot-message", frame);
+          // 「收到」回执 + 60 秒撤回（task-102 H 项，用户 m25000 定案）：
+          // **必须放在 emit 之后**——先让下游拿到消息，别让一次网络往返拖慢投递；
+          // 而且它是纯 UX 提示，失败了也只 warn（不影响消息本身）。
+          void ackReceived(frame);
           return;
         }
         // 能力拓展（用户 2026-12-01 定案）：按钮交互 INTERACTION_CREATE → 单独事件，
@@ -1947,34 +2181,52 @@ export function apply(ctx: Context): void {
         },
 
         /**
-         * 同步 QQ 官方指令面板（task-71 B 项）。纯逻辑在 bot-command-panel.ts。
-         * 永不抛：拿不到 token / 接口失败都折成每块 status=failed 返回。
-         * 开关在 bot_setting 的 bot.commandpanel.enabled（缺省开启）；关掉直接返回空数组。
+         * 同步 QQ 官方**自定义菜单**（task-102 G 项，用户 m25000 定案）。
+         * 纯逻辑在 bot-menu.ts（PUT /v2/menu，指纹跳过写）。永不抛。
+         * 开关沿用 `bot.commandpanel.enabled`（语义已改为「自定义菜单同步」，见 panel/constants.ts）。
+         *
+         * 首次同步时**顺带删除旧的指令面板**（c2c + group）：用户定案「面板全部删除、
+         * 不再注册」。删除失败只 warn，不阻断菜单本身（菜单才是现在的入口）。
          */
-        async syncCommandPanels(): Promise<CommandPanelSyncResult[]> {
-          if (!botConfig.isCommandPanelEnabled()) return [];
+        async syncBotMenu(): Promise<MenuSyncResult> {
+          if (!botConfig.isCommandPanelEnabled()) {
+            return { status: "unchanged", items: 0 };
+          }
           let token = "";
           try {
             token = await ensureAccessToken();
           } catch (err) {
             const reason = `取 access_token 失败：${err instanceof Error ? err.message : String(err)}`;
-            ctx.logger?.warn?.(`[as-one] QQ 指令面板同步跳过（${reason}）`);
-            return QQBOT_PANEL_SCOPES.map((scope) => ({ scope, status: "failed" as const, items: 0, error: reason }));
+            ctx.logger?.warn?.(`[as-one] 自定义菜单同步跳过（${reason}）`);
+            return { status: "failed", items: 0, error: reason };
           }
-          const results = await ensureCommandPanels({
-            token,
-            bindings: panelBindings(),
-            titleOf: (id) => sessionTitleOf(id, process.env).trim(),
-            fingerprint: bindingsFingerprint(),
-            fetchJson,
-          });
-          const failed = results.filter((r) => r.status === "failed");
-          if (failed.length > 0) {
-            ctx.logger?.warn?.(
-              `[as-one] QQ 指令面板同步部分失败：${failed.map((r) => `${r.scope} ${r.error ?? ""}`).join("；")}`,
-            );
+          // 先清旧面板（用户定案：不再注册任何面板）。这一步与菜单写入互不影响，失败只 warn。
+          try {
+            const cleaned = await deleteManagedPanels({ token, fetchJson });
+            const remained = cleaned.filter((r) => r.status === "failed" || (r.status === "deleted" && r.deleted === 0));
+            if (remained.length > 0) {
+              ctx.logger?.warn?.(
+                `[as-one] 旧指令面板清理未完全成功：${remained.map((r) => `${r.scope} ${r.error ?? "未删除"}`).join("；")}`,
+              );
+            }
+            if (cleaned.some((r) => r.status === "deleted")) {
+              ctx.logger?.info?.(
+                `[as-one] 已删除旧的 QQ 指令面板：${cleaned.filter((r) => r.status === "deleted").map((r) => `${r.scope}×${r.deleted}`).join("、")}`,
+              );
+            }
+            // 面板清了就该重新写菜单：把上次指纹清空，强制本轮写一次。
+            if (cleaned.some((r) => r.status === "deleted")) writeSetting(MENU_FP_SETTING_KEY, "");
+          } catch (err) {
+            ctx.logger?.warn?.("[as-one] 旧指令面板清理失败:", err);
           }
-          return results;
+          const fingerprint = bindingsFingerprint();
+          const previous = String(readSetting(MENU_FP_SETTING_KEY) ?? "");
+          const result = await ensureGatewayMenu({ token, fingerprint, previousFingerprint: previous, fetchJson });
+          if (result.status === "updated") writeSetting(MENU_FP_SETTING_KEY, fingerprint);
+          if (result.status === "failed") {
+            ctx.logger?.warn?.(`[as-one] 自定义菜单同步失败：${result.error ?? ""}`);
+          }
+          return result;
         },
       };
 
@@ -2042,7 +2294,7 @@ export function apply(ctx: Context): void {
             sendCard: () => Promise.reject(new Error("QQ 通道未就绪（初始化失败，请重启 DSH）")),
             recall: () => Promise.reject(new Error("QQ 通道未就绪（初始化失败，请重启 DSH）")),
             resolveBotIdentity: () => Promise.resolve(null),
-            syncCommandPanels: () => Promise.resolve([]),
+            syncBotMenu: () => Promise.resolve({ status: "failed" as const, items: 0, error: "QQ 通道未就绪" }),
           });
         }
         ctx.logger?.warn?.(

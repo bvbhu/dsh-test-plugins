@@ -4926,15 +4926,6 @@ body {
   font-weight: 600;
   color: var(--text);
 }
-/* 模式说明文本框：与 .input 同宽，允许纵向拉伸。 */
-.bot-mode-desc {
-  width: 100%;
-  min-height: 74px;
-  padding: 8px 10px;
-  font: inherit;
-  line-height: 1.5;
-  resize: vertical;
-}
 /* 图片压缩卡里的运行时引擎状态（用户 2026-12-01 定案）：正常=绿、不可用=黄；
    长中文要能折行，所以不用 inline-block/nowrap 的 .pill。 */
 .image-engine-status {
@@ -5524,21 +5515,6 @@ body {
   color: #333;
 }
 
-/* 模式说明卡（批 3，round-004 页 3「弹出面板」）：卡片态每模式一行 —— 模式名 +
-   说明首行摘要（省略）+ 注入人设状态 + 右侧「编辑」入口；点编辑弹出 portal 面板
-   编辑全文。沿用 .settings-popover.bot-popover 白底黑字，不新增弹层机制。 */
-/* ── 批 5（batch5）：模式下拉 / 主人绑定 / 自动签到名单 / yunzai 状态行 ── */
-
-/* 绑定行的模式格（§E1）：下拉比只读值窄一点，避免撑破三格栅格。 */
-.binding-mode-select {
-  display: inline-flex;
-  min-width: 0;
-  max-width: 100%;
-}
-.binding-mode-select > .settings-select {
-  min-width: 120px;
-}
-
 /* 主人绑定卡（§F）：当前主人一行 = openid 码 + 已绑定/未绑定 pill；目标是只读列表。 */
 .bot-owner-value {
   display: inline-flex;
@@ -5658,86 +5634,6 @@ body {
 /* yunzai 进程状态行（§G）：失败原因来自 supervisor，只读灰字。 */
 .bot-yunzai-status {
   color: var(--text-soft, #5b6472);
-}
-
-.modes-list {
-  display: flex;
-  flex-direction: column;
-}
-.modes-row {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 8px 0;
-  border-bottom: 1px solid var(--border);
-}
-.modes-row:last-child {
-  border-bottom: none;
-}
-.modes-name {
-  flex: 0 0 72px;
-  font-weight: 600;
-}
-.modes-summary {
-  flex: 1 1 auto;
-  min-width: 0;
-  color: var(--text-soft, #5b6472);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.modes-placeholder {
-  color: var(--text-faint, #98a2b3);
-}
-.modes-inject {
-  flex: 0 0 auto;
-  font-size: 12px;
-  color: var(--text-soft, #5b6472);
-}
-.modes-edit {
-  flex: 0 0 auto;
-}
-.modes-popover {
-  min-width: 560px;
-}
-.modes-form {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-.modes-field {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.modes-field > span {
-  font-size: 12px;
-  color: var(--text-soft, #5b6472);
-}
-.modes-field .input {
-  resize: vertical;
-}
-.modes-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-  margin-top: 4px;
-  flex: 0 0 auto;
-}
-/* 任务 A（lead m09058）：弹层内容区独立滚动（80vh 上限由 PopoverField maxHeight 给定），
-   按钮区在滚动区外，任何滚动位置都可见。 */
-.modes-scroll {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-.modes-checks {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
 }
 /* 任务 B（lead m09058）：绑定行 value 行（文本 + 复制按钮）与次要 id。 */
 .binding-readonly-value-row {

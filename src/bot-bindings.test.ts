@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -14,10 +14,6 @@ import {
 	formatInterval,
 	loadBindings,
 	matchWakeWord,
-	modeDescKeyOf,
-	modeDescTextOf,
-	modePersonaKeyOf,
-	modePersonaPrefixOf,
 	normalizeBinding,
 	parseBindings,
 	parseInterval,
@@ -25,6 +21,7 @@ import {
 	resolveSessionRef,
 	searchSessions,
 	targetOfRoute,
+	upsertBinding,
 	workspaceOfSession,
 } from "./bot-bindings.js";
 import type { BotBinding } from "./bot-bindings.js";
@@ -68,38 +65,30 @@ describe("间隔与唤醒词", () => {
 });
 
 describe("绑定条目归一化", () => {
-	it("缺省 mode=chat、无唤醒词走默认、schedule 字符串", () => {
+	it("缺省无唤醒词走默认、schedule 字符串", () => {
 		const { binding, error } = normalizeBinding(
 			{ route: "group:1", session: "session-a", schedule: "30m" },
 			0,
 		);
 		expect(error).toBe("");
-		expect(binding).toMatchObject({ route: "group:1", session: "session-a", mode: "chat", wakeWords: [] });
+		expect(binding).toMatchObject({ route: "group:1", session: "session-a", wakeWords: [] });
 		expect(binding!.schedule?.everySeconds).toBe(1800);
 	});
 
 	it("schedule 对象带提示词", () => {
 		const { binding } = normalizeBinding(
-			{ route: "private:2", session: "session-b", mode: "assistant", schedule: { every: "2h", prompt: "说一句" } },
+			{ route: "private:2", session: "session-b", schedule: { every: "2h", prompt: "说一句" } },
 			1,
 		);
-		expect(binding!.mode).toBe("personal-assistant");
 		expect(binding!.schedule).toEqual({ everySeconds: 7200, prompt: "说一句" });
 	});
 
-	it("三档：chat / group-assistant / personal-assistant；旧 assistant 迁移；未知值落 chat", () => {
-		expect(normalizeBinding({ route: "private:1", session: "s", mode: "chat" }, 0).binding!.mode).toBe("chat");
-		expect(normalizeBinding({ route: "private:1", session: "s", mode: "group-assistant" }, 0).binding!.mode).toBe(
-			"group-assistant",
-		);
-		expect(normalizeBinding({ route: "private:1", session: "s", mode: "personal-assistant" }, 0).binding!.mode).toBe(
-			"personal-assistant",
-		);
-		expect(normalizeBinding({ route: "private:1", session: "s", mode: "assistant" }, 0).binding!.mode).toBe(
-			"personal-assistant",
-		);
-		expect(normalizeBinding({ route: "private:1", session: "s", mode: "乱写" }, 0).binding!.mode).toBe("chat");
-		expect(normalizeBinding({ route: "private:1", session: "s" }, 0).binding!.mode).toBe("chat");
+	it("旧文件里的 mode 字段被忽略（用户 m25000 定案删档位，现存绑定表不必手工清理）", () => {
+		for (const mode of ["chat", "group-assistant", "personal-assistant", "assistant", "乱写"]) {
+			const { binding, error } = normalizeBinding({ route: "private:1", session: "s", mode }, 0);
+			expect(error).toBe("");
+			expect(binding).not.toHaveProperty("mode");
+		}
 	});
 
 	it("workspace：非空保留，空/缺失省略", () => {
@@ -117,7 +106,7 @@ describe("绑定条目归一化", () => {
 	it("空 session 放行（用户 m08493 定案：语义 = 未配置/静默，消费方按未绑定处理）", () => {
 		const result = normalizeBinding({ route: "group:1", session: "" }, 1);
 		expect(result.error).toBe("");
-		expect(result.binding).toMatchObject({ route: "group:1", session: "", mode: "chat" });
+		expect(result.binding).toMatchObject({ route: "group:1", session: "" });
 		// 消费方侧：resolveSessionRef("") === "" → 各唤醒/定时路径跳过该行。
 		expect(resolveSessionRef("")).toBe("");
 	});
@@ -171,6 +160,91 @@ describe("绑定表文件加载", () => {
 		const result = loadBindings({ [BINDINGS_ENV]: file } as NodeJS.ProcessEnv);
 		expect(result.bindings).toEqual([]);
 		expect(result.errors[0]).toContain("解析失败");
+	});
+});
+
+describe("upsertBinding（未绑定自动建会话写回绑定表）", () => {
+	it("新 route 追加一行，其它行与 _说明/_示例 原样保留", () => {
+		const dir = mkTmp();
+		const file = join(dir, "bot-bindings.json");
+		writeFileSync(
+			file,
+			JSON.stringify({
+				_说明: ["保留我"],
+				_示例: { route: "private:<QQ号>" },
+				bindings: [{ route: "group:1", session: "session-old", wakeWords: ["爱莉"] }],
+			}),
+			"utf8",
+		);
+		const env = { [BINDINGS_ENV]: file } as NodeJS.ProcessEnv;
+		const result = upsertBinding("private:2", "session-new", env);
+		expect(result.ok).toBe(true);
+		const doc = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+		expect(doc._说明).toEqual(["保留我"]);
+		expect(doc._示例).toEqual({ route: "private:<QQ号>" });
+		// 其它行的手写扩展字段（wakeWords）不得被 normalizeBinding 洗掉；
+		// 新行写最小完整形状（缺省值显式落地，与模板同形）。
+		expect(doc.bindings).toEqual([
+			{ route: "group:1", session: "session-old", wakeWords: ["爱莉"] },
+			{ route: "private:2", session: "session-new", wakeWords: [], schedule: null },
+		]);
+	});
+
+	it("同 route 已存在 → 替换 session 但保留该行其它字段（不清唤醒词/定时）", () => {
+		const dir = mkTmp();
+		const file = join(dir, "bot-bindings.json");
+		writeFileSync(
+			file,
+			JSON.stringify({
+				bindings: [
+					{ route: "private:1", session: "old", wakeWords: ["爱莉"], schedule: { everySeconds: 1800, prompt: "说话" }, personaPath: "a.md" },
+				],
+			}),
+			"utf8",
+		);
+		const env = { [BINDINGS_ENV]: file } as NodeJS.ProcessEnv;
+		expect(upsertBinding("private:1", "new", env).ok).toBe(true);
+		const doc = JSON.parse(readFileSync(file, "utf8")) as { bindings: Array<Record<string, unknown>> };
+		// 只换 session；同一路由的唤醒词/定时/人设在重新绑定时必须留着。
+		expect(doc.bindings).toEqual([
+			{
+				route: "private:1",
+				session: "new",
+				wakeWords: ["爱莉"],
+				schedule: { everySeconds: 1800, prompt: "说话" },
+				personaPath: "a.md",
+			},
+		]);
+	});
+
+	it("同 route 重复写同一行不会产生重复（幂等）", () => {
+		const dir = mkTmp();
+		const file = join(dir, "bot-bindings.json");
+		const env = { [BINDINGS_ENV]: file } as NodeJS.ProcessEnv;
+		expect(upsertBinding("private:1", "s1", env).ok).toBe(true);
+		expect(upsertBinding("private:1", "s1", env).ok).toBe(true);
+		const doc = JSON.parse(readFileSync(file, "utf8")) as { bindings: unknown[] };
+		expect(doc.bindings).toHaveLength(1);
+	});
+
+	it("绑定表损坏 → 如实报错且**不覆盖**文件（绝不丢用户全部绑定）", () => {
+		const dir = mkTmp();
+		const file = join(dir, "bot-bindings.json");
+		writeFileSync(file, "{ 坏掉的", "utf8");
+		const env = { [BINDINGS_ENV]: file } as NodeJS.ProcessEnv;
+		const result = upsertBinding("private:1", "session-new", env);
+		expect(result.ok).toBe(false);
+		expect(result.error).toContain("解析失败");
+		expect(readFileSync(file, "utf8")).toBe("{ 坏掉的");
+	});
+
+	it("非法 route / 空 session → 拒绝且不写盘", () => {
+		const dir = mkTmp();
+		const file = join(dir, "bot-bindings.json");
+		const env = { [BINDINGS_ENV]: file } as NodeJS.ProcessEnv;
+		expect(upsertBinding("nope", "s", env).ok).toBe(false);
+		expect(upsertBinding("private:1", "  ", env).ok).toBe(false);
+		expect(existsSync(file)).toBe(false);
 	});
 });
 
@@ -231,74 +305,46 @@ describe("会话引用解析", () => {
 	});
 });
 
-describe("模式说明 / 模式人设改读 bot_setting（用户 2026-12-01 定案）", () => {
-	it("键映射：desc 按模式；聊天人设按来源 bot（dsh→bot.channel.qqbot.persona，yunzai→bot.mhy.persona）", () => {
-		expect(modeDescKeyOf("chat")).toBe("bot.mode.chat.desc");
-		// 2026-12-02 修复（task-52）：设置页写的是 bot.mode.assistant.desc / bot.mode.super.desc，
-		// 之前直接拼 mode 值拼出 bot.mode.group-assistant.desc，用户配置永远读不到。
-		expect(modeDescKeyOf("group-assistant")).toBe("bot.mode.assistant.desc");
-		expect(modeDescKeyOf("personal-assistant")).toBe("bot.mode.super.desc");
-		// 用户 2026-12-01 定案（batch2 §三.3）：聊天人设按入站来源 bot 决定键。
-		expect(modePersonaKeyOf("chat", "dsh")).toBe("bot.channel.qqbot.persona");
-		expect(modePersonaKeyOf("chat", "yunzai")).toBe("bot.mhy.persona");
-		expect(modePersonaKeyOf("chat")).toBe("bot.channel.qqbot.persona"); // 缺省 dsh
-		expect(modePersonaKeyOf("group-assistant")).toBe("bot.mode.assistant.persona");
-		expect(modePersonaKeyOf("personal-assistant")).toBe("bot.mode.super.persona");
-	});
-
-	it("desc：设置页文本优先；未配置回落内置默认", () => {
-		const settings = (key: string) => (key === "bot.mode.chat.desc" ? "自定义聊天说明" : undefined);
-		expect(modeDescTextOf("chat", { settings })).toBe("自定义聊天说明");
-		expect(modeDescTextOf("group-assistant", { settings })).toContain("群助理"); // 内置默认
-		expect(modeDescTextOf("chat", { settings: () => "  " })).toContain("QQ"); // 空白 → 内置
-	});
-
-	it("端到端：settings 提供 bot.mode.super.desc 时 personal-assistant 返回该值（不再回落内置默认）", () => {
-		const settings = (key: string) => (key === "bot.mode.super.desc" ? "超级助理说明" : undefined);
-		expect(modeDescTextOf("personal-assistant", { settings })).toBe("超级助理说明");
-		// group-assistant 同样走 bot.mode.assistant.desc
-		const settings2 = (key: string) => (key === "bot.mode.assistant.desc" ? "群助理说明" : undefined);
-		expect(modeDescTextOf("group-assistant", { settings: settings2 })).toBe("群助理说明");
-	});
-
-	it("模式人设：文件名从 personas 目录读内容并包【人设】；空/不存在 → 空串", () => {
-		const home = mkTmp();
-		const personas = join(home, "personas");
-		mkdirSync(personas, { recursive: true });
-		writeFileSync(join(personas, "助手.md"), "你是助理。", "utf8");
-		const settings = (key: string) =>
-			key === "bot.mode.assistant.persona" ? "助手.md" : key === "bot.mode.super.persona" ? "不存在.md" : undefined;
-		expect(modePersonaPrefixOf("group-assistant", { settings, personasDir: personas })).toBe("【人设】\n你是助理。\n\n");
-		expect(modePersonaPrefixOf("personal-assistant", { settings, personasDir: personas })).toBe(""); // 文件不存在
-		expect(modePersonaPrefixOf("chat", { settings, personasDir: personas })).toBe(""); // 未配置
-	});
-
-	it("bindingPromptPrefixOf 接入 bot_setting：模式说明+人设两段；绑定字段仍最高优先", () => {
+describe("提示词前缀：模式说明按绑定 / 聊天人设按来源 bot（用户 2026-12-04 m25000 删档位）", () => {
+	it("端到端：modePromptPath 文件替换内置说明；人设由调用方以 personaSegmentOverride 传入", () => {
 		const home = mkTmp();
 		const personas = join(home, "personas");
 		mkdirSync(personas, { recursive: true });
 		writeFileSync(join(personas, "聊天.md"), "聊天人设", "utf8");
-		const settings = (key: string) =>
-			({ "bot.mode.chat.desc": "聊天说明", "bot.channel.qqbot.persona": "聊天.md" })[key as string];
-		const binding = {
-			route: "private:1",
-			session: "s",
-			mode: "chat",
-			wakeWords: [],
-			schedule: null,
-		} as BotBinding;
-		// 来源 bot=dsh → 聊天人设键 bot.channel.qqbot.persona
-		const text = bindingPromptPrefixOf(binding, { settings, personasDir: personas, bot: "dsh" });
-		expect(text).toContain("【模式说明】\n聊天说明");
-		expect(text).toContain("【人设】\n聊天人设");
+		writeFileSync(join(home, "说明.md"), "自定义说明", "utf8");
+		const settings = (key: string) => ({ "bot.channel.qqbot.persona": "聊天.md" })[key as string];
+		const binding = { route: "private:1", session: "s", wakeWords: [], schedule: null } as BotBinding;
+		// resolveBindingPath 的相对名按 AS_ONE_HOME 解析，需把它指到临时 home。
+		const prevHome = process.env.AS_ONE_HOME;
+		process.env.AS_ONE_HOME = home;
+		try {
+			// 生产接线（bot-chat-row 的 promptPrefixOf）：人设段由 personaInjector 决定
+			// 「注入一次」后以 personaSegmentOverride 传入 —— 本函数自己不读 personas 目录。
+			const injected = "【人设】\n聊天人设\n\n";
+			const opts = { settings, personasDir: personas, bot: "dsh" as const, personaSegmentOverride: injected };
 
-		// personaSegmentOverride 优先（「完整注入一次」由调用方控制）
-		expect(bindingPromptPrefixOf(binding, { settings, personasDir: personas, bot: "dsh", personaSegmentOverride: "" })).toBe(
-			"【模式说明】\n聊天说明\n\n",
-		);
+			const text = bindingPromptPrefixOf(binding, opts);
+			expect(text.startsWith("【模式说明】\n")).toBe(true);
+			expect(text).toContain("你正在通过 QQ 与真人对话");
+			expect(text.endsWith(injected)).toBe(true);
 
-		// 绑定级 personaPath="" 显式不注入 → 覆盖模式人设；modePromptPath="" 不注入模式段
-		const override = bindingPromptPrefixOf({ ...binding, personaPath: "", modePromptPath: "" }, { settings, personasDir: personas });
-		expect(override).toBe("");
+			// 绑定 modePromptPath 文件替换内置说明（人设仍在后）
+			const custom = bindingPromptPrefixOf({ ...binding, modePromptPath: "说明.md" }, opts);
+			expect(custom.startsWith("【模式说明】\n自定义说明\n\n")).toBe(true);
+			expect(custom.endsWith(injected)).toBe(true);
+
+			// 未提供 override 时回落全局默认（这里没给 → 仅模式段）
+			expect(bindingPromptPrefixOf(binding, { settings, personasDir: personas, bot: "dsh" })).not.toContain("【人设】");
+
+			// 绑定级 personaPath 非空：本绑定自己的文件
+			const own = bindingPromptPrefixOf({ ...binding, personaPath: "说明.md" }, { settings, personasDir: personas, bot: "dsh" });
+			expect(own).toContain("自定义说明");
+
+			// 绑定级 personaPath="" 显式不注入；modePromptPath="" 不注入模式段 → 空串
+			expect(bindingPromptPrefixOf({ ...binding, personaPath: "", modePromptPath: "" }, opts)).toBe("");
+		} finally {
+			if (prevHome === undefined) delete process.env.AS_ONE_HOME;
+			else process.env.AS_ONE_HOME = prevHome;
+		}
 	});
 });

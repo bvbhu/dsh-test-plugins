@@ -32,8 +32,22 @@ export type BindingCommand =
 	/**
 	 * 用户 m20822 定案：/通知 管通知目标，与 /绑定（只绑会话）彻底解耦。
 	 * 三类动作都由调用方按消息类型做身份/确认校验（这里只做文本解析）。
+	 *
+	 * task-102（用户 m25000 定案）：**只保留只读查看**（`list`）。开关写入改为
+	 * 自定义菜单 switch（`message_scene.ext` 回传），`on`/`off` 两个动作仍能被
+	 * 解析出来（老用户手打不会 404），但调用方一律回「请用菜单开关」并拒绝写入。
 	 */
-	| { kind: "notify"; action: "list" | "on" | "off" };
+	| { kind: "notify"; action: "list" | "on" | "off" }
+	/**
+	 * task-102（用户 m25000 定案）：/list [页码] —— 私聊按钮卡片列举会话。
+	 * `page` 从 1 开始（与用户看到的「第 N 页」一致），解析时按 1 兜底。
+	 */
+	| { kind: "list"; page: number }
+	/**
+	 * task-102（用户 m25000 定案）：/投递 <sessionId> —— 进入一次性投递模式，
+	 * 下一条消息转进该会话（结果不自动回）。
+	 */
+	| { kind: "deliver"; sessionRef: string };
 
 /** 老配置里的 QQ 号 → openid 映射（由主人手工写入 bot_setting，不猜）。 */
 export type NotifyOpenIdMap = Readonly<Record<string, string>>;
@@ -154,7 +168,19 @@ export function parseBindingCommand(text: string): BindingCommand {
 	if (lower === "绑定" || lower === "bind") return { kind: "bind", sessionRef: "" };
 	const m = body.match(/^(?:绑定|bind)[\s:：]+(.+)$/i);
 	if (m?.[1]) return { kind: "bind", sessionRef: normalizeArg(m[1]) };
-	// /通知 [开|关]：只解析动作；谁有权写、要不要主人确认由行文件按会话类型决定。
+	// task-102（用户 m25000 定案）：/list [页码] —— 私聊按钮卡片列举会话。
+	// 页码容错：非数字/<=0 一律当第 1 页（用户手打 `/list abc` 不该报错）。
+	if (lower === "list" || lower === "列表") return { kind: "list", page: 1 };
+	const listMatch = body.match(/^(?:list|列表)[\s:：]+(.+)$/i);
+	if (listMatch?.[1]) {
+		const n = Number.parseInt(normalizeArg(listMatch[1]), 10);
+		return { kind: "list", page: Number.isFinite(n) && n > 0 ? n : 1 };
+	}
+	// task-102（用户 m25000 定案）：/投递 <sessionId> —— 一次性投递模式。
+	const deliverMatch = body.match(/^(?:投递|deliver|send)[\s:：]+(.+)$/i);
+	if (deliverMatch?.[1]) return { kind: "deliver", sessionRef: normalizeArg(deliverMatch[1]) };
+	// /通知 [开|关]：task-102 起**只保留 list**（开关写入改菜单 switch）；
+	// on/off 仍解析出来，由调用方回「请用菜单开关」并拒绝写入（不静默当聊天）。
 	if (lower === "通知" || lower === "notify") return { kind: "notify", action: "list" };
 	const notifyAction = body.match(/^(?:通知|notify)[\s:：]*(开|关|on|off)$/i);
 	if (notifyAction?.[1]) {

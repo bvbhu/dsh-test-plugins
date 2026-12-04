@@ -23,8 +23,12 @@ export interface BotWorkspaceEntry {
 
 /** 宿主注入的 DSH 会话服务窄口（与具体宿主服务一一对应，便于测试替身）。 */
 export interface HostSessionDeps {
-  /** sessionController.create：{workspaceId?} 与 {cwd} 互斥二选一。 */
-  createSession?: (a: { workspaceId?: string; cwd?: string }) => Promise<{ ok: boolean; sessionId?: string; error?: string }>;
+  /**
+   * sessionController.create：{workspaceId?} 与 {cwd} 互斥二选一。
+   * agentPreset 是**预设 id 字符串**（用户 2026-12-04 m25000 定案：QQ 侧用 `"bot"`，
+   * 不是行 id `preset-bot`）；缺省不传 = 走宿主默认预设。
+   */
+  createSession?: (a: { workspaceId?: string; cwd?: string; agentPreset?: string }) => Promise<{ ok: boolean; sessionId?: string; error?: string }>;
   /** sessionController.rename：创建后设置标题。 */
   renameSession?: (a: { sessionId: string; title: string }) => Promise<{ ok: boolean; error?: string }>;
   /** workspaceRegistry：按规范化路径解析真实工作区条目。 */
@@ -32,9 +36,13 @@ export interface HostSessionDeps {
 }
 
 export interface HostSessionCreateArgs {
-  mode: "chat" | "group-assistant" | "personal-assistant";
   location: { kind: "workspace" | "cwd"; path: string; workspaceId?: string };
   title?: string;
+  /**
+   * 预设 id（DSH `agents.createSession` 的 `agentPreset`）：用户 2026-12-04 m25000
+   * 定案 QQ 侧统一 `"bot"`。缺省不传，保持旧行为。
+   */
+  agentPreset?: string;
 }
 
 export interface HostSessionCreateResult {
@@ -50,6 +58,8 @@ export interface HostSessionCreateResult {
  * - workspace 位置 → 解析真实 registry 条目 → createSession({workspaceId})，
  *   不传 cwd（工作区分支由 DSH 自行处理挂载）；
  * - cwd 位置 → createSession({cwd})，绝不冒充工作区；
+ * - agentPreset 非空 → 一起下发（用户 m25000 定案：QQ 侧会话统一预设 `"bot"`）；
+ *   空/缺省 → 不带该字段，保持旧行为；
  * - 标题非空 → 创建成功后 rename；rename 失败只降级为 warning，不丢会话。
  *
  * 能力缺失（sessionController/workspaceRegistry 未注入）如实报错，绝不假成功。
@@ -65,6 +75,8 @@ export async function createBotSessionViaHost(
 	const rawPath = String(a.location?.path ?? "").trim();
 	if (rawPath === "") return { ok: false, error: "请选择会话位置（必须指定已有目录）" };
 	const expanded = resolve(rawPath);
+	// 预设 id 归一：空串/空白 = 不传（保持旧行为）。
+	const preset = String(a.agentPreset ?? "").trim();
 
 	let workspaceId: string | undefined;
 	if (a.location?.kind === "workspace") {
@@ -85,7 +97,9 @@ export async function createBotSessionViaHost(
 	}
 
 	const created = await deps.createSession(
-		workspaceId !== undefined ? { workspaceId } : { cwd: expanded },
+		workspaceId !== undefined
+			? { workspaceId, ...(preset !== "" ? { agentPreset: preset } : {}) }
+			: { cwd: expanded, ...(preset !== "" ? { agentPreset: preset } : {}) },
 	);
 	if (!created.ok || !created.sessionId) return created;
 

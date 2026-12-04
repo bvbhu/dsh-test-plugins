@@ -600,40 +600,6 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
     min: 0,
     max: 3650,
   },
-  // 模式说明文本：替换原提示词文件（prompts）逻辑，三种模式各自一段说明。
-  // 批 4（round-004 追加）换为用户给定版本，只补真实工具名（回复=deliver_message、
-  // 联网搜索=web_search；超级助理段点名 send_to_session，用户 2026-12-01 确认）。
-  {
-    key: "bot.mode.chat.desc",
-    def: "纯聊天，除联网搜索（web_search）和回复消息（deliver_message）的工具都被禁用，调用 deliver_message 发送你的回复，然后结束会话。",
-    kind: "str",
-    label: "模式说明 · 聊天",
-  },
-  {
-    key: "bot.mode.assistant.desc",
-    def: "你是工作在 DeepSeek Harness 中的，通过QQ交流的助手，你可以使用绝大部分工具完成用户给你的任务，会话结束前，调用 deliver_message 向用户简要汇报成果。",
-    kind: "str",
-    label: "模式说明 · 助理",
-  },
-  {
-    key: "bot.mode.super.desc",
-    def: "你是工作在 DeepSeek Harness 中的，通过QQ交流的秘书，你拥有所有工具的权限，但是你不需要使用他们，你的任务只是调用 send_to_session 将用户消息转发给合适的DeepSeek Harness 会话，如果你不能确定应该转交给哪个会话，可以询问用户，完成转发后就可以调用 deliver_message 汇报然后结束对话。",
-    kind: "str",
-    label: "模式说明 · 超级助理",
-  },
-  // 按模式人设：助理/超级助理各自可选库内人设文件；空=不注入。
-  {
-    key: "bot.mode.assistant.persona",
-    def: "",
-    kind: "str",
-    label: "助理人设文件（空=不注入）",
-  },
-  {
-    key: "bot.mode.super.persona",
-    def: "",
-    kind: "str",
-    label: "超级助理人设文件（空=不注入）",
-  },
   // ── 双机器人并存（docs/bot-settings-batch2-task.md「一」，2026-12-01）──
   // dsh 机器人（原 SL，1906587396）凭据 + 聊天人设；yunzai 机器人（1905667918）
   // 凭据。凭据只存 bot_setting / UI，绝不写死代码或测试。
@@ -669,14 +635,16 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
     kind: "bool",
     label: "Markdown 回复",
   },
-  // QQ 指令面板同步开关（task-80 / 用户 m20069 定案「加按钮 + 开关」）：缺省开。
-  // 关闭后通道行的 syncCommandPanels 直接返回空数组（写接口 10 QPM，宁可不做
-  // 也不误写）；设置页「同步指令面板」按钮在关闭时后端返回 ok:false + 明确文案。
+  // QQ 自定义菜单同步开关（task-102 G 项，用户 m25000 定案：**取代指令面板**）。
+  // 缺省开。关闭后通道行的 syncBotMenu 直接返回 unchanged（写接口 5 QPM，宁可不做
+  // 也不误写）；设置页「同步自定义菜单」按钮在关闭时后端返回 ok:false + 明确文案。
+  // 键名沿用 bot.commandpanel.enabled（改名会让既有安装态的值丢失），
+  // 语义已改为「自定义菜单同步」——见 label。
   {
     key: "bot.commandpanel.enabled",
     def: "1",
     kind: "bool",
-    label: "指令面板同步",
+    label: "自定义菜单同步",
   },
   {
     key: "bot.mhy.qqbot.appId",
@@ -710,20 +678,6 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
     // 标签列会压到输入框；回环语义写在页面 hint 里（用户 2026-12-01 标注 5）。
     label: "令牌",
   },
-  // 助理/超级助理只提供「是否注入人设」开关（用户 2026-12-01 定案）；人设文件
-  // 仍由 bot.mode.*.persona 承载（可空），但 UI 不再提供选择下拉。
-  {
-    key: "bot.mode.assistant.personaInject",
-    def: "1",
-    kind: "bool",
-    label: "助理 · 注入人设",
-  },
-  {
-    key: "bot.mode.super.personaInject",
-    def: "1",
-    kind: "bool",
-    label: "超级助理 · 注入人设",
-  },
   // 通知目标改由 bot.notify.targets（私聊 / 群聊多目标，JSON 字符串）提供；
   // 旧 bot.owner.qq 与 bot.mhy.signin.ownerQQ 只做后端兼容，不在设置页再暴露（m08493）。
   {
@@ -735,8 +689,9 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
   // 人设：`bot.persona.path` 不再投影到设置页（用户 2026-12-01 第三批定案，
   // 截图要求移除旧「人设」卡）。**后端仍读该键作为历史兜底**（键存在→注入，
   // 缺失→不注入，见 src/bot-persona-row.ts），所以只在 UI 面下线，不删后端读取。
-  // 人设能力现由三处承担：bot.channel.qqbot.persona（dsh 聊天）、
-  // bot.mhy.persona（yunzai 聊天）、bot.mode.{assistant,super}.persona + personaInject。
+  // 人设能力现由两处承担：bot.channel.qqbot.persona（dsh 聊天）、
+  // bot.mhy.persona（yunzai 聊天）；用户 2026-12-04 m25000 定案删档位后，
+  // 助理/超级助理的按模式人设与注入开关设置项也一并移除（档位概念已不存在）。
   // 提示音（用户 m07165 定案：音源改为**外部文件路径可配置**，参考 dsh-turn-music
   // 模式；用户 m06946 补充：默认挑生态里用得多的 = dsh-chime 沿用的 opencode
   // 官方三音 done/question/error）。bot-notify 行入队前解析：值 = 内置音名

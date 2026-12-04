@@ -1,19 +1,24 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { apply as applyAssistant } from "./bot-assistant-row.js";
 import { apply as applyChat } from "./bot-chat-row.js";
 import type { Context } from "./context-types.js";
 
-/** 极简 cordis Context 替身：只实现行用到的 get/on/effect/logger + agents。 */
+/** 极简 cordis Context 替身：只实现行用到的 get/on/effect/logger + agents + inject。 */
 function fakeCtx(services: Record<string, unknown>, agents?: unknown) {
 	const listeners = new Map<string, ((...args: unknown[]) => void)[]>();
 	const disposers: (() => void)[] = [];
+	const injected: string[][] = [];
 	const ctx = {
 		agents,
 		logger: { info: (): void => {}, warn: (): void => {} },
 		get: (name: string): unknown => services[name],
+		// 行用 ctx.inject(["sessionController","workspaceRegistry"]) 抓宿主服务。
+		inject: (names: string[], cb: (child: { get(name: string): unknown }) => void): void => {
+			injected.push(names);
+			cb({ get: (name: string): unknown => services[name] });
+		},
 		on: (event: string, listener: (...args: unknown[]) => void): (() => void) => {
 			listeners.set(event, [...(listeners.get(event) ?? []), listener]);
 			return () => {
@@ -30,6 +35,7 @@ function fakeCtx(services: Record<string, unknown>, agents?: unknown) {
 		disposeAll: (): void => {
 			for (const dispose of disposers.reverse()) dispose();
 		},
+		injected,
 	};
 	return ctx;
 }
@@ -57,8 +63,10 @@ function fakeAgents(live: Map<string, { steers: unknown[]; followups: unknown[] 
 	};
 }
 
-const FLUSH = async (times = 3): Promise<void> => {
-	for (let i = 0; i < times; i += 1) await Promise.resolve();
+// 未绑定自动建会话要走「createSession → 写绑定表 → relay.deliver → resume」多段
+// 异步（含 await 真实 Promise 链），只靠微任务不够，用 setImmediate 冲几拍。
+const FLUSH = async (times = 6): Promise<void> => {
+	for (let i = 0; i < times; i += 1) await new Promise((r) => setImmediate(r));
 };
 
 function frame(overrides: Partial<Record<string, unknown>> = {}) {
@@ -94,36 +102,112 @@ function fixture(bindings: unknown[], sessionIds: string[]) {
 	return { home, file };
 }
 
-/** 跑两行之一：返回 ctx / agents / live / sent。 */
-function run(row: "chat" | "group-assistant" | "personal-assistant") {
+/** 跑 bot-chat 行（用户 2026-12-04 m25000 删档位后 QQ 会话入口只剩这一行）：
+ *  返回 ctx / agents / live / sent / created。
+ *
+ *  created 记录下发给 sessionController.create 的请求（含 agentPreset），
+ *  createError 非空时 create 抛错（模拟宿主拒绝），用于未绑定自动建会话的
+ *  失败路径断言。 */
+function run(
+	options: { createError?: string; settings?: Record<string, string> } = {},
+) {
 	const sent: { t: unknown; text: string }[] = [];
 	const live = new Map<string, { steers: unknown[]; followups: unknown[] }>();
 	const agents = fakeAgents(live as never);
+	const created: Array<{ workspaceId?: string; cwd?: string; agentPreset?: string }> = [];
+	const settings = options.settings ?? {};
+	const botSetting = {
+		get: (key: string): { v?: string } | undefined => {
+			const v = settings[key];
+			return v === undefined ? undefined : { v };
+		},
+		set: (): void => {},
+	};
 	const ctx = fakeCtx(
 		{
 			asOneBotChannel: { send: async (t: unknown, text: string) => sent.push({ t, text }), status: () => ({ connected: true, qq: null }) },
 			asOneBotConfig: { isWakeupGloballyEnabled: () => true },
+			asOneCore: { runtime: { db: { botSetting } } },
+			sessionController: {
+				create: async (req: { workspaceId?: string; cwd?: string; agentPreset?: string }) => {
+					if (options.createError !== undefined) throw new Error(options.createError);
+					created.push(req);
+					return { sessionId: `auto-${created.length}` };
+				},
+				rename: async (): Promise<void> => {},
+			},
+			workspaceRegistry: { list: () => [] },
 		},
 		agents,
 	);
-	if (row === "chat") applyChat(ctx as unknown as Context);
-	else applyAssistant(ctx as unknown as Context);
-	return { ctx, agents, live, sent };
+	applyChat(ctx as unknown as Context);
+	return { ctx, agents, live, sent, created };
 }
 
 describe("bot-chat 行：配置文件绑定 + 唤醒 + 投递 + 回传", () => {
-	it("未绑定 → 丢弃，不 resume", async () => {
-		fixture([], ["session-a"]);
-		const { ctx, agents } = run("chat");
+	it("未绑定 → 自动建会话（预设 bot）+ 写绑定 + 本条消息投进去", async () => {
+		const { home, file } = fixture([], []);
+		process.env.AS_ONE_HOME = home;
+		const { ctx, agents, created } = run();
 		ctx.emit("asOne:bot-message", frame());
 		await FLUSH();
-		expect(agents.resumed).toEqual([]);
+		// 建会话一次，预设必须是 preset id 字符串 "bot"（不是行 id preset-bot）。
+		expect(created).toHaveLength(1);
+		expect(created[0]!.agentPreset).toBe("bot");
+		// 新会话被 resume 投递（消息真的进去了）。
+		expect(agents.resumed).toEqual(["auto-1"]);
+		// 绑定表写入 route → 新 sessionId（upsertBinding 写最小完整行，缺省值显式落地）。
+		const doc = JSON.parse(readFileSync(file, "utf8")) as { bindings: Array<Record<string, unknown>> };
+		expect(doc.bindings).toEqual([
+			{ route: "private:3187192488", session: "auto-1", wakeWords: [], schedule: null },
+		]);
 		ctx.disposeAll();
 	});
 
-	it("私聊一律唤醒（视为 @），只 steer 一次；助理档没调用工具时兜底回传", async () => {
-		fixture([{ route: "private:3187192488", session: "session-a", mode: "assistant" }], ["session-a"]);
-		const { ctx, agents, live, sent } = run("personal-assistant");
+	it("已自动建过一次 → 第二条不再建（createSession 只调一次）", async () => {
+		const { home } = fixture([], []);
+		process.env.AS_ONE_HOME = home;
+		const { ctx, created } = run();
+		ctx.emit("asOne:bot-message", frame({ text: "第一条" }));
+		await FLUSH();
+		ctx.emit("asOne:bot-message", frame({ text: "第二条" }));
+		await FLUSH();
+		expect(created).toHaveLength(1);
+		ctx.disposeAll();
+	});
+
+	it("建会话失败 → 明确回执「⚠️ 无法创建会话：…」，且同 route 只回报一次", async () => {
+		const { home } = fixture([], []);
+		process.env.AS_ONE_HOME = home;
+		const { ctx, sent } = run({ createError: "宿主拒绝了" });
+		ctx.emit("asOne:bot-message", frame({ text: "第一条" }));
+		await FLUSH();
+		ctx.emit("asOne:bot-message", frame({ text: "第二条" }));
+		await FLUSH();
+		const notices = sent.filter((m) => m.text.startsWith("⚠️ 无法创建会话："));
+		expect(notices).toHaveLength(1);
+		expect(notices[0]!.text).toContain("宿主拒绝了");
+		ctx.disposeAll();
+	});
+
+	it("群聊未 @ 且未绑定 → 不建会话；@ 后建", async () => {
+		fixture([], []);
+		const { ctx, created } = run();
+		const groupFrame = (extra: Record<string, unknown>) =>
+			frame({ messageType: "group", targetId: "664364260", userId: "42", raw: { sender: { card: "群友" } }, ...extra });
+		ctx.emit("asOne:bot-message", groupFrame({ text: "随便聊聊" }));
+		await FLUSH();
+		expect(created).toHaveLength(0);
+		ctx.emit("asOne:bot-message", groupFrame({ text: "在吗", atBot: true }));
+		await FLUSH();
+		expect(created).toHaveLength(1);
+		expect(created[0]!.agentPreset).toBe("bot");
+		ctx.disposeAll();
+	});
+
+	it("私聊一律唤醒（视为 @），只 steer 一次；没调用工具时兜底回传", async () => {
+		fixture([{ route: "private:3187192488", session: "session-a" }], ["session-a"]);
+		const { ctx, agents, live, sent } = run();
 		ctx.emit("asOne:bot-message", frame({ text: "今天天气不错" }));
 		await FLUSH();
 		expect(agents.resumed).toEqual(["session-a"]);
@@ -139,8 +223,8 @@ describe("bot-chat 行：配置文件绑定 + 唤醒 + 投递 + 回传", () => {
 	});
 
 	it("群聊：未 @ 且无唤醒词静默；@ 唤醒；命中唤醒词唤醒", async () => {
-		fixture([{ route: "group:664364260", session: "session-g", mode: "chat" }], ["session-g"]);
-		const { ctx, agents, live } = run("chat");
+		fixture([{ route: "group:664364260", session: "session-g" }], ["session-g"]);
+		const { ctx, agents, live } = run();
 		const groupFrame = (extra: Record<string, unknown>) =>
 			frame({ messageType: "group", targetId: "664364260", userId: "42", raw: { sender: { card: "群友" } }, ...extra });
 		ctx.emit("asOne:bot-message", groupFrame({ text: "随便聊聊" }));
@@ -154,47 +238,42 @@ describe("bot-chat 行：配置文件绑定 + 唤醒 + 投递 + 回传", () => {
 		expect(agents.resumed).toEqual(["session-g"]); // 已 resume，复用句柄
 		expect(live.get("session-g")!.steers).toHaveLength(2);
 		const first = live.get("session-g")!.steers[0] as { content: { text: string }[] };
-		expect(first.content[0]!.text).toContain("[群 664364260] 群友：");
-		ctx.disposeAll();
-	});
-
-	it("mode=assistant → chat 行跳过", async () => {
-		fixture([{ route: "private:3187192488", session: "session-a", mode: "assistant" }], ["session-a"]);
-		const { ctx, agents } = run("chat");
-		ctx.emit("asOne:bot-message", frame());
-		await FLUSH();
-		expect(agents.resumed).toEqual([]);
+		// m25000 合并 bot-assistant 行后，群标记统一为「[群 <id> @] <昵称>：」（原 chat 行只有 [群 id]）。
+		expect(first.content[0]!.text).toContain("[群 664364260 @] 群友：");
 		ctx.disposeAll();
 	});
 
 	it("session 写唯一前缀也能投递", async () => {
-		fixture([{ route: "private:3187192488", session: "session-abc", mode: "chat" }], ["session-abc12345"]);
-		const { ctx, agents } = run("chat");
+		fixture([{ route: "private:3187192488", session: "session-abc" }], ["session-abc12345"]);
+		const { ctx, agents } = run();
 		ctx.emit("asOne:bot-message", frame());
 		await FLUSH();
 		expect(agents.resumed).toEqual(["session-abc12345"]);
 		ctx.disposeAll();
 	});
 
-	it("绑定表损坏 → 静默丢弃，不抛异常", async () => {
+	it("绑定表损坏 → 当作未绑定（自动建会话失败/成功都不抛异常）", async () => {
 		const home = mkdtempSync(join(tmpdir(), "as-one-routing-"));
 		temps.push(home);
 		const file = join(home, "bot-bindings.json");
 		writeFileSync(file, "{oops", "utf8");
 		process.env.DSH_HOME = home;
+		process.env.AS_ONE_HOME = home;
 		process.env.AS_ONE_BOT_BINDINGS = file;
-		const { ctx, agents } = run("chat");
+		const { ctx, created } = run();
 		ctx.emit("asOne:bot-message", frame());
 		await FLUSH();
-		expect(agents.resumed).toEqual([]);
+		// 读不到绑定 → 走未绑定路径自动建会话；损坏文件不得被静默覆盖成空表。
+		expect(created).toHaveLength(1);
+		expect(readFileSync(file, "utf8")).toBe("{oops");
 		ctx.disposeAll();
 	});
 });
 
 describe("回复回传认领（消息级 rpcId 优先）", () => {
 	function chatSetup() {
-		fixture([{ route: "private:3187192488", session: "session-a", mode: "assistant" }], ["session-a"]);
-		return run("personal-assistant");
+		fixture([{ route: "private:3187192488", session: "session-a" }], ["session-a"]);
+		return run();
 	}
 
 	it("插话（回合中途，无新 turn/start）也能认领并回传", async () => {
@@ -245,16 +324,16 @@ describe("回复回传认领（消息级 rpcId 优先）", () => {
 	});
 });
 
-describe("bot-assistant 行：私聊直唤 / 群聊仅 @", () => {
+describe("群聊唤醒规则：仅 @ 或唤醒词才唤醒", () => {
 	function setup() {
 		fixture(
 			[
-				{ route: "private:3187192488", session: "session-a", mode: "assistant" },
-				{ route: "group:664364260", session: "session-b", mode: "assistant" },
+				{ route: "private:3187192488", session: "session-a" },
+				{ route: "group:664364260", session: "session-b" },
 			],
 			["session-a", "session-b"],
 		);
-		return run("personal-assistant");
+		return run();
 	}
 
 	it("私聊任意消息直接唤醒", async () => {
@@ -273,15 +352,6 @@ describe("bot-assistant 行：私聊直唤 / 群聊仅 @", () => {
 		ctx.emit("asOne:bot-message", frame({ messageType: "group", targetId: "664364260", userId: "42", atBot: true }));
 		await FLUSH();
 		expect(agents.resumed).toEqual(["session-b"]);
-		ctx.disposeAll();
-	});
-
-	it("mode=chat → assistant 行跳过", async () => {
-		fixture([{ route: "private:3187192488", session: "session-a", mode: "chat" }], ["session-a"]);
-		const { ctx, agents } = run("personal-assistant");
-		ctx.emit("asOne:bot-message", frame());
-		await FLUSH();
-		expect(agents.resumed).toEqual([]);
 		ctx.disposeAll();
 	});
 });

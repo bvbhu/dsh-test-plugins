@@ -1,9 +1,14 @@
 /**
- * QQ 指令面板纯函数单测（task-71 B 项，用户 m19811 定案）。
+ * QQ 指令面板遗留纯函数单测 + 显示宽度截断（task-71 B 项 → m25000 删面板 → task-103 收敛）。
  *
- * 钉住官方契约的边界值（`name` ≤14 宽、`desc` ≤30 宽、单面板 ≤20 元素、
- * 机器人 ≤20 面板、remark 前缀认领），以及错误码分支（40030009 并发冲突 /
- * 40030013 超限 / 40030020 内容安全）。全部纯函数，不发网络。
+ * 用户 2026-12-04 m25000 定案「面板全部删除、单聊改自定义菜单」后，本文件只覆盖
+ * **删面板链路**还需要的那部分协议：
+ * - `panelListUrl` / `panelUrl`（列 + 删的 URL 形状，scope 必传的坑）
+ * - `parsePanelList`（GET /v2/panels 返回规范化，remark 两种位置都认）
+ * - `pickManagedPanel`（按 remark 前缀认领自己的面板，绝不碰用户手工建的）
+ * - `panelErrorOf`（错误码分支）
+ * - `clipPanelText` / `panelTextWidth`（**仍在用**：菜单名按显示宽度截到 10 宽，
+ *   见 bot-qqbot-protocol 的 menuBody 与 bot-channel-row 的按钮标签）
  *
  * 2026-12-04 lead 真实 API 实测：平台按**显示宽度**限额（汉字 2 宽），
  * 15 汉字 desc OK / 16 汉字 → 40030013；7 汉字 name OK / 8 汉字 → 40030013。
@@ -12,39 +17,26 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  buildCommandPanelItems,
   clipPanelText,
-  panelBody,
-  panelCreateUrl,
   panelErrorOf,
   panelListUrl,
-  panelRemark,
   panelUrl,
   parsePanelList,
   panelTextWidth,
   pickManagedPanel,
   QQBOT_API_BASE,
-  QQBOT_PANEL_DESC_MAX,
-  QQBOT_PANEL_MAX_ITEMS,
-  QQBOT_PANEL_MAX_PANELS,
-  QQBOT_PANEL_NAME_MAX,
   QQBOT_PANEL_REMARK_PREFIX,
   QQBOT_PANEL_SCOPES,
 } from "./bot-qqbot-protocol.js";
 
-describe("官方限额常量（数值照抄文档、语义按真实 API 实测）", () => {
-  it("name 14 宽 / desc 30 宽 / 单面板 20 元素 / 机器人 20 面板", () => {
-    // 出处：https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_panels.post.html
-    // 2026-12-04 真实 API 打点：文档写「字符」，实际按显示宽度（汉字 2 宽）算。
-    expect(QQBOT_PANEL_NAME_MAX).toBe(14);
-    expect(QQBOT_PANEL_DESC_MAX).toBe(30);
-    expect(QQBOT_PANEL_MAX_ITEMS).toBe(20);
-    expect(QQBOT_PANEL_MAX_PANELS).toBe(20);
-  });
-
-  it("只同步 c2c / group 两种 scope", () => {
+describe("面板作用域与 remark 前缀（删面板链路仍在用）", () => {
+  it("只清理 c2c / group 两种 scope", () => {
     // channel/dm 只能 target_type=all，本插件不涉及频道与私信场景。
     expect([...QQBOT_PANEL_SCOPES]).toEqual(["c2c", "group"]);
+  });
+
+  it("remark 前缀是认领托管面板的唯一依据，且与菜单指纹共用同一命名空间", () => {
+    expect(QQBOT_PANEL_REMARK_PREFIX).toBe("as-one:commands:");
   });
 });
 
@@ -105,56 +97,17 @@ describe("clipPanelText（按显示宽度截断：汉字 2 宽、ASCII 1 宽）"
     expect(clipPanelText(null, 14)).toBe("");
   });
 
-  it("连续空白折叠成单个空格并 trim（面板文本不因换行错位）", () => {
+  it("连续空白折叠成单个空格并 trim（菜单/按钮文本不因换行错位）", () => {
     expect(clipPanelText("  总结 \n  会话  ", 30)).toBe("总结 会话");
   });
 });
 
-describe("URL 构造", () => {
-  it("列表 URL 必须带 ?scope=（官方必传，漏传 40030011）；创建同址但不带参", () => {
-    expect(panelCreateUrl()).toBe(`${QQBOT_API_BASE}/v2/panels`);
+describe("URL 构造（只剩列表与删除）", () => {
+  it("列表 URL 必须带 ?scope=（官方必传，漏传 40030011）；删除按 id 编码", () => {
     expect(panelListUrl("c2c")).toBe(`${QQBOT_API_BASE}/v2/panels?scope=c2c`);
     expect(panelListUrl("c2c")).toContain("?scope=c2c");
     expect(panelListUrl("group")).toBe(`${QQBOT_API_BASE}/v2/panels?scope=group`);
     expect(panelUrl("p 1/2")).toBe(`${QQBOT_API_BASE}/v2/panels/p%201%2F2`);
-  });
-});
-
-describe("panelBody（请求体形状）", () => {
-  it("scope + target_type=all + panel.items/remark；name/desc 二次截断", () => {
-    const body = panelBody(
-      "c2c",
-      [
-        { type: "command", name: "x".repeat(20), desc: "y".repeat(40) },
-      ],
-      "as-one:commands:c2c:1:2",
-    );
-    expect(body.scope).toBe("c2c");
-    // 面板要对所有和机器人说话的人生效，不是只对主人生效。
-    expect(body.target_type).toBe("all");
-    const panel = body.panel as { items: Array<{ type: string; name: string; desc: string }>; remark: string };
-    expect(panel.items).toHaveLength(1);
-    expect(panel.items[0]!.type).toBe("command");
-    expect(panel.items[0]!.name).toHaveLength(14);
-    expect(panel.items[0]!.desc).toHaveLength(30);
-    expect(panel.remark).toBe("as-one:commands:c2c:1:2");
-  });
-
-  it("超 20 个元素只保留前 20", () => {
-    const items = Array.from({ length: 25 }, (_, i) => ({
-      type: "command" as const,
-      name: `/c${i}`,
-      desc: `d${i}`,
-    }));
-    const body = panelBody("group", items, "r");
-    const panel = body.panel as { items: unknown[] };
-    expect(panel.items).toHaveLength(QQBOT_PANEL_MAX_ITEMS);
-  });
-
-  it("remark 超 255 截断", () => {
-    const body = panelBody("c2c", [], "z".repeat(300));
-    const panel = body.panel as { remark: string };
-    expect(panel.remark).toHaveLength(255);
   });
 });
 
@@ -186,19 +139,7 @@ describe("panelErrorOf（错误码分支）", () => {
   });
 });
 
-describe("panelRemark / pickManagedPanel（靠 remark 认领自己的面板）", () => {
-  it("remark 带 scope 与 fingerprint", () => {
-    const remark = panelRemark("group", "111:22");
-    expect(remark).toBe(`${QQBOT_PANEL_REMARK_PREFIX}group:111:22`);
-    expect(remark.startsWith(`${QQBOT_PANEL_REMARK_PREFIX}group:`)).toBe(true);
-  });
-
-  it("fingerprint 超 64 字符截断", () => {
-    const remark = panelRemark("c2c", "f".repeat(100));
-    expect(remark.startsWith(`${QQBOT_PANEL_REMARK_PREFIX}c2c:`)).toBe(true);
-    expect(remark.slice(`${QQBOT_PANEL_REMARK_PREFIX}c2c:`.length)).toHaveLength(64);
-  });
-
+describe("pickManagedPanel（靠 remark 认领自己的面板，删面板的前提）", () => {
   it("只认 scope 精确匹配的面板（c2c 前缀不吃 group）", () => {
     const panels = [
       { id: "p-group", remark: `${QQBOT_PANEL_REMARK_PREFIX}group:1:2` },
@@ -216,98 +157,11 @@ describe("panelRemark / pickManagedPanel（靠 remark 认领自己的面板）",
   it("没有 remark 字段的条目安全跳过", () => {
     expect(pickManagedPanel([{ id: "x" }], "group")).toBeNull();
   });
-});
 
-describe("buildCommandPanelItems（绑定表 → 面板元素）", () => {
-  const titleOf = (id: string): string => (id === "sess-a" ? "会话甲" : "");
-
-  it("固定两条在前：/绑定、/总结", () => {
-    const items = buildCommandPanelItems({ bindings: [], titleOf });
-    expect(items.map((i) => i.name)).toEqual(["/绑定", "/总结"]);
-    expect(items.every((i) => i.type === "command")).toBe(true);
-  });
-
-  it("每个已绑定会话派生一条 `/总结 <标题>`；标题读不到回落 id 短串", () => {
-    const items = buildCommandPanelItems({
-      bindings: [
-        { route: "private:o1", session: "sess-a", mode: "ask" },
-        { route: "group:o2", session: "sess-bbbb-cccc" },
-      ],
-      titleOf,
-    });
-    expect(items.map((i) => i.name)).toEqual(["/绑定", "/总结", "/总结 会话甲", "/总结 sess-bbb"]);
-    // mode 进 desc（用户看得懂「这条是哪个模式的总结」）
-    expect(items[2]!.desc).toContain("ask");
-  });
-
-  it("空 session（未配置/静默）不进面板", () => {
-    const items = buildCommandPanelItems({
-      bindings: [
-        { route: "private:o1", session: "" },
-        { route: "group:o2", session: "   " },
-      ],
-      titleOf,
-    });
-    expect(items).toHaveLength(2);
-  });
-
-  it("同一会话绑了两条路由（私聊+群）只出现一次（去重）", () => {
-    const items = buildCommandPanelItems({
-      bindings: [
-        { route: "private:o1", session: "sess-a" },
-        { route: "group:o2", session: "SESS-A" },
-      ],
-      titleOf,
-    });
-    expect(items.filter((i) => i.name === "/总结 会话甲")).toHaveLength(1);
-  });
-
-  it("名超 14 宽的标题被截断（点进去仍能认人）", () => {
-    const long = (): string => "非常非常非常非常长的会话标题";
-    const items = buildCommandPanelItems({
-      bindings: [{ route: "private:o1", session: "s" }],
-      titleOf: long,
-    });
-    const derived = items[2]!;
-    expect(panelTextWidth(derived.name)).toBeLessThanOrEqual(QQBOT_PANEL_NAME_MAX);
-    expect(panelTextWidth(derived.desc)).toBeLessThanOrEqual(QQBOT_PANEL_DESC_MAX);
-  });
-
-  it("4 条真实 item 经 buildCommandPanelItems + panelBody 后 name 宽 ≤14、desc 宽 ≤30", () => {
-    // 用户实测（m21100）：/总结 dsh bot-31…、/总结 “首席软件工程师” 这样中英混排的
-    // 标题+mode 曾把 desc 撑到 40030013；这里写死真实形状做回归。
-    const bindings = [
-      { route: "private:o1", session: "sess-dsh-1", mode: "persona" },
-      { route: "group:o2", session: "sess-dsh-2", mode: "chief" },
-    ];
-    const titleOf = (id: string): string =>
-      id === "sess-dsh-1" ? "dsh bot-3187192488" : id === "sess-dsh-2" ? "首席软件工程师" : "";
-    const items = buildCommandPanelItems({ bindings, titleOf });
-    expect(items).toHaveLength(4);
-
-    const body = panelBody("c2c", items, "as-one:commands:c2c:100:50");
-    const panel = body.panel as { items: Array<{ type: string; name: string; desc: string }> };
-    expect(panel.items).toHaveLength(4);
-    for (const item of panel.items) {
-      expect(item.type).toBe("command");
-      expect(panelTextWidth(item.name)).toBeLessThanOrEqual(QQBOT_PANEL_NAME_MAX);
-      expect(panelTextWidth(item.desc)).toBeLessThanOrEqual(QQBOT_PANEL_DESC_MAX);
-    }
-    // 平台会吞掉 name 开头的 `/`：提交 /绑定 回读 绑定（HTTP 200），
-    // 这里只断言我们照常提交原值，不试图用双斜杠补救。
-    expect(panel.items[0]!.name).toBe("/绑定");
-    expect(panel.items.map((i) => i.name)).toEqual(["/绑定", "/总结", "/总结 dsh bot-", "/总结 首席软件"]);
-  });
-
-  it("绑定数远超上限时元素总数封顶 20（固定两条 + 18 条绑定）", () => {
-    const bindings = Array.from({ length: 40 }, (_, i) => ({
-      route: `private:o${i}`,
-      session: `sess-${i}`,
-    }));
-    const items = buildCommandPanelItems({ bindings, titleOf: () => "" });
-    expect(items).toHaveLength(QQBOT_PANEL_MAX_ITEMS);
-    expect(items[0]!.name).toBe("/绑定");
-    expect(items[1]!.name).toBe("/总结");
+  it("菜单指纹（menu: 前缀）不会被当成面板认领", () => {
+    // 两种托管物共用 as-one:commands: 前缀，认领必须再带上 scope 段。
+    const panels = [{ id: "m", remark: `${QQBOT_PANEL_REMARK_PREFIX}menu:1:2` }];
+    expect(pickManagedPanel(panels, "c2c")).toBeNull();
   });
 });
 

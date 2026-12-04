@@ -17,8 +17,9 @@ import { describe, expect, it } from "vitest";
 const here = dirname(fileURLToPath(import.meta.url));
 const srcDir = join(here, "..", "src");
 
-/** 十六个 patch 行（根入口 = 网关核心行；settings 行默认关闭暂缓；
- *  六个渠道子组件行 = 每渠道一个子组件,设置页一个 enabled 开关,用户 m11109）。 */
+/** 十五个 patch 行（根入口 = 网关核心行；settings 行默认关闭暂缓；
+ *  六个渠道子组件行 = 每渠道一个子组件,设置页一个 enabled 开关,用户 m11109）。
+ *  bot-assistant-row 与 bot-mode-policy-row 已按用户 m25000 定案删除（删档位）。 */
 const ROWS = [
   "index.ts",
   "core-row.ts",
@@ -28,7 +29,6 @@ const ROWS = [
   "bot-channel-row.ts",
   "bot-mhy-row.ts",
   "bot-chat-row.ts",
-  "bot-assistant-row.ts",
   "bot-notify-row.ts",
   "bot-persona-row.ts",
   "channel-trae-row.ts",

@@ -57,7 +57,7 @@ describe("createBotSessionViaHost", () => {
 		const dir = mkDir();
 		const entry: BotWorkspaceEntry = { id: "ws-1", name: "工作区", path: dir };
 		const { deps, calls } = recorder({ findWorkspaceByPath: (p) => (p === dir ? entry : undefined) });
-		const result = await createBotSessionViaHost({ mode: "group-assistant", location: { kind: "workspace", path: dir } }, deps);
+		const result = await createBotSessionViaHost({ location: { kind: "workspace", path: dir } }, deps);
 		expect(result.ok).toBe(true);
 		expect(result.sessionId).toBe("session-1");
 		expect(calls.filter((c) => c.kind === "create")).toHaveLength(1);
@@ -71,7 +71,7 @@ describe("createBotSessionViaHost", () => {
 		const dir = mkDir();
 		let looked = 0;
 		const { deps, calls } = recorder({ findWorkspaceByPath: () => { looked++; return undefined; } });
-		const result = await createBotSessionViaHost({ mode: "chat", location: { kind: "workspace", path: dir, workspaceId: "ws-9" } }, deps);
+		const result = await createBotSessionViaHost({ location: { kind: "workspace", path: dir, workspaceId: "ws-9" } }, deps);
 		expect(result.ok).toBe(true);
 		expect(looked).toBe(0);
 		expect(calls.find((c) => c.kind === "create")!.args).toEqual({ workspaceId: "ws-9" });
@@ -81,7 +81,7 @@ describe("createBotSessionViaHost", () => {
 	it("cwd 位置：create 只传 cwd（规范化路径），绝不传 workspaceId", async () => {
 		const dir = mkDir();
 		const { deps, calls } = recorder();
-		const result = await createBotSessionViaHost({ mode: "chat", location: { kind: "cwd", path: dir } }, deps);
+		const result = await createBotSessionViaHost({ location: { kind: "cwd", path: dir } }, deps);
 		expect(result.ok).toBe(true);
 		expect(calls.find((c) => c.kind === "create")!.args).toEqual({ cwd: dir });
 		cleanup();
@@ -89,7 +89,7 @@ describe("createBotSessionViaHost", () => {
 
 	it("空路径：先判空再 resolve（resolve('') 会落到进程 cwd，守卫不能被绕过）", async () => {
 		const { deps, calls } = recorder();
-		const result = await createBotSessionViaHost({ mode: "chat", location: { kind: "cwd", path: "   " } }, deps);
+		const result = await createBotSessionViaHost({ location: { kind: "cwd", path: "   " } }, deps);
 		expect(result.ok).toBe(false);
 		expect(result.error).toContain("请选择会话位置");
 		expect(calls.filter((c) => c.kind === "create")).toHaveLength(0);
@@ -98,7 +98,7 @@ describe("createBotSessionViaHost", () => {
 	it("标题：创建后 rename({sessionId,title})", async () => {
 		const dir = mkDir();
 		const { deps, calls } = recorder();
-		const result = await createBotSessionViaHost({ mode: "chat", location: { kind: "cwd", path: dir }, title: "我的会话" }, deps);
+		const result = await createBotSessionViaHost({ location: { kind: "cwd", path: dir }, title: "我的会话" }, deps);
 		expect(result.ok).toBe(true);
 		const kinds = calls.map((c) => c.kind);
 		expect(kinds).toEqual(["create", "rename"]);
@@ -109,7 +109,7 @@ describe("createBotSessionViaHost", () => {
 	it("rename 失败：保留真实 sessionId + warning，不假成功也不丢会话", async () => {
 		const dir = mkDir();
 		const { deps, calls } = recorder({ rename: { ok: false, error: "标题被拒绝" } });
-		const result = await createBotSessionViaHost({ mode: "chat", location: { kind: "cwd", path: dir }, title: "x" }, deps);
+		const result = await createBotSessionViaHost({ location: { kind: "cwd", path: dir }, title: "x" }, deps);
 		expect(result.ok).toBe(true);
 		expect(result.sessionId).toBe("session-1");
 		expect(result.warning).toContain("标题设置失败");
@@ -121,7 +121,7 @@ describe("createBotSessionViaHost", () => {
 	it("rename 抛错同样保留 sessionId + warning", async () => {
 		const dir = mkDir();
 		const { deps } = recorder({ renameThrows: "宿主异常" });
-		const result = await createBotSessionViaHost({ mode: "chat", location: { kind: "cwd", path: dir }, title: "x" }, deps);
+		const result = await createBotSessionViaHost({ location: { kind: "cwd", path: dir }, title: "x" }, deps);
 		expect(result.ok).toBe(true);
 		expect(result.sessionId).toBe("session-1");
 		expect(result.warning).toContain("宿主异常");
@@ -129,7 +129,7 @@ describe("createBotSessionViaHost", () => {
 	});
 
 	it("无 sessionController：如实报能力不可用", async () => {
-		const result = await createBotSessionViaHost({ mode: "chat", location: { kind: "cwd", path: process.cwd() } }, {});
+		const result = await createBotSessionViaHost({ location: { kind: "cwd", path: process.cwd() } }, {});
 		expect(result.ok).toBe(false);
 		expect(result.error).toContain("sessionController");
 	});
@@ -137,7 +137,7 @@ describe("createBotSessionViaHost", () => {
 	it("workspace 位置但无 workspaceRegistry：拒绝，不磁盘扫描冒充", async () => {
 		const dir = mkDir();
 		const { deps, calls } = recorder({ findWorkspaceByPath: undefined });
-		const result = await createBotSessionViaHost({ mode: "group-assistant", location: { kind: "workspace", path: dir } }, deps);
+		const result = await createBotSessionViaHost({ location: { kind: "workspace", path: dir } }, deps);
 		expect(result.ok).toBe(false);
 		expect(result.error).toContain("workspaceRegistry");
 		expect(calls.filter((c) => c.kind === "create")).toHaveLength(0);
@@ -147,7 +147,7 @@ describe("createBotSessionViaHost", () => {
 	it("workspace 路径不在 registry：拒绝并提示从候选项选择", async () => {
 		const dir = mkDir();
 		const { deps, calls } = recorder({ findWorkspaceByPath: () => undefined });
-		const result = await createBotSessionViaHost({ mode: "group-assistant", location: { kind: "workspace", path: dir } }, deps);
+		const result = await createBotSessionViaHost({ location: { kind: "workspace", path: dir } }, deps);
 		expect(result.ok).toBe(false);
 		expect(result.error).toContain("不在真实 DSH 工作区列表中");
 		expect(calls.filter((c) => c.kind === "create")).toHaveLength(0);
@@ -157,10 +157,34 @@ describe("createBotSessionViaHost", () => {
 	it("创建失败：透传 error，不调用 rename", async () => {
 		const dir = mkDir();
 		const { deps, calls } = recorder({ created: { ok: false, error: "上游拒绝" } });
-		const result = await createBotSessionViaHost({ mode: "chat", location: { kind: "cwd", path: dir }, title: "x" }, deps);
+		const result = await createBotSessionViaHost({ location: { kind: "cwd", path: dir }, title: "x" }, deps);
 		expect(result.ok).toBe(false);
 		expect(result.error).toBe("上游拒绝");
 		expect(calls.filter((c) => c.kind === "rename")).toHaveLength(0);
+		cleanup();
+	});
+
+	it("agentPreset：传了就出现在 create 请求里（cwd 与 workspace 两条路都带）", async () => {
+		const dir = mkDir();
+		const entry: BotWorkspaceEntry = { id: "ws-1", name: "工作区", path: dir };
+		const cwdRec = recorder();
+		await createBotSessionViaHost({ location: { kind: "cwd", path: dir }, agentPreset: "bot" }, cwdRec.deps);
+		expect(cwdRec.calls.find((c) => c.kind === "create")!.args).toEqual({ cwd: dir, agentPreset: "bot" });
+
+		const wsRec = recorder({ findWorkspaceByPath: (p) => (p === dir ? entry : undefined) });
+		await createBotSessionViaHost({ location: { kind: "workspace", path: dir }, agentPreset: "bot" }, wsRec.deps);
+		expect(wsRec.calls.find((c) => c.kind === "create")!.args).toEqual({ workspaceId: "ws-1", agentPreset: "bot" });
+		cleanup();
+	});
+
+	it("agentPreset：不传/空串/空白 → 请求里不带该字段（保持旧行为）", async () => {
+		const dir = mkDir();
+		for (const preset of [undefined, "", "   "]) {
+			const { deps, calls } = recorder();
+			await createBotSessionViaHost({ location: { kind: "cwd", path: dir }, ...(preset !== undefined ? { agentPreset: preset } : {}) }, deps);
+			const args = calls.find((c) => c.kind === "create")!.args;
+			expect("agentPreset" in args).toBe(false);
+		}
 		cleanup();
 	});
 });

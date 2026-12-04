@@ -1,5 +1,5 @@
 /**
- * QQ ↔ DSH 会话投递中继（chat / assistant 两行共用）。
+ * QQ ↔ DSH 会话投递中继（bot-chat 行使用）。
  *
  * 职责：把一条 QQ 消息投进**已绑定**的 DSH 会话，并把该会话本回合的最终回复发回 QQ。
  *
@@ -11,12 +11,12 @@
  *     （插话不产生新 turn/start 也能认领），turn/start 时的 FIFO 只做兜底；
  *     回合以错误/取消结束时**不**回传（不打扰 QQ）；
  *   - 2026-11-27 定案：回复统一走 deliver_message 工具直发（私聊/群聊都算），
- *     中继只兜底——助理档（assistant）回合结束时若模型没调用工具，先把会话
- *     输出发回 QQ，再投一条催复指令要求模型用工具回复（每条新消息只催一次）；
- *     聊天档（chat）可以不回复：没调用工具就什么都不发。
+ *     中继只兜底——回合结束时若模型没调用工具，先把会话输出发回 QQ，
+ *     再投一条催复指令要求模型用工具回复（每条新消息只催一次）；
+ *   - 用户 2026-12-04 m25000 定案移除档位：原来「聊天档不兜底 / 助理档兜底」
+ *     的分叉随之消失，统一保留兜底 + 催复（见 turn/end 分支注释）。
  */
 import { randomUUID } from "node:crypto";
-import { bindingFor, loadBindings } from "./bot-bindings.js";
 import { wasDelivered } from "./bot-reply.js";
 
 /** 投递进会话的用户消息结构（dsh-llm createUserMessage 的形状 + 认领标记）。 */
@@ -380,10 +380,9 @@ export function createRelay(options: {
 				if (!isCleanEnd(event.data?.reason)) return;
 				// 回复由 deliver_message 工具直发：工具已发过则不再兜底回读会话输出。
 				if (wasDelivered(sessionId)) return;
-				// 档位：聊天档（chat）必须用 deliver_message 回复——没调用就什么都不发（不兜底回读全文）；
-				// 助理档（assistant）必须回复——兜底发会话输出，再投催复指令要求用工具。
-				const mode = bindingFor(loadBindings().bindings, `${route.kind}:${route.id}`)?.mode;
-				if (mode === "chat") return;
+				// 用户 2026-12-04 m25000 定案「移除档位概念」：原来聊天档（chat）不兜底回读、
+				// 助理档（assistant）兜底发会话输出再投催复指令。档位删掉后统一按助理档口径
+				// ——必须回复：兜底发会话输出，再投催复指令要求用工具。
 				// 能力拓展（用户 2026-12-01 定案）：通道提供 sendMarkdown 时优先走它
 				// （失败由通道实现自己降级纯文本）；缺失 → 原 send 行为不变。
 				const sending =
@@ -396,20 +395,17 @@ export function createRelay(options: {
 				// 每条新消息只催一次（claimMessage 重置），避免催回复环。
 				if (!nudged.has(sessionId)) {
 					nudged.add(sessionId);
-					// task-42：只有个人助理/助理档允许探测工具集；探到缺 deliver_message
-					// 就跳过催复（模型没有工具，催了也照做不了），兜底发送已是终点。
-					// 群助理档与探测失败一律 fail-open，维持既有催复行为。
+					// task-42：只有探测到缺 deliver_message 才跳过催复（模型没有工具，
+					// 催了也照做不了），兜底发送已是终点。探测失败一律 fail-open，维持既有催复行为。
+					// 用户 2026-12-04 m25000 定案删档位前，这里只对 personal-assistant/assistant
+					// 「放宽档」探测；档位删掉后所有绑定同一口径，探测恒定生效（组内的
+					// probeTools 由调用方注入，聊天/助理两个行都注入了同一个探测函数）。
 					// 工具为何不在场不在本判断范围内（用户 m17299：那是别的插件行为）。
-					// assistant 是迁移前旧档位，类型上已归一到 personal-assistant；这里仍留比较以兼容旧数据。
-					const relaxable =
-						mode === "personal-assistant" || (mode as string) === "assistant";
 					let toolsAvailable: boolean | undefined;
-					if (relaxable) {
-						try {
-							toolsAvailable = options.probeTools?.(sessionId);
-						} catch {
-							toolsAvailable = undefined;
-						}
+					try {
+						toolsAvailable = options.probeTools?.(sessionId);
+					} catch {
+						toolsAvailable = undefined;
 					}
 					if (toolsAvailable === false) {
 						logger?.warn?.(

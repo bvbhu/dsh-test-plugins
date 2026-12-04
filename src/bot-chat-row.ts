@@ -1,15 +1,20 @@
 /**
- * bot-chat 行 —— 已绑定路由（chat 档）的 QQ 消息 → 人工创建的聊天会话。
+ * bot-chat 行 —— 已绑定 QQ 路由的消息 → 人工创建的聊天会话。
  *
  * patch 行 `@bvbhu/as-one/bot-chat`。2026-11-27 用户定案：
  *   - 绑定表维护在配置文件 `~/.as-one/bot-bindings.json` 的 `bindings` 列表里（改完即生效）；
- *   - 只处理 mode=chat 的绑定；未绑定 → 消息直接丢弃；mode=assistant → bot-assistant 行；
- *   - 唤醒规则（chat 档）：私聊视为 @ 全部唤醒；群聊被 @ 或命中唤醒词；定时唤醒另计；
+ *   - 只处理已绑定的路由；未绑定 → 消息直接丢弃；
+ *   - 唤醒规则：私聊视为 @ 全部唤醒；群聊被 @ 或命中唤醒词；定时唤醒另计；
  *   - 投递走 bot-relay（只 steer 一次；只把本回合回复发回 QQ）。
+ *
+ * 用户 2026-12-04 m25000 定案「移除档位概念」：本条原本只服务 chat / group-assistant
+ * 两档，personal-assistant（超级助理）档走 bot-assistant 行。档位删掉后 bot-assistant
+ * 行整行删除，所有绑定都由本行处理 —— 群聊唤醒规则沿用 chat/group-assistant 口径
+ * （被 @ 或命中唤醒词），不再是助理档的「仅 @」。
  *
  * 跨行契约（只 import type / 共享模块，零运行时依赖其他行）：
  *   - bot-channel 行 provide `asOneBotChannel` 与 `asOneBotConfig`；
- *   - bot-persona 行 provide `asOneBotPersona`（人设段落，chat 档投递前拼接）；
+ *   - bot-persona 行 provide `asOneBotPersona`（人设段落，投递前拼接）；
  *   - 入站帧事件 `asOne:bot-message`（本行订阅）；出站经 bot-relay → channel.send。
  */
 
@@ -30,6 +35,7 @@ import {
 	resolveSessionRef,
 	targetOfRoute,
 	isChatWakeMode,
+	upsertBinding,
 } from "./bot-bindings.js";
 import type { BotBinding } from "./bot-bindings.js";
 import { createRelay, assistantTextOf, probeDeliverMessageOfSession } from "./bot-relay.js";
@@ -60,6 +66,12 @@ import { asOneHome } from "./bot-bindings.js";
 export const name = "@bvbhu/as-one/bot-chat";
 // webServer：注册聊天 HTTP 接口（用户 2026-12-01 定案：yunzai 机器人聊天走本机接口）。
 export const inject = ["asOneBotChannel", "asOneBotConfig", "asOneBotPersona", "agents", "webServer"];
+
+/**
+ * 未绑定自动建会话时下发的预设 id（用户 2026-12-04 m25000 定案）。
+ * ⚠️ 是 DSH 的 **preset id 字符串**（`"bot"`），不是 patch 里的行 id `preset-bot`。
+ */
+const BOT_AGENT_PRESET = "bot";
 
 /** 定时唤醒巡检间隔。 */
 const SCHEDULE_TICK_MS = 30_000;
@@ -126,13 +138,19 @@ function quotedPrefix(f: AsOneBotFrame): string {
 	return `${where} ${f.quotedUserId || "未知"}：${f.quotedText}\n`;
 }
 
-/** 入站文本 → 投递文本：群聊带发送者与来源，私聊保持原样；引用回复带被引用上下文。 */
+/**
+ * 入站文本 → 投递文本：群聊带发送者与来源，私聊保持原样；引用回复带被引用上下文。
+ *
+ * 群聊标记 `[群 <id> @]` 原本是 bot-assistant 行的格式；用户 2026-12-04 m25000 删档位
+ * 后两行合并，统一用带 `@` 的这个格式（原 chat 行是 `[群 <id>]`）。副作用：群聊绑定
+ * 收到的历史标记会从无 `@` 变成带 `@`，只有文本差异，不影响解析。
+ */
 function incomingText(f: AsOneBotFrame): string {
 	const quoted = quotedPrefix(f);
 	if (f.messageType !== "group") return quoted + f.text.trim();
 	const sender = f.raw as { sender?: { card?: unknown; nickname?: unknown } } | null | undefined;
 	const name = String(sender?.sender?.card ?? sender?.sender?.nickname ?? "").trim() || f.userId;
-	return `${quoted}[群 ${f.targetId}] ${name}：${f.text.trim()}`;
+	return `${quoted}[群 ${f.targetId} @] ${name}：${f.text.trim()}`;
 }
 
 export function apply(ctx: Context): void {
@@ -156,14 +174,15 @@ export function apply(ctx: Context): void {
 
 	ctx.effect(() => {
 		const agents = (ctx as unknown as { agents?: RelayAgents }).agents;
-		// task-45：本行只服务 chat / group-assistant 档（:357 非 chat-wake 转走
-		// bot-assistant 行），两档今天都不是 relaxable（chat 早退、群助理 fail-open），
-		// probe 在此实际不生效；接线保持与 assistant 行同口径，未来档位放开即生效。
+		// 用户 2026-12-04 m25000 定案删档位后，本行是唯一的 QQ 会话入口，
+		// 兜底与催复对所有绑定生效；probeTools 用于「模型没有 deliver_message、
+		// 催了也照做不了」时跳过催复（探测失败 fail-open，保持催复）。
 		const relay = createRelay({ agents, channel, logger: ctx.logger, probeTools: (sid) => probeDeliverMessageOfSession(agents, sid) });
 
 		/**
-		 * bot_setting 读取器（用户 2026-12-01 定案）：模式说明读 bot.mode.*.desc、
-		 * 人设读 bot.mhy.persona / bot.mode.*.persona；读不到按未配置处理。
+		 * bot_setting 读取器（用户 2026-12-01 定案）。用户 2026-12-04 m25000 删档位后
+		 * 只剩聊天人设键（bot.mhy.persona / bot.channel.qqbot.persona）与指纹记录用；
+		 * 读不到按未配置处理。
 		 */
 		const botSetting = botSettingOf(ctx);
 		const settings = (key: string): string | undefined => {
@@ -175,8 +194,9 @@ export function apply(ctx: Context): void {
 		};
 
 		/**
-		 * 聊天档自动会话（用户 2026-12-01 定案，docs/bot-settings-page-impl.md §三.4）：
-		 * bot.mhy.workspace 非空时按「聊天对象」自动建会话并缓存；每次投递前校验，
+		 * 聊天档自动会话（用户 2026-12-01 定案，docs/bot-settings-page-impl.md §三.4；
+		 * 用户 2026-12-04 m25000 定案改为「未绑定也自动建会话 + 写绑定」）：
+		 * bot.chat.workspace 非空时按「聊天对象」自动建会话并缓存；每次投递前校验，
 		 * 归档/删除/损坏 → 重建后再投递。workspace 为空 → 退回绑定会话。
 		 */
 		const hostSessionDeps: HostSessionDeps = {};
@@ -186,7 +206,7 @@ export function apply(ctx: Context): void {
 			inject.call(ctx, ["sessionController", "workspaceRegistry"], (child) => {
 				const sc = child.get("sessionController") as
 					| {
-							create: (req: { workspaceId?: string; cwd?: string }) => Promise<{ sessionId: string }>;
+							create: (req: { workspaceId?: string; cwd?: string; agentPreset?: string }) => Promise<{ sessionId: string }>;
 							rename?: (req: { sessionId: string; title: string }) => Promise<void>;
 					  }
 					| undefined;
@@ -238,7 +258,7 @@ export function apply(ctx: Context): void {
 			workspace: (bot) => workspaceDirFor(resolveChatWorkspace(settings), bot ?? "dsh"),
 			create: (a) =>
 				createBotSessionViaHost(
-					{ mode: "chat", location: { kind: "workspace", path: a.workspace }, title: a.title },
+					{ location: { kind: "workspace", path: a.workspace }, title: a.title },
 					hostSessionDeps,
 				),
 			storage: {
@@ -313,13 +333,14 @@ export function apply(ctx: Context): void {
 		});
 
 		/**
-		 * 绑定级两段提示词（用户 2026-11-30 定案，2026-12-01 修订）：模式说明读
-		 * bot.mode.*.desc、人设读 bot.mhy.persona（聊天档）→ 未配置回落全局默认；
-		 * 绑定级 personaPath / modePromptPath 仍最高优先。
-		 * 人设段由 personaInjector 决定「注入一次」；聊天人设按来源 bot 选键。
+		 * 绑定级两段提示词（用户 2026-11-30 定案，2026-12-01 修订）：模式说明 =
+		 * 绑定 modePromptPath 或内置文案（m25000 删档位后不再读 bot.mode.*.desc）；
+		 * 人设按来源 bot 选键（bot.mhy.persona / bot.channel.qqbot.persona）→
+		 * 未配置回落全局默认；绑定级 personaPath / modePromptPath 仍最高优先。
+		 * 人设段由 personaInjector 决定「注入一次」。
 		 */
 		const promptPrefixOf = (binding: BotBinding, sessionId: string, bot: BotSource): string => {
-			const personaSegment = personaInjector.segmentFor(sessionId, binding.mode, bot, binding.personaPath);
+			const personaSegment = personaInjector.segmentFor(sessionId, bot, binding.personaPath);
 			return bindingPromptPrefixOf(binding, {
 				globalPersonaPrefix: personaPrefixOf,
 				settings,
@@ -356,6 +377,17 @@ export function apply(ctx: Context): void {
 		const wakeWordsOf = (binding: BotBinding): string[] =>
 			binding.wakeWords.length > 0 ? binding.wakeWords : DEFAULT_WAKE_WORDS;
 
+		/** route → 本地缓存的昵称（bot_identity；拿不到返回空串，标题降级）。 */
+		const nickOf = (route: string): string => {
+			const parsed = parseAutoSessionKey(route);
+			if (!parsed) return "";
+			try {
+				return botIdentityOf(ctx)?.get(parsed.kind, parsed.openid)?.nickname?.trim() ?? "";
+			} catch {
+				return "";
+			}
+		};
+
 		/**
 		 * 解析投递目标会话（用户 2026-12-01 定案）：
 		 * - 配置了 bot.mhy.workspace → 按「bot + 聊天对象」自动建/维护会话
@@ -377,6 +409,60 @@ export function apply(ctx: Context): void {
 			return { sessionId: sessionOf(binding), autoKey: "" };
 		};
 
+		/**
+		 * 未绑定 → 自动建会话 + 写绑定 + 投递本条（用户 2026-12-04 m25000 定案：
+		 * 「未绑定时自动建 chat 模式的对话」，私聊与群都建；一个 route 只一个会话，
+		 * 已有绑定就复用；建会话用预设 `"bot"`）。
+		 *
+		 * 失败 fail-open：回一条 `⚠️ 无法创建会话：<原因>`，同一 route 只 warn 一次，
+		 * 不反复重试建（避免刷屏 + 避免连点建出一堆会话）。
+		 *
+		 * 绑定写失败不阻塞消息（降级为一次性会话）：写盘失败只在日志里留痕，
+		 * 消息仍照常投递。
+		 */
+		const unboundCreateFailed = new Set<string>();
+		const autoBindAndDeliver = async (f: AsOneBotFrame, route: string, bot: BotSource): Promise<void> => {
+			const target: RelayRoute = { kind: f.messageType, id: f.targetId };
+			// 工作区：配了 bot.chat.workspace 就用它的子目录；没配 → 退回进程 cwd
+			// （DSH createSession 的 cwd 分支，不冒充工作区）。绝不空跑到 resolve("")。
+			const configured = workspaceDirFor(resolveChatWorkspace(settings), bot);
+			const cwd = configured !== "" ? configured : process.cwd();
+			const created = await createBotSessionViaHost(
+				{
+					location: { kind: "cwd", path: cwd },
+					title: autoSessionTitleOf(route, { bot, nick: nickOf(route) }),
+					agentPreset: BOT_AGENT_PRESET,
+				},
+				hostSessionDeps,
+			);
+			if (!created.ok || !created.sessionId) {
+				const reason = created.error ?? created.warning ?? "未知原因";
+				if (!unboundCreateFailed.has(route)) {
+					unboundCreateFailed.add(route);
+					ctx.logger?.warn?.(`[as-one] bot-chat 自动建会话失败（${route}）：${reason}`);
+					// 明确回执：让用户在 QQ 里看到失败原因，而不是消息石沉大海。
+					void Promise.resolve()
+						.then(() => channel.send(target, `⚠️ 无法创建会话：${reason}`))
+						.catch((err: unknown) => {
+							ctx.logger?.warn?.(`[as-one] bot-chat 建会话失败回执发送失败（${route}）：`, err);
+						});
+				}
+				return;
+			}
+			unboundCreateFailed.delete(route);
+			const sessionId = created.sessionId;
+			// 写绑定表（唯一真源）：失败只降级为一次性会话，不阻塞本条消息。
+			const saved = upsertBinding(route, sessionId);
+			if (!saved.ok) {
+				ctx.logger?.warn?.(`[as-one] bot-chat 自动绑定写入失败（${route}）：${saved.error ?? "未知原因"}`);
+			}
+			try {
+				await relay.deliver(sessionId, target, incomingText(f));
+			} catch (err) {
+				ctx.logger?.warn?.(`[as-one] bot-chat 自动会话投递失败（${sessionId}）：`, err);
+			}
+		};
+
 		const offInbound = (ctx as unknown as {
 			on(event: string, listener: (payload: unknown) => void): () => void;
 		}).on("asOne:bot-message", (frame: unknown) => {
@@ -389,37 +475,13 @@ export function apply(ctx: Context): void {
 			const { bindings } = loadBindings();
 			const binding = bindingFor(bindings, route);
 			if (!binding) {
-				// batch5 §E3（用户 2026-12-01 定案）：无 binding 但配了聊天工作区 →
-				// 视为「聊天模式」，自动建会话（不写 bot-bindings.json，存
-				// ~/.as-one/bot-auto-sessions.json）。没配工作区 → 沿用旧语义丢弃。
-				if (!autoSessions.enabled()) {
-					logOnce(`unbound:${route}`, `[as-one] bot-chat: route ${route} 未绑定（~/.as-one/bot-bindings.json），消息丢弃`);
-					return;
-				}
-				if (f.messageType === "group" && !f.atBot) return; // 群聊仍需 @（聊天档口径）
-				void (async () => {
-					const target: RelayRoute = { kind: f.messageType, id: f.targetId };
-					const autoKey = `${bot}:${route}`;
-					const sessionId = await autoSessions.sessionFor(autoKey, bot);
-					if (sessionId === "") return;
-					try {
-						await relay.deliver(sessionId, target, incomingText(f));
-					} catch (err) {
-						// 自动会话归档/删除/损坏 → 丢弃缓存重建后重试一次。
-						autoSessions.invalidate(autoKey);
-						ctx.logger?.warn?.(`[as-one] bot-chat 自动会话投递失败，重建后重试（${autoKey}）：`, err);
-						const retry = await autoSessions.sessionFor(autoKey, bot);
-						if (retry === "") return;
-						try {
-							await relay.deliver(retry, target, incomingText(f));
-						} catch (err2) {
-							ctx.logger?.warn?.(`[as-one] bot-chat deliver failed (${retry}):`, err2);
-						}
-					}
-				})();
+				// 用户 2026-12-04 m25000 定案：未绑定不再丢弃，改为自动建会话 + 写绑定。
+				// 群聊仍需 @（否则等于把群里每句闲聊都投进会话）。
+				if (f.messageType === "group" && !f.atBot) return;
+				void autoBindAndDeliver(f, route, bot);
 				return;
 			}
-			if (!isChatWakeMode(binding.mode)) return; // 个人助理档 → bot-assistant 行
+			if (!isChatWakeMode()) return;
 			// 用户 2026-11-29 定案：绑定存在即可唤醒（独立唤醒名单机制已删除）。
 
 			// 私聊视为 @：全部唤醒；群聊看 @ 与唤醒词。
@@ -569,10 +631,9 @@ export function apply(ctx: Context): void {
 			const route = chatKeyOf(request.target.kind, request.target.id);
 			const { bindings } = loadBindings();
 			const binding = bindingFor(bindings, route);
-			if (binding && !isChatWakeMode(binding.mode)) {
-				reply(409, { ok: false, error: `路由 ${route} 不是聊天档（当前 ${binding.mode}），请走对应通道` });
-				return;
-			}
+			// 用户 2026-12-04 m25000 定案删档位后不再有「不是聊天通道」的路由：
+			// 原来这里判 `!isChatWakeMode()` 回 409，而该函数已恒为真 → 分支不可达，
+			// 已按 lead m03660 确认删除。未绑定 → 404，其余照常处理。
 			const botKey = `${request.bot}:${route}`;
 			let sessionId = "";
 			if (autoSessions.enabled()) sessionId = await autoSessions.sessionFor(botKey, request.bot);
@@ -621,7 +682,7 @@ export function apply(ctx: Context): void {
 				const { bindings } = loadBindings();
 				const now = Date.now();
 				for (const binding of bindings) {
-					if (!isChatWakeMode(binding.mode) || binding.schedule === null) continue;
+					if (!isChatWakeMode() || binding.schedule === null) continue;
 					const target = targetOfRoute(binding.route);
 					if (!target) continue;
 					const last = lastFired.get(binding.route);

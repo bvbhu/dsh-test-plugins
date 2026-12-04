@@ -37,8 +37,8 @@ describe("createAndBindBotSession 已知字段全量替换", () => {
 		const home = mkTmp();
 		const bindingsFile = join(home, "bot-bindings.json");
 		writeBindings(bindingsFile, [
-			{ route: "private:1", session: "s-old", mode: "chat", personaPath: "personas/old.md", wakeWords: ["爱莉"], schedule: { every: "30m", prompt: "p" }, customField: "保留我" },
-			{ route: "private:2", session: "s-other", mode: "chat" },
+			{ route: "private:1", session: "s-old", personaPath: "personas/old.md", wakeWords: ["爱莉"], schedule: { every: "30m", prompt: "p" }, customField: "保留我" },
+			{ route: "private:2", session: "s-other" },
 		]);
 		const env = envFor(home, bindingsFile);
 		const prevHome = process.env.AS_ONE_HOME;
@@ -48,9 +48,8 @@ describe("createAndBindBotSession 已知字段全量替换", () => {
 		try {
 			const created = await createAndBindBotSession(
 				{
-					mode: "chat",
 					location,
-					binding: { route: "private:1", session: "ignored", mode: "chat" },
+					binding: { route: "private:1", session: "ignored" },
 				},
 				async () => ({ ok: true, sessionId: "session-new" }),
 				{ listWorkspaces: () => [] },
@@ -64,7 +63,7 @@ describe("createAndBindBotSession 已知字段全量替换", () => {
 			expect(row?.wakeWords).toBeUndefined();
 			expect(row?.schedule).toBeUndefined();
 			expect(row?.customField).toBe("保留我");
-			expect(doc.bindings.find((r) => r.route === "private:2")).toEqual({ route: "private:2", session: "s-other", mode: "chat" });
+			expect(doc.bindings.find((r) => r.route === "private:2")).toEqual({ route: "private:2", session: "s-other" });
 		} finally {
 			if (prevHome === undefined) delete process.env.AS_ONE_HOME; else process.env.AS_ONE_HOME = prevHome;
 			if (prevBindings === undefined) delete process.env.AS_ONE_BOT_BINDINGS; else process.env.AS_ONE_BOT_BINDINGS = prevBindings;
@@ -72,7 +71,7 @@ describe("createAndBindBotSession 已知字段全量替换", () => {
 	});
 });
 
-describe("group-assistant 真实工作区校验（m03784 复核）", () => {
+describe("工作区档位（原 group-assistant）真实工作区校验（m03784 复核 / m25000 删档位）", () => {
 	it("真实 registry 条目命中时把位置（含 workspaceId）传给宿主创建口", async () => {
 		const home = mkTmp();
 		const bindingsFile = join(home, "bot-bindings.json");
@@ -82,12 +81,11 @@ describe("group-assistant 真实工作区校验（m03784 复核）", () => {
 		process.env.AS_ONE_HOME = home;
 		process.env.AS_ONE_BOT_BINDINGS = bindingsFile;
 		try {
-			let captured: { mode: string; location: { kind: string; path: string; workspaceId?: string } } | undefined;
+			let captured: { location: { kind: string; path: string; workspaceId?: string } } | undefined;
 			const result = await createAndBindBotSession(
 				{
-					mode: "group-assistant",
 					location: { kind: "workspace", path: process.cwd(), workspaceId: "ws-1" },
-					binding: { route: "group:1", mode: "group-assistant" },
+					binding: { route: "group:1" },
 				},
 				async (a) => { captured = a; return { ok: true, sessionId: "session-ws" }; },
 				{ listWorkspaces: () => [{ id: "ws-1", name: "工作区", path: process.cwd() }] },
@@ -102,7 +100,7 @@ describe("group-assistant 真实工作区校验（m03784 复核）", () => {
 		}
 	});
 
-	it("未注入真实工作区列表时助理档拒绝创建（不再用磁盘扫描冒充）", async () => {
+	it("未注入真实工作区列表时拒绝创建（不再用磁盘扫描冒充）", async () => {
 		const home = mkTmp();
 		const bindingsFile = join(home, "bot-bindings.json");
 		writeBindings(bindingsFile, []);
@@ -113,7 +111,7 @@ describe("group-assistant 真实工作区校验（m03784 复核）", () => {
 		try {
 			let createCalled = false;
 			const result = await createAndBindBotSession(
-				{ mode: "group-assistant", location: { kind: "workspace", path: process.cwd() }, binding: { route: "group:1", mode: "group-assistant" } },
+				{ location: { kind: "workspace", path: process.cwd() }, binding: { route: "group:1" } },
 				async () => { createCalled = true; return { ok: true, sessionId: "session-ws" }; },
 			);
 			expect(result.ok).toBe(false);
@@ -135,7 +133,7 @@ describe("group-assistant 真实工作区校验（m03784 复核）", () => {
 		process.env.AS_ONE_BOT_BINDINGS = bindingsFile;
 		try {
 			const result = await createAndBindBotSession(
-				{ mode: "chat", location, binding: { route: "private:1", mode: "chat" }, title: "标题" },
+				{ location, binding: { route: "private:1" }, title: "标题" },
 				async () => ({ ok: true, sessionId: "session-new", warning: "会话已创建，但标题设置失败：x" }),
 				{ listWorkspaces: () => [] },
 			);
@@ -161,7 +159,7 @@ describe("绑定表损坏拒绝创建", () => {
 		try {
 			let createCalled = false;
 			const result = await createAndBindBotSession(
-				{ mode: "chat", location, binding: { route: "private:1", mode: "chat" } },
+				{ location, binding: { route: "private:1" } },
 				async () => { createCalled = true; return { ok: true, sessionId: "session-new" }; },
 				{ listWorkspaces: () => [] },
 			);
@@ -184,7 +182,7 @@ describe("绑定表损坏拒绝创建", () => {
 		process.env.AS_ONE_HOME = home;
 		process.env.AS_ONE_BOT_BINDINGS = bindingsFile;
 		try {
-			const result = await bindBotSession({ sessionId: "session-new", binding: { route: "private:1", mode: "chat" } });
+			const result = await bindBotSession({ sessionId: "session-new", binding: { route: "private:1" } });
 			expect(result.ok).toBe(false);
 			expect(result.error).toContain("绑定表文件读取/解析失败");
 			expect(readFileSync(bindingsFile, "utf8")).toBe("not-json-at-all");

@@ -1125,7 +1125,6 @@ export function dispatchPanel(panel: Panel, method: string, args: unknown[]): Pr
     case "createAndBindBotSession":
       return panel.createAndBindBotSession((a[0] ?? {}) as {
         title?: string;
-        mode: "chat" | "group-assistant" | "personal-assistant";
         location: { kind: "workspace" | "cwd"; path: string; workspaceId?: string };
         binding: unknown;
         route?: string;

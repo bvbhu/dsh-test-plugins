@@ -130,7 +130,6 @@ export type {
  * 同步声明后本扩展仍兼容，rendererApi 始终经 panel/ 数据层调用。 */
 
 export type BotFileKind = "persona" | "audio" | "prompt";
-export type BotSessionMode = "chat" | "group-assistant" | "personal-assistant";
 
 export interface BotFileEntry {
   name: string;

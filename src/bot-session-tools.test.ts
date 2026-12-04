@@ -6,6 +6,9 @@
  * return → deliver_message 消失。修复后：通道缺席时工具仍注册、send 抛明确
  * 错误、deliver_message 返回明确文案、qq_recent_history 保持降级文案。
  *
+ * 用户 2026-12-04 m25000 定案「移除跨会话工具」：`search_sessions` /
+ * `send_to_session` / `read_session` 已整段删除，本行只剩 2 个工具。
+ *
  * 纪律：node 环境、不发网络；ctx 用最小 mock（tools.register 捕获定义）。
  */
 import { afterEach, describe, expect, it } from "vitest";
@@ -13,7 +16,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Context } from "./context-types.js";
-import { apply } from "./bot-session-tools.js";
+import { apply, inject } from "./bot-session-tools.js";
 import { setReplyChannel } from "./bot-reply.js";
 
 interface CapturedTool {
@@ -53,7 +56,7 @@ function makeCtx(channel: unknown, extra: { sessionQuery?: unknown } = {}): {
 	return { ctx, tools };
 }
 
-/** exec 形状：工具在会话内被调用（bot-mode-policy 同款 fixture）。 */
+/** exec 形状：工具在会话内被调用。 */
 function execOf(sessionId = "sess-1"): unknown {
 	return { agent: { session: { header: { id: sessionId } } }, signal: {} };
 }
@@ -65,22 +68,24 @@ describe("bot-session-tools apply（通道缺席不整行消失）", () => {
 		delete process.env.AS_ONE_BOT_BINDINGS;
 	});
 
-	it("通道在场时注册全部 5 个工具", () => {
+	it("只注册 deliver_message 与 qq_recent_history（跨会话工具已按 m25000 移除）", () => {
 		const { ctx, tools } = makeCtx({ send: async () => {} });
 		apply(ctx as Context);
-		expect([...tools.defs.keys()].sort()).toEqual([
-			"deliver_message",
-			"qq_recent_history",
-			"read_session",
-			"search_sessions",
-			"send_to_session",
-		]);
+		expect([...tools.defs.keys()].sort()).toEqual(["deliver_message", "qq_recent_history"]);
+		// 三个跨会话工具不得回来（模型不得自行读写别的会话）。
+		for (const gone of ["search_sessions", "send_to_session", "read_session"]) {
+			expect(tools.defs.has(gone), gone).toBe(false);
+		}
+	});
+
+	it("inject 只剩 tools（agents / sessionQuery 只服务已删的跨会话工具）", () => {
+		expect(inject).toEqual(["tools"]);
 	});
 
 	it("通道缺席时 apply 仍注册全部工具（用户反馈：不能整行消失）", () => {
 		const { ctx, tools } = makeCtx(undefined);
 		apply(ctx as Context);
-		expect(tools.defs.size).toBe(5);
+		expect(tools.defs.size).toBe(2);
 		expect(tools.defs.has("deliver_message")).toBe(true);
 	});
 
@@ -103,7 +108,6 @@ describe("bot-session-tools apply（通道缺席不整行消失）", () => {
 					{
 						session: "sess-1",
 						route: "private:OPENID1",
-						mode: "chat",
 						title: "测试会话",
 					},
 				],

@@ -54,7 +54,9 @@ import {
 import type { BotBinding } from "./bot-bindings.js";
 // 面板元素派生是纯函数（bot-qqbot-protocol.ts）：状态接口给出「将会写入什么」，
 // 与真正同步走同一份派生逻辑，避免面板预览与实际写入不一致。
-import { buildCommandPanelItems } from "./bot-qqbot-protocol.js";
+import { buildGatewayMenu } from "./bot-qqbot-protocol.js";
+// task-102 H：会话完成时把总结图片直接推到绑定目标，走与 /总结 同一条 md 渲染管线。
+import { renderMarkdownPages } from "./md-image.js";
 import {
   frameRoute,
   NOTIFY_OPENIDS_SETTING_KEY,
@@ -593,6 +595,56 @@ export function apply(ctx: Context): void {
 	};
 
 	/**
+	 * 会话完成 → 直接把总结图片推到绑定目标（task-102 H 项，用户 m25000 定案）。
+	 *
+	 * 用户原话：「会话完成时**把总结直接推到绑定目标**（不再『先发通知等 /总结』）」。
+	 *
+	 * 实现口径：
+	 * - 「总结」= 现有的 md 图片管线（`renderMarkdownPages`），与 /总结 指令同一条路径；
+	 * - 只推给**有显式绑定**的路由（`boundNotifyRoutes`）—— 没绑定的目标收到了也没法
+	 *   对应到会话，只会制造噪音；「通知目标」本身仍由 sendOwner 决定（语义不变）；
+	 * - 渲染/发送失败**必须回明确文案**（用户要求「失败要回明确文案，不静默」）；
+	 * - 同一会话并发完成（理论上不会）用 busy 集合挡住，避免重复渲染打满 CPU。
+	 */
+	const summaryPushBusy = new Set<string>();
+	const pushCompletionSummary = (sessionId: string): void => {
+		if (summaryPushBusy.has(sessionId)) return;
+		// 本轮没收集到助手正文 = 没有可总结的内容（不是失败）：完成通知已经发出去了，
+		// 这里静默跳过即可 —— 否则每轮空回合都会多一条「推送失败」噪音。
+		const text = String(recentTurnText.get(sessionId) ?? "").trim();
+		if (text === "") return;
+		const targets = boundNotifyRoutes();
+		if (targets.length === 0) return; // 没有绑定目标：无处可推，不是错误
+		summaryPushBusy.add(sessionId);
+		void (async () => {
+			const route0 = targets[0]!;
+			try {
+				const pngs = await renderMarkdownPages(text, {
+					width: 760,
+					maxHeight: 3600,
+					title: `会话总结：${labelOf(sessionId)}`,
+				});
+				if (pngs.length === 0) throw new Error("渲染结果为空");
+				if (!bot?.sendImage) throw new Error("QQ 通道未就绪（无法发送图片）");
+				for (const route of targets) for (const png of pngs) await bot.sendImage(route, png);
+			} catch (err) {
+				const reason = err instanceof Error ? err.message : String(err);
+				ctx.logger?.warn?.(`[as-one] 完成推送总结失败（${sessionId}）:`, reason);
+				// 明确文案（不静默）：把真实原因告诉用户，并给出可用的替代路径。
+				void Promise.resolve(
+					bot?.send?.(
+						route0,
+						`⚠️ 会话完成总结推送失败：${reason.slice(0, 120)}（可发 /总结 重试）`,
+						{ replyTo: "none" },
+					),
+				).catch((e: unknown) => ctx.logger?.warn?.("[as-one] 失败文案也发不出去:", e));
+			} finally {
+				summaryPushBusy.delete(sessionId);
+			}
+		})();
+	};
+
+	/**
 	 * 提示音路由组（client 半每 250ms 取走队列；15s 新鲜窗口，超过即弃 ——
 	 * 宿主重启或页面没开时兜底，避免陈旧音效到页面才响）。webServer handler
 	 * 抛错会被宿主 catch 成 400，所以这里全程 try 兜底。
@@ -671,13 +723,13 @@ export function apply(ctx: Context): void {
 	}, "@bvbhu/as-one/bot-notify: chime routes");
 
 	/**
-	 * QQ 指令面板路由组（task-71 B 项，用户 m19811 定案：「先做，做完一起安装」）。
+	 * QQ 自定义菜单路由组（task-102 G 项，用户 m25000 定案：**取代指令面板**）。
 	 *
-	 * 平台没有「注册单条指令」的接口，只有 `/v2/panels` 指令面板；面板内容由
-	 * `bot-bindings.json` 派生。写接口 10 QPM 且并发会报 40030009，所以这里
-	 * **只按需同步**（用户点「同步面板」才写），默认路径不发任何写请求：
-	 * - `GET  /as-one/bot/commands`：只读状态（开关、指纹、将会写入的元素预览）；
-	 * - `POST /as-one/bot/commands/sync`：触发一次同步（通道行的 syncCommandPanels）。
+	 * 平台侧真源：`PUT /v2/menu`（自定义菜单），**不再**注册 `/v2/panels` 指令面板。
+	 * 写接口 5 QPM，所以这里**只按需同步**（用户点「同步自定义菜单」才写），
+	 * 默认路径不发任何写请求；同步时顺带删除本插件托管过的旧指令面板。
+	 * - `GET  /as-one/bot/commands`：只读状态（开关、菜单项预览、绑定表指纹）；
+	 * - `POST /as-one/bot/commands/sync`：触发一次同步（通道行的 syncBotMenu）。
 	 * handler 抛错会被宿主 catch 成 400，所以全程 try 兜底成 200 + error 字段。
 	 */
 	ctx.effect(() => {
@@ -689,19 +741,22 @@ export function apply(ctx: Context): void {
 				const st = statSync(file);
 				fingerprint = `${st.mtimeMs}:${st.size}`;
 			} catch { /* 表不存在：指纹空串（= 强制重写一次） */ }
-			let bindings: Array<{ route: string; session: string; mode?: string }> = [];
+			let bindings: Array<{ route: string; session: string }> = [];
 			try {
 				bindings = loadBindings().bindings.map((b) => ({
 					route: String(b.route ?? ""),
 					session: String(b.session ?? ""),
-					...(b.mode ? { mode: String(b.mode) } : {}),
 				}));
 			} catch { /* 读不到当空表 */ }
-			const items = buildCommandPanelItems({
-				bindings,
-				titleOf: (id) => bindingSessionTitleOf(id).trim(),
-			});
-			return { enabled, fingerprint, items, bindings: bindings.length };
+			// task-102：入口从「指令面板元素」改为「自定义菜单项」（三条固定）。
+			const menu = buildGatewayMenu();
+			return {
+				enabled,
+				fingerprint,
+				// items 保留旧字段名（面板 UI 已经在读），值是菜单项预览。
+				items: menu.map((m) => ({ type: m.type, name: m.name, desc: m.data ?? "" })),
+				bindings: bindings.length,
+			};
 		};
 
 		const disposeStatus = ctx.webServer.register({
@@ -723,19 +778,19 @@ export function apply(ctx: Context): void {
 			handler: (_req, res) => {
 				void (async () => {
 					try {
-						if (!bot || typeof bot.syncCommandPanels !== "function") {
+						if (!bot || typeof bot.syncBotMenu !== "function") {
 							res.writeHead(200, { "Content-Type": "application/json" });
-							res.end(JSON.stringify({ ok: false, error: "当前通道不支持指令面板同步" }));
+							res.end(JSON.stringify({ ok: false, error: "当前通道不支持自定义菜单同步" }));
 							return;
 						}
 						if (!(config?.isCommandPanelEnabled?.() ?? true)) {
 							res.writeHead(200, { "Content-Type": "application/json" });
-							res.end(JSON.stringify({ ok: false, error: "指令面板同步已关闭", results: [] }));
+							res.end(JSON.stringify({ ok: false, error: "自定义菜单同步已关闭", results: [] }));
 							return;
 						}
-						const results = await bot.syncCommandPanels();
+						const result = await bot.syncBotMenu();
 						res.writeHead(200, { "Content-Type": "application/json" });
-						res.end(JSON.stringify({ ok: true, results }));
+						res.end(JSON.stringify({ ok: true, results: [result] }));
 					} catch (err) {
 						res.writeHead(200, { "Content-Type": "application/json" });
 						res.end(JSON.stringify({ ok: false, error: String(err) }));
@@ -747,7 +802,7 @@ export function apply(ctx: Context): void {
 			disposeSync();
 			disposeStatus();
 		};
-	}, "@bvbhu/as-one/bot-notify: command panel routes");
+	}, "@bvbhu/as-one/bot-notify: bot menu routes");
 
 	/**
 	 * 把主人输入转进会话：steer 优先，followup 兜底；Agent 不接受输入就回话告知。
@@ -810,7 +865,12 @@ export function apply(ctx: Context): void {
 						until: Date.now() + REPLY_WINDOW_MS,
 					};
 					rememberLabel(session, sessionId);
-				sendOwner(`✅ 会话完成：${labelOf(sessionId)}`, "done");
+					// task-102 H 项（用户 m25000 定案）：会话完成 → **直接把总结推到
+					// 绑定目标**，不再「先发文字通知、等用户回 /总结」两步走。
+					// 文字通知仍然发（它带着「回复即可追加输入」的反向控制入口），
+					// 但总结图片紧跟其后自动到 —— 用户不用再操作一次。
+					sendOwner(`✅ 会话完成：${labelOf(sessionId)}`, "done");
+					pushCompletionSummary(sessionId);
 					return;
 				}
 

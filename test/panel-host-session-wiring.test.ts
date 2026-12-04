@@ -1,8 +1,8 @@
 /**
- * panel-host 一键建会话接线（用户 m03784/m04053 复核）：
+ * panel-host 一键建会话接线（用户 m03784/m04053 复核；m25000 删档位后校验按位置类型）：
  * - createPanelHost 的 listWorkspaces 注入必须一路传到 createAndBindBotSession
- *   的校验层 —— 漏传时助理档永远拿到 []，真实宿主会拒绝任何创建；
- * - 群助理档只接受 registry 条目里的路径；未注入时如实拒绝（不磁盘扫描冒充）；
+ *   的校验层 —— 漏传时所有 workspace 位置永远拿到 []，真实宿主会拒绝任何创建；
+ * - workspace 位置只接受 registry 条目里的路径；未注入时如实拒绝（不磁盘扫描冒充）；
  * - 宿主 createBotSession 返回的 warning（标题设置失败）必须原样透传给 UI，
  *   真实 sessionId 不丢。
  */
@@ -34,11 +34,11 @@ async function fixture(options: PanelHostOptions) {
 	return { dir, host, dispose: () => rt.dispose() };
 }
 
-describe("panel-host 一键建会话接线（m03784 复核）", () => {
-	it("listWorkspaces 注入一路传到校验层：群助理档能创建并带 workspaceId", async () => {
+describe("panel-host 一键建会话接线（m03784 复核 / m25000 删档位）", () => {
+	it("listWorkspaces 注入一路传到校验层：workspace 位置能创建并带 workspaceId", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "as-one-ws-"));
 		temps.push(dir);
-		let captured: { mode: string; location: { kind: string; path: string; workspaceId?: string } } | undefined;
+		let captured: { location: { kind: string; path: string; workspaceId?: string } } | undefined;
 		const f = await fixture({
 			createBotSession: async (a) => {
 				captured = a;
@@ -48,13 +48,11 @@ describe("panel-host 一键建会话接线（m03784 复核）", () => {
 		});
 		try {
 			const result = await f.host.panel.createAndBindBotSession({
-				mode: "group-assistant",
 				location: { kind: "workspace", path: dir, workspaceId: "ws-1" },
-				binding: { route: "group:1", mode: "group-assistant" },
+				binding: { route: "group:1" },
 			});
 			expect(result.ok).toBe(true);
 			expect(result.sessionId).toBe("session-ws");
-			expect(captured?.mode).toBe("group-assistant");
 			expect(captured?.location.kind).toBe("workspace");
 			expect(captured?.location.workspaceId).toBe("ws-1");
 		} finally {
@@ -62,7 +60,7 @@ describe("panel-host 一键建会话接线（m03784 复核）", () => {
 		}
 	});
 
-	it("未注入工作区列表：群助理档拒绝创建（不再用磁盘扫描冒充真实工作区）", async () => {
+	it("未注入工作区列表：workspace 位置拒绝创建（不再用磁盘扫描冒充真实工作区）", async () => {
 		let called = false;
 		const f = await fixture({
 			createBotSession: async () => {
@@ -72,9 +70,8 @@ describe("panel-host 一键建会话接线（m03784 复核）", () => {
 		});
 		try {
 			const result = await f.host.panel.createAndBindBotSession({
-				mode: "group-assistant",
 				location: { kind: "workspace", path: f.dir },
-				binding: { route: "group:1", mode: "group-assistant" },
+				binding: { route: "group:1" },
 			});
 			expect(result.ok).toBe(false);
 			expect(result.error).toContain("真实 DSH 工作区");
@@ -91,9 +88,8 @@ describe("panel-host 一键建会话接线（m03784 复核）", () => {
 		});
 		try {
 			const result = await f.host.panel.createAndBindBotSession({
-				mode: "chat",
 				location: { kind: "cwd", path: f.dir },
-				binding: { route: "private:1", mode: "chat" },
+				binding: { route: "private:1" },
 				title: "标题",
 			});
 			expect(result.ok).toBe(true);

@@ -1172,17 +1172,19 @@ export interface BotSettingsRead {
 export interface BotBindingView {
   route: string;
   session: string;
-  mode: "chat" | "group-assistant" | "personal-assistant";
   /** 绑定会话的工作区（projcache cwd 或 slug 解码名）；缺省时由 workspaceOfSession 兜底。 */
   workspace?: string;
   wakeWords: string[];
   schedule: { everySeconds: number; prompt: string } | null;
   /**
    * 人设文件（用户 2026-11-30 定案）：缺省 = 继承全局默认人设；"" = 显式不注入；
-   * 非空 = 本绑定自己的文件（库内相对名或绝对路径）。三档模式均可选，下一条消息热切换。
+   * 非空 = 本绑定自己的文件（库内相对名或绝对路径）。下一条消息热切换。
    */
   personaPath?: string;
-  /** 模式说明文件：缺省 = 内置默认模式说明；非空 = 文件内容替换内置文案。 */
+  /**
+   * 模式说明文件：缺省 = 内置默认模式说明；"" = 显式不注入；非空 = 文件内容替换内置文案。
+   * 用户 2026-12-04 m25000 定案删除档位后，`"mode:<m>"` 形态不再支持。
+   */
   modePromptPath?: string;
   /**
    * route 的昵称投影（用户 2026-12-02 23:24 定案）：target_kind 从 route 前缀解析
@@ -1196,7 +1198,6 @@ export interface BotBindingView {
 
 export interface BotSessionCreateArgs {
   title?: string;
-  mode: "chat" | "group-assistant" | "personal-assistant";
   /**
    * 位置（必填）：kind=workspace 必须是真实 DSH 工作区（列表来自
    * workspaceRegistry.list()）；kind=cwd 为任意已有目录。workspaceId 为真实

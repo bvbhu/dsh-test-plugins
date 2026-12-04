@@ -13,7 +13,7 @@
  * 放在 test/ 是因为 vitest 的 include 模式只扫 src/ core/ panel/ test/，
  * panel-ui/ 的源码没法就地放测试（项目无 panel-ui 前端测试基建，只能静态钉）。
  */
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -37,13 +37,14 @@ describe("设置页长标签卡片布局类", () => {
     // 旧「人设」卡（persona-grid）已下线，设置页不再渲染该段。
     expect(panelTs).not.toContain(`className="kv-grid persona-grid"`);
     expect(panelTs).not.toContain(`id="bot-persona"`);
-    // 人设能力仍由机器人账号卡（两个聊天人设下拉）+ 模式说明卡注入开关承担。
+    // 人设能力由机器人账号卡的聊天人设下拉承担；用户 m25000 定案删档位后，
+    // 「模式说明」卡与其中的助理/超级助理注入开关一并下线。
     // dsh 子卡标签去掉了 default 括注（2026-12-01 标注 1：括注与下拉重叠）；
     // Yunzai 卡的人设下拉已按批 3（round-004 页 2 标注 3）移除，bot.mhy.persona 键保留在后端。
     expect(panelTs).toContain('botSelectRow("bot.channel", "bot.channel.qqbot.persona", "聊天人设"');
     expect(panelTs).not.toContain("聊天人设（default: 大肥鱼 deepseek-qq.md）");
     expect(panelTs).not.toContain("聊天人设（default: cyrene）");
-    expect(panelTs).toContain("bot.mode.assistant.personaInject");
+    expect(panelTs).not.toContain("bot.mode");
   });
 
   it("CSS 分数列布局：标签折行、控件列 min-width:0", () => {
@@ -113,14 +114,15 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).toContain("group:20004");
   });
 
-  it("会话绑定只读行仍如实展示目标 / 会话 / 模式（静默态照旧可见）", () => {
+  it("会话绑定只读行仍如实展示目标 / 会话 / 人设前缀（静默态照旧可见）", () => {
     expect(panelTs).toContain('className="binding-readonly-label">目标');
     expect(panelTs).toContain('className="binding-readonly-label">会话');
-    expect(panelTs).toContain('className="binding-readonly-label">模式');
+    // 用户 m25000 定案删档位：第三格从「模式（三档）」改为只读格。
+    // task-102 I 项：原先标成「模式说明」与实际内容（人设前缀）对不上，改为「人设前缀」。
+    expect(panelTs).toContain('className="binding-readonly-label">人设前缀');
+    expect(panelTs).not.toContain('className="binding-readonly-label">模式说明');
     expect(panelTs).toContain("（静默，不路由）");
-    // 模式仍只用中文展示，不出现英文短标签。
-    expect(panelTs).toContain('row.mode === "chat" ? "聊天"');
-    expect(panelTs).toContain('"group-assistant" ? "助理" : "超级助理"');
+    expect(panelTs).not.toContain('"超级助理"');
     expect(panelTs).not.toContain("Chat");
     expect(panelTs).not.toContain("Super Assistant");
   });
@@ -160,16 +162,15 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).not.toContain("不绑定（静默）");
   });
 
-  it("绑定与通知目标移除独立 Type，模式仅显示中文（用户 2026-11-30 定案）", () => {
+  it("绑定与通知目标移除独立 Type，档位文案不再出现（用户 2026-11-30 定案 / m25000 删档位）", () => {
     expect(panelTs).not.toContain("类型 / Type");
     // 通知目标编辑器已下线（2026-12-01 标注 8/3），其布局类不得回归。
     expect(css).not.toContain(".notify-target-row");
     expect(css).not.toContain(".notify-target-toolbar");
     expect(panelTs).not.toContain("NotifyTargetsEditor");
-    // 绑定只读行里的模式文案只用中文。
-    expect(panelTs).toContain('"聊天"');
-    expect(panelTs).toContain('"助理"');
-    expect(panelTs).toContain('"超级助理"');
+    // 档位中文标签（聊天/助理/超级助理）随档位一起下线。
+    expect(panelTs).not.toContain('"超级助理"');
+    expect(panelTs).not.toContain('"助理"');
     expect(panelTs).not.toContain('label: "Chat"');
     expect(panelTs).not.toContain('label: "Assistant"');
     expect(panelTs).not.toContain('label: "Super Assistant"');
@@ -211,12 +212,10 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).not.toContain("searchRef.current?.focus()");
   });
 
-  it("模式与通知目标统一新语义，旧主人/owner 文案不再出现（m08493）", () => {
-    // 模式徽标继续用中文（形状从可编辑行变成只读展示）。
-    expect(panelTs).toContain('row.mode === "chat" ? "聊天"');
-    expect(panelTs).toContain('row.mode === "group-assistant" ? "助理"');
-    // personal-assistant 的中文标签保持「超级助理」（modeLabel 常量）。
-    expect(panelTs).toContain('"超级助理"');
+  it("模式与通知目标统一新语义，旧主人/owner 文案不再出现（m08493 / m25000 删档位）", () => {
+    // 档位徽标（聊天/助理/超级助理）随档位整体下线，绑定行只留「模式说明」只读格。
+    expect(panelTs).not.toContain("row.mode ===");
+    expect(panelTs).not.toContain('"超级助理"');
     // 全局通知卡与「主人 QQ」行已移除（2026-12-01 标注 8/1）：键仍在后端真源，
     // 页面不再渲染；bot.owner.qq / ownerQQ 键也仍不得回归。
     expect(panelTs).not.toContain('id="bot-notify"');
@@ -268,11 +267,9 @@ describe("设置页长标签卡片布局类", () => {
     // 人设按账号：dsh 子卡只留「聊天人设」；Yunzai 卡人设下拉已按批 3 移除（键保留）。
     expect(panelTs).not.toContain("聊天人设（default: cyrene）");
     expect(panelTs).not.toContain("聊天人设（default: 大肥鱼 deepseek-qq.md）");
-    // 助理/超级助理只留「注入人设」开关，不再有选人设下拉。
-    expect(panelTs).toContain("bot.mode.assistant.personaInject");
-    expect(panelTs).toContain("bot.mode.super.personaInject");
-    expect(panelTs).not.toContain('botSelectRow("bot.mode", "bot.mode.assistant.persona"');
-    expect(panelTs).not.toContain('botSelectRow("bot.mode", "bot.mode.super.persona"');
+    // 助理/超级助理的注入开关随档位下线（用户 m25000 定案），页面不再出现这些键。
+    expect(panelTs).not.toContain("personaInject");
+    expect(panelTs).not.toContain('botSelectRow("bot.mode"');
     // 键契约在 constants 登记（后端/UI 共用）。
     const constants = readFileSync(join(here, "..", "panel", "constants.ts"), "utf8");
     for (const key of [
@@ -281,11 +278,11 @@ describe("设置页长标签卡片布局类", () => {
       "bot.channel.qqbot.persona",
       "bot.mhy.qqbot.appId",
       "bot.mhy.qqbot.secret",
-      "bot.mode.assistant.personaInject",
-      "bot.mode.super.personaInject",
     ]) {
       expect(constants).toContain(`key: "${key}"`);
     }
+    // 档位键已从 constants 移除。
+    expect(constants).not.toContain('key: "bot.mode');
     // 保存按钮文案保持「保存本页设置」。
     expect(panelTs).toContain("保存本页设置");
     // 标签去重（2026-12-01 EditHere 标注 2/3/5）：机器人账号卡 H3 已写明 dsh / yunzai，
@@ -341,19 +338,21 @@ describe("设置页长标签卡片布局类", () => {
     // 3) Yunzai 卡不再有人设下拉；bot.mhy.persona 键保留在后端。
     expect(panelTs).not.toContain("聊天人设（default: cyrene）");
     expect(constants).toContain('key: "bot.mhy.persona"');
-    // 4) 模式说明卡：卡片态每模式一行（摘要省略 + 注入人设状态 + 编辑入口），
-    //    点编辑弹出 portal 面板（复用 PopoverField，不引新依赖）。
-    expect(panelTs).toContain('className="modes-list"');
-    expect(panelTs).toContain('className="rowBtn modes-edit"');
-    expect(panelTs).toContain("onClick={() => props.onEdit(anchorRef)}");
-    expect(panelTs).toContain("未填写");
-    expect(panelTs).toContain("注入人设：开");
-    expect(panelTs).toContain(".length} 字）");
-    expect(panelTs).toContain('className="bot-popover modes-popover"');
-    expect(panelTs).toContain("function ModeRow");
-    expect(css).toContain(".modes-row {");
-    expect(css).toContain(".modes-popover {");
-    expect(css).toContain(".modes-actions {");
+    // 4) 模式说明卡与其中的注入开关按用户 m25000 定案删除（档位不再存在），
+    //    设置页不得再渲染该卡的任何组件/样式类。
+    for (const gone of [
+      'className="modes-list"',
+      'className="rowBtn modes-edit"',
+      "onClick={() => props.onEdit(anchorRef)}",
+      "function ModeRow",
+      "注入人设：开",
+      'className="bot-popover modes-popover"',
+    ]) {
+      expect(panelTs, gone).not.toContain(gone);
+    }
+    expect(css).not.toContain(".modes-row {");
+    expect(css).not.toContain(".modes-popover {");
+    expect(css).not.toContain(".modes-actions {");
   });
 
   it("Bot 文件库两栏化，绑定侧死代码整体移除（task-15 → 2026-12-01 批 2 + m06939）", () => {
@@ -446,16 +445,24 @@ describe("设置页长标签卡片布局类", () => {
     expect(css).toContain(".session-field.invalid .input");
   });
 
-  it("模式说明三项默认文本（批 4 round-004 用户给定文案，逐字照抄）", () => {
+  it("档位设置项已整体移除（用户 m25000 定案：只按绑定会话的预设）", () => {
     const constants = readFileSync(join(here, "..", "panel", "constants.ts"), "utf8");
-    for (const text of [
+    // 三档说明文案与按模式人设/注入开关全部下线。
+    for (const gone of [
       "纯聊天，除联网搜索（web_search）和回复消息（deliver_message）的工具都被禁用，调用 deliver_message 发送你的回复，然后结束会话。",
       "你是工作在 DeepSeek Harness 中的，通过QQ交流的助手，你可以使用绝大部分工具完成用户给你的任务，会话结束前，调用 deliver_message 向用户简要汇报成果。",
       "你是工作在 DeepSeek Harness 中的，通过QQ交流的秘书，你拥有所有工具的权限，但是你不需要使用他们，你的任务只是调用 send_to_session 将用户消息转发给合适的DeepSeek Harness 会话，如果你不能确定应该转交给哪个会话，可以询问用户，完成转发后就可以调用 deliver_message 汇报然后结束对话。",
+      'key: "bot.mode.chat.desc"',
+      'key: "bot.mode.assistant.desc"',
+      'key: "bot.mode.super.desc"',
+      'key: "bot.mode.assistant.persona"',
+      'key: "bot.mode.super.persona"',
+      'key: "bot.mode.assistant.personaInject"',
+      'key: "bot.mode.super.personaInject"',
     ]) {
-      expect(constants).toContain(`def: "${text}"`);
+      expect(constants, gone).not.toContain(gone);
     }
-    // 旧版三段说明整体替换，不再残留。
+    // 旧版三段说明同样不得回归。
     for (const gone of [
       "聊天模式：只聊天，不动工具",
       "助理模式：工具全开（读写文件",
@@ -480,26 +487,23 @@ describe("设置页长标签卡片布局类", () => {
     const constants = readFileSync(join(here, "..", "panel", "constants.ts"), "utf8");
     expect(constants).toContain('key: "bot.mhy.qqbot.markdown"');
     expect(constants).toContain('UI 暂不投影，键留作预留');
-    // 聊天档 deliver_message 已放行（聊天档回复通道）。
-    expect(readFileSync(join(here, "..", "src", "bot-mode-policy-row.ts"), "utf8")).not.toContain('"deliver_message"');
-    expect(readFileSync(join(here, "..", "src", "bot-mode-policy-row.ts"), "utf8")).toContain(
-      'CHAT_DENY_TOOLS = ["search_sessions", "send_to_session", "read_session", "qq_recent_history"]',
-    );
+    // 工具裁剪不再有档位来源：bot-mode-policy 行已按 m25000 删除，文件不得回归。
+    const existsModePolicy = existsSync(join(here, "..", "src", "bot-mode-policy-row.ts"));
+    expect(existsModePolicy).toBe(false);
   });
 
-  it("批 5：绑定模式可编辑、主人绑定卡、签到名单、工作区键改名、yunzai 状态行", () => {
+  it("批 5：主人绑定卡、签到名单、工作区键改名、yunzai 状态行", () => {
     const constants = readFileSync(join(here, "..", "panel", "constants.ts"), "utf8");
-    // §E1：模式格是可编辑下拉（选项三档中文），目标/会话两格保持只读。
-    expect(panelTs).toContain("BINDING_MODE_OPTIONS");
-    expect(panelTs).toContain('{ value: "chat", label: "聊天" }');
-    expect(panelTs).toContain('{ value: "group-assistant", label: "助理" }');
-    expect(panelTs).toContain('{ value: "personal-assistant", label: "超级助理" }');
-    expect(panelTs).toContain("binding-mode-select");
-    expect(panelTs).toContain("function setBindingMode");
-    // 模式改动落草稿，点「保存绑定模式」才整表写回（沿用 saveBotBindings）。
-    expect(panelTs).toContain("function saveBindingModes");
-    expect(panelTs).toContain("保存绑定模式");
-    expect(panelTs).toContain("rendererApi.saveBotBindings(bindingsDraft)");
+    // §E1：档位已按 m25000 整体删除 —— 绑定行不再有可编辑的模式下拉，
+    // 第三格是只读「人设前缀」（task-102 I 项改名，内容本就是人设前缀），也不再有自己的保存按钮。
+    expect(panelTs).not.toContain("BINDING_MODE_OPTIONS");
+    expect(panelTs).not.toContain("binding-mode-select");
+    expect(panelTs).not.toContain("function setBindingMode");
+    expect(panelTs).not.toContain("function saveBindingModes");
+    expect(panelTs).not.toContain("保存绑定模式");
+    expect(panelTs).toContain('className="binding-readonly-label">人设前缀');
+    // 解除绑定仍是唯一写路径（整表写回）。
+    expect(panelTs).toContain("rendererApi.saveBotBindings");
     // 目标/会话两格仍是只读 span（没有输入框）。
     expect(panelTs).toContain('className="binding-readonly-label">目标');
     expect(panelTs).toContain('className="binding-readonly-label">会话');
@@ -555,8 +559,7 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).toContain("bot-yunzai-status");
     expect(panelTs).toContain('进程：{yunzaiStatus}');
     expect(constants).toContain('key: "bot.mhy.yunzai.status"');
-    // 样式类齐备。
-    expect(css).toContain(".binding-mode-select");
+    // 样式类齐备（.binding-mode-select 随档位下拉一起删除）。
     expect(css).toContain(".bot-owner-targets");
     expect(css).toContain(".bot-owner-refresh");
     expect(css).toContain(".bot-signin-account");
@@ -598,16 +601,13 @@ describe("设置页长标签卡片布局类", () => {
     expect(css).toContain(".signin-advanced");
   });
 
-  it("任务 A/B（lead m09058）：模式说明弹层竖排滚动 + 绑定表标题/短 id/复制按钮", () => {
-    // 任务 A：内容区独立滚动（80vh 上限），textarea rows=4，注入人设单独一组，
-    // 按钮区在滚动区外。
-    expect(panelTs).toContain("className=\"modes-scroll\"");
-    expect(panelTs).toContain("className=\"modes-checks\"");
-    expect(panelTs).toContain("maxHeight={Math.max(320, Math.round(window.innerHeight * 0.8))}");
-    expect(panelTs).toContain("rows={4}");
-    expect(panelTs).not.toContain("rows={5}");
-    expect(css).toContain(".modes-scroll {");
-    expect(css).toContain(".modes-checks {");
+  it("任务 B（lead m09058）：绑定表标题 / 短 id / 复制按钮（任务 A 的模式说明弹层已随档位删除）", () => {
+    // 任务 A 的弹层（modes-scroll/modes-checks/rows=4）随「模式说明」卡按 m25000 删除。
+    for (const gone of ['className="modes-scroll"', 'className="modes-checks"', "rows={4}"]) {
+      expect(panelTs, gone).not.toContain(gone);
+    }
+    expect(css).not.toContain(".modes-scroll {");
+    expect(css).not.toContain(".modes-checks {");
     // 任务 B：会话列优先标题（searchBotSessions 补全），长 id 前 8 位 + …，
     // 目标列 id 后 6 位，长/短 id 各带复制按钮。
     expect(panelTs).toContain("function loadSessionTitles");
@@ -810,7 +810,7 @@ describe("设置页长标签卡片布局类", () => {
     expect(css).toContain(".subagent-priority {");
   });
 
-  it("面板新增绑定（lead m10128 / 用户 2026-12-03 定案）：目标选择器 + 会话二选一 + 档位", () => {
+  it("面板新增绑定（lead m10128 / 用户 2026-12-03 定案）：目标选择器 + 会话二选一（档位已按 m25000 删除）", () => {
     // 入口与表单：按钮展开内联表单（不弹模态）；目标/会话/档位三段。
     expect(panelTs).toContain("新增绑定");
     expect(panelTs).toContain("function openNewBinding");
@@ -830,8 +830,8 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).toContain("rendererApi.createAndBindBotSession");
     expect(panelTs).toContain("rendererApi.listBotWorkspaces()");
     expect(panelTs).toContain('placeholder="已有目录绝对路径或 ~/…"');
-    // 档位复用 BINDING_MODE_OPTIONS；保存后重拉 getBotBindings，错误原文透出。
-    expect(panelTs).toContain("options={BINDING_MODE_OPTIONS}");
+    // 档位下拉已按 m25000 删除；保存后重拉 getBotBindings，错误原文透出。
+    expect(panelTs).not.toContain("BINDING_MODE_OPTIONS");
     expect(panelTs).toContain("await loadBindings()");
     expect(panelTs).toContain("新增绑定失败:${errText(e)}");
     // CSS：表单容器与横排头。
@@ -839,21 +839,25 @@ describe("设置页长标签卡片布局类", () => {
     expect(css).toContain(".binding-add-head {");
   });
 
-  it("QQ 指令面板设置入口（task-80 / 用户 m20069 定案「加按钮 + 开关」）", () => {
+  it("QQ 自定义菜单设置入口（task-102 G 项：取代指令面板；用户 m25000 定案）", () => {
     // 开关登记：bot.commandpanel.enabled（bool，缺省开）+ 页面开关投影。
+    // task-102：键名沿用（改名会丢既有安装态的值），label 改为「自定义菜单同步」。
     expect(constantsTs).toContain('key: "bot.commandpanel.enabled"');
     expect(constantsTs).toContain('kind: "bool"');
+    expect(constantsTs).toContain('"自定义菜单同步"');
     expect(panelTs).toContain('botSpec("bot.commandpanel.enabled")');
-    // 只读状态 + 同步按钮（写接口 10 QPM，只由按钮触发，默认路径不发写请求）。
+    // 只读状态 + 同步按钮（写接口 5 QPM，只由按钮触发，默认路径不发写请求）。
     expect(panelTs).toContain("function CommandPanelSyncSection");
     expect(panelTs).toContain("rendererApi.commandPanelState()");
     expect(panelTs).toContain("rendererApi.syncCommandPanel()");
-    expect(panelTs).toContain("同步指令面板");
-    // 结果按块如实显示：单聊/群聊 + 已更新（N 项）/无变化/失败 — 原文。
+    expect(panelTs).toContain("同步自定义菜单");
+    expect(panelTs).toContain("自定义菜单");
+    // 结果如实显示：已更新（N 项）/无变化/失败 — 原文。
+    // task-102：菜单是全局的，不再有单聊/群聊分组，scopeLabel 已删。
     expect(panelTs).toContain("已更新（");
     expect(panelTs).toContain("无变化");
     expect(panelTs).toContain("失败 — ");
-    expect(panelTs).toContain("scopeLabel");
+    expect(panelTs).not.toContain("scopeLabel");
     // 面板方法链：types 声明 → overview 实现 → panel dispatch → api 薄封装。
     expect(panelTypesTs).toContain("commandPanelState(): Promise<CommandPanelStateRead>");
     expect(panelTypesTs).toContain("syncCommandPanel(): Promise<CommandPanelSyncRead>");
@@ -863,9 +867,10 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelPanelTs).toContain('case "syncCommandPanel"');
     expect(apiTs).toContain('call<CommandPanelStateRead>("commandPanelState")');
     expect(apiTs).toContain('call<CommandPanelSyncRead>("syncCommandPanel")');
-    // 宿主注入：panel-host 组装 commandPanel 窄槽（state + sync）。
+    // 宿主注入：panel-host 组装 commandPanel 窄槽（state + sync），底层走 syncBotMenu。
     expect(panelHostTs).toContain("commandPanel:");
-    expect(panelHostTs).toContain("syncCommandPanels");
+    expect(panelHostTs).toContain("syncBotMenu");
+    expect(panelHostTs).not.toContain("syncCommandPanels");
     // CSS：同步区样式。
     expect(css).toContain(".command-panel-sync {");
     expect(css).toContain(".command-panel-actions");

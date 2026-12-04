@@ -8,16 +8,23 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  buildGatewayMenu,
   buildHeartbeat,
   buildIdentify,
+  menuBody,
+  menuUrl,
   parseAccessTokenResponse,
   parseGatewayEvent,
   parseQuoted,
   parseQuotedText,
   parseQuotedUserId,
+  parseSceneExt,
   parseSendResponse,
   QQBOT_INTENTS,
+  QQBOT_MENU_MAX_ITEMS,
+  QQBOT_MENU_NAME_MAX,
   QQBOT_SUBSCRIBE_INTENTS,
+  panelTextWidth,
   resolveFaceTags,
   sendBody,
   sendUrl,
@@ -452,5 +459,118 @@ describe("parseGatewayEvent：引用字段落到 AsOneBotFrame（task-66）", ()
     })!;
     expect("quotedText" in frame).toBe(false);
     expect("quotedUserId" in frame).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 自定义菜单 switch 回传解析（task-102 F 项，用户 m25000 定案）。
+// 官方语义：切换后 QQ 发消息，message_scene.ext 带 `notify=1`；关闭不携带。
+// ---------------------------------------------------------------------------
+describe("parseSceneExt：message_scene.ext → 开关投影（task-102）", () => {
+  it("ext 带 notify=1 → notify=true，switches=[notify]，是开关事件", () => {
+    const r = parseSceneExt({ ext: "msg_idx=1&notify=1&auth_token=x" });
+    expect(r).toEqual({ notify: true, switches: ["notify"], isSwitchEvent: true });
+  });
+
+  it("ext 不带 notify → notify=false，且**不是**开关事件（不能当成用户关了通知）", () => {
+    // 关键语义：官方只在「开启」时携带该键。所以「没有这个键」在普通消息里
+    // 不能解读为「用户关闭了通知」，只有 switches 存在时才进入开关处理。
+    const r = parseSceneExt({ ext: "msg_idx=1&ref_msg_idx=2" });
+    expect(r).toEqual({ notify: false, switches: [], isSwitchEvent: false });
+  });
+
+  it("ext 含多个开关 → switches 只收白名单内的（平台键 msg_idx 不算）", () => {
+    // 关键：ext 里还混着 msg_idx/auth_token 等平台键，不能一律当开关。
+    const r = parseSceneExt({ ext: "notify=1&msg_idx=1&other=1&third=0" });
+    expect(r.switches).toEqual(["notify"]);
+    expect(r.notify).toBe(true);
+  });
+
+  it("URL 编码的 ext 会被解码后再解析", () => {
+    expect(parseSceneExt({ ext: "notify%3D1%26msg_idx%3D2" }).notify).toBe(true);
+  });
+
+  it("非法/缺失 ext 不抛，返回空投影", () => {
+    expect(parseSceneExt(undefined)).toEqual({ notify: false, switches: [], isSwitchEvent: false });
+    expect(parseSceneExt({})).toEqual({ notify: false, switches: [], isSwitchEvent: false });
+    expect(parseSceneExt({ ext: "" })).toEqual({ notify: false, switches: [], isSwitchEvent: false });
+    expect(parseSceneExt({ ext: "%%%%" }).notify).toBe(false);
+    expect(parseSceneExt("bad")).toEqual({ notify: false, switches: [], isSwitchEvent: false });
+  });
+
+  it("值不是 1（=true / =0 / 空）不算开启", () => {
+    expect(parseSceneExt({ ext: "notify=true" }).notify).toBe(false);
+    expect(parseSceneExt({ ext: "notify=0" }).notify).toBe(false);
+    expect(parseSceneExt({ ext: "notify=" }).notify).toBe(false);
+  });
+
+  it("parseGatewayEvent：开关事件的帧上带 switches + notify；普通消息不带这两个字段", () => {
+    const on = parseGatewayEvent({
+      op: 0,
+      t: "C2C_MESSAGE_CREATE",
+      d: { content: "", author: { user_openid: "U1" }, message_scene: { ext: "notify=1" } },
+    })!;
+    expect(on.switches).toEqual(["notify"]);
+    expect(on.notify).toBe(true);
+
+    const plain = parseGatewayEvent({
+      op: 0,
+      t: "C2C_MESSAGE_CREATE",
+      d: { content: "普通消息", author: { user_openid: "U1" } },
+    })!;
+    expect("switches" in plain).toBe(false);
+    expect("notify" in plain).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 自定义菜单 `PUT /v2/menu`（task-102 G 项，用户 m25000 定案）。
+// ---------------------------------------------------------------------------
+describe("自定义菜单（task-102）：URL / body / 固定三条", () => {
+  it("menuUrl 是 PUT /v2/menu", () => {
+    expect(menuUrl()).toBe("https://api.bot.qq.com/v2/menu");
+  });
+
+  it("固定三条：会话列表 / 总结 / 接收通知(switch)", () => {
+    const items = buildGatewayMenu();
+    expect(items).toHaveLength(3);
+    expect(items.map((i) => i.type)).toEqual(["send_message", "send_message", "switch"]);
+    expect(items.map((i) => i.name)).toEqual(["会话列表", "总结", "接收通知"]);
+    // send_message 的 data 是点击后填进输入框的指令文本。
+    expect(items[0]!.data).toBe("/list");
+    expect(items[1]!.data).toBe("/总结");
+    expect(items[2]!.switch).toEqual({ switch_id: "notify", default: false });
+  });
+
+  it("菜单项名字显示宽度 ≤10（中文算 2），不会撞 40030013/40030020", () => {
+    for (const item of buildGatewayMenu()) {
+      expect(panelTextWidth(item.name)).toBeLessThanOrEqual(QQBOT_MENU_NAME_MAX);
+    }
+  });
+
+  it("menuBody：switch 与 send_message 按 type 二选一，不发多余字段", () => {
+    const body = menuBody(buildGatewayMenu()) as {
+      menu: { items: Array<Record<string, unknown>> };
+    };
+    expect(body.menu.items).toHaveLength(3);
+    expect(body.menu.items[0]).toEqual({ type: "send_message", name: "会话列表", send_message: { content: "/list" } });
+    expect(body.menu.items[2]).toEqual({
+      type: "switch",
+      name: "接收通知",
+      switch: { switch_id: "notify", default: false },
+    });
+  });
+
+  it("menuBody：超过 10 项会被截断（官方 40030013 上限）", () => {
+    const many = Array.from({ length: 15 }, (_, i) => ({ type: "send_message" as const, name: `m${i}`, data: "/x" }));
+    const body = menuBody(many) as { menu: { items: unknown[] } };
+    expect(body.menu.items).toHaveLength(QQBOT_MENU_MAX_ITEMS);
+  });
+
+  it("menuBody：名字超宽按显示宽度截断（中文算 2）", () => {
+    const body = menuBody([{ type: "send_message", name: "一二三四五六七八", data: "/x" }]) as {
+      menu: { items: Array<{ name: string }> };
+    };
+    expect(panelTextWidth(body.menu.items[0]!.name)).toBeLessThanOrEqual(QQBOT_MENU_NAME_MAX);
   });
 });

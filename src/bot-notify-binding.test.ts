@@ -17,7 +17,7 @@ describe("/通知 指令解析（用户 m20822 定案：通知目标彻底解耦
     expect(parseBindingCommand("#通知")).toEqual({ kind: "notify", action: "list" });
   });
 
-  it("/通知 开 / 关（含 /notify on|off、全角空格冒号）", () => {
+  it("/通知 开 / 关仍能解析（task-102 E 之后由调用方回「已停用」，不再写库）", () => {
     expect(parseBindingCommand("/通知 开")).toEqual({ kind: "notify", action: "on" });
     expect(parseBindingCommand("／通知　关")).toEqual({ kind: "notify", action: "off" });
     expect(parseBindingCommand("/notify on")).toEqual({ kind: "notify", action: "on" });
@@ -29,6 +29,46 @@ describe("/通知 指令解析（用户 m20822 定案：通知目标彻底解耦
     expect(parseBindingCommand("/通知 开启")).toEqual({ kind: "none" });
     expect(parseBindingCommand("/通知 some/group")).toEqual({ kind: "none" });
     expect(parseBindingCommand("通知 开")).toEqual({ kind: "none" });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// task-102（用户 m25000 定案）：新增 /list（按钮卡片）与 /投递（一次性投递）。
+// ---------------------------------------------------------------------------
+describe("task-102：/list 与 /投递 指令解析", () => {
+  it("/list 与 /列表 等价，页码缺省 1", () => {
+    expect(parseBindingCommand("/list")).toEqual({ kind: "list", page: 1 });
+    expect(parseBindingCommand("/列表")).toEqual({ kind: "list", page: 1 });
+    expect(parseBindingCommand("/LIST")).toEqual({ kind: "list", page: 1 });
+    expect(parseBindingCommand("／list")).toEqual({ kind: "list", page: 1 });
+    expect(parseBindingCommand("#list")).toEqual({ kind: "list", page: 1 });
+  });
+
+  it("/list <页码>：数字页码生效，非法/<=0 一律回落 1（不报错）", () => {
+    expect(parseBindingCommand("/list 3")).toEqual({ kind: "list", page: 3 });
+    expect(parseBindingCommand("/列表：2")).toEqual({ kind: "list", page: 2 });
+    expect(parseBindingCommand("/list abc")).toEqual({ kind: "list", page: 1 });
+    expect(parseBindingCommand("/list 0")).toEqual({ kind: "list", page: 1 });
+    expect(parseBindingCommand("/list -2")).toEqual({ kind: "list", page: 1 });
+  });
+
+  it("/投递 <sessionId> 解析出 sessionRef（兼容 /deliver / /send）", () => {
+    expect(parseBindingCommand("/投递 session-1")).toEqual({ kind: "deliver", sessionRef: "session-1" });
+    expect(parseBindingCommand("/投递：session-1")).toEqual({ kind: "deliver", sessionRef: "session-1" });
+    expect(parseBindingCommand("/deliver session-1")).toEqual({ kind: "deliver", sessionRef: "session-1" });
+    expect(parseBindingCommand("／投递　session-1")).toEqual({ kind: "deliver", sessionRef: "session-1" });
+    expect(parseBindingCommand("#投递 session-1")).toEqual({ kind: "deliver", sessionRef: "session-1" });
+  });
+
+  it("/投递 不带参 → 回落 none（避免把「投递」两字当指令吞掉普通聊天）", () => {
+    expect(parseBindingCommand("/投递")).toEqual({ kind: "none" });
+    expect(parseBindingCommand("投递 session-1")).toEqual({ kind: "none" });
+  });
+
+  it("普通聊天里出现 list / 投递 字样不被误判（必须行首带前缀）", () => {
+    expect(parseBindingCommand("check the list")).toEqual({ kind: "none" });
+    expect(parseBindingCommand("这个要投递到哪里")).toEqual({ kind: "none" });
+    expect(parseBindingCommand("/home/user/list")).toEqual({ kind: "none" });
   });
 });
 

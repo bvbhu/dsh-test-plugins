@@ -95,11 +95,11 @@ function endTurn(relay: ReturnType<typeof createRelay>, sessionId: string): Prom
 	return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-describe("bot-relay 兜底与催复指令（按档位）", () => {
-	it("助理档：模型没调用工具就结束回合 → 兜底发会话输出，再投催复指令", async () => {
+describe("bot-relay 兜底与催复指令（m25000 删档位后唯一口径）", () => {
+	it("模型没调用工具就结束回合 → 兜底发会话输出，再投催复指令", async () => {
 		const dir = mkTmp();
 		writeBindings(dir, [
-			{ route: `private:${PRIVATE_ID}`, session: SESSION, mode: "assistant" },
+			{ route: `private:${PRIVATE_ID}`, session: SESSION },
 		]);
 		process.env.AS_ONE_HOME = dir;
 		const { relay, sent, steered } = setup(dir);
@@ -114,10 +114,10 @@ describe("bot-relay 兜底与催复指令（按档位）", () => {
 		expect(steered[1]).toContain("deliver_message");
 	});
 
-	it("助理档：模型已调用工具 → 不回读会话输出，也不催复", async () => {
+	it("模型已调用工具 → 不回读会话输出，也不催复", async () => {
 		const dir = mkTmp();
 		writeBindings(dir, [
-			{ route: `private:${PRIVATE_ID}`, session: SESSION, mode: "assistant" },
+			{ route: `private:${PRIVATE_ID}`, session: SESSION },
 		]);
 		process.env.AS_ONE_HOME = dir;
 		const { relay, sent, steered, imgs } = setup(dir);
@@ -137,28 +137,10 @@ describe("bot-relay 兜底与催复指令（按档位）", () => {
 		expect(steered).toHaveLength(1);
 	});
 
-	it("聊天档：模型没调用 deliver_message 就结束回合 → 不兜底回读全文，什么都不发也不催复", async () => {
+	it("探测到缺 deliver_message → 跳过催复，兜底发送作为终点", async () => {
 		const dir = mkTmp();
 		writeBindings(dir, [
-			{ route: `private:${PRIVATE_ID}`, session: SESSION, mode: "chat" },
-		]);
-		process.env.AS_ONE_HOME = dir;
-		const { relay, sent, steered } = setup(dir);
-
-		const ok = await relay.deliver(SESSION, { kind: "private", id: PRIVATE_ID }, "你好");
-		expect(ok).toBe(true);
-		await endTurn(relay, SESSION);
-
-		// 聊天档必须用 deliver_message 回复；未调用则什么都不发（不兜底回读全文），
-		// 也不催复——催复只对助理档有意义；steered 只有投递本身一条。
-		expect(sent).toHaveLength(0);
-		expect(steered).toHaveLength(1);
-	});
-
-	it("助理档：探测到缺 deliver_message → 跳过催复，兜底发送作为终点", async () => {
-		const dir = mkTmp();
-		writeBindings(dir, [
-			{ route: `private:${PRIVATE_ID}`, session: SESSION, mode: "personal-assistant" },
+			{ route: `private:${PRIVATE_ID}`, session: SESSION },
 		]);
 		process.env.AS_ONE_HOME = dir;
 		const { relay, sent, steered, warns } = setup(dir, () => false);
@@ -177,10 +159,10 @@ describe("bot-relay 兜底与催复指令（按档位）", () => {
 		expect(warns[0]).toContain("deliver_message");
 	});
 
-	it("助理档：探测到 deliver_message 可用 → 保留催复指令", async () => {
+	it("探测到 deliver_message 可用 → 保留催复指令", async () => {
 		const dir = mkTmp();
 		writeBindings(dir, [
-			{ route: `private:${PRIVATE_ID}`, session: SESSION, mode: "personal-assistant" },
+			{ route: `private:${PRIVATE_ID}`, session: SESSION },
 		]);
 		process.env.AS_ONE_HOME = dir;
 		const { relay, sent, steered } = setup(dir, () => true);
@@ -194,44 +176,10 @@ describe("bot-relay 兜底与催复指令（按档位）", () => {
 		expect(steered[1]).toContain("deliver_message");
 	});
 
-	it("群助理档：探测不到工具集 → fail-open，仍投催复指令", async () => {
+	it("错误回合 → 不回传也不催复", async () => {
 		const dir = mkTmp();
 		writeBindings(dir, [
-			{ route: `private:${PRIVATE_ID}`, session: SESSION, mode: "group-assistant" },
-		]);
-		process.env.AS_ONE_HOME = dir;
-		// probeTools 即便返回 false 也只对可放宽档生效；群助理档必须 fail-open。
-		const { relay, sent, steered } = setup(dir, () => false);
-
-		const ok = await relay.deliver(SESSION, { kind: "private", id: PRIVATE_ID }, "你好");
-		expect(ok).toBe(true);
-		await endTurn(relay, SESSION);
-
-		expect(sent).toEqual(["会话里的回复"]);
-		expect(steered).toHaveLength(2);
-		expect(steered[1]).toContain("deliver_message");
-	});
-
-	it("聊天档：探测缺工具也不放宽（不兜底、不催复）", async () => {
-		const dir = mkTmp();
-		writeBindings(dir, [
-			{ route: `private:${PRIVATE_ID}`, session: SESSION, mode: "chat" },
-		]);
-		process.env.AS_ONE_HOME = dir;
-		const { relay, sent, steered } = setup(dir, () => false);
-
-		const ok = await relay.deliver(SESSION, { kind: "private", id: PRIVATE_ID }, "你好");
-		expect(ok).toBe(true);
-		await endTurn(relay, SESSION);
-
-		expect(sent).toHaveLength(0);
-		expect(steered).toHaveLength(1);
-	});
-
-	it("助理档：错误回合 → 不回传也不催复", async () => {
-		const dir = mkTmp();
-		writeBindings(dir, [
-			{ route: `private:${PRIVATE_ID}`, session: SESSION, mode: "assistant" },
+			{ route: `private:${PRIVATE_ID}`, session: SESSION },
 		]);
 		process.env.AS_ONE_HOME = dir;
 		const { relay, sent, steered } = setup(dir);
@@ -326,14 +274,14 @@ describe("probeDeliverMessageOfSession 会话级工具探测（task-45 接线）
 });
 
 describe("bot-relay 生产接线：真实探测函数 + 桩 agents（task-45）", () => {
-	it("个人助理档：真实探测发现缺 deliver_message → 只兜底发送，不投催复", async () => {
+	it("真实探测发现缺 deliver_message → 只兜底发送，不投催复", async () => {
 		const dir = mkTmp();
 		writeBindings(dir, [
-			{ route: `private:${PRIVATE_ID}`, session: SESSION, mode: "personal-assistant" },
+			{ route: `private:${PRIVATE_ID}`, session: SESSION },
 		]);
 		process.env.AS_ONE_HOME = dir;
 		// 桩宿主 agents：会话在 registry，requestHeader 的精确工具集里没有 deliver_message
-		// （模拟用户 m17240 截图：模型档位根本没有工具）。
+		// （模拟用户 m17240 截图：会话的预设根本没有工具）。
 		const agents: RelayAgents = {
 			get: () => ({
 				steer: (message: unknown) => {
@@ -352,7 +300,7 @@ describe("bot-relay 生产接线：真实探测函数 + 桩 agents（task-45）"
 		const relay = createRelay({
 			agents,
 			channel: { send: async (_route, text) => { sent.push(text); } },
-			// 与 bot-assistant-row 生产接线同口径：真实探测函数。
+			// 与 bot-chat-row 生产接线同口径：真实探测函数。
 			probeTools: (sid) => probeDeliverMessageOfSession(agents, sid),
 			logger: { warn: (...args: unknown[]) => { warns.push(String(args[0])); } },
 		});
