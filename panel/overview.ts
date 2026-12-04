@@ -261,11 +261,17 @@ export function createOverviewDomain(ctx: PanelContext, deps: OverviewDomainDeps
       } catch {
         targets = [];
       }
+      // 通知目标**只支持私聊**（用户 2026-12-04 定案，与后端 parseNotifyTargets 同口径）：
+      // QQ 官方机器人未取得「群主动消息」权限，往群里主动推消息被平台拒
+      // （40034105，2026-12-04 实测），配了也永远收不到 —— 展示侧直接丢弃群条目，
+      // 不让面板出现「配得上、收不到」的静默失效。
+      // ⚠️ 只影响「作为通知目标」：**群聊绑定 / 群会话 / /绑定 全部保留**（群里
+      // 仍可绑定、仍能自动建会话、仍能 @ 机器人提问），与这里的取舍无关。
       const rows = targets
-        .filter((t) => (t.kind === "private" || t.kind === "group") && typeof t.id === "string" && t.id !== "")
+        .filter((t) => t.kind === "private" && typeof t.id === "string" && t.id !== "")
         .map((t) => {
           const openid = t.id as string;
-          return { openid, ...identityOf(t.kind as IdentityKind, openid) };
+          return { openid, ...identityOf("private", openid) };
         });
       if (rows.length > 0) identities.notifyTargets = rows;
     }

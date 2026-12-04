@@ -81,11 +81,23 @@ describe("bot-mhy resolveConfig：只读 bot_setting（签到直推目标走 not
   it("读序：bot.notify.targets 优先于历史 bot.mhy.signin.ownerQQ（兼容回退）", async () => {
     const cfg = await resolveMhyConfig(
       fakeBotSetting({
+        "bot.notify.targets": JSON.stringify([{ kind: "private", id: "20002" }]),
+        "bot.mhy.signin.ownerQQ": "111111",
+      }),
+    );
+    expect(cfg.notifyTargets).toEqual([{ kind: "private", id: "20002" }]);
+  });
+
+  it("群不作为通知目标（用户 2026-12-04 定案）：全局目标只剩群 → 丢弃后回落 ownerQQ", async () => {
+    // 群主动消息被 QQ 平台拒（40034105），所以读入侧就把群条目丢掉；
+    // 整份列表因此「等于没配」→ 走回落链到还能用的私聊通道，而不是让通知静默消失。
+    const cfg = await resolveMhyConfig(
+      fakeBotSetting({
         "bot.notify.targets": JSON.stringify([{ kind: "group", id: "20002" }]),
         "bot.mhy.signin.ownerQQ": "111111",
       }),
     );
-    expect(cfg.notifyTargets).toEqual([{ kind: "group", id: "20002" }]);
+    expect(cfg.notifyTargets).toEqual([{ kind: "private", id: "111111" }]);
   });
 
   it("用户 2026-12-01 定案：bot.mhy.master/notify.targets/persona/workspace 生效", async () => {

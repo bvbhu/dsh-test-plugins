@@ -50,9 +50,13 @@ function makeRepo(seed: Record<string, string> = {}): RepoFake {
   return self;
 }
 
-function ctxWith(setting: RepoFake, botSetting: RepoFake): PanelContext {
+function ctxWith(
+  setting: RepoFake,
+  botSetting: RepoFake,
+  botIdentity?: PanelContext["db"]["botIdentity"],
+): PanelContext {
   return {
-    db: { setting, botSetting },
+    db: { setting, botSetting, ...(botIdentity ? { botIdentity } : {}) },
     keyProvider: { getKey: () => "sk-test" },
     scheduler: { invalidate: () => undefined },
     syncRegistry: () => undefined,
@@ -190,6 +194,42 @@ describe("bot_setting 读写", () => {
     const doneSpec = read.specs.find((s) => s.key === "bot.chime.sound.done");
     expect(doneSpec?.kind).toBe("str");
     expect(doneSpec?.suggestions?.some((o) => o.value === "ringtone")).toBe(true);
+  });
+
+  it("通知目标只回私聊：群条目在展示层被丢弃（用户 2026-12-04 定案 / QQ 群主动消息 40034105）", async () => {
+    // 后端 task-109 已把群从 bot.notify.targets 丢弃；面板侧同步收口，
+    // 免得出现「配得上、永远收不到」的静默失效（历史配置里的群条目不展示）。
+    const botSetting = makeRepo({
+      "bot.notify.targets": JSON.stringify([
+        { kind: "private", id: "openid-private-1" },
+        { kind: "group", id: "openid-group-1" },
+      ]),
+    });
+    const botIdentity = {
+      get: (kind: string, openid: string) =>
+        kind === "private" && openid === "openid-private-1"
+          ? {
+              kind: "private" as const,
+              openid,
+              nickname: "小明",
+              avatar: null,
+              allow_proactive_msg: 1,
+              state: "ok" as const,
+              source: "event" as const,
+              updated_at: Date.now(),
+            }
+          : undefined,
+      set: () => undefined,
+      list: () => [],
+    };
+    const dom = createOverviewDomain(ctxWith(makeRepo(), botSetting, botIdentity), deps);
+
+    const read = await dom.methods.getBotSettings();
+
+    // 只剩私聊一条；群条目不出现（不是报错、也不是渲染成可编辑的群行）。
+    expect(read.notifyTargets?.map((t) => t.openid)).toEqual(["openid-private-1"]);
+    // 值本身原样回显（后端真源不动，写回不受影响）。
+    expect(read.sections["bot.notify"]?.["bot.notify.targets"]).toContain("openid-group-1");
   });
 
   it("saveBotSettings 校验后写 bot_setting,与 setting 解耦", async () => {

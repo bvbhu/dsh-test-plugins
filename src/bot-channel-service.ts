@@ -288,6 +288,13 @@ export interface NotifyTarget {
  * lead m01991 定案：**合法显式 [] = 真的空列表**（用户删光全部通知目标时不发
  * 任何通知），只有键缺失 / 非 JSON / 非数组才算「未配置」才走回退。避免 UI 删光
  * 后旧通知账号又冒出来。
+ *
+ * 用户 2026-12-04 定案：**群不作为通知目标** —— QQ 官方机器人未取得「群主动消息」
+ * 权限前，往群里主动推消息一律被平台拒（40034105 无权限，2026-12-04 实测）。
+ * 所以读入时就把 `kind === "group"` 的条目丢掉（自愈式：旧配置里残留的群条目
+ * 从此不再生效；整份列表只剩群时回落老通道，不让通知静默消失）。
+ * 注意这只影响「通知/推送目标」；**群聊对话本身不变** —— 群里仍可 `/绑定`、仍可
+ * 自动建会话、仍能 @ 机器人提问。
  */
 export function parseNotifyTargets(
   rawTargets: string | null | undefined,
@@ -308,17 +315,27 @@ export function parseNotifyTargets(
     }
     if (!Array.isArray(parsed)) return null;
     const out: NotifyTarget[] = [];
+    let droppedGroups = 0;
     for (const item of parsed) {
       if (!item || typeof item !== "object" || Array.isArray(item)) continue;
       const rec = item as { kind?: unknown; id?: unknown; remark?: unknown };
       const kind = rec.kind;
       const id = typeof rec.id === "string" ? rec.id.trim() : "";
-      if (kind !== "private" && kind !== "group") continue;
+      // 群不进通知目标（2026-12-04 定案：群主动消息 QQ 平台层面不可行，40034105）。
+      if (kind === "group") {
+        droppedGroups += 1;
+        continue;
+      }
+      if (kind !== "private") continue;
       if (id === "") continue;
       const target: NotifyTarget = { kind, id };
       if (typeof rec.remark === "string" && rec.remark.trim() !== "") target.remark = rec.remark.trim();
       out.push(target);
     }
+    // 自愈式：这份列表**只有群条目**（旧配置残留）时，当作「没配可用目标」走回落链
+    // —— 用户的原意是「通知我」，群里推不了（40034105），那就回到还能用的私聊通道，
+    // 而不是让通知静默消失。真正的显式空数组 `[]` 仍然是「用户删光即静默」，不受影响。
+    if (out.length === 0 && droppedGroups > 0) return null;
     return out;
   };
   const fromList = parseList(rawTargets);

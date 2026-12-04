@@ -694,14 +694,36 @@ export interface QqbotButton {
   visitedLabel?: string;
   /** 不可用提示（官方必填，缺省给通用文案）。 */
   unsupportTips?: string;
+  /**
+   * 键盘行号（0 起）。官方键盘**最多 5 行、每行最多 5 个按钮**
+   * （bot.q.qq.com/wiki/develop/api/openapi/message/message_keyboard.html）。
+   *
+   * 2026-12-04 用户 m27000 定案：`/list` 卡片要「每行 2 个按钮、正文第 N 条对应第 N 行」，
+   * 所以按钮必须能分行。缺省 / 同号 = 同一行（旧行为：全部按钮挤在一行）。
+   */
+  row?: number;
 }
 
-/** 按钮 → 官方 keyboard 结构（keyboard.content.rows[].buttons[]）。 */
+/**
+ * 按钮 → 官方 keyboard 结构（keyboard.content.rows[].buttons[]）。
+ *
+ * **分行规则**：按 {@link QqbotButton.row} 分组，同号 = 同一行；没给 row = 第 0 行。
+ * 分组顺序 = row 号首次出现的顺序（不是按号排序，避免调用方随手给 10/20 时行序错乱）。
+ */
 export function buildKeyboard(buttons: readonly QqbotButton[]): {
   content: { rows: Array<{ buttons: Array<Record<string, unknown>> }> };
 } {
-  const row = {
-    buttons: buttons.map((b) => ({
+  const rows: Array<Array<Record<string, unknown>>> = [];
+  const rowIndex = new Map<number, number>();
+  for (const b of buttons) {
+    const key = typeof b.row === "number" && Number.isFinite(b.row) ? Math.trunc(b.row) : 0;
+    let at = rowIndex.get(key);
+    if (at === undefined) {
+      at = rows.length;
+      rowIndex.set(key, at);
+      rows.push([]);
+    }
+    rows[at]!.push({
       id: b.id,
       render_data: {
         label: b.label,
@@ -714,9 +736,9 @@ export function buildKeyboard(buttons: readonly QqbotButton[]): {
         data: b.data,
         unsupport_tips: b.unsupportTips ?? "当前版本不支持该操作，请升级 QQ",
       },
-    })),
-  };
-  return { content: { rows: [row] } };
+    });
+  }
+  return { content: { rows: rows.map((buttonsInRow) => ({ buttons: buttonsInRow })) } };
 }
 
 /** 带按钮的文本消息 body（msg_type=0 + content + keyboard；也可挂 markdown）。 */
@@ -965,6 +987,8 @@ export function parseInteractionEvent(payload: unknown): QqbotInteraction | null
 // - MenuItem：`name`（**≤10 字符，中文算 2**）、`type` ∈
 //   `switch` | `send_message` | `link` | `menu`；
 // - `send_message` = 点击后把内容填进输入框（本次用它承载 `/list` `/总结`）；
+//   **官方类型是字符串**（`"send_message": "/help"`）—— 2026-12-04 用户 m27000 实测：
+//   发成对象 `{content:"/list"}` 平台回 `40011021 请求参数类型错误`；
 // - `switch: {switch_id, default}` = 平台级开关，切换后 QQ 发消息、`message_scene.ext`
 //   带 `<switch_id>=1`（关闭不携带）；
 // - `sub_menu_items`（仅 type=menu，最多 5）只支持 send_message / link —— 本次不用；
@@ -1019,7 +1043,10 @@ export function menuBody(items: readonly QqbotMenuItem[]): Record<string, unknow
           };
         }
         if (item.type === "send_message") {
-          return { type: "send_message", name, send_message: { content: String(item.data ?? "") } };
+          // 2026-12-04 用户 m27000 实测：官方 MenuItem.send_message 是**字符串**
+          // （官方示例 {"type":"send_message","name":"帮助","send_message":"/help"}）。
+          // 之前发成对象 {content:"/list"} → 平台回 40011021「请求参数类型错误」。
+          return { type: "send_message", name, send_message: String(item.data ?? "") };
         }
         return { type: item.type, name };
       }),

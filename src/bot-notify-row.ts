@@ -1,5 +1,11 @@
 /**
- * bot-notify —— 通知行（单向，推到配置的通知目标；用户 m08493 定案：可多项、含群聊）。
+ * bot-notify —— 通知行（单向，推到配置的通知目标；用户 m08493 定案：可多项）。
+ *
+ * 用户 2026-12-04 定案（实测 40034105）：**群不作为通知目标** —— QQ 官方机器人
+ * 未取得「群主动消息」权限前，往群里主动推消息/图片一律被平台拒（40034105）。
+ * 所以本行的推送目标**只走私聊**：读入侧（parseNotifyTargets /
+ * parseStoredNotifyTargets）过滤群，推送侧再挡一道防御性。
+ * **群聊对话本身不变** —— 群里仍可 /绑定、仍可自动建会话、仍能 @ 机器人提问。
  *
  * ## 事件源（全部走宿主 `session/event`，只观察不认领）
  * - 提问：`tool/call` 且 name 为 ask_user_question（工具卡片照常在 DSH 界面答）；
@@ -11,10 +17,15 @@
  *   子代理会话自身、父会话还有在跑子代理的父会话；排队消息非空时跳过——
  *   依据 agent.ts 先 append turn/end 再判 inbox，队列此刻仍在。
  *
+ * ## 回合正文的按轮取值（用户 2026-12-04 缺陷修复）
+ * 完成推送与「总结」答复都只认**本轮**正文：`turn/start` 清缓冲、`turn/end`
+ * 取走并清空、完成通知里存一份快照。旧实现只 set 不 clear，缺正文的回合会把
+ * 上一轮的旧文本当本轮总结推出去。
+ *
  * ## 完成通知的交互分流（不做状态机，纯按长度）
  * 通知目标回复「✅ 会话完成」通知后的等待窗口（10 分钟）内，且回复必须回到
- * **通知发出的同一路由**（私聊或群聊，m08493 定案）：
- * - ≤1 字符 → 把该会话最近回合的助手文本发回同一路由；
+ * **通知发出的同一路由**（私聊，m08493 定案）：
+ * - ≤1 字符 → 把该会话**那一轮**的助手文本发回同一路由；
  * - >1 字符 → 当作追加输入转进那个会话（steer 优先，followup 兜底）。
  *
  * 防误解：不做故障降级、不做状态机、不做双向通讯；行间零互 import（只 import type）。
@@ -184,6 +195,14 @@ interface PendingNotice {
 	routes: NotifyRoute[];
 	/** 窗口截止时间戳；过期即作废。 */
 	until: number;
+	/**
+	 * 完成通知**那一轮**的助手正文快照（用户 2026-12-04 定案）。
+	 *
+	 * 为什么必须快照：正文是按轮收集的（`turnText`），回合结束后就被下一轮冲掉；
+	 * 主人隔几分钟回「总结」时，拿到的必须是那条完成通知对应的正文，而不是
+	 * 最新一轮（更不是历史残留）。
+	 */
+	text: string;
 }
 
 /** 会话对象 → 会话号：宿主给的是 `{ header: { id } }`，两种形态都认。 */
@@ -419,8 +438,16 @@ export function apply(ctx: Context): void {
 		return routes;
 	};
 
-	/** 每个会话最近一条 assistant/message 文本（完成通知被回「总结」时用）。 */
-	const recentTurnText = new Map<string, string>();
+	/**
+	 * 每个会话**本轮**收集到的助手正文（完成推送用它渲染；被回「总结」时用它答复）。
+	 *
+	 * 用户 2026-12-04 缺陷修复（截图实证）：旧实现只有 `set` 从不 `clear`，于是某轮
+	 * 没有助手正文时，守卫 `text !== ""` 失效，把**上一轮的旧正文**当本轮总结推出去
+	 * （推出来的是旧会话里的「【模式说明】超级助理模式…分析bili…」）。
+	 *
+	 * 现在按轮取值：`turn/start` 清空、`turn/end` 取走（并清空）。
+	 */
+	const turnText = new Map<string, string>();
 	/** 每个会话在通知里的直观标签（工作区名 + 会话标题；只在拿到 session 对象时记）。 */
 	const sessionLabels = new Map<string, string>();
 	/** 完成通知后的等待窗口（一次只留最近一条）。 */
@@ -571,12 +598,16 @@ export function apply(ctx: Context): void {
 	const deliverableNotifyRoutes = (): NotifyRoute[] => routesOf(notifyRoutes());
 
 	const sendOwner = (text: string, chimeEvent?: string, onlyRoute?: NotifyRoute): void => {
-		// 用户 m08493 定案：通知目标可配置多项（含群聊），逐个路由发。
+		// 用户 m08493 定案：通知目标可配置多项，逐个路由发。
+		// 用户 2026-12-04 定案：群不作为通知目标（群主动消息 40034105 无权限），
+		// 所以这里发出去的自然只剩私聊路由（读入侧已过滤，这里是推送侧的最后一道闸）。
 		// 用户 m11906 定案（2026-12-01 通知恢复）：删掉「必须先在 bot-bindings.json
 		// 有绑定」的硬门槛 —— 那是 SL 时代的门控，官方 bot 下 bindings 为空时通知全丢。
 		// 目标本身仍受 A 节约束：纯数字 QQ号无 openid 映射的已在 notifyRoutes() 里跳过。
 		// onlyRoute（回复回执场景）：只回「回那条通知」的路由，不打扰其他通知目标。
-		const routes = onlyRoute !== undefined ? [onlyRoute] : deliverableNotifyRoutes();
+		const routes = (onlyRoute !== undefined ? [onlyRoute] : deliverableNotifyRoutes()).filter(
+			(route) => route.kind === "private",
+		);
 		if (!bot || typeof bot.send !== "function") return; // 通道缺席：降级跳过（通道恢复后自动恢复）
 		for (const route of routes) {
 			if (chimeEvent !== undefined) pushChimeEvent(chimeEvent);
@@ -588,10 +619,14 @@ export function apply(ctx: Context): void {
 		}
 	};
 
-	/** 最近回合摘要：assistant/message 收集的文本；没收集到就明说。 */
-	const summaryOf = (sessionId: string): string => {
-		const text = String(recentTurnText.get(sessionId) ?? "").trim();
-		return text || `会话 ${labelOf(sessionId)} 还没有可总结的助手回复`;
+	/**
+	 * 最近回合摘要：assistant/message 收集的文本；没收集到就明说。
+	 *
+	 * @param text 完成通知那一轮的正文快照（见 {@link PendingNotice.text}）。
+	 */
+	const summaryOf = (text: string, sessionId: string): string => {
+		const body = String(text ?? "").trim();
+		return body || `会话 ${labelOf(sessionId)} 还没有可总结的助手回复`;
 	};
 
 	/**
@@ -605,39 +640,90 @@ export function apply(ctx: Context): void {
 	 *   对应到会话，只会制造噪音；「通知目标」本身仍由 sendOwner 决定（语义不变）；
 	 * - 渲染/发送失败**必须回明确文案**（用户要求「失败要回明确文案，不静默」）；
 	 * - 同一会话并发完成（理论上不会）用 busy 集合挡住，避免重复渲染打满 CPU。
+	 *
+	 * 用户 2026-12-04 追加定案（实测 40034105）：
+	 * - **群不参与推送** —— QQ 官方机器人未取得「群主动消息」权限前，往群里主动发
+	 *   消息/图片一律被平台拒（40034105 无权限）。群路由因此**直接跳过**（不是
+	 *   「试一把再失败」），跳过只记一次日志，不弹用户可见失败文案；
+	 * - **逐路由独立 try/catch** —— 一个路由失败不影响其它路由；
+	 * - **只有全部可推路由都失败**才回用户可见的失败文案，且带真实原因。
 	 */
 	const summaryPushBusy = new Set<string>();
-	const pushCompletionSummary = (sessionId: string): void => {
+	/** 已记过「群路由跳过」的路由（同 route 只记一次，别每次完成都刷日志）。 */
+	const skippedGroupRoutes = new Set<string>();
+	/**
+	 * 回失败文案：`bot.send` 既可能同步抛、也可能返回被拒的 promise，两种都要吞掉
+	 * （失败文案发不出去不该再冒泡成未捕获异常）。
+	 */
+	const sendFailureText = (route: NotifyRoute, reason: string): void => {
+		try {
+			void Promise.resolve(
+				bot?.send?.(route, `⚠️ 会话完成总结推送失败：${reason}（可发 /总结 重试）`, {
+					replyTo: "none",
+				}),
+			).catch((e: unknown) => ctx.logger?.warn?.("[as-one] 失败文案也发不出去:", e));
+		} catch (e: unknown) {
+			ctx.logger?.warn?.("[as-one] 失败文案也发不出去:", e);
+		}
+	};
+	const pushCompletionSummary = (sessionId: string, roundText: string): void => {
 		if (summaryPushBusy.has(sessionId)) return;
 		// 本轮没收集到助手正文 = 没有可总结的内容（不是失败）：完成通知已经发出去了，
 		// 这里静默跳过即可 —— 否则每轮空回合都会多一条「推送失败」噪音。
-		const text = String(recentTurnText.get(sessionId) ?? "").trim();
+		// 注意取的是**本轮**正文（由本行的回合缓冲给出，不是历史残留）。
+		const text = String(roundText ?? "").trim();
 		if (text === "") return;
 		const targets = boundNotifyRoutes();
 		if (targets.length === 0) return; // 没有绑定目标：无处可推，不是错误
+		// 群路由直接跳过（平台层面不可行，见上方注释）；正常路径已不含群，这里是防御性。
+		const pushable = targets.filter((route) => route.kind !== "group");
+		for (const route of targets) {
+			if (route.kind === "private") continue;
+			const key = chatKeyOf(route.kind, route.id);
+			if (skippedGroupRoutes.has(key)) continue;
+			skippedGroupRoutes.add(key);
+			ctx.logger?.info?.(
+				`[as-one] 完成总结跳过群路由 ${key}：QQ 群主动消息无权限（40034105），群不参与推送`,
+			);
+		}
+		if (pushable.length === 0) return; // 全是群路由：无处可推，不算失败
 		summaryPushBusy.add(sessionId);
 		void (async () => {
-			const route0 = targets[0]!;
+			// finally 保证 busy 闸一定释放：否则中途一次异常就让这个会话再也推不了总结。
 			try {
-				const pngs = await renderMarkdownPages(text, {
-					width: 760,
-					maxHeight: 3600,
-					title: `会话总结：${labelOf(sessionId)}`,
-				});
-				if (pngs.length === 0) throw new Error("渲染结果为空");
-				if (!bot?.sendImage) throw new Error("QQ 通道未就绪（无法发送图片）");
-				for (const route of targets) for (const png of pngs) await bot.sendImage(route, png);
-			} catch (err) {
-				const reason = err instanceof Error ? err.message : String(err);
-				ctx.logger?.warn?.(`[as-one] 完成推送总结失败（${sessionId}）:`, reason);
-				// 明确文案（不静默）：把真实原因告诉用户，并给出可用的替代路径。
-				void Promise.resolve(
-					bot?.send?.(
-						route0,
-						`⚠️ 会话完成总结推送失败：${reason.slice(0, 120)}（可发 /总结 重试）`,
-						{ replyTo: "none" },
-					),
-				).catch((e: unknown) => ctx.logger?.warn?.("[as-one] 失败文案也发不出去:", e));
+				let pngs: Uint8Array[];
+				try {
+					pngs = await renderMarkdownPages(text, {
+						width: 760,
+						maxHeight: 3600,
+						title: `会话总结：${labelOf(sessionId)}`,
+					});
+					if (pngs.length === 0) throw new Error("渲染结果为空");
+					if (!bot?.sendImage) throw new Error("QQ 通道未就绪（无法发送图片）");
+				} catch (err) {
+					// 渲染/通道级失败：所有路由都发不出去 → 回一次明确文案（带真实原因）。
+					const reason = err instanceof Error ? err.message : String(err);
+					ctx.logger?.warn?.(`[as-one] 完成推送总结失败（${sessionId}）:`, reason);
+					sendFailureText(pushable[0]!, reason.slice(0, 120));
+					return;
+				}
+				// 逐路由独立发送：一个路由失败不影响其它路由。
+				const failures: string[] = [];
+				let sent = 0;
+				for (const route of pushable) {
+					try {
+						for (const png of pngs) await bot!.sendImage!(route, png);
+						sent += 1;
+					} catch (err) {
+						const reason = err instanceof Error ? err.message : String(err);
+						failures.push(`${route.id}: ${reason}`);
+						ctx.logger?.warn?.(`[as-one] 完成总结推送失败（${sessionId} → ${route.id}）:`, reason);
+					}
+				}
+				// 至少一个路由成功 → 不回失败文案（用户已经收到总结了）。
+				if (sent === 0) {
+					sendFailureText(pushable[0]!, failures.join("；").slice(0, 200) || "未知原因");
+				}
 			} finally {
 				summaryPushBusy.delete(sessionId);
 			}
@@ -838,12 +924,24 @@ export function apply(ctx: Context): void {
 
 				if (ev.type === "assistant/message") {
 					const text = assistantTextOf(ev as never);
-					if (text.trim() !== "") recentTurnText.set(sessionId, text);
+					if (text.trim() !== "") turnText.set(sessionId, text);
 				rememberLabel(session, sessionId);
 					return;
 				}
 
+				if (ev.type === "turn/start") {
+					// 新一轮开始：上一轮的正文到此作废（用户 2026-12-04 缺陷修复：
+					// 旧实现只 set 不 clear，缺正文的回合会把上一轮旧文本当本轮总结推出去）。
+					turnText.delete(sessionId);
+					return;
+				}
+
 				if (ev.type === "turn/end") {
+					// 本轮正文在「回合结束」这一刻定型：取走并清空缓冲。
+					// 放在所有早退分支之前 —— 无论这一轮最终发不发完成通知，
+					// 缓冲都不能留给下一轮（否则下一轮没正文时又会读到旧文本）。
+					const finished = String(turnText.get(sessionId) ?? "").trim();
+					turnText.delete(sessionId);
 					// 桥自建的 qq-* 会话不是主人的正经工作会话，完成通知跳过。
 					if (sessionId.startsWith("qq-")) return;
 					// 子代理会话自身、父会话还有在跑子代理都跳过（用户 m01818 定案）。
@@ -858,11 +956,15 @@ export function apply(ctx: Context): void {
 					// 用户 m11906 定案：bindings 为空也要能反向控制 —— 通知记录
 					// 路由 → 该会话，而不是只记「有绑定」的路由（原 hasActiveBinding
 					// 语义仍在 deliverableNotifyRoutes 里决定「发给谁」，避免误投递）。
-					const routes = routesOf(notifyRoutes());
+					// 等待窗口只认「通知实际发出的路由」：群不作为通知目标（2026-12-04 定案），
+					// 完成通知根本没发进群里，群里回复也就不该消费这个窗口（否则窗口被
+					// 群里的消息白白吃掉，主人回私聊「总结」就没反应了）。
+					const routes = routesOf(notifyRoutes()).filter((route) => route.kind === "private");
 					pendingNotice = {
 						sessionId,
 						routes,
 						until: Date.now() + REPLY_WINDOW_MS,
+						text: finished,
 					};
 					rememberLabel(session, sessionId);
 					// task-102 H 项（用户 m25000 定案）：会话完成 → **直接把总结推到
@@ -870,7 +972,7 @@ export function apply(ctx: Context): void {
 					// 文字通知仍然发（它带着「回复即可追加输入」的反向控制入口），
 					// 但总结图片紧跟其后自动到 —— 用户不用再操作一次。
 					sendOwner(`✅ 会话完成：${labelOf(sessionId)}`, "done");
-					pushCompletionSummary(sessionId);
+					pushCompletionSummary(sessionId, finished);
 					return;
 				}
 
@@ -911,7 +1013,9 @@ export function apply(ctx: Context): void {
 				const text = String(f.text ?? "").trim();
 				pendingNotice = null; // 一次交互即消费，避免窗口内多条消息串会话。
 				if (text.length <= 1) {
-					sendOwner(summaryOf(targetSessionId), undefined, matched);
+					// 用完成通知那一轮的正文快照答复（用户 2026-12-04 定案）：
+					// 不能再去读「会话当前正文」——那会拿到新一轮的、或已被冲掉的旧文本。
+					sendOwner(summaryOf(notice.text, targetSessionId), undefined, matched);
 					return;
 				}
 				deliverToSession(targetSessionId, text);

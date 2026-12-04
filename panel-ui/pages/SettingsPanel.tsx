@@ -646,8 +646,15 @@ function CommandPanelSyncSection(props: { enabled: boolean }): React.JSX.Element
   );
 }
 
-/** 通知接收目标只读投影（batch5 §F）：解析 bot.notify.targets JSON，坏值按空列表。 */
-function parseNotifyTargetsDisplay(raw: string): Array<{ kind: "private" | "group"; id: string }> {
+/** 通知接收目标只读投影（batch5 §F）：解析 bot.notify.targets JSON，坏值按空列表。
+ *
+ *  通知目标**只支持私聊**（用户 2026-12-04 定案，与后端 parseNotifyTargets 同口径）：
+ *  QQ 官方机器人未取得「群主动消息」权限，往群里主动推消息被平台拒（40034105，
+ *  2026-12-04 实测）——群里配了也永远收不到。所以历史配置里残留的群条目在**展示时
+ *  直接过滤掉**，不报错、也不显示成可编辑的群行（免得用户以为配上了）。
+ *  ⚠️ 只影响「作为通知目标」：**群聊绑定 / 群会话 / /绑定 全部保留**。
+ */
+function parseNotifyTargetsDisplay(raw: string): Array<{ id: string }> {
   const text = String(raw ?? "").trim();
   if (text === "") return [];
   let parsed: unknown;
@@ -657,13 +664,15 @@ function parseNotifyTargetsDisplay(raw: string): Array<{ kind: "private" | "grou
     return [];
   }
   if (!Array.isArray(parsed)) return [];
-  const out: Array<{ kind: "private" | "group"; id: string }> = [];
+  const out: Array<{ id: string }> = [];
   for (const item of parsed) {
     if (!item || typeof item !== "object") continue;
     const rec = item as { kind?: unknown; id?: unknown };
+    // 非私聊（含群）一律不展示：群主动消息在 QQ 平台不可行（40034105）。
+    if (rec.kind !== "private") continue;
     const id = typeof rec.id === "string" ? rec.id.trim() : typeof rec.id === "number" ? String(rec.id) : "";
     if (id === "") continue;
-    out.push({ kind: rec.kind === "group" ? "group" : "private", id });
+    out.push({ id });
   }
   return out;
 }
@@ -2578,7 +2587,8 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   );
   const notifyTargetRows: Array<{ openid: string; label: string }> = notifyTargets.map((t) => {
     const label = backendTargetLabels.get(t.id);
-    const fallback = t.kind === "group" ? `群 ${t.id.slice(-6)}` : `好友 ${t.id.slice(-6)}`;
+    // 回落短标识：通知目标只有私聊一种（群不可作为通知目标）。
+    const fallback = `好友 ${t.id.slice(-6)}`;
     return { openid: t.id, label: label !== undefined && label !== "" ? label : fallback };
   });
   /** yunzai 进程状态行（batch5 §G；compact-fix 写入 bot.mhy.yunzai.status，空=不显示）。 */
@@ -2908,7 +2918,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                     <p className="setting-card-intro">
                       解绑后，下一位在私聊发 <code>/绑定 &lt;one_api_key&gt;</code> 的人即成为新主人（安全校验沿用既有认主流程）。
                     </p>
-                    <div className="card-subhead"><h3>通知接收目标</h3></div>
+                    <div className="card-subhead"><h3>通知目标（仅私聊）</h3></div>
                     {notifyTargetRows.length > 0 ? (
                       <ul className="bot-owner-targets">
                         {notifyTargetRows.map((t, i) => (
@@ -2921,6 +2931,11 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                     ) : (
                       <div className="hint">暂无通知目标（bot.notify.targets 为空）。</div>
                     )}
+                    <p className="setting-card-intro">
+                      通知只发私聊：QQ 官方机器人没有「群主动消息」权限，往群里主动推消息会被平台拒
+                      （2026-12-04 实测 40034105），所以群不作为通知目标；历史配置里的群条目已不再展示。
+                      群里照常可以 <code>/绑定</code>、也可以 @ 机器人提问，这些功能不受影响。
+                    </p>
                     <div className="bot-owner-refresh">
                       <button
                         type="button"

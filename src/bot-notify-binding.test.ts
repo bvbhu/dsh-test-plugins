@@ -180,7 +180,7 @@ describe("isBindingCredentialValid（首次认主凭证，ask A）", () => {
 });
 
 describe("resolveNotifyRoutes / resolveNotifyOpenId（A 节）", () => {
-  it("openid 直用；纯数字 QQ 号查映射；无映射跳过；显式空数组不发", () => {
+  it("openid 直用；纯数字 QQ 号查映射；无映射跳过；显式空数组不发；群条目被丢弃（2026-12-04 定案）", () => {
     expect(
       resolveNotifyRoutes(
         JSON.stringify([
@@ -192,7 +192,8 @@ describe("resolveNotifyRoutes / resolveNotifyOpenId（A 节）", () => {
         undefined,
         { "3187192488": "mapped-openid" },
       ),
-    ).toEqual(["private:openid-abc", "private:mapped-openid", "group:group-openid"]);
+      // 群不作为通知目标（QQ 群主动消息 40034105），群条目读入即丢。
+    ).toEqual(["private:openid-abc", "private:mapped-openid"]);
     expect(
       resolveNotifyRoutes(JSON.stringify([{ kind: "private", id: "3187192488" }]), undefined, undefined, {}),
     ).toEqual([]);
@@ -232,5 +233,35 @@ describe("frameRoute / renderNotifyTargets", () => {
     expect(renderNotifyTargets([{ kind: "private", id: "openid", remark: " 主人 " }])).toBe(
       JSON.stringify([{ kind: "private", id: "openid", remark: "主人" }]),
     );
+  });
+});
+
+/**
+ * 用户 2026-12-04 定案：群不作为通知目标（QQ 群主动消息无权限，实测 40034105）。
+ * 群聊对话本身不受影响 —— 这里只管「通知 / 推送目标」。
+ */
+describe("群不作为通知目标（2026-12-04 定案）", () => {
+  it("parseStoredNotifyTargets：历史配置里的群条目被丢弃，读出来只剩 private", () => {
+    expect(
+      parseStoredNotifyTargets(
+        JSON.stringify([
+          { kind: "group", id: "group-openid", remark: "老群" },
+          { kind: "private", id: "owner-openid" },
+        ]),
+      ),
+    ).toEqual([{ kind: "private", id: "owner-openid" }]);
+  });
+
+  it("parseStoredNotifyTargets：整份只剩群 → 空列表（写过，但没有可用目标）", () => {
+    expect(parseStoredNotifyTargets(JSON.stringify([{ kind: "group", id: "group-openid" }]))).toEqual([]);
+  });
+
+  it("renderNotifyTargets：只落私聊（群条目写库即丢，顺带自愈旧残留）", () => {
+    expect(
+      renderNotifyTargets([
+        { kind: "group", id: "group-openid" },
+        { kind: "private", id: "owner-openid" },
+      ]),
+    ).toBe(JSON.stringify([{ kind: "private", id: "owner-openid" }]));
   });
 });

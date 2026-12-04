@@ -11,6 +11,7 @@ import {
   buildGatewayMenu,
   buildHeartbeat,
   buildIdentify,
+  buildKeyboard,
   menuBody,
   menuUrl,
   parseAccessTokenResponse,
@@ -553,12 +554,38 @@ describe("自定义菜单（task-102）：URL / body / 固定三条", () => {
       menu: { items: Array<Record<string, unknown>> };
     };
     expect(body.menu.items).toHaveLength(3);
-    expect(body.menu.items[0]).toEqual({ type: "send_message", name: "会话列表", send_message: { content: "/list" } });
+    expect(body.menu.items[0]).toEqual({ type: "send_message", name: "会话列表", send_message: "/list" });
     expect(body.menu.items[2]).toEqual({
       type: "switch",
       name: "接收通知",
       switch: { switch_id: "notify", default: false },
     });
+  });
+
+  it("menuBody：send_message 是**字符串**（用户 m27000 实测：发对象平台回 40011021）", () => {
+    // 官方 MenuItem.send_message 类型 = string（官方示例 {"type":"send_message","name":"帮助","send_message":"/help"}）。
+    // 我们之前发成 {content:"/list"} → 设置页报「自定义菜单写入失败 40011021 请求参数类型错误」。
+    const body = menuBody(buildGatewayMenu()) as {
+      menu: { items: Array<{ type: string; send_message?: unknown; switch?: unknown }> };
+    };
+    const send = body.menu.items.filter((i) => i.type === "send_message");
+    expect(send).toHaveLength(2);
+    for (const item of send) {
+      expect(typeof item.send_message).toBe("string");
+      expect(item.send_message).not.toBeNull();
+    }
+    expect(body.menu.items[0]!.send_message).toBe("/list");
+    expect(body.menu.items[1]!.send_message).toBe("/总结");
+  });
+
+  it("menuBody：switch 形状 = {switch_id:string, default:boolean}（钉住官方字段名）", () => {
+    const body = menuBody(buildGatewayMenu()) as {
+      menu: { items: Array<{ type: string; switch?: { switch_id?: unknown; default?: unknown } }> };
+    };
+    const sw = body.menu.items.find((i) => i.type === "switch")!;
+    expect(Object.keys(sw.switch!).sort()).toEqual(["default", "switch_id"]);
+    expect(typeof sw.switch!.switch_id).toBe("string");
+    expect(typeof sw.switch!.default).toBe("boolean");
   });
 
   it("menuBody：超过 10 项会被截断（官方 40030013 上限）", () => {
@@ -572,5 +599,48 @@ describe("自定义菜单（task-102）：URL / body / 固定三条", () => {
       menu: { items: Array<{ name: string }> };
     };
     expect(panelTextWidth(body.menu.items[0]!.name)).toBeLessThanOrEqual(QQBOT_MENU_NAME_MAX);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 键盘分行（task-108，用户 m27000 定案：`/list` 一行一个会话）。
+// ---------------------------------------------------------------------------
+describe("buildKeyboard 分行（task-108）", () => {
+  it("不给 row → 全部按钮仍在同一行（旧行为不变）", () => {
+    const kb = buildKeyboard([
+      { id: "a", label: "A", data: "/a" },
+      { id: "b", label: "B", data: "/b" },
+    ]);
+    expect(kb.content.rows).toHaveLength(1);
+    expect(kb.content.rows[0]!.buttons).toHaveLength(2);
+  });
+
+  it("给 row → 同号一行，行序 = row 号首次出现顺序", () => {
+    const kb = buildKeyboard([
+      { id: "s1", label: "总结", data: "/总结 s1", row: 0 },
+      { id: "d1", label: "投递", data: "/投递 s1", row: 0 },
+      { id: "s2", label: "总结", data: "/总结 s2", row: 1 },
+      { id: "d2", label: "投递", data: "/投递 s2", row: 1 },
+      { id: "next", label: "下一页", data: "/list 2", row: 2 },
+    ]);
+    expect(kb.content.rows).toHaveLength(3);
+    expect(kb.content.rows[0]!.buttons.map((b) => b["id"])).toEqual(["s1", "d1"]);
+    expect(kb.content.rows[1]!.buttons.map((b) => b["id"])).toEqual(["s2", "d2"]);
+    expect(kb.content.rows[2]!.buttons.map((b) => b["id"])).toEqual(["next"]);
+  });
+
+  it("行序按首次出现顺序，而不是按 row 号大小（调用方乱给号也不乱序）", () => {
+    const kb = buildKeyboard([
+      { id: "b", label: "B", data: "/b", row: 7 },
+      { id: "a", label: "A", data: "/a", row: 2 },
+    ]);
+    expect(kb.content.rows.map((r) => r.buttons.map((x) => x["id"]))).toEqual([["b"], ["a"]]);
+  });
+
+  it("行内按钮仍是官方 action.type=2 结构（label/render_data 不变）", () => {
+    const kb = buildKeyboard([{ id: "s1", label: "总结", data: "/总结 s1", row: 0 }]);
+    const btn = kb.content.rows[0]!.buttons[0]!;
+    expect(btn["render_data"]).toMatchObject({ label: "总结", visited_label: "总结", style: 0 });
+    expect(btn["action"]).toMatchObject({ type: 2, permission: { type: 2 }, data: "/总结 s1" });
   });
 });

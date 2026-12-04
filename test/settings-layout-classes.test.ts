@@ -514,7 +514,9 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).toContain("function unbindOwner");
     expect(panelTs).toContain('rendererApi.saveBotSettings({ "bot.owner.openid": "" })');
     expect(panelTs).toContain("parseNotifyTargetsDisplay");
-    expect(panelTs).toContain("通知接收目标");
+    // 通知目标只支持私聊（用户 2026-12-04 定案）：卡片小标题改为「通知目标（仅私聊）」。
+    expect(panelTs).toContain("通知目标（仅私聊）");
+    expect(panelTs).not.toContain("<h3>通知接收目标</h3>");
     // 昵称投影（用户 2026-12-02 23:24 定案）：主人/通知目标/绑定行都显示后端 label，
     // 完整 openid 只进 title 与复制按钮；前端不再自算短标识。
     expect(panelTs).toContain("ownerLabelRaw");
@@ -874,5 +876,34 @@ describe("设置页长标签卡片布局类", () => {
     // CSS：同步区样式。
     expect(css).toContain(".command-panel-sync {");
     expect(css).toContain(".command-panel-actions");
+  });
+
+  it("task-111：通知目标只支持私聊，群条目被丢弃（用户 2026-12-04 定案 / QQ 群主动消息 40034105）", () => {
+    // 前端展示层：历史配置里的群条目直接过滤，不报错、不显示成可编辑的群行。
+    expect(panelTs).toContain('if (rec.kind !== "private") continue;');
+    expect(panelTs).not.toContain('rec.kind === "group" ? "group" : "private"');
+    // 回落短标识只有私聊一种（原来按 kind 分「群 / 好友」两套文案）。
+    expect(panelTs).not.toContain("群 ${t.id.slice(-6)}");
+    expect(panelTs).toContain("好友 ${t.id.slice(-6)}");
+    // 卡片小标题与说明段：只描述私聊，并写清 40034105 与「群里照常能 /绑定」。
+    expect(panelTs).toContain("通知目标（仅私聊）");
+    expect(panelTs).not.toContain("<h3>通知接收目标</h3>");
+    expect(panelTs).toContain("40034105");
+    expect(panelTs).toContain("/绑定");
+    // 用户可见文案不再出现「群聊」字样（那属于群聊绑定，不属于通知目标）。
+    expect(panelTs).not.toContain("群聊本身不受影响");
+    expect(panelTs).toContain("群里照常可以");
+    // 数据层 enrichBotIdentities 同口径：只收私聊，群条目不投影成昵称行。
+    expect(panelOverviewTs).toContain('t.kind === "private" && typeof t.id === "string"');
+    expect(panelOverviewTs).not.toContain('t.kind === "private" || t.kind === "group"');
+    // 设置项登记：文案只说私聊，并注释掉「群聊多目标」旧说法。
+    expect(constantsTs).toContain("bot.notify.targets");
+    expect(constantsTs).toContain("仅私聊");
+    expect(constantsTs).not.toContain("私聊 / 群聊多目标");
+    expect(constantsTs).toContain("40034105");
+    // ⚠️ 群聊绑定 / 群会话 / /绑定 一律保留：本单只收「作为通知目标」的口子。
+    expect(panelTs).toContain('route: "group:20002"');
+    expect(panelTs).toContain("addTargetKind");
+    expect(panelTs).toContain('placeholder="手工填写 openid（好友/群）"');
   });
 });

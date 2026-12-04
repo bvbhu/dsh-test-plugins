@@ -227,6 +227,10 @@ export function resolveNotifyRoutes(
  * 当成已经登记，首次 `/绑定` 会被误判为「已有主人」。
  *
  * 返回 `null` = 键缺失/空串/非法 JSON/非数组（视为还没写过）；数组（含 `[]`）原样。
+ *
+ * 用户 2026-12-04 定案：**群不作为通知目标** —— QQ 官方机器人未取得「群主动消息」
+ * 权限前，群主动推送一律 40034105（实测）。所以这里读入时就把 `kind === "group"`
+ * 的条目丢掉（自愈式：旧配置里残留的群条目不再生效）。群聊对话本身不受影响。
  */
 export function parseStoredNotifyTargets(raw: string | null | undefined): NotifyTarget[] | null {
 	if (raw === null || raw === undefined) return null;
@@ -245,7 +249,8 @@ export function parseStoredNotifyTargets(raw: string | null | undefined): Notify
 		const rec = item as { kind?: unknown; id?: unknown; remark?: unknown };
 		const kind = rec.kind;
 		const id = typeof rec.id === "string" ? rec.id.trim() : "";
-		if (kind !== "private" && kind !== "group") continue;
+		// 群不进通知目标（2026-12-04 定案：群主动消息 QQ 平台层面不可行，40034105）。
+		if (kind !== "private") continue;
 		if (id === "") continue;
 		const target: NotifyTarget = { kind, id };
 		if (typeof rec.remark === "string" && rec.remark.trim() !== "") target.remark = rec.remark.trim();
@@ -254,7 +259,10 @@ export function parseStoredNotifyTargets(raw: string | null | undefined): Notify
 	return out;
 }
 
-/** 单个目标解析：openid 直用，QQ 号查映射（映射也要 trim，空串视为没有）。 */
+/** 单个目标解析：openid 直用，QQ 号查映射（映射也要 trim，空串视为没有）。
+ *
+ * 这里不按 kind 分支：群已在读入侧过滤掉（2026-12-04 定案，群不参与推送），
+ * 剩下的都是私聊目标。 */
 export function resolveNotifyOpenId(target: NotifyTarget, map: NotifyOpenIdMap): string | null {
 	const id = String(target.id ?? "").trim();
 	if (id === "") return null;
@@ -274,13 +282,19 @@ export function frameRoute(
 	return `${kind}:${id}`;
 }
 
-/** JSON 数组 persist（与 bot.notify.targets 既有格式一致，remark 保留）。 */
+/** JSON 数组 persist（与 bot.notify.targets 既有格式一致，remark 保留）。
+ *
+ * 用户 2026-12-04 定案：**只落私聊**。群主动推送在 QQ 平台层面不可行（40034105），
+ * 落库时把群条目一并丢掉 —— 顺带把旧配置里的群残留自愈掉（下次写库即生效）。
+ */
 export function renderNotifyTargets(targets: readonly NotifyTarget[]): string {
 	return JSON.stringify(
-		targets.map((t) => {
-			const out: NotifyTarget = { kind: t.kind, id: String(t.id ?? "").trim() };
-			if (typeof t.remark === "string" && t.remark.trim() !== "") out.remark = t.remark.trim();
-			return out;
-		}),
+		targets
+			.filter((t) => t.kind === "private")
+			.map((t) => {
+				const out: NotifyTarget = { kind: "private", id: String(t.id ?? "").trim() };
+				if (typeof t.remark === "string" && t.remark.trim() !== "") out.remark = t.remark.trim();
+				return out;
+			}),
 	);
 }

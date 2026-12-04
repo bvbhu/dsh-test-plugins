@@ -535,6 +535,16 @@ async function quoteReady(
 	};
 }
 
+/**
+ * 把某会话的「最后活跃时间」钉住（task-108）：会话日志文件 + 投影文件两个来源一起设，
+ * 否则 fixture 写文件的先后会让 mtime 差几毫秒、顺序随机。
+ */
+function pinSessionActivity(id: string, at: Date): void {
+	const home = process.env.DSH_HOME!;
+	utimesSync(join(home, "sessions", "--tmp--", id), at, at);
+	utimesSync(join(home, "storages", "session_projcache", "sessions", `${id}.json`), at, at);
+}
+
 /** 引用一条「会话完成」通知的入站帧（形态 a：103 条目 + 嵌套正文）。 */
 function quoteFrame(quoted: string) {
 	return {
@@ -1823,26 +1833,42 @@ describe("task-102 B/C：/list 会话列表与 /投递", () => {
 		}
 	});
 
-	it("/list 有会话 → 一行一个会话，每行两个按钮（标题=获取总结 / 投递）", async () => {
+	it("/list 有会话 → 正文编号列表 + 每行两个固定短标签按钮（总结/投递）", async () => {
 		const { f, restore } = await quoteReady([
 			{ id: "session-a", title: "甲" },
 			{ id: "session-b", title: "乙" },
 		]);
 		try {
-			const cards: Array<{ text: string; buttons: Array<{ label: string; data: string }> }> = [];
+			// 钉住最后活跃时间：session-a 更新 → 排第 1（/list 按最近活跃倒序，task-108）。
+			const now = Date.now();
+			pinSessionActivity("session-b", new Date(now - 60_000));
+			pinSessionActivity("session-a", new Date(now));
+			const cards: Array<{ text: string; buttons: Array<{ id: string; label: string; data: string; row?: number }> }> = [];
 			f.channelFull.sendWithButtons = (async (_t: unknown, text: string, buttons: unknown) => {
-				cards.push({ text, buttons: buttons as Array<{ label: string; data: string }> });
+				cards.push({ text, buttons: buttons as Array<{ id: string; label: string; data: string; row?: number }> });
 				return { messageId: "card-1" };
 			}) as typeof f.channelFull.sendWithButtons;
 			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/list", author: { user_openid: OPEN_USER } } });
 			await vi.waitFor(() => expect(cards.length).toBe(1));
 			const { text, buttons } = cards[0]!;
 			expect(text).toContain("会话列表");
-			expect(buttons.map((b) => b.label)).toEqual(["甲", "投递", "乙", "投递"]);
-			expect(buttons[0]!.data).toBe("/总结 session-a");
-			expect(buttons[1]!.data).toBe("/投递 session-a");
-			expect(buttons[2]!.data).toBe("/总结 session-b");
-			expect(buttons[3]!.data).toBe("/投递 session-b");
+			// 正文按序号列出（用户 m27000 定案：会话与按钮靠行序对应，标题放正文不放按钮）。
+			expect(text).toContain("1. 甲");
+			expect(text).toContain("2. 乙");
+			// 按钮 label 恒为「总结」「投递」——不含会话标题
+			// （标题按显示宽度 18 ≈ 27 字节，QQ 端按字节截断会把中文劈成乱码碎片）。
+			expect(buttons.map((b) => b.label)).toEqual(["总结", "投递", "总结", "投递"]);
+			expect(buttons.map((b) => b.data)).toEqual([
+				"/总结 session-a",
+				"/投递 session-a",
+				"/总结 session-b",
+				"/投递 session-b",
+			]);
+			// 按钮 id 唯一：`sum:`/`del:` + sessionId。
+			expect(buttons.map((b) => b.id)).toEqual(["sum:session-a", "del:session-a", "sum:session-b", "del:session-b"]);
+			expect(new Set(buttons.map((b) => b.id)).size).toBe(buttons.length);
+			// 第 N 个会话占第 N 行（正文第 N 条 ↔ 第 N 行按钮）。
+			expect(buttons.map((b) => b.row)).toEqual([0, 0, 1, 1]);
 		} finally {
 			f.dispose();
 			restore();
@@ -1933,6 +1959,180 @@ describe("task-102 B/C：/list 会话列表与 /投递", () => {
 	});
 });
 
+// ---------------------------------------------------------------------------
+// task-108（用户 m27000 定案）：/list 只列最近活跃的 20 个 + 按钮固定短标签。
+// ---------------------------------------------------------------------------
+describe("task-108：/list 只列最近活跃的 20 个", () => {
+	interface CardButton {
+		id: string;
+		label: string;
+		data: string;
+		row?: number;
+	}
+	/** 跑一次 /list，收集卡片（text + buttons）。 */
+	async function listCard(f: Awaited<ReturnType<typeof quoteReady>>["f"], content: string): Promise<{ text: string; buttons: CardButton[] }> {
+		const cards: Array<{ text: string; buttons: CardButton[] }> = [];
+		f.channelFull.sendWithButtons = (async (_t: unknown, text: string, buttons: unknown) => {
+			cards.push({ text, buttons: buttons as CardButton[] });
+			return { messageId: "card-1" };
+		}) as typeof f.channelFull.sendWithButtons;
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content, author: { user_openid: OPEN_USER } } });
+		await vi.waitFor(() => expect(cards.length).toBe(1));
+		return cards[0]!;
+	}
+	/** 把某会话的「最后活跃时间」钉住（会话日志文件 + 投影文件两个来源一起设）。 */
+	function pinActivity(id: string, at: Date): void {
+		pinSessionActivity(id, at);
+	}
+
+	it("25 个会话 → 只列最近活跃的 20 个（共 25 个提示），5 页；第 1 页是最近活跃的 4 个", async () => {
+		const many = Array.from({ length: 25 }, (_, i) => ({ id: `session-${i}`, title: `会话${i}` }));
+		const { f, restore } = await quoteReady(many);
+		try {
+			// session-0 最新 … session-24 最旧（每个会话的日志文件与投影文件都钉住）。
+			const now = Date.now();
+			for (const [i, s] of many.entries()) pinActivity(s.id, new Date(now - i * 60_000));
+
+			const page1 = await listCard(f, "/list");
+			expect(page1.text).toContain("最近活跃 20 个");
+			expect(page1.text).toContain("共 25 个");
+			expect(page1.text).toContain("第 1/5 页");
+			// 第 1 页 = 最近活跃的 4 个（正文序号 1~4）。
+			expect(page1.text).toContain("1. 会话0");
+			expect(page1.text).toContain("4. 会话3");
+			// 正文每行都带 id 短标识（用户 m27000 定案：标题裁长后靠它认行）。
+			expect(page1.text).toMatch(/1\. 会话0（.+\）/);
+			expect(page1.text).not.toContain("会话4");
+			// 按钮：4 个会话 × 2 个固定短标签 + 翻页行 1 个。
+			expect(page1.buttons.map((b) => b.label)).toEqual([
+				"总结",
+				"投递",
+				"总结",
+				"投递",
+				"总结",
+				"投递",
+				"总结",
+				"投递",
+				"下一页",
+			]);
+			expect(page1.buttons.map((b) => b.data)).toEqual([
+				"/总结 session-0",
+				"/投递 session-0",
+				"/总结 session-1",
+				"/投递 session-1",
+				"/总结 session-2",
+				"/投递 session-2",
+				"/总结 session-3",
+				"/投递 session-3",
+				"/list 2",
+			]);
+			// 翻页按钮单独一行（第 4 行），不与最后一行会话混在一起。
+			expect(page1.buttons.filter((b) => b.data.startsWith("/list ")).map((b) => b.label)).toEqual(["下一页"]);
+			expect(page1.buttons.find((b) => b.label === "下一页")!.row).toBe(4);
+
+			// 第 5 页 = 最近活跃里的最后 4 个（session-16~19），最旧的 5 个（session-20~24）不可达。
+			const page5 = await listCard(f, "/list 5");
+			expect(page5.text).toContain("第 5/5 页");
+			expect(page5.text).toContain("17. 会话16");
+			expect(page5.text).toContain("20. 会话19");
+			expect(page5.text).not.toContain("会话20");
+			expect(page5.buttons.filter((b) => b.data.startsWith("/list ")).map((b) => b.label)).toEqual(["上一页"]);
+		} finally {
+			f.dispose();
+			restore();
+		}
+	});
+
+	it("最后活跃时间倒序：mtime 更新的排前面（不按标题排）", async () => {
+		const { f, restore } = await quoteReady([
+			{ id: "session-old", title: "AAA" },
+			{ id: "session-new", title: "ZZZ" },
+		]);
+		try {
+			const now = Date.now();
+			pinActivity("session-old", new Date(now - 60_000));
+			pinActivity("session-new", new Date(now));
+			const card = await listCard(f, "/list");
+			// 标题顺序是 AAA、ZZZ，但按活跃时间 ZZZ（session-new）更新 → 排第 1。
+			expect(card.text).toContain("1. ZZZ");
+			expect(card.text).toContain("2. AAA");
+			expect(card.buttons[0]!.data).toBe("/总结 session-new");
+		} finally {
+			f.dispose();
+			restore();
+		}
+	});
+
+	it("同一时间戳 → 按标题稳定排序（翻页不抖动）", async () => {
+		const { f, restore } = await quoteReady([
+			{ id: "session-b", title: "乙" },
+			{ id: "session-a", title: "甲" },
+		]);
+		try {
+			const at = new Date(Date.now() - 120_000);
+			pinActivity("session-a", at);
+			pinActivity("session-b", at);
+			const card = await listCard(f, "/list");
+			expect(card.text).toContain("1. 甲");
+			expect(card.text).toContain("2. 乙");
+		} finally {
+			f.dispose();
+			restore();
+		}
+	});
+
+	it("正文补 id 短标识（用户 m27000 定案）：标题被裁到 18 显示宽度也能认出行", async () => {
+		const longTitle = "src/bot-channel-row.ts 里的按钮与指令面板实现";
+		const { f, restore } = await quoteReady([
+			{ id: "session-3f2a91bc-4d5e-4f60-8a1b-2c3d4e5f6071", title: longTitle },
+			{ id: "a1b2c3d4-0000-4000-8000-000000000000", title: "短标题" },
+		]);
+		try {
+			const now = Date.now();
+			pinActivity("session-3f2a91bc-4d5e-4f60-8a1b-2c3d4e5f6071", new Date(now));
+			pinActivity("a1b2c3d4-0000-4000-8000-000000000000", new Date(now - 60_000));
+			const card = await listCard(f, "/list");
+			// 标题被裁到 18 显示宽度（正文不再出现完整标题），但 id 短标识还在 → 能确定点哪一行。
+			expect(card.text).not.toContain(longTitle);
+			expect(card.text).toContain("（3f2a91bc）");
+			// 没有 `session-` 前缀的 id 直接取前 8 位。
+			expect(card.text).toContain("2. 短标题（a1b2c3d4）");
+			// 正文加 id 不影响按钮：按钮 id 仍是 sum:/del: 前缀，label 仍是固定短标签。
+			expect(card.buttons[0]!.id.startsWith("sum:")).toBe(true);
+			expect(card.buttons.map((b) => b.label)).toEqual(["总结", "投递", "总结", "投递"]);
+		} finally {
+			f.dispose();
+			restore();
+		}
+	});
+
+	it("会话少于 20 个 → 提示总数，不说「最近活跃 20 个」", async () => {
+		const { f, restore } = await quoteReady([{ id: "session-a", title: "甲" }]);
+		try {
+			const card = await listCard(f, "/list");
+			expect(card.text).toContain("会话列表（共 1 个）");
+			expect(card.text).not.toContain("最近活跃");
+		} finally {
+			f.dispose();
+			restore();
+		}
+	});
+
+	it("通道不支持按钮 → 降级纯文本，正文编号仍在", async () => {
+		const { f, restore } = await quoteReady([{ id: "session-a", title: "甲" }]);
+		try {
+			f.channelFull.sendWithButtons = undefined;
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/list", author: { user_openid: OPEN_USER } } });
+			await vi.waitFor(() => expect(f.sent.length).toBe(1));
+			expect(f.sent[0]!.text).toContain("1. 甲");
+			expect(f.sent[0]!.text).toContain("当前通道不支持按钮");
+		} finally {
+			f.dispose();
+			restore();
+		}
+	});
+});
+
 describe("task-102 F/G：菜单 switch 开关通知", () => {
 	it("notify=1 → 登记当前私聊为目标，并回「已开启」", async () => {
 		const f = await ready({ "bot.owner.openid": OPEN_USER });
@@ -1974,6 +2174,66 @@ describe("task-102 F/G：菜单 switch 开关通知", () => {
 		await vi.waitFor(() =>
 			expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(1),
 		);
+		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([{ kind: "private", id: OPEN_USER }]);
+		f.dispose();
+	});
+});
+
+describe("task-112：群里 notify 开关不再谎报「已开启」", () => {
+	/**
+	 * 群里收到 notify=1 的菜单开关回传。
+	 * 后端 renderNotifyTargets 只落私聊（用户 2026-12-04 定案：群主动消息 40034105），
+	 * 所以群里开开关**写不进任何东西**——回执必须如实说「不可用」，不能回「已开启」。
+	 */
+	function groupSwitch(extra: Record<string, unknown> = {}) {
+		return {
+			op: 0,
+			t: "GROUP_AT_MESSAGE_CREATE",
+			s: 3,
+			d: {
+				content: "",
+				group_openid: OPEN_GROUP,
+				author: { member_openid: OPEN_USER_B },
+				message_scene: { ext: "notify=1" },
+				...extra,
+			},
+		};
+	}
+
+	it("群里 notify=1 → 不回「已开启」，改回「仅在私聊可用」，且不写任何通知目标", async () => {
+		const f = await ready({ "bot.owner.openid": OPEN_USER });
+		f.sock.message(groupSwitch());
+		await vi.waitFor(() => expect(f.sent.length).toBe(1));
+		expect(f.sent[0]!.text).not.toContain("已开启");
+		expect(f.sent[0]!.text).not.toContain("已关闭");
+		expect(f.sent[0]!.text).toContain("仅在私聊可用");
+		expect(f.sent[0]!.target).toEqual({ kind: "group", id: OPEN_GROUP });
+		// 群条目不该落库（哪怕是旧残留也不该被这次开关写回去）。
+		expect(String(f.store.get("bot.notify.targets") ?? "")).not.toContain("group");
+		f.dispose();
+	});
+
+	it("群里 notify=1 → 该帧被消费，不进 LLM、不发「收到」回执", async () => {
+		const f = await ready({ "bot.owner.openid": OPEN_USER });
+		f.sock.message(groupSwitch());
+		await vi.waitFor(() => expect(f.sent.length).toBe(1));
+		expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(0);
+		await new Promise((r) => setTimeout(r, 30));
+		expect(f.sent.filter((s) => s.text === "收到")).toHaveLength(0);
+		f.dispose();
+	});
+
+	it("私聊 notify=1 → 正常回「已开启」，且写出的目标只有 private", async () => {
+		const f = await ready({ "bot.owner.openid": OPEN_USER });
+		f.sock.message({
+			op: 0,
+			t: "C2C_MESSAGE_CREATE",
+			s: 2,
+			d: { content: "", author: { user_openid: OPEN_USER }, message_scene: { ext: "notify=1" } },
+		});
+		await vi.waitFor(() => expect(f.sent.length).toBe(1));
+		expect(f.sent[0]!.text).toContain("已开启");
+		expect(f.sent[0]!.target).toEqual({ kind: "private", id: OPEN_USER });
 		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([{ kind: "private", id: OPEN_USER }]);
 		f.dispose();
 	});

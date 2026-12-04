@@ -396,6 +396,86 @@ function statMtimeMs(path: string): number {
   }
 }
 
+/** 会话日志文件名前缀（新布局：会话目录里的 `session.v4.jsonl.zstd`）。 */
+const SESSION_LOG_PREFIX = "session.";
+
+/**
+ * 会话「最后活跃时间」索引：sessionId → 最后活跃时刻（ms）。
+ *
+ * 判据（用户 m27000 定案「`/list` 只列最近活跃的 20 个」，需要可靠的时间序）：
+ * **两个来源取较新**，缺一不可：
+ * 1. **会话真实日志** `~/.dsh/sessions/<工作区slug>/<sessionId>/session.v4.jsonl.zstd`
+ *    的 mtime —— 对话文件最后一次写入 = 这个会话真的还在被用；
+ * 2. **投影缓存** `~/.dsh/storages/session_projcache/sessions/<sessionId>.json`
+ *    的 mtime —— DSH 清掉旧日志后只剩投影文件，它是「最后被动过」的痕迹。
+ *
+ * 为什么不能只看投影 mtime：DSH 批量刷新投影会把一批文件一起推到当下
+ * （实测 2026-12-04 07:41:15/16 两个文件同刻），会把「其实早没用过」的会话顶上来。
+ * 为什么不能只看日志 mtime：实测 587 个非子代理会话里只有 111 个还留着日志文件，
+ * 只看日志会漏掉另外 476 个（它们会全部沉到末尾，顺序等于没排）。
+ *
+ * 会话 id 一律取**条目名原样**（与 projcache 的 `<id>.json` 文件名对齐）。
+ * 兼容两种布局：新布局 `sessions/<slug>/<id>/session.v4.jsonl.zstd`（每个会话一个目录）、
+ * 旧布局 `sessions/<slug>/session-<id>`（直接是文件）。
+ */
+export function sessionActivityIndex(env: NodeJS.ProcessEnv = process.env): Map<string, number> {
+  const home = String(env.DSH_HOME ?? "").trim() || join(homedir(), ".dsh");
+  const out = new Map<string, number>();
+  const touch = (id: string, ms: number): void => {
+    const prev = out.get(id);
+    if (prev === undefined || ms > prev) out.set(id, ms);
+  };
+  try {
+    const sessionsDir = join(home, "sessions");
+    for (const slug of readdirSync(sessionsDir)) {
+      const dir = join(sessionsDir, slug);
+      let entries: string[] = [];
+      try {
+        entries = readdirSync(dir);
+      } catch {
+        continue;
+      }
+      for (const name of entries) {
+        const path = join(dir, name);
+        let isDir = false;
+        try {
+          isDir = statSync(path).isDirectory();
+        } catch {
+          continue;
+        }
+        if (!isDir) {
+          // 旧布局：`sessions/<slug>/session-<id>` 直接是文件。
+          touch(name, statMtimeMs(path));
+          continue;
+        }
+        // 新布局：目录名就是 sessionId，里面是 `session.v4.jsonl.zstd` 等日志文件。
+        let inner: string[] = [];
+        try {
+          inner = readdirSync(path);
+        } catch {
+          continue;
+        }
+        for (const file of inner) {
+          if (!file.startsWith(SESSION_LOG_PREFIX)) continue;
+          touch(name, statMtimeMs(join(path, file)));
+        }
+      }
+    }
+  } catch {
+    // 没有 sessions 目录 → 只剩投影缓存可用。
+  }
+  try {
+    const projDir = join(home, "storages", "session_projcache", "sessions");
+    for (const name of readdirSync(projDir)) {
+      if (!name.endsWith(".json")) continue;
+      touch(name.slice(0, -".json".length), statMtimeMs(join(projDir, name)));
+    }
+  } catch {
+    // 没有投影缓存 → 只剩日志可用。
+  }
+  return out;
+}
+
 /**
  * 把 frame 里 image/* 附件下载到 media 目录（内容哈希命名），正文追加
  * `[图片: <绝对路径>]`；单张失败降级为 `[图片]`，**绝不阻断投递**。
@@ -923,21 +1003,50 @@ export function apply(ctx: Context): void {
         }
       };
       /**
-       * `/list` 按钮卡片（task-102 B 项，用户 m25000 定案）。
+       * `/list` 按钮卡片（task-102 B 项，用户 m25000 定案；task-108 用户 m27000 再定案）。
        *
-       * 排版契约（用户定案「每页 4 个会话，一行一个」）：
-       * - 每个会话占**一行**，行内两个按钮：`[标题（=获取总结）]` `[投递]`；
-       * - 最后一行 `[上一页]` `[下一页]`；
-       * - 合计最多 5 行（QQ 键盘单行 ≤5 按钮、最多 5 行）。
-       * - 每页 4 条 → 4 行会话 + 1 行翻页 = 5 行，正好顶满。
+       * 排版契约（用户 m27000 定案）：
+       * - **只列最近活跃的 20 个**（`SESSION_RECENT_LIMIT`），按最后活跃时间倒序，
+       *   同时间戳再按标题、按 id 排（翻页次序不抖动）；
+       * - 每页 4 个会话，**一行一个会话**，行内两个按钮：`总结` `投递`；
+       * - 正文按 `1. 标题（id前8位）` ~ `4. 标题（id前8位）` 编号，**第 N 条对应第 N 行按钮**
+       *   （靠行序对应，所以按钮里不能再塞标题；标题后面补 id 短标识，裁长标题也能认出行）；
+       * - 最后一行 `上一页` `下一页`；合计最多 5 行（QQ 键盘单行 ≤5 按钮、最多 5 行）。
+       *
+       * 按钮 label 为什么用固定短标签：官方对 label 有**字节级**长度限制，超长时按字节截断
+       * 会把多字节 UTF-8 劈开 → 用户 m27000 截图里出现 `?`/`书`/`..` 碎片。
+       * 「总结」「投递」各 2 个汉字（6 字节），恒定不截断；标题放正文（纯文本，无字节风险）。
        *
        * 按钮 `action.data` 直接是内部指令文本：`/总结 <id>` / `/投递 <id>` / `/list <page>`。
-       * 官方对按钮 label 没有硬限制，但太长会撑破气泡，这里截到 18 个显示宽度。
+       *
+       * 后续可加 `/list <关键词>`（用户 m27000：本单只做「最近活跃 20 个」，搜索后补）。
        */
       const SESSION_PAGE_SIZE = 4;
-      /** 按钮 label 的显示宽度上限（中文按 2 算；太长的标题让按钮撑破气泡）。 */
-      const BUTTON_LABEL_MAX = 18;
-      const clipLabel = (text: string): string => clipPanelText(text, BUTTON_LABEL_MAX);
+      /** `/list` 只列最近活跃的 N 个会话（用户 m27000 定案）。 */
+      const SESSION_RECENT_LIMIT = 20;
+      /** 正文里会话标题的显示宽度上限（中文按 2 算）——正文是纯文本，没有字节风险。 */
+      const SESSION_TITLE_MAX = 18;
+      const clipTitle = (text: string): string => clipPanelText(text, SESSION_TITLE_MAX);
+      /**
+       * 会话 id 的短标识：去掉 `session-` 前缀后取前 8 位（用户 m27000 定案「正文补 id 前 8 位」）。
+       *
+       * 为什么先去前缀：真实 id 有 `<uuid>` 与 `session-<uuid>` 两种形态，直接取前 8 位
+       * 会全是 `session-`（每个会话都一样，根本区分不出来）；去掉前缀后才是 uuid 前 8 位
+       * （如 `a1b2c3d4`）。标题被裁到 18 显示宽度后，路径类长标题肉眼分不清，
+       * 靠这串短 id 才能确定该点哪一行（正文第 N 条 ↔ 第 N 行按钮）。
+       */
+      const shortSessionId = (id: string): string => id.replace(/^session-/, "").slice(0, 8);
+      /**
+       * 按钮 id：`sum:`/`del:` + sessionId（用户 m27000 定案：id 必须唯一，不能重复）。
+       * 官方没公开 id 长度上限，保守按 40 封顶：超长时截断 + 8 位 sha1 尾巴（仍唯一）。
+       */
+      const BUTTON_ID_MAX = 40;
+      const buttonId = (prefix: "sum" | "del", sessionId: string): string => {
+        const raw = `${prefix}:${sessionId}`;
+        if (raw.length <= BUTTON_ID_MAX) return raw;
+        const hash = createHash("sha1").update(raw).digest("hex").slice(0, 8);
+        return `${raw.slice(0, BUTTON_ID_MAX - 9)}-${hash}`;
+      };
       const sendSessionListCard = (route: { kind: "private" | "group"; id: string }, page: number): void => {
         let sessions: Array<{ id: string; title: string }> = [];
         try {
@@ -954,43 +1063,73 @@ export function apply(ctx: Context): void {
           commandReply(route, "当前没有可用会话");
           return;
         }
-        const totalPages = Math.max(1, Math.ceil(sessions.length / SESSION_PAGE_SIZE));
+        // 最近活跃倒序（用户 m27000）：最后活跃时间取「会话日志 mtime」与「投影缓存 mtime」
+        // 的较新者（见 sessionActivityIndex()）；同时间戳按标题再按 id，翻页不抖动。
+        const activity = sessionActivityIndex();
+        const ranked = sessions
+          .map((s) => ({ s, at: activity.get(s.id) ?? 0 }))
+          .sort((a, b) => {
+            if (b.at !== a.at) return b.at - a.at;
+            const at = a.s.title.trim();
+            const bt = b.s.title.trim();
+            if (at !== bt) return at.localeCompare(bt);
+            return a.s.id.localeCompare(b.s.id);
+          });
+        const total = ranked.length;
+        const recent = ranked.slice(0, SESSION_RECENT_LIMIT).map((r) => r.s);
+        const totalPages = Math.max(1, Math.ceil(recent.length / SESSION_PAGE_SIZE));
         const safePage = Math.min(Math.max(1, page), totalPages);
-        const slice = sessions.slice((safePage - 1) * SESSION_PAGE_SIZE, safePage * SESSION_PAGE_SIZE);
-        const buttons: Array<{ id: string; label: string; data: string; style?: 0 | 1 }> = [];
-        for (const s of slice) {
-          const title = (s.title || s.id.slice(0, 8)).trim();
+        const slice = recent.slice((safePage - 1) * SESSION_PAGE_SIZE, safePage * SESSION_PAGE_SIZE);
+        const base = (safePage - 1) * SESSION_PAGE_SIZE;
+        const bodyLines = slice.map((s, i) => {
+          const n = base + i + 1;
+          const title = s.title.trim();
+          const short = shortSessionId(s.id);
+          // 正文补 id 短标识（用户 m27000 定案）：标题裁到 18 显示宽度后，路径类长标题
+          // 肉眼分不清，靠短 id 才知道点哪一行；正文是纯文本，无字节截断风险。
+          return title ? `${n}. ${clipTitle(title)}（${short}）` : `${n}. ${short}`;
+        });
+        const buttons: QqbotButton[] = [];
+        slice.forEach((s, i) => {
+          // 第 i 个会话占第 i 行：正文第 i+1 条 ↔ 第 i 行按钮（用户 m27000 定案）。
           buttons.push({
-            id: `sum-${s.id}`.slice(0, 40),
-            label: clipLabel(title),
+            id: buttonId("sum", s.id),
+            label: "总结",
             data: `/总结 ${s.id}`,
             style: 1,
+            row: i,
           });
           buttons.push({
-            id: `deliver-${s.id}`.slice(0, 40),
+            id: buttonId("del", s.id),
             label: "投递",
             data: `/投递 ${s.id}`,
+            row: i,
           });
-        }
-        // 翻页行：只在有多页时给（单页时按钮点了没意义，还会误导）。
+        });
+        // 翻页行：单独占一行（会话行之后）。只在有多页时给（单页时点了没意义，还会误导）。
+        const pageRow = slice.length;
         if (totalPages > 1) {
           if (safePage > 1) {
-            buttons.push({ id: "prev", label: "上一页", data: `/list ${safePage - 1}` });
+            buttons.push({ id: "prev", label: "上一页", data: `/list ${safePage - 1}`, row: pageRow });
           }
           if (safePage < totalPages) {
-            buttons.push({ id: "next", label: "下一页", data: `/list ${safePage + 1}` });
+            buttons.push({ id: "next", label: "下一页", data: `/list ${safePage + 1}`, row: pageRow });
           }
         }
-        const head = `📋 会话列表（第 ${safePage}/${totalPages} 页，共 ${sessions.length} 个）`;
+        const head =
+          total > SESSION_RECENT_LIMIT
+            ? `📋 最近活跃 ${SESSION_RECENT_LIMIT} 个（共 ${total} 个）· 第 ${safePage}/${totalPages} 页`
+            : `📋 会话列表（共 ${total} 个）· 第 ${safePage}/${totalPages} 页`;
+        // 正文（编号）与按钮行序一一对应：正文第 N 条 ↔ 第 N 行按钮（用户 m27000 定案）。
+        const cardText = `${head}\n${bodyLines.join("\n")}`;
         const bot = channel;
         if (!bot?.sendWithButtons) {
           // 通道不支持按钮（老装配/测试宿主）：退化成纯文本列表，绝不静默。
-          const lines = slice.map((s, i) => `${(safePage - 1) * SESSION_PAGE_SIZE + i + 1}. ${clipLabel(s.title || s.id)}`);
-          commandReply(route, `${head}\n${lines.join("\n")}\n（当前通道不支持按钮，请用 /总结 <session id>）`);
+          commandReply(route, `${cardText}\n（当前通道不支持按钮，请用 /总结 <session id>）`);
           return;
         }
         void Promise.resolve()
-          .then(() => bot.sendWithButtons!(route, head, buttons))
+          .then(() => bot.sendWithButtons!(route, cardText, buttons))
           .catch((err: unknown) => {
             ctx.logger?.warn?.("[as-one] /list 按钮卡片发送失败:", err);
             commandReply(route, `❌ 会话列表卡片发送失败：${err instanceof Error ? err.message : String(err)}`);
@@ -1225,13 +1364,13 @@ export function apply(ctx: Context): void {
         }
       };
       /**
-       * 自定义菜单 switch 回传处理（task-102 F/G 项，用户 m25000 定案）。
+       * 自定义菜单 switch 回传处理（task-102 F/G 项，用户 m25000 定案；task-112 修群分支）。
        *
        * 官方语义：用户在菜单里切换 `notify` 开关后，QQ 会**发一条消息**，
        * `message_scene.ext` 里带 `notify=1`（开启）；**关闭时不携带**。
        * 因此 `frame.switches` 存在 = 这是开关事件，`frame.notify` 就是目标状态。
        *
-       * 写入范围：**当前 route 的通知目标**（私聊 = 该用户；群 = 该群）。
+       * 写入范围：**当前 route 的通知目标**（私聊 = 该用户）。
        * 群里开关不需要主人确认——菜单是平台级、只对自己那条会话生效，
        * 与 `/绑定` 那种改全局绑定的写操作不同（用户 m25000 定案「通知开关只用菜单」）。
        *
@@ -1242,8 +1381,20 @@ export function apply(ctx: Context): void {
         const kind = frame.messageType;
         const id = String(frame.targetId ?? "");
         if (id === "") return false;
-        const want = frame.notify === true;
         const route = { kind, id } as const;
+        // 群不参与通知推送（用户 2026-12-04 定案）：QQ 官方机器人未取得「群主动消息」权限前，
+        // 群主动推送一律 40034105（实测）。后端 renderNotifyTargets 只落私聊 → 群里开开关
+        // **写不进任何东西**。所以这里必须**如实告知**，不能回「已开启」——那是撒谎
+        // （用户以为开了，后端根本没写）。
+        //
+        // 为什么是「明确告知」而不是「静默忽略」（task-112 二选一里的方案 B）：
+        // 开关是**平台级菜单**，用户在群里点它必然期待一个回执；静默会让人以为没生效而反复点。
+        // 明说「群里不可用、去私聊开」才是有用信息。
+        if (kind === "group") {
+          commandReply(route, "⛔ 接收通知仅在私聊可用（群不参与通知推送）");
+          return true;
+        }
+        const want = frame.notify === true;
         const targets = readNotifyTargetsRaw();
         const inList = targets.some((t) => t.kind === kind && t.id === id);
         if (want === inList) {
