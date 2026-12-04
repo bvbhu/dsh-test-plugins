@@ -63,6 +63,8 @@ import type {
   BotSessionMode,
   BotTargetList,
   BotWorkspaceEntry,
+  CommandPanelStateRead,
+  CommandPanelSyncRead,
   DeploymentItem,
   LogicalModelGroup,
   RequestLogContentMode,
@@ -562,6 +564,98 @@ function CopyButton(props: { value: string; onError?: (message: string) => void 
     >
       {copied ? "已复制" : "复制id"}
     </button>
+  );
+}
+
+/**
+ * QQ 指令面板同步区（task-80 / 用户 m20069 定案「加按钮 + 开关」）：
+ * 只读状态（开关/绑定表指纹/将会写入的元素预览）+「同步指令面板」按钮。
+ * 平台写接口 10 QPM 且并发会报 40030009，同步只由按钮触发，默认路径不发
+ * 任何写请求；开关切换后重拉只读状态；失败如实显示后端原文，不吞不假成功。
+ */
+function CommandPanelSyncSection(props: { enabled: boolean }): React.JSX.Element {
+  const [state, setState] = React.useState<CommandPanelStateRead | null>(null);
+  const [syncing, setSyncing] = React.useState(false);
+  const [results, setResults] = React.useState<CommandPanelSyncRead | null>(null);
+  const [syncMsg, setSyncMsg] = React.useState("");
+
+  async function loadState(): Promise<void> {
+    try {
+      setState(await rendererApi.commandPanelState());
+    } catch {
+      setState({ ok: false, error: "读取指令面板状态失败" });
+    }
+  }
+
+  React.useEffect(() => {
+    void loadState();
+  }, [props.enabled]);
+
+  async function syncNow(): Promise<void> {
+    setSyncing(true);
+    setSyncMsg("");
+    try {
+      const r = await rendererApi.syncCommandPanel();
+      if (r.ok) {
+        setResults(r);
+        void loadState();
+      } else {
+        setResults(null);
+        setSyncMsg(r.error || "同步失败");
+      }
+    } catch (err) {
+      setResults(null);
+      setSyncMsg(`同步请求失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setSyncing(false);
+    }
+  }
+
+  const scopeLabel = (scope: "c2c" | "group"): string =>
+    scope === "c2c" ? "单聊" : "群聊";
+  return (
+    <div className="command-panel-sync">
+      <p className="setting-card-intro">
+        {state === null
+          ? "读取中…"
+          : state.ok
+            ? `指令面板同步：${state.enabled ? "已开启" : "已关闭"} · 当前绑定 ${state.bindings} 条 · 将写入 ${state.items} 项`
+            : `读取失败：${state.error}`}
+        {state !== null && state.ok && state.fingerprint !== ""
+          ? `（绑定表指纹 ${state.fingerprint}）`
+          : ""}
+      </p>
+      <div className="command-panel-actions">
+        <button
+          type="button"
+          className="primary"
+          disabled={syncing || !state?.ok}
+          onClick={() => void syncNow()}
+        >
+          {syncing ? "同步中…" : "同步指令面板"}
+        </button>
+      </div>
+      {syncMsg !== "" ? (
+        <p className="ui-err command-panel-msg">{syncMsg}</p>
+      ) : null}
+      {results !== null && results.ok
+        ? results.results.map((r, i) => (
+            <p
+              key={i}
+              className={
+                r.status === "failed" ? "ui-err command-panel-result" : "command-panel-result"
+              }
+            >
+              {scopeLabel(r.scope)}：
+              {r.status === "updated"
+                ? `已更新（${r.items} 项）`
+                : r.status === "unchanged"
+                  ? "无变化"
+                  : `失败 — ${r.error || "未知错误"}`}
+            </p>
+          ))
+        : null}
+    </div>
   );
 }
 
@@ -2788,6 +2882,19 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                     <p className="setting-card-intro">
                       空 = 不自动建会话；填了根目录后，未绑定的聊天会按 <code>&lt;根&gt;/dsh</code>、<code>&lt;根&gt;/yunzai</code> 自动建会话。
                     </p>
+                    {/* QQ 指令面板（task-80 / 用户 m20069 定案「加按钮 + 开关」）：
+                        平台没有「注册单条指令」的接口，只有 /v2/panels 指令面板，
+                        内容由 bot-bindings.json 派生。写接口 10 QPM 且并发会报
+                        40030009，所以同步只由「同步指令面板」按钮触发，默认路径
+                        不发任何写请求；只读状态（开关/指纹/元素预览）先展示，
+                        让用户点之前知道会同步成什么样。开关与按钮同卡就近放置。 */}
+                    <div className="card-subhead"><h3>指令面板</h3></div>
+                    <div className="kv-grid">
+                      {botSpec("bot.commandpanel.enabled") ? botField("bot.commandpanel", botSpec("bot.commandpanel.enabled")!) : null}
+                    </div>
+                    <CommandPanelSyncSection
+                      enabled={(botDraft["bot.commandpanel"]?.["bot.commandpanel.enabled"] ?? "1") !== "0"}
+                    />
                   </section>
                   {/* 图片留存（用户 2026-12-02 定案）：bot.media.keep.count / bot.media.keep.days，
                       src/bot-channel-row.ts 的 pruneMediaDir 读取（compact-fix 落地）。

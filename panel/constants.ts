@@ -417,6 +417,24 @@ export const SETTING_FIELDS: SettingFieldSpec[] = [
     min: 4096,
     max: 268435456,
   },
+  // ── CodeArts · bili 重签臂（用户 m20344 / task-77 定案）─────────────────
+  // bili 拦截 fetch 后才能「压缩 CodeArts 请求体 → 用我们给的 AK/SK 重签」。
+  // 代码侧读 setting 键 `codearts.bili_resign`（core/connectors/bili-resign.ts）：
+  // - auto（缺省）= 发送时自动探测 bili 是否在跑，且 bili 配置已声明 CodeArts
+  //   modelEndpointPatterns（接管前置）才加重签臂头；
+  // - on = 强制加头（**危险**：bili 未接管时会把 base64 SK 直发上游）；
+  // - off = 强制不加。
+  {
+    key: "codearts.bili_resign",
+    def: "auto",
+    kind: "enum",
+    label: "CodeArts · bili 重签臂（auto=仅检测到 bili 接管时加；强制 on 有 SK 直发风险）",
+    options: [
+      { value: "auto", label: "自动（检测到 bili 接管才开）" },
+      { value: "on", label: "强制开（危险：可能把 SK 直发上游）" },
+      { value: "off", label: "强制关" },
+    ],
+  },
   // ── 子代理模型 ────────────────────────────────────────────────────────
   // 值为 as-one 逻辑模型名（也可直接写 `provider/model`）。
   // 默认模型只在**创建期**、调用方没显式指定模型时注入；并发拦截语义不变。
@@ -668,6 +686,15 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
     def: "1",
     kind: "bool",
     label: "Markdown 回复",
+  },
+  // QQ 指令面板同步开关（task-80 / 用户 m20069 定案「加按钮 + 开关」）：缺省开。
+  // 关闭后通道行的 syncCommandPanels 直接返回空数组（写接口 10 QPM，宁可不做
+  // 也不误写）；设置页「同步指令面板」按钮在关闭时后端返回 ok:false + 明确文案。
+  {
+    key: "bot.commandpanel.enabled",
+    def: "1",
+    kind: "bool",
+    label: "指令面板同步",
   },
   {
     key: "bot.mhy.qqbot.appId",

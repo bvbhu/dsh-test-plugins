@@ -25,6 +25,11 @@ const css = readFileSync(join(here, "..", "panel-ui", "styles.css"), "utf8");
 const popoverTs = readFileSync(join(here, "..", "panel-ui", "components", "PopoverField.tsx"), "utf8");
 const selectTs = readFileSync(join(here, "..", "panel-ui", "components", "SettingsSelect.tsx"), "utf8");
 const botToolsTs = readFileSync(join(here, "..", "panel-ui", "components", "BotBindingTools.tsx"), "utf8");
+const constantsTs = readFileSync(join(here, "..", "panel", "constants.ts"), "utf8");
+const panelTypesTs = readFileSync(join(here, "..", "panel", "types.ts"), "utf8");
+const panelOverviewTs = readFileSync(join(here, "..", "panel", "overview.ts"), "utf8");
+const panelPanelTs = readFileSync(join(here, "..", "panel", "panel.ts"), "utf8");
+const panelHostTs = readFileSync(join(here, "..", "src", "panel-host.ts"), "utf8");
 
 describe("设置页长标签卡片布局类", () => {
   it("提示音卡的 kv-grid 带专用类（人设卡已移除，2026-12-01 第三批）", () => {
@@ -832,5 +837,37 @@ describe("设置页长标签卡片布局类", () => {
     // CSS：表单容器与横排头。
     expect(css).toContain(".binding-add-form {");
     expect(css).toContain(".binding-add-head {");
+  });
+
+  it("QQ 指令面板设置入口（task-80 / 用户 m20069 定案「加按钮 + 开关」）", () => {
+    // 开关登记：bot.commandpanel.enabled（bool，缺省开）+ 页面开关投影。
+    expect(constantsTs).toContain('key: "bot.commandpanel.enabled"');
+    expect(constantsTs).toContain('kind: "bool"');
+    expect(panelTs).toContain('botSpec("bot.commandpanel.enabled")');
+    // 只读状态 + 同步按钮（写接口 10 QPM，只由按钮触发，默认路径不发写请求）。
+    expect(panelTs).toContain("function CommandPanelSyncSection");
+    expect(panelTs).toContain("rendererApi.commandPanelState()");
+    expect(panelTs).toContain("rendererApi.syncCommandPanel()");
+    expect(panelTs).toContain("同步指令面板");
+    // 结果按块如实显示：单聊/群聊 + 已更新（N 项）/无变化/失败 — 原文。
+    expect(panelTs).toContain("已更新（");
+    expect(panelTs).toContain("无变化");
+    expect(panelTs).toContain("失败 — ");
+    expect(panelTs).toContain("scopeLabel");
+    // 面板方法链：types 声明 → overview 实现 → panel dispatch → api 薄封装。
+    expect(panelTypesTs).toContain("commandPanelState(): Promise<CommandPanelStateRead>");
+    expect(panelTypesTs).toContain("syncCommandPanel(): Promise<CommandPanelSyncRead>");
+    expect(panelOverviewTs).toContain("async commandPanelState()");
+    expect(panelOverviewTs).toContain("async syncCommandPanel()");
+    expect(panelPanelTs).toContain('case "commandPanelState"');
+    expect(panelPanelTs).toContain('case "syncCommandPanel"');
+    expect(apiTs).toContain('call<CommandPanelStateRead>("commandPanelState")');
+    expect(apiTs).toContain('call<CommandPanelSyncRead>("syncCommandPanel")');
+    // 宿主注入：panel-host 组装 commandPanel 窄槽（state + sync）。
+    expect(panelHostTs).toContain("commandPanel:");
+    expect(panelHostTs).toContain("syncCommandPanels");
+    // CSS：同步区样式。
+    expect(css).toContain(".command-panel-sync {");
+    expect(css).toContain(".command-panel-actions");
   });
 });

@@ -1355,6 +1355,49 @@ export interface ChimeAssetErr {
 
 export type ChimeAssetRead = ChimeAssetOk | ChimeAssetErr;
 
+/**
+ * QQ 指令面板只读状态（task-80 / 用户 m20069 定案）：与通道行
+ * GET /as-one/bot/commands 同口径。enabled=开关；fingerprint=绑定表
+ * mtimeMs:size（空串=表不存在，前端可提示「绑定表未就绪」）；items=
+ * 将会写入的元素数；bindings=绑定条数。通道未接入时 ok:false + 明确错误。
+ */
+export interface CommandPanelStateOk {
+  ok: true;
+  enabled: boolean;
+  fingerprint: string;
+  items: number;
+  bindings: number;
+}
+
+export interface CommandPanelStateErr {
+  ok: false;
+  error: string;
+}
+
+export type CommandPanelStateRead = CommandPanelStateOk | CommandPanelStateErr;
+
+/**
+ * QQ 指令面板同步结果（task-80）：c2c + group 两块，status 三态
+ * （updated/unchanged/failed），failed 带 error 原文。开关关闭或通道不支持
+ * 时 ok:false + error（前端如实显示，不吞）。
+ */
+export interface CommandPanelSyncOk {
+  ok: true;
+  results: Array<{
+    scope: "c2c" | "group";
+    status: "updated" | "unchanged" | "failed";
+    items: number;
+    error?: string;
+  }>;
+}
+
+export interface CommandPanelSyncErr {
+  ok: false;
+  error: string;
+}
+
+export type CommandPanelSyncRead = CommandPanelSyncOk | CommandPanelSyncErr;
+
 // ─────────────────────────── RendererApi ───────────────────────────
 
 /**
@@ -1631,6 +1674,20 @@ export interface RendererApi {
    * 「文件不存在」「超过 8 MiB」，让前端能如实提示。
    */
   readChimeAsset(arg: { kind: "builtin" | "external"; value: string }): Promise<ChimeAssetRead>;
+  /**
+   * QQ 指令面板只读状态（task-80 / 用户 m20069 定案「加按钮 + 开关」）。
+   * 与通道行 GET /as-one/bot/commands 同口径：开关、绑定表指纹、将会写入的
+   * 元素预览数与绑定条数。默认路径不发任何写请求（平台写接口 10 QPM）。
+   * 通道未接入（宿主未注入 commandPanel）时返回 ok:false + 明确错误。
+   */
+  commandPanelState(): Promise<CommandPanelStateRead>;
+  /**
+   * 触发一次 QQ 指令面板同步（task-80）：c2c + group 两块，失败只落进
+   * 结果（前端按块如实显示「单聊：失败 — <error>」）。开关关闭时后端返回
+   * ok:false + 「指令面板同步已关闭」；通道不支持时返回「当前通道不支持
+   * 指令面板同步」。写接口 10 QPM 且并发会报 40030009，只由按钮触发。
+   */
+  syncCommandPanel(): Promise<CommandPanelSyncRead>;
   // 请求日志
   getRequestLog(): Promise<RequestLogStatus>;
   setRequestLog(patch: {

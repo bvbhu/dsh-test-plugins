@@ -38,6 +38,8 @@ import type {
   ChannelOverview,
   ChimeAssetRead,
   ClientPathsResult,
+  CommandPanelStateRead,
+  CommandPanelSyncRead,
   DataDirInfo,
   DeploymentList,
   DiscoverChannelResult,
@@ -89,6 +91,8 @@ export type {
   ChannelOverview,
   ChimeAssetRead,
   ClientPathsResult,
+  CommandPanelStateRead,
+  CommandPanelSyncRead,
   DataDirInfo,
   DeploymentList,
   DiscoverChannelResult,
@@ -454,6 +458,20 @@ export function createPanelApi(): PanelRendererApi {
      */
     async readChimeAsset(arg: { kind: "builtin" | "external"; value: string }) {
       return call<ChimeAssetRead>("readChimeAsset", arg);
+    },
+    /**
+     * QQ 指令面板只读状态（task-80 / 用户 m20069 定案）：开关、绑定表指纹、
+     * 将会写入的元素数与绑定条数。默认路径不发任何写请求（平台写接口 10 QPM）。
+     */
+    async commandPanelState() {
+      return call<CommandPanelStateRead>("commandPanelState");
+    },
+    /**
+     * 触发一次 QQ 指令面板同步（task-80）：c2c + group 两块，失败只落进
+     * 结果；开关关闭/通道不支持时后端回 ok:false + 明确错误，前端如实显示。
+     */
+    async syncCommandPanel() {
+      return call<CommandPanelSyncRead>("syncCommandPanel");
     },
     // 请求日志
     async getRequestLog() {

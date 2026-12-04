@@ -71,6 +71,8 @@ import type {
   BotTargetList,
   BotWorkspaceEntry,
   ChimeAssetRead,
+  CommandPanelStateRead,
+  CommandPanelSyncRead,
   DataDirInfo,
   GatewayStatus,
   InflightLogicalGroup,
@@ -213,6 +215,16 @@ export interface OverviewDomain {
      * builtin 纯文件名 / external expandHome+绝对路径；8 MiB 上限；失败消息区分原因。
      */
     readChimeAsset(arg: { kind: "builtin" | "external"; value: string }): Promise<ChimeAssetRead>;
+    /**
+     * QQ 指令面板只读状态（task-80 / 用户 m20069 定案）：开关、绑定表指纹、
+     * 将会写入的元素数与绑定条数。通道未接入时返回 ok:false + 明确错误。
+     */
+    commandPanelState(): Promise<CommandPanelStateRead>;
+    /**
+     * 触发一次 QQ 指令面板同步（task-80）：c2c + group 两块，失败只落进
+     * 结果；开关关闭/通道不支持时 ok:false + 明确错误。写接口 10 QPM，只由按钮触发。
+     */
+    syncCommandPanel(): Promise<CommandPanelSyncRead>;
     getRequestLog(): Promise<RequestLogStatus>;
     setRequestLog(patch: { enabled?: boolean; content_mode?: RequestLogContentMode }): Promise<ApiResult>;
     getDataDir(): Promise<DataDirInfo>;
@@ -1711,6 +1723,40 @@ function validateSettingWrites(
      */
     async readChimeAsset(arg: { kind: "builtin" | "external"; value: string }): Promise<ChimeAssetRead> {
       return readChimeAsset(arg);
+    },
+
+    /**
+     * QQ 指令面板只读状态（task-80 / 用户 m20069 定案）：与通道行
+     * GET /as-one/bot/commands 同口径，委托宿主注入的 commandPanel.state()。
+     * 通道未接入（宿主没注入）时如实返回 ok:false，不假成功。
+     */
+    async commandPanelState(): Promise<CommandPanelStateRead> {
+      if (!ctx.commandPanel) {
+        return { ok: false, error: "当前通道未接入指令面板（通道行未加载）" };
+      }
+      try {
+        const s = ctx.commandPanel.state();
+        return { ok: true, enabled: s.enabled, fingerprint: s.fingerprint, items: s.items, bindings: s.bindings };
+      } catch (err) {
+        return { ok: false, error: String(err) };
+      }
+    },
+
+    /**
+     * 触发一次 QQ 指令面板同步（task-80）：委托宿主注入的 commandPanel.sync()。
+     * 平台写接口 10 QPM 且并发会报 40030009，所以只由用户点按钮触发；失败
+     * （含开关关闭、通道不支持）如实回 ok:false + error，前端按块显示。
+     */
+    async syncCommandPanel(): Promise<CommandPanelSyncRead> {
+      if (!ctx.commandPanel) {
+        return { ok: false, error: "当前通道未接入指令面板（通道行未加载）" };
+      }
+      try {
+        const results = await ctx.commandPanel.sync();
+        return { ok: true, results };
+      } catch (err) {
+        return { ok: false, error: String(err) };
+      }
     },
 
     /**

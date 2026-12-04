@@ -158,12 +158,15 @@ describe("bot_setting 读写", () => {
       "bot.channel",
       "bot.chat",
       "bot.chime",
+      "bot.commandpanel",
       "bot.media",
       "bot.mhy",
       "bot.mode",
       "bot.notify",
       "bot.owner",
     ]);
+    // QQ 指令面板同步开关（task-80 / 用户 m20069 定案）：落在 bot.commandpanel 段。
+    expect(read.sections["bot.commandpanel"]?.["bot.commandpanel.enabled"]).toBe("1");
     // 图片留存（用户 2026-12-02 定案）：两键落在 bot.media 段，默认值回显。
     expect(read.sections["bot.media"]?.["bot.media.keep.count"]).toBe("200");
     expect(read.sections["bot.media"]?.["bot.media.keep.days"]).toBe("0");

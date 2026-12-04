@@ -157,4 +157,28 @@ export interface PanelContext {
    * IdentityStore.refresh；未注入时面板返回 { ok:false, refreshed:0, failed:0 }。
    */
   botIdentityRefresh?: () => Promise<{ ok: boolean; refreshed: number; failed: number }>;
+  /**
+   * QQ 指令面板（task-80 / 用户 m20069 定案）：只读状态（开关/绑定表指纹/将会
+   * 写入的元素预览）+ 触发一次同步。平台写接口限 10 QPM 且并发会报 40030009，
+   * 所以同步只由用户点「同步指令面板」触发，默认路径不发任何写请求。宿主
+   * （bot-channel 行）注入通道服务；未注入时面板如实返回 ok:false + 明确错误。
+   */
+  commandPanel?: {
+    /** 只读状态：开关、绑定表指纹、将会写入的元素数与绑定条数。 */
+    state(): {
+      enabled: boolean;
+      fingerprint: string;
+      items: number;
+      bindings: number;
+    };
+    /** 触发一轮同步（c2c + group）；失败只落进结果，不抛。 */
+    sync(): Promise<
+      Array<{
+        scope: "c2c" | "group";
+        status: "updated" | "unchanged" | "failed";
+        items: number;
+        error?: string;
+      }>
+    >;
+  };
 }

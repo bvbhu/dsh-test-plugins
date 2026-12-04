@@ -32,8 +32,10 @@ import {
   loadBindings,
   normalizeBinding,
   searchSessions,
+  sessionTitleOf,
 } from "./bot-bindings.js";
 import type { BotWorkspaceEntry } from "./bot-session-host.js";
+import { buildCommandPanelItems } from "./bot-qqbot-protocol.js";
 import {
   deleteBotFile,
   importBotFile,
@@ -442,6 +444,43 @@ export function createPanelHost(rt: AsOneRuntime, options: PanelHostOptions = {}
               }
             } catch { /* 坏 JSON 跳过 */ }
             return rt.botIdentity!.refresh(known);
+          },
+        }
+      : {}),
+    // QQ 指令面板（task-80 / 用户 m20069 定案）：通道服务的只读状态与同步触发
+    // 窄投影到面板，与 botTargets 同款。状态与通道行 readState() 同口径
+    // （开关读 bot_setting、指纹取绑定表 mtime:size、元素预览派生）；
+    // 通道行没挂 syncCommandPanels（老装配/测试宿主）时 sync 抛明确错误，
+    // 面板层 catch 成 { ok:false, error }，与 webServer 路由同文案。
+    ...(rt.botChannel
+      ? {
+          commandPanel: {
+            state() {
+              const enabledRow = rt.db.botSetting.get("bot.commandpanel.enabled");
+              const enabled = String(enabledRow?.v ?? "1") !== "0";
+              let fingerprint = "";
+              try {
+                const st = statSync(bindingsFilePath());
+                fingerprint = `${st.mtimeMs}:${st.size}`;
+              } catch { /* 绑定表文件不存在：指纹空串（= 强制重写一次） */ }
+              const bindings = loadBindings().bindings;
+              const items = buildCommandPanelItems({
+                bindings,
+                titleOf: (id) => sessionTitleOf(id).trim(),
+              });
+              return { enabled, fingerprint, items: items.length, bindings: bindings.length };
+            },
+            async sync() {
+              const svc = rt.botChannel as {
+                syncCommandPanels?(): Promise<
+                  Array<{ scope: "c2c" | "group"; status: "updated" | "unchanged" | "failed"; items: number; error?: string }>
+                >;
+              };
+              if (typeof svc.syncCommandPanels !== "function") {
+                throw new Error("当前通道不支持指令面板同步");
+              }
+              return svc.syncCommandPanels();
+            },
           },
         }
       : {}),

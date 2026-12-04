@@ -1172,6 +1172,8 @@ export function dispatchPanel(panel: Panel, method: string, args: unknown[]): Pr
     // dsh-app:// 协议下根相对路径不转发 webServer 路由，改走 API 取字节。
     case "readChimeAsset":
       return panel.readChimeAsset((a[0] ?? {}) as { kind: "builtin" | "external"; value: string });
+    case "commandPanelState": return panel.commandPanelState();
+    case "syncCommandPanel": return panel.syncCommandPanel();
     // 请求日志
     case "getRequestLog": return panel.getRequestLog();
     case "setRequestLog": return panel.setRequestLog((a[0] ?? {}) as { enabled?: boolean; content_mode?: "off" | "structure" | "full" | "edges" });
