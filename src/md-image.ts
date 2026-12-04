@@ -181,20 +181,29 @@ export function measureWidth(text: string, fontPx: number = MD_DEFAULTS.fontPx, 
   return w;
 }
 
-/** 把 runs 切成原子（英文按词、中文按字、空白独立），保留每个原子的样式。 */
+/**
+ * token 原子化（用户 m21120 定案：数字串/路径/ID 必须整体换行，不得从中间劈开）。
+ * 连续 ASCII「标识符」字符（[A-Za-z0-9._:\-/+#@%&=?]）合成一个不可分 token：
+ * `1796217914971.9214:1653`、`chunk-4KIR6U37`、`src/bot-channel-row.ts`、
+ * `https://a.b/c?d=1` 都不会被拆；中文仍按字断，空白独立。
+ * 用显式正则而不是 \w —— \w 不含 . : / - 等，会把 `179621...:1653` 从冒号处劈开。
+ */
+const TOKEN_CHARS = /[A-Za-z0-9._:\-/+#@%&=?]/;
+/** 把 runs 切成原子（token 不可分、中文按字、空白独立），保留每个原子的样式。 */
 function atomizeRuns(runs: TextRun[]): Array<{ text: string; run: TextRun }> {
   const atoms: Array<{ text: string; run: TextRun }> = [];
   for (const run of runs) {
     let buf = "";
     for (const ch of run.text) {
-      if (isWideChar(ch) || /\s/.test(ch)) {
+      // 标识符字符聚合：ASCII 数字串/英文/路径/URL 整体成一个 token。
+      if (TOKEN_CHARS.test(ch)) buf += ch;
+      else {
         if (buf !== "") {
           atoms.push({ text: buf, run });
           buf = "";
         }
+        // 中文逐字、空白逐字（空白在 wrapRuns 里按折行位置丢弃/剔除）。
         atoms.push({ text: ch, run });
-      } else {
-        buf += ch;
       }
     }
     if (buf !== "") atoms.push({ text: buf, run });
@@ -813,6 +822,13 @@ async function renderWithDeps(
 
   const tokens = marked.lexer(repairMarkdown(String(md ?? "")));
   const ops = tokensToOps(tokens);
+  // 用户 m21120：渲染器已在每张页顶画 title，正文首个 H1 若与 title 完全相同
+  // 就是重复标题（#总结 把「会话总结：xxx」同时传给 title 和正文首行）。只在
+  // 完全相等时跳过，避免误删用户正文本身的标题。
+  if (opts.title && ops[0]?.kind === "heading") {
+    const h1 = ops[0].runs.map((r) => r.text).join("").trim();
+    if (h1 === opts.title.trim()) ops.shift();
+  }
   const lines = layoutDocument(ops, {
     width: opts.width,
     padding: MD_DEFAULTS.padding,

@@ -37,6 +37,34 @@ describe("md-image 纯函数", () => {
     expect(long.map((r) => r.map((x) => x.text).join("")).join("")).toBe("abcdefghij");
   });
 
+  it("wrapRuns：数字串/ID/路径整体换行，不从中间劈开（用户 m21120）", () => {
+    const text = "（绑定表指纹 1796217914971.9214:1653）";
+    const lines = wrapRuns([{ text }], 300, measureWidth, 17);
+    const joined = lines.map((r) => r.map((x) => x.text).join("")).join("\n");
+    expect(joined).toContain("1796217914971.9214:1653");
+    expect(joined).not.toMatch(/9214:16\n53/);
+    // 路径 / ID 同理：ASCII 标识符字符合成不可分 token。
+    const path = "见 src/bot-channel-row.ts:1142 与 chunk-4KIR6U37 两处";
+    const plines = wrapRuns([{ text: path }], 400, measureWidth, 17);
+    const pjoined = plines.map((r) => r.map((x) => x.text).join("")).join("\n");
+    expect(pjoined).toContain("src/bot-channel-row.ts:1142");
+    expect(pjoined).toContain("chunk-4KIR6U37");
+  });
+
+  it("wrapRuns：英文单词不拆、中文仍按字断", () => {
+    const en = wrapRuns([{ text: "abcdef ghijkl" }], 100, measureWidth, 17);
+    expect(en.map((r) => r.map((x) => x.text).join(""))).toEqual(["abcdef", "ghijkl"]);
+    const zh = wrapRuns([{ text: "中文中文中文" }], 40, measureWidth, 20);
+    expect(zh.map((r) => r.map((x) => x.text).join(""))).toEqual(["中文", "中文", "中文"]);
+  });
+
+  it("wrapRuns：单个超长 token 硬切后内容不丢", () => {
+    const token = "A".repeat(60);
+    const lines = wrapRuns([{ text: token }], 40, measureWidth, 20);
+    expect(lines.length).toBeGreaterThan(1);
+    expect(lines.map((r) => r.map((x) => x.text).join("")).join("")).toBe(token);
+  });
+
   it("wrapRuns：保留 bold/italic/code 样式", () => {
     const lines = wrapRuns(
       [
@@ -321,6 +349,53 @@ describe("字体查找（用户 2026-12-03 08:34 定案）", () => {
         systemFonts: ["C:\\fake\\missing\\msyh.ttc"],
       }),
     ).toThrow(/\/fonts\//);
+  });
+});
+
+describe("标题去重（用户 m21120）", () => {
+  it("正文首个 H1 与渲染器 title 完全相同 → 只画页顶一次", async () => {
+    const fillTexts: string[] = [];
+    await renderMarkdownPages(
+      "# 会话总结：测试会话\n\n正文第一行",
+      { width: 760, maxHeight: 3600, title: "会话总结：测试会话" },
+      {
+        importers: {
+          canvas: async () => ({
+            createCanvas: () => ({
+              width: 1,
+              height: 1,
+              getContext: () => ({
+                font: "",
+                fillStyle: "",
+                strokeStyle: "",
+                textBaseline: "",
+                fillText: (t: string) => fillTexts.push(t),
+                fillRect: () => {},
+                beginPath: () => {},
+                moveTo: () => {},
+                lineTo: () => {},
+                stroke: () => {},
+                measureText: () => ({ width: 0 }),
+              }),
+              toBuffer: () => fakePng,
+            }),
+            GlobalFonts: { registerFromPath: () => "AsOneCjk", families: [{ family: "AsOneCjk" }] },
+          }),
+          marked: async () => ({
+            lexer: (md: string) =>
+              md.split("\n").filter(Boolean).map((line: string) =>
+                line.startsWith("# ")
+                  ? { type: "heading", depth: 1, text: line.slice(2), raw: line, tokens: [{ type: "text", text: line.slice(2) }] }
+                  : { type: "paragraph", text: line, raw: line, tokens: [{ type: "text", text: line }] },
+              ),
+          }),
+        },
+        resolveFont: () => ({ path: "C:\\fake\\f.ttf", family: "AsOneCjk" }),
+      },
+    );
+    const titleHits = fillTexts.filter((t) => t === "会话总结：测试会话");
+    expect(titleHits).toHaveLength(1);
+    expect(fillTexts.some((t) => t.includes("正文第一行"))).toBe(true);
   });
 });
 
