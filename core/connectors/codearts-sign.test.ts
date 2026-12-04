@@ -12,10 +12,6 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  apigResignHeaders,
-  BILI_RESIGN_CREDENTIAL_HEADER,
-  BILI_RESIGN_HEADER,
-  BILI_RESIGN_SCHEME,
   buildCanonicalRequest,
   buildStringToSign,
   canonicalQuery,
@@ -190,51 +186,5 @@ describe("StringToSign 与 Authorization", () => {
     expect(a.headers["Authorization"]).not.toBe(b.headers["Authorization"]);
     // canonical 与 secret 无关(只有 StringToSign 之后才用到 SK)
     expect(a.canonicalRequest).toBe(b.canonicalRequest);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// bili 重签臂头（task-76）
-// ---------------------------------------------------------------------------
-
-/** 与 bili `decodeApigCredential` 同款解析：base64 → JSON。 */
-function decodeApigCredential(encoded: string): { ak: unknown; sk: unknown; token: unknown } {
-  return JSON.parse(Buffer.from(encoded, "base64").toString("utf8")) as {
-    ak: unknown;
-    sk: unknown;
-    token: unknown;
-  };
-}
-
-describe("apigResignHeaders（bili 重签臂）", () => {
-  it("scheme 与头名逐字对齐 bili 常量", () => {
-    const h = apigResignHeaders({ ak: "AKID", sk: "SKID" });
-    expect(Object.keys(h).sort()).toEqual(
-      [BILI_RESIGN_HEADER, BILI_RESIGN_CREDENTIAL_HEADER].sort(),
-    );
-    expect(h[BILI_RESIGN_HEADER]).toBe(BILI_RESIGN_SCHEME);
-    expect(BILI_RESIGN_SCHEME).toBe("sdk-hmac-sha256");
-  });
-
-  it("credential 是 base64(JSON)，能解回 {ak,sk}；token 缺省为空串", () => {
-    const h = apigResignHeaders({ ak: "AKID", sk: "SKID" });
-    const decoded = decodeApigCredential(h[BILI_RESIGN_CREDENTIAL_HEADER]);
-    expect(decoded).toEqual({ ak: "AKID", sk: "SKID", token: "" });
-  });
-
-  it("token 原样带上（STS 临时凭据）", () => {
-    const h = apigResignHeaders({ ak: "AKID", sk: "SKID", token: "STS-TOKEN" });
-    expect(decodeApigCredential(h[BILI_RESIGN_CREDENTIAL_HEADER])).toEqual({
-      ak: "AKID",
-      sk: "SKID",
-      token: "STS-TOKEN",
-    });
-  });
-
-  it("按 UTF-8 编码（非 ASCII token 也能原样解回）", () => {
-    const h = apigResignHeaders({ ak: "AKID", sk: "SKID", token: "令牌-α" });
-    expect(decodeApigCredential(h[BILI_RESIGN_CREDENTIAL_HEADER])).toMatchObject({
-      token: "令牌-α",
-    });
   });
 });

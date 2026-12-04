@@ -101,53 +101,6 @@ export function sdkDateOf(now: number = Date.now()): string {
  * 签名
  * ------------------------------------------------------------------ */
 
-/* ------------------------------------------------------------------ *
- * bili「重签臂」头（用户 m20278 / task-76 定案）
- * ------------------------------------------------------------------ */
-
-/**
- * bili（billion-context）识别「可以让它自己重签」的请求头名与 scheme。
- *
- * 语义（bili 源码实证，勿改拼写）：bili 看到 body 级签名（本模块的
- * `Authorization: SDK-HMAC-SHA256 ...`）时，默认只能「passthrough 直送（不压缩）」
- * 或「本地拒收」。若请求同时带上下面两个头，bili 会判定 `resignArmable`，
- * 走「压缩 → 删旧签名头 → 用我们给的 AK/SK 重签 → 转发」。
- *
- * ⚠️ 安全：`x-bili-resign-credential` 是 **base64 的 SK**。bili 未运行时它会
- * 直达上游（华为云）—— 所以调用方必须经 `codearts.bili_resign` 开关控制、缺省关。
- */
-export const BILI_RESIGN_HEADER = "x-bili-resign";
-export const BILI_RESIGN_CREDENTIAL_HEADER = "x-bili-resign-credential";
-export const BILI_RESIGN_SCHEME = "sdk-hmac-sha256";
-
-export interface ApigResignCredential {
-  ak: string;
-  sk: string;
-  /** STS 临时凭据的安全令牌；无则空串（bili 允许缺省）。 */
-  token?: string;
-}
-
-/**
- * 生成 bili 重签臂的两枚请求头（**纯函数，core 零宿主依赖**）。
- *
- * 编码口径与 bili `decodeApigCredential` 对齐：`base64(JSON.stringify({ak,sk,token}))`，
- * `token` 恒为字符串（缺省 `""`）。纯字符串/编码，只有 Node 内建 `Buffer`。
- *
- * ⚠️ 这两枚头**绝不能进 `SignedHeaders`**（`defaultSignedHeaderNames` 只签
- * `host`/`x-sdk-date`[/`x-security-token`]），必须在本模块签名**之后**追加。
- */
-export function apigResignHeaders(cred: ApigResignCredential): Record<string, string> {
-  const token = typeof cred.token === "string" ? cred.token : "";
-  const encoded = Buffer.from(
-    JSON.stringify({ ak: cred.ak, sk: cred.sk, token }),
-    "utf8",
-  ).toString("base64");
-  return {
-    [BILI_RESIGN_HEADER]: BILI_RESIGN_SCHEME,
-    [BILI_RESIGN_CREDENTIAL_HEADER]: encoded,
-  };
-}
-
 /** 默认参与签名的头：官方 SDK 的缺省集合（`host` + `x-sdk-date` [+ `x-security-token`]）。 */
 function defaultSignedHeaderNames(securityToken?: string): string[] {
   const names = ["host", "x-sdk-date"];

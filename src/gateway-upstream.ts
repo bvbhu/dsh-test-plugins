@@ -23,11 +23,6 @@
  * - sensenova:   DEFAULT_BASE_URL + /chat/completions,data 行 + 心跳丢块。
  */
 
-import { readFileSync } from "node:fs";
-import { connect } from "node:net";
-import { homedir } from "node:os";
-import { join } from "node:path";
-
 import { UpstreamError, UpstreamErrorKind } from "@as-one/core/src/gateway/types.js";
 import { allBusyError, GatewayHttpError } from "@as-one/core/src/gateway/server.js";
 import type {
@@ -86,13 +81,6 @@ import { resolveReasoningEffort } from "@as-one/core/src/gateway/reasoning-effor
 // 库里的档位表是 NULL(上游目录没给档位)时**一个字段都不发** —— 不猜、不造默认梯。
 // 「关闭思考」在报文里写什么(openai 口径 = `none`)属于协议方言,见 reasoning-wire.ts。
 import { offWireValue } from "@as-one/core/src/gateway/reasoning-wire.js";
-import {
-  DEFAULT_CODEARTS_MATCH,
-  resolveBiliResign,
-  type BiliLivenessProbe,
-} from "@as-one/core/src/connectors/bili-resign.js";
-
-
 
 /**
  * 上游请求侧的上下文(由装配层组装注入)。
@@ -115,14 +103,6 @@ export interface UpstreamRuntime {
    * 主模型能不能看图是上游的事实,网关不猜。
    */
   routes?: () => RerouteSettings;
-  /**
-   * 设置表只读口（`setting` 逐键行现读）。装配层注入。
-   *
-   * 目前只用于读 `codearts.bili_resign`（bili 重签臂开关，缺省关，用户 m20278 /
-   * task-76 定案）。缺省 → 一律按关处理（安全：未确认 bili 在跑时不能把
-   * base64 SK 头直达上游）。
-   */
-  getSetting?: (key: string) => string | null;
   /**
    * 逻辑模型的**最大输出上限** = 成员链中最小的 `max_output_tokens`
    * (原实现 `_logical_output_cap`)。用于 `max_tokens` 钳制的「逻辑模型级上限」
@@ -412,101 +392,6 @@ function wireProtocolOf(protocol: string): string {
   return protocol === "qoder" || protocol === "codearts" ? "openai" : protocol;
 }
 
-/* ------------------------------------------------------------------ *
- * bili 存活探针（宿主侧 IO；判定逻辑在 core/connectors/bili-resign.ts）
- * ------------------------------------------------------------------ */
-
-/** bili 状态目录：`<XDG_STATE_HOME 或 ~/.local/state>/billion-context`。 */
-function biliStateDir(): string {
-  const xdg = process.env.XDG_STATE_HOME?.trim();
-  const base = xdg !== undefined && xdg !== "" ? xdg : join(homedir(), ".local", "state");
-  return join(base, "billion-context");
-}
-
-/** bili 配置文件路径：`<XDG_CONFIG_HOME 或 ~/.config>/billion-context/billion-context.json`。 */
-function biliConfigPath(): string {
-  const xdg = process.env.XDG_CONFIG_HOME?.trim();
-  const base = xdg !== undefined && xdg !== "" ? xdg : join(homedir(), ".config");
-  return join(base, "billion-context", "billion-context.json");
-}
-
-function readTextOrNull(path: string): string | null {
-  try {
-    return readFileSync(path, "utf8");
-  } catch {
-    return null;
-  }
-}
-
-/** pid 存活：`kill(pid,0)`；EPERM 视为活着（无权限不代表进程不在）。 */
-function biliPidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException | undefined)?.code === "EPERM";
-  }
-}
-
-/** 端口可连（短超时，失败即 false；不发任何数据）。 */
-function biliPortReachable(host: string, port: number, timeoutMs = 300): Promise<boolean> {
-  return new Promise((resolve) => {
-    let settled = false;
-    const socket = connect({ host, port });
-    const done = (ok: boolean): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      socket.destroy();
-      resolve(ok);
-    };
-    const timer = setTimeout(() => done(false), timeoutMs);
-    socket.once("connect", () => done(true));
-    socket.once("error", () => done(false));
-    socket.once("timeout", () => done(false));
-  });
-}
-
-/**
- * 生产 bili 探针。
- *
- * `readConfigFile` 让 core 的 `auto` 额外要求 bili 配置已声明 CodeArts
- * `modelEndpointPatterns`（接管前置）—— 否则 bili 会 direct 直发，
- * 把 base64 SK 头带给上游。
- */
-const BILI_PROBE: BiliLivenessProbe = {
-  readOriginFile: () => readTextOrNull(join(biliStateDir(), "proxy-origin")),
-  isPidAlive: biliPidAlive,
-  isPortReachable: biliPortReachable,
-  readConfigFile: () => readTextOrNull(biliConfigPath()),
-  codeartsMatchPrefix: () => DEFAULT_CODEARTS_MATCH,
-};
-
-/**
- * 重签臂判定日志节流（task-89 现场诊断：静态条件全过但实际未带 x-bili-resign* 头）。
- * 按 `${raw}|${available}|${reason}` 去重，最多 16 种组合，避免每请求刷屏；
- * reason 来自 core/bili-resign，已脱敏（不含 AK/SK/token），这里只拼字符串不再读凭据。
- */
-const biliResignDecisionSeen = new Set<string>();
-const BILI_RESIGN_DECISION_LOG_LIMIT = 16;
-/** 仅供测试清空去重状态（生产不调用）。 */
-export function resetBiliResignDecisionLog(): void {
-  biliResignDecisionSeen.clear();
-}
-export function logBiliResignDecisionOnce(
-  raw: string | null | undefined,
-  available: boolean,
-  reason: string,
-): void {
-  const key = `${raw ?? ""}|${available}|${reason}`;
-  if (biliResignDecisionSeen.has(key)) return;
-  if (biliResignDecisionSeen.size >= BILI_RESIGN_DECISION_LOG_LIMIT) return;
-  biliResignDecisionSeen.add(key);
-  console.info(
-    `[as-one] bili 重签臂判定: 设置=${String(raw ?? "")} available=${available} reason=${reason}`,
-  );
-}
-
 /** 工厂:gateway 每次调用(每个请求)都会调 resolveUpstream(model)。 */
 export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) => Upstream | undefined {
   const { scheduler, router, vault } = runtime;
@@ -541,28 +426,6 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
    */
   const requestTimeoutMs = (): number =>
     runtime.requestTimeoutMs?.() ?? STREAM_CONNECT_TIMEOUT_MS / 1000;
-
-  /**
-   * bili 重签臂（`codearts.bili_resign`，缺省 `auto`；用户 m20344 / task-77 定案）。
-   *
-   * 每次请求**只解析一次**（发送前），结果喂给同步的 `codeartsSignedHeaders`：
-   * - `auto`（缺省）→ 探 bili 存活 + 接管前置（见 core/bili-resign）；
-   * - `1`/`true` → 强制加头（不探测，调试逃生口，有 SK 直发风险）；
-   * - `0`/`false` → 强制不加（不探测，逃生口）。
-   *
-   * 只有链上真的会出现 codearts 端点时才探（避免给纯 openai 请求做无谓 IO）。
-   */
-  const biliResignForChain = async (chain: readonly RouterChainItem[]): Promise<boolean> => {
-    const raw = runtime.getSetting?.("codearts.bili_resign") ?? null;
-    if (!chain.some((item) => item.endpoint.protocol === "codearts")) {
-      logBiliResignDecisionOnce(raw, false, "codearts-in-chain=false");
-      return false;
-    }
-    const status = await resolveBiliResign(raw, BILI_PROBE);
-    // 合并原「重签臂已启用」日志：同一节流函数按 reason 去重，成功/失败都留痕。
-    logBiliResignDecisionOnce(raw, status.available, status.reason);
-    return status.available;
-  };
 
   /**
    * **剩余总预算**(秒) —— 单次连接超时就用它（2026-11-18 用户定案：
@@ -811,8 +674,6 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
         // ⚠️ 图像桥:请求带图且链上看不见图(或图片超上游硬限)时,先把图转成
         // 文字证据再选路 —— 桥接**不阻断**主请求(失败时原样放行)。
         const bridged = await bridgeImagesIfNeeded(req, sessionId ?? "");
-        // bili 重签臂：每请求解析一次（auto 时探存活 + 接管前置），结果给同步签名函数用。
-        const biliResign = await biliResignForChain(routerChain);
         const tried = new Set<string>();
         // ⏱️ TTFT 起点:客户端请求进网关的时刻(`req_t0 = time.monotonic()`
         // 只取一次,不随每档 attempt 重开)。⚠️ 放在 attempt 循环**外**:sensenova
@@ -1050,9 +911,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               } else {
                 const sendHeaders =
                   item.endpoint.protocol === "codearts"
-                    ? codeartsSignedHeaders(peer, url, body, headers, {
-                        biliResign,
-                      })
+                    ? codeartsSignedHeaders(peer, url, body, headers)
                     : headers;
                 res = isWorkbuddyWire(item.endpoint.protocol)
                   ? // 渠道校验闸门必须在流式路径上也生效 —— DSH 的对话请求
@@ -1401,8 +1260,6 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
         // ⚠️ 图像桥:请求带图且链上看不见图(或图片超上游硬限)时,先把图转成
         // 文字证据再选路 —— 桥接**不阻断**主请求(失败时原样放行)。
         const bridged = await bridgeImagesIfNeeded(req, sessionId ?? "");
-        // bili 重签臂：每请求解析一次（auto 时探存活 + 接管前置），结果给同步签名函数用。
-        const biliResign = await biliResignForChain(routerChain);
         const tried = new Set<string>();
         // ⚠️ **被抢占过的端点**(m02240):同 stream() 口径 —— 抢占是「直连要这个
         // 位置」,选回它只会被再抢一次。换档 = 去**别的**模型。
@@ -1580,7 +1437,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                 snRuntime = q.runtime;
               } else {
                 const sendHeaders =
-                  protocol === "codearts" ? codeartsSignedHeaders(peer, url, body, headers, { biliResign }) : headers;
+                  protocol === "codearts" ? codeartsSignedHeaders(peer, url, body, headers) : headers;
                 res = isWorkbuddyWire(protocol)
                   ? await postWorkbuddyWithGate(url, headers, body, abort.signal, connector)
                   : await fetch(url, {

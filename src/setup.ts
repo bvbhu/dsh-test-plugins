@@ -757,8 +757,6 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
     registry,
     vault,
     routes: () => rerouteSettingsFrom((key) => settingOf(db, key)),
-    // 设置表只读口：目前只给 `codearts.bili_resign`（bili 重签臂开关，缺省关）。
-    getSetting: (key: string) => settingOf(db, key),
     // 逻辑模型级输出上限(成员链最小值)—— `max_tokens` 钳制要用。
     // 唯一真源 = db(不读 registry:面板删掉的模型不该还参与钳制)。
     logicalOutputCap: (logicalName: string): number | null => {

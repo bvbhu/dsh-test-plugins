@@ -36,7 +36,7 @@ import {
   requireCodeartsKeys,
   type CodeartsCredentials,
 } from "@as-one/core/src/connectors/codearts.js";
-import { apigResignHeaders, signCodeartsRequest } from "@as-one/core/src/connectors/codearts-sign.js";
+import { signCodeartsRequest } from "@as-one/core/src/connectors/codearts-sign.js";
 import {
   channelRejectMessage,
   isChannelRejectDetail,
@@ -202,7 +202,6 @@ export function codeartsSignedHeaders(
   url: string,
   body: Record<string, unknown>,
   base: Record<string, string> = {},
-  opts: { biliResign?: boolean } = {},
 ): Record<string, string> {
   const creds = (peer.creds ?? {}) as CodeartsCredentials;
   const { accessKey, secretKey } = requireCodeartsKeys(creds);
@@ -226,20 +225,6 @@ export function codeartsSignedHeaders(
     headers,
     body: JSON.stringify(body),
   }).headers;
-  // bili 重签臂（用户 m20278 / task-76 定案）：开关打开时补两枚头，让 bili 能
-  // 「压缩 → 用这对 AK/SK 重签 → 转发」。⚠️ 必须在 `signCodeartsRequest` **之后**
-  // 追加 —— 它们绝不能进 SignedHeaders（进了就 401）；bili 转发前会剥掉这两枚头，
-  // SK 不会到华为云。缺省关闭：bili 未运行时这枚头（base64 SK）会直达上游。
-  if (opts.biliResign === true) {
-    Object.assign(
-      signed,
-      apigResignHeaders({
-        ak: accessKey,
-        sk: secretKey,
-        token: typeof creds.securityToken === "string" ? creds.securityToken : "",
-      }),
-    );
-  }
   return signed;
 }
 
