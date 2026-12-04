@@ -689,6 +689,10 @@ export function recallUrl(target: BotTarget, messageId: string, hideTip = false)
  * 面板内容由绑定表 + 会话标题**派生**，浏览器一打开（`GET /as-one/bot/commands`）
  * 就按需同步一次：靠 `remark` 记下本插件托管的面板 id，只改自己创建的那块，
  * 绝不碰用户在开放平台后台手工配的菜单/面板。
+ *
+ * 2026-12-04 lead 真实 API 实测：提交 `name:"/绑定"` 回读是 `"绑定"`——平台会吞掉
+ * name 开头的 `/`（HTTP 200，正常行为）。不要试图塞两个斜杠补救，解析仍在
+ * `parseBindingCommand` 侧按 `/` 或 `#` 前缀识别。
  */
 
 /** 指令面板作用域（官方四种；本插件只同步常用的单聊/群聊）。 */
@@ -698,7 +702,12 @@ export type QqbotPanelScope = (typeof QQBOT_PANEL_SCOPES)[number];
 /** 官方限额（逐条对应上面文档，超出会被 40030013 拒）。 */
 export const QQBOT_PANEL_MAX_PANELS = 20;
 export const QQBOT_PANEL_MAX_ITEMS = 20;
-/** `name` 14 / `desc` 30 是官方「字符」上限；emoji 也算 1 个字符，用 Array.from 数。 */
+/**
+ * `name` / `desc` 的**显示宽度**上限，不是 code point 数：ASCII/半角宽 1，CJK/全角宽 2。
+ * 2026-12-04 lead 用真实 `POST /v2/panels` 逐项打点实测：15 个汉字 desc OK、16 个 → 40030013；
+ * 7 个汉字 name OK、8 个 → 40030013。官方文档写「30/14 字符（约 15/7 汉字）」，
+ * 实际按显示宽度算，所以这里数值不变、语义必须是宽度。
+ */
 export const QQBOT_PANEL_NAME_MAX = 14;
 export const QQBOT_PANEL_DESC_MAX = 30;
 /**
@@ -728,10 +737,38 @@ export interface QqbotPanelListPage {
   panels: Array<{ id: string; remark?: string }>;
 }
 
-/** 按「字符」（code point）截断，不把 emoji/全角字符劈成半个。 */
+/**
+ * 显示宽度：CJK/全角算 2，ASCII/半角算 1（East Asian Width 的 W/F 近似）。
+ * 覆盖常见汉字、假名/韩文、全角 ASCII、CJK 兼容表意文字与全角标点；组合标记、emoji
+ * 等归 1 宽（平台实测只验证了汉字/ASCII，未验证 emoji，宁可按窄算也不切碎码点）。
+ * 2026-12-04：曾按 code point 数，15 汉字 desc 被误判为 15<30 放行，实际宽 30 已触边界，
+ * 16 汉字宽 32 → 40030013。
+ */
+const PANEL_FULLWIDTH_RE =
+  /[\u1100-\u115F\u2E80-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE10-\uFE19\uFE30-\uFE6F\uFF00-\uFF60\uFFE0-\uFFE6]/u;
+
+/** 单个码点的显示宽度（不拆代理对，emoji 整体按 1 宽计）。 */
+function panelCharWidth(char: string): number {
+  return PANEL_FULLWIDTH_RE.test(char) ? 2 : 1;
+}
+
+/** 按显示宽度截断，累加到下一个码点会超上限就停，绝不劈开半个字符。 */
 export function clipPanelText(text: string, max: number): string {
   const chars = Array.from(String(text ?? "").trim().replace(/\s+/g, " "));
-  return chars.length <= max ? chars.join("") : chars.slice(0, max).join("");
+  const out: string[] = [];
+  let width = 0;
+  for (const char of chars) {
+    const w = panelCharWidth(char);
+    if (width + w > max) break;
+    out.push(char);
+    width += w;
+  }
+  return out.join("");
+}
+
+/** 测试用：与截断规则同源的显示宽度计算，避免测试里再写一份正则走样。 */
+export function panelTextWidth(text: string): number {
+  return Array.from(String(text ?? "")).reduce((sum, c) => sum + panelCharWidth(c), 0);
 }
 
 /** `POST /v2/panels` 的 URL。 */
@@ -755,7 +792,7 @@ export function panelUrl(panelId: string): string {
 /**
  * 创建/修改面板的 body（官方两个接口的请求体形状一致，只差 URL 与方法）。
  * `target_type` 固定 `all`：面板要对**所有**和机器人说话的人生效，不是只对主人生效；
- * `name`/`desc` 再按官方上限截断一次（上层的 items 已截过，这里防调用方手工构造漏截）。
+ * `name`/`desc` 再按显示宽度上限截断一次（上层的 items 已截过，这里防调用方手工构造漏截）。
  */
 export function panelBody(
   scope: QqbotPanelScope,
