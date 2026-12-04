@@ -152,8 +152,14 @@ export interface LaidLine {
   height?: number;
   indent?: number;
   depth?: number;
-  /** 表格行：单元格文本（按列画，列宽均分）。 */
+  /** 表格行：单元格原始 runs（按列画，列宽均分）。 */
   cells?: TextRun[][];
+  /**
+   * 表格行：每个单元格**按列宽换行后**的行（cellIndex → lineIndex → runs）。
+   * 用户 m23000：原先每格只画一行，长文本溢出画布被裁 → 内容直接丢失。
+   * layoutDocument 里算好，drawPage 只负责逐行画（纯函数分层）。
+   */
+  cellLines?: TextRun[][][];
   /** 表格行是否为表头（加粗 + 上/下边线）。 */
   headerRow?: boolean;
 }
@@ -173,12 +179,56 @@ export function isWideChar(ch: string): boolean {
   );
 }
 
-/** 宽度估算：CJK≈字号，ASCII≈0.55×，等宽≈0.62×。 */
-export function measureWidth(text: string, fontPx: number = MD_DEFAULTS.fontPx, mono = false): number {
+/**
+ * 宽度测量函数签名。后两个 style 参数只对「画布实测」实现有意义（用于拼与绘制完全相同的 font），
+ * 默认估算实现 measureWidth 忽略它们——公式保持不变（纯函数/测试用）。
+ */
+export type WidthMeasure = (
+  text: string,
+  fontPx?: number,
+  mono?: boolean,
+  bold?: boolean,
+  italic?: boolean,
+) => number;
+
+/** 宽度估算：CJK≈字号，ASCII≈0.55×，等宽≈0.62×。保留为默认值，公式不动（用户 m23200）。 */
+export function measureWidth(
+  text: string,
+  fontPx: number = MD_DEFAULTS.fontPx,
+  mono = false,
+  _bold = false,
+  _italic = false,
+): number {
   const unit = mono ? fontPx * 0.62 : fontPx * 0.55;
   let w = 0;
   for (const ch of text) w += isWideChar(ch) ? fontPx : unit;
   return w;
+}
+
+/**
+ * 字体串唯一真源：measure 与 draw 必须共用它。
+ * lead m23200 定位的溢出根因 = 布局按估算字体宽、绘制按另一套 font，口径不一致；
+ * 这里把「字号 + 家族 + 粗/斜」收敛成一个字符串，两边都调它。
+ */
+export function fontFor(fontPx: number, family: string, bold = false, italic = false): string {
+  return `${italic ? "italic " : ""}${bold ? "bold " : ""}${fontPx}px "${family}"`;
+}
+
+/**
+ * 画布实测测量：用 ctx.measureText + 与绘制相同的 fontFor 字体串。
+ * cache 按「家族种类|粗斜|字号|文本」分键，调用作用域内创建（不模块级长存），避免跨渲染串味。
+ */
+export function makeCanvasMeasure(ctx: CanvasContext, cjkFamily: string, monoFamily: string): WidthMeasure {
+  const cache = new Map<string, number>();
+  return (text, fontPx = MD_DEFAULTS.fontPx, mono = false, bold = false, italic = false) => {
+    const key = `${mono ? "m" : "n"}|${bold ? "b" : ""}${italic ? "i" : ""}|${fontPx}|${text}`;
+    const hit = cache.get(key);
+    if (hit !== undefined) return hit;
+    ctx.font = fontFor(fontPx, mono ? monoFamily : cjkFamily, bold, italic);
+    const w = ctx.measureText(text).width;
+    cache.set(key, w);
+    return w;
+  };
 }
 
 /**
@@ -238,7 +288,7 @@ function mergeRuns(runs: TextRun[]): TextRun[] {
 export function wrapRuns(
   runs: TextRun[],
   maxWidth: number,
-  measure: (text: string, fontPx?: number, mono?: boolean) => number = measureWidth,
+  measure: WidthMeasure = measureWidth,
   fontPx: number = MD_DEFAULTS.fontPx,
 ): TextRun[][] {
   const atoms = atomizeRuns(runs);
@@ -254,12 +304,15 @@ export function wrapRuns(
   };
   for (const atom of atoms) {
     const mono = !!atom.run.code;
-    const aw = measure(atom.text, fontPx, mono);
+    const bold = !!atom.run.bold;
+    const italic = !!atom.run.italic;
+    // 测量必须与绘制同口径：把样式一起交给 measure（画布实测据此拼同一个 font 串）。
+    const aw = measure(atom.text, fontPx, mono, bold, italic);
     // 超宽单原子（长 URL / 长英文词）：按字符硬拆。
     if (aw > maxWidth && [...atom.text].length > 1) {
       flush();
       for (const ch of atom.text) {
-        const cw = measure(ch, fontPx, mono);
+        const cw = measure(ch, fontPx, mono, bold, italic);
         if (width + cw > maxWidth && line.length > 0) flush();
         line.push({ ...atom.run, text: ch });
         width += cw;
@@ -498,7 +551,7 @@ export interface LayoutOptions {
   lineHeightRatio: number;
   headingSizes: readonly number[];
   codeFontPx: number;
-  measure?: (text: string, fontPx?: number, mono?: boolean) => number;
+  measure?: WidthMeasure;
 }
 
 /** 绘制指令 → 逐行布局（纯函数）。 */
@@ -534,13 +587,22 @@ export function layoutDocument(ops: DrawOp[], opts: LayoutOptions): LaidLine[] {
       continue;
     }
     if (op.kind === "tableRow") {
-      // 表格按单行高度布局，列宽在绘制时均分（cells 保留 runs 原样，便于测试断言）。
+      // 用户 m23000：表格单元格原先只画单行，长文本溢出画布被裁 → 内容直接丢失。
+      // 列宽在布局期算（与 drawPage 同口径：inner/cells.length），每格留 6px 左右内边距；
+      // 单元格整体按列宽 wrapRuns（复用 token 化换行：数字串/路径不拆、中文按字断），
+      // 行高取本行所有单元格最高者——宁可表格变高，不许裁字。
+      const colW = op.cells.length > 0 ? inner / op.cells.length : inner;
+      const cellW = Math.max(1, colW - 12);
+      const cellLines = op.cells.map((cell) => wrapRuns(cell, cellW, measure, opts.fontPx));
+      const maxRows = Math.max(1, ...cellLines.map((cl) => cl.length));
       lines.push({
         kind: "table",
         cells: op.cells,
+        cellLines,
         headerRow: op.headerRow,
         fontSize: opts.fontPx,
         lineHeight: bodyLh,
+        height: maxRows * bodyLh,
         indent: 0,
       });
       continue;
@@ -717,6 +779,7 @@ function drawPage(
   monoFamily: string,
   totalPages: number,
   pageIndex: number,
+  measure: WidthMeasure = measureWidth,
 ): Uint8Array {
   const header = opts.title ? Math.ceil(opts.headingSizes[0] * opts.lineHeightRatio) + 12 : 0;
   // LaidLine.height 只用于 gap/rule；文本行没有 height 字段。
@@ -733,7 +796,7 @@ function drawPage(
 
   let y = opts.padding;
   if (opts.title) {
-    ctx.font = `bold ${opts.headingSizes[0]}px "${cjkFamily}"`;
+    ctx.font = fontFor(opts.headingSizes[0], cjkFamily, true);
     ctx.fillStyle = "#1a1a1a";
     const label = totalPages > 1 ? `${opts.title}（${pageIndex + 1}/${totalPages}）` : opts.title!;
     ctx.fillText(label, opts.padding, y);
@@ -764,20 +827,27 @@ function drawPage(
       const cells = line.cells ?? [];
       if (cells.length > 0) {
         // 列宽均分；表头行加粗 + 顶部/底部边线，数据行底部细线（用户定案：看得到表格结构）。
+        // 用户 m23000：每格改为逐行画 cellLines（layoutDocument 已按 cellW=colW-12 折行），
+        // 行高 h=最多行数×lineHeight，因此内容不会溢出被裁。
         const colW = inner / cells.length;
         if (line.headerRow) {
           ctx.fillStyle = "#f7f7f7";
           ctx.fillRect(opts.padding, y, inner, h);
         }
+        const rows = line.cellLines ?? cells.map((cell) => [cell]);
         let cx = opts.padding + 6;
-        for (const cell of cells) {
-          let tx = cx;
-          for (const run of cell) {
-            const family = run.code ? monoFamily : cjkFamily;
-            ctx.font = `${line.headerRow ? "bold " : ""}${line.fontSize}px "${family}"`;
-            ctx.fillStyle = "#222222";
-            ctx.fillText(run.text, tx, y + 4);
-            tx += measureWidth(run.text, line.fontSize, !!run.code);
+        for (let ci = 0; ci < cells.length; ci++) {
+          const cellRows = rows[ci] ?? [];
+          for (let ri = 0; ri < cellRows.length; ri++) {
+            let tx = cx;
+            for (const run of cellRows[ri]!) {
+              const family = run.code ? monoFamily : cjkFamily;
+              const bold = !!line.headerRow || !!run.bold;
+              ctx.font = fontFor(line.fontSize, family, bold, !!run.italic);
+              ctx.fillStyle = "#222222";
+              ctx.fillText(run.text, tx, y + ri * line.lineHeight + 4);
+              tx += measure(run.text, line.fontSize, !!run.code, bold, !!run.italic);
+            }
           }
           cx += colW;
         }
@@ -799,11 +869,13 @@ function drawPage(
     let x = opts.padding + (line.indent ?? 0);
     for (const run of line.runs ?? []) {
       const family = run.code ? monoFamily : cjkFamily;
-      const style = `${run.italic ? "italic " : ""}${run.bold ? "bold " : ""}${line.fontSize}px "${family}"`;
-      ctx.font = style;
+      const bold = !!run.bold;
+      const italic = !!run.italic;
+      ctx.font = fontFor(line.fontSize, family, bold, italic);
       ctx.fillStyle = run.quote ? "#666666" : run.code ? "#333333" : "#222222";
       ctx.fillText(run.text, x, y);
-      x += measureWidth(run.text, line.fontSize, !!run.code);
+      // lead m23200：x 推进必须与布局折行同一 measure/同一字体口径，否则画出来的字比布局预估宽 → 溢出右边框。
+      x += measure(run.text, line.fontSize, !!run.code, bold, italic);
     }
     y += h;
   }
@@ -819,6 +891,12 @@ async function renderWithDeps(
   const [canvas, marked] = await Promise.all([loadCanvas(deps), loadMarked(deps)]);
   const cjkFamily = registerCjkFont(canvas, deps);
   const monoFamily = monoFamilyOf(canvas, cjkFamily);
+
+  // lead m23200：布局折行与逐 run x 推进必须共用同一测量口径。真实渲染用画布实测
+  // （ctx.measureText + fontFor 与绘制完全相同的 font），默认 measureWidth 只留给纯函数/测试。
+  // 测量 ctx 单独建一张 1×1 画布，避免污染绘制 ctx 的 font/textBaseline 状态。
+  const measureCtx = canvas.createCanvas(1, 1).getContext("2d");
+  const measure = makeCanvasMeasure(measureCtx, cjkFamily, monoFamily);
 
   const tokens = marked.lexer(repairMarkdown(String(md ?? "")));
   const ops = tokensToOps(tokens);
@@ -836,6 +914,7 @@ async function renderWithDeps(
     lineHeightRatio: MD_DEFAULTS.lineHeightRatio,
     headingSizes: MD_DEFAULTS.headingSizes,
     codeFontPx: MD_DEFAULTS.codeFontPx,
+    measure,
   });
   const pages = paginateLines(lines, {
     maxHeight: opts.maxHeight,
@@ -859,6 +938,7 @@ async function renderWithDeps(
       monoFamily,
       pages.length,
       i,
+      measure,
     ),
   );
 }

@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  fontFor,
   inlineRuns,
   isWideChar,
   layoutDocument,
+  makeCanvasMeasure,
   measureWidth,
   MD_DEFAULTS,
   MdImageUnavailableError,
@@ -276,6 +278,164 @@ describe("md-image 纯函数", () => {
     expect(lines.filter((l) => l.kind === "table")).toHaveLength(2);
     expect(lines[0]!.headerRow).toBe(true);
     expect(lines[1]!.headerRow).toBe(false);
+  });
+
+  it("layoutDocument：短表格仍只占 1 行（不回归，用户 m23000）", () => {
+    const lines = layoutDocument(
+      [{ kind: "tableRow", headerRow: false, cells: [[{ text: "短" }], [{ text: "ok" }]] }],
+      {
+        width: 760,
+        padding: 24,
+        fontPx: 17,
+        lineHeightRatio: 1.55,
+        headingSizes: MD_DEFAULTS.headingSizes,
+        codeFontPx: 15,
+      },
+    );
+    const row = lines[0]!;
+    expect(row.kind).toBe("table");
+    expect(row.cellLines).toHaveLength(2);
+    expect(row.cellLines!.every((cl) => cl.length === 1)).toBe(true);
+    expect(row.height).toBe(row.lineHeight);
+  });
+
+  it("layoutDocument：长中文单元格按列宽换行，内容完整不丢字（用户 m23000）", () => {
+    const long = "已存进独立工作树，主仓库已回退，绑定表指纹和会话记录都完整保留在独立工作树里，不会丢任何内容";
+    const lines = layoutDocument(
+      [
+        {
+          kind: "tableRow",
+          headerRow: false,
+          cells: [[{ text: "事项" }], [{ text: long }]],
+        },
+      ],
+      {
+        width: 160, // 内宽 112，两列各 56，cellW=44 → 中文每行约 2 字
+        padding: 24,
+        fontPx: 17,
+        lineHeightRatio: 1.55,
+        headingSizes: MD_DEFAULTS.headingSizes,
+        codeFontPx: 15,
+      },
+    );
+    const row = lines[0]!;
+    const wrapped = row.cellLines![1]!;
+    expect(wrapped.length).toBeGreaterThan(1);
+    expect(wrapped.map((r) => r.map((x) => x.text).join("")).join("")).toBe(long);
+    expect(row.height).toBe(wrapped.length * row.lineHeight);
+  });
+
+  it("layoutDocument：长数字串单元格允许硬切，但内容一字不丢（用户 m23000）", () => {
+    const token = "1796217914971.9214:1653" + "1234567890".repeat(6);
+    const lines = layoutDocument(
+      [{ kind: "tableRow", headerRow: false, cells: [[{ text: token }]] }],
+      {
+        width: 120, // 内宽 72，单列 cellW=60，超长 token 必硬切
+        padding: 24,
+        fontPx: 17,
+        lineHeightRatio: 1.55,
+        headingSizes: MD_DEFAULTS.headingSizes,
+        codeFontPx: 15,
+      },
+    );
+    const row = lines[0]!;
+    const wrapped = row.cellLines![0]!;
+    expect(wrapped.length).toBeGreaterThan(1);
+    expect(wrapped.map((r) => r.map((x) => x.text).join("")).join("")).toBe(token);
+  });
+
+  it("layoutDocument：表头同样按列宽换行（用户 m23000）", () => {
+    const header = "这是一个非常非常长的表头文字必须换行才不会溢出被裁掉";
+    const lines = layoutDocument(
+      [{ kind: "tableRow", headerRow: true, cells: [[{ text: header }], [{ text: "状态" }]] }],
+      {
+        width: 160,
+        padding: 24,
+        fontPx: 17,
+        lineHeightRatio: 1.55,
+        headingSizes: MD_DEFAULTS.headingSizes,
+        codeFontPx: 15,
+      },
+    );
+    const row = lines[0]!;
+    expect(row.headerRow).toBe(true);
+    const wrapped = row.cellLines![0]!;
+    expect(wrapped.length).toBeGreaterThan(1);
+    expect(wrapped.map((r) => r.map((x) => x.text).join("")).join("")).toBe(header);
+  });
+
+  it("layoutDocument：偏宽 measure 注入 → 折行尊重实测宽度（lead m23200）", () => {
+    // 估算 measureWidth("a",17)=9.35，实测按 2× 估 → "ab cd" 放不进 inner=112，必须折行。
+    const wide = (text: string, fontPx = 17) => measureWidth(text, fontPx) * 2;
+    const lines = layoutDocument([{ kind: "paragraph", runs: [{ text: "ab cd ef gh ij" }] }], {
+      width: 160,
+      padding: 24,
+      fontPx: 17,
+      lineHeightRatio: 1.55,
+      headingSizes: MD_DEFAULTS.headingSizes,
+      codeFontPx: 15,
+      measure: wide,
+    });
+    const texts = lines.flatMap((l) => (l.runs ?? []).map((r) => r.text));
+    // 换行会丢行首空白（wrapRuns 既有行为），只比对非空白字符不丢。
+    expect(texts.join("").replace(/\s/g, "")).toBe("abcdefghij");
+    expect(lines.length).toBeGreaterThan(1);
+    // 每行估算宽 ×2 后不得超过 inner=112
+    for (const run of lines[0]!.runs!) expect(wide(run.text, 17)).toBeLessThanOrEqual(112);
+  });
+
+  it("makeCanvasMeasure / fontFor：实测宽度 + 字体串与绘制同口径（lead m23200）", () => {
+    expect(fontFor(17, "CJK", true, false)).toBe('bold 17px "CJK"');
+    expect(fontFor(15, "Mono", false, true)).toBe('italic 15px "Mono"');
+    const fonts: string[] = [];
+    const ctx = {
+      font: "",
+      fillStyle: "",
+      strokeStyle: "",
+      textBaseline: "",
+      fillText() {},
+      fillRect() {},
+      beginPath() {},
+      moveTo() {},
+      lineTo() {},
+      stroke() {},
+      measureText(text: string) {
+        fonts.push(this.font);
+        return { width: text.length * 12 };
+      },
+    };
+    const m = makeCanvasMeasure(ctx, "CJK", "Mono");
+    expect(m("ab", 17, false, false, true)).toBe(24);
+    expect(m("ab", 17, false, false, true)).toBe(24); // 命中缓存，不再测第二次
+    expect(fonts).toHaveLength(1);
+    expect(fonts[0]).toBe('italic 17px "CJK"');
+    expect(m("xy", 15, true)).toBe(24);
+    expect(fonts[1]).toBe('15px "Mono"');
+  });
+
+  it("layoutDocument：表格每行宽 ≤ cellW（偏宽 measure 也不越列），内容完整（lead m23200）", () => {
+    // 单列：inner=112，cellW=100；实测口径按 2× 估 → 每行最多 5 个 ASCII（5×9.35×2=93.5）。
+    const wide = (text: string, fontPx = 17) => measureWidth(text, fontPx) * 2;
+    const token = "abcdefghij".repeat(3);
+    const lines = layoutDocument([{ kind: "tableRow", headerRow: false, cells: [[{ text: token }]] }], {
+      width: 160,
+      padding: 24,
+      fontPx: 17,
+      lineHeightRatio: 1.55,
+      headingSizes: MD_DEFAULTS.headingSizes,
+      codeFontPx: 15,
+      measure: wide,
+    });
+    const cellLines = lines[0]!.cellLines![0]!;
+    expect(cellLines.length).toBeGreaterThan(1);
+    let joined = "";
+    for (const row of cellLines) {
+      let w = 0;
+      for (const run of row) w += wide(run.text, 17);
+      expect(w).toBeLessThanOrEqual(100);
+      joined += row.map((r) => r.text).join("");
+    }
+    expect(joined).toBe(token);
   });
 
   it("paginateLines：按高度切页，最多 3 张末页加「…（已截断）」", () => {

@@ -536,6 +536,26 @@ function quoteFrame(quoted: string) {
 }
 
 describe("/通知 管理通知目标（用户 m20822 定案：与 /绑定 彻底解耦）", () => {
+	it("task-94：群 /通知（查看）只读脱敏，并提示群内修改需主人确认", async () => {
+		const f = await ready({
+			"bot.owner.openid": OPEN_USER,
+			"bot.notify.targets": JSON.stringify([{ kind: "group", id: OPEN_GROUP }]),
+		});
+		f.sock.message({
+			op: 0,
+			t: "GROUP_AT_MESSAGE_CREATE",
+			s: 2,
+			d: { content: "/通知", group_openid: OPEN_GROUP, author: { member_openid: OPEN_USER_B } },
+		});
+		await vi.waitFor(() => expect(f.sent.length).toBe(1));
+		expect(f.sent[0]!.text).toContain("1 个");
+		expect(f.sent[0]!.text).toContain("GROU…-GGG"); // GROUP-OPENID-GGG 首尾各 4 位（末 4 位含连字符）
+		expect(f.sent[0]!.text).not.toContain(OPEN_GROUP);
+		expect(f.sent[0]!.text).toContain("群内修改请用 /通知 开/关，需主人确认");
+		expect(f.store.get("bot.notify.targets")).toBe(JSON.stringify([{ kind: "group", id: OPEN_GROUP }]));
+		f.dispose();
+	});
+
 	it("私聊 /通知 开 / 关：只有主人能写，列表脱敏，失败大声报错", async () => {
 		const f = await ready({ "bot.owner.openid": OPEN_USER });
 		// 他人私聊写：拒绝且不写 targets。
@@ -1030,6 +1050,33 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 		expect(f.sent[0]!.text).not.toContain(API_KEY);
 		expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(0);
 		f.dispose();
+	});
+
+	it("task-94：群 /总结 直接明确禁止，不读会话也不渲染图片", async () => {
+		const imageSpy = vi.fn(async () => ({ messageId: "img-1" }));
+		const readSession = vi.fn(async () => ({ events: SUMMARY_EVENTS }));
+		const f = await summaryReady({ sessionQuery: { readSession } });
+		f.channelFull.sendImage = imageSpy;
+		const pagesSpy = vi
+			.spyOn(await import("./md-image.js"), "renderMarkdownPages")
+			.mockResolvedValue([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])]);
+		try {
+			f.sock.message({
+				op: 0,
+				t: "GROUP_AT_MESSAGE_CREATE",
+				s: 2,
+				d: { content: "/总结", group_openid: OPEN_GROUP, author: { member_openid: OPEN_USER_B } },
+			});
+			await vi.waitFor(() => expect(f.sent.length).toBe(1));
+			expect(f.sent[0]!.text).toContain("仅限私聊");
+			expect(readSession).not.toHaveBeenCalled();
+			expect(imageSpy).not.toHaveBeenCalled();
+			expect(pagesSpy).not.toHaveBeenCalled();
+			expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(0);
+			f.dispose();
+		} finally {
+			pagesSpy.mockRestore();
+		}
 	});
 
 	it("/总结 前缀端到端：渲染 Markdown → sendImage 1 次，不再发文字回执", async () => {

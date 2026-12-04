@@ -1028,6 +1028,20 @@ export function apply(ctx: Context): void {
         replyOwnerReceipt(`✅ 群绑定成功：${sessionLabelOf(picked.sessionId)}（群 ${groupTail}，档位：群助理）`);
         return true;
       };
+      /**
+       * 指令权限表（用户 m23000 定案：指令必须有权限边界；新增指令必须同步更新这张表）：
+       *
+       * | 指令               | 私聊                    | 群聊                                   |
+       * | ------------------ | ----------------------- | -------------------------------------- |
+       * | /总结              | 主人可用                | **禁止**（member_openid 与主人不同源） |
+       * | /绑定 <session>    | 主人可用                | 主人私聊确认后执行                     |
+       * | /绑定（不带参）    | 提示用法                | 提示用法（纯提示，不写状态）           |
+       * | /通知 开/关        | 主人可用                | 主人私聊确认后执行                     |
+       * | /通知（查看）      | 任何人（只读、脱敏）    | 任何人（只读、脱敏）                   |
+       *
+       * 群内写 bot_setting / bot-bindings / notify.targets 的路径必须走
+       * pendingGroupBinds 主人确认；只读指令不在此列。
+       */
       const handleBindingCommand = (frame: AsOneBotFrame): boolean => {
         const group = frame.messageType === "group";
         if (group && !frame.atBot) return false; // 群聊未 @ 不识别，避免误触
@@ -1052,6 +1066,13 @@ export function apply(ctx: Context): void {
         // lead 2026-12-03 22:40 补充：有引用时一律不回落到绑定会话，让失败可诊断），
         // 只有**没有引用**才回落当前路由绑定会话。
         if (cmd.kind === "summary") {
+          // 用户 m23000 定案：群聊里 actorId 是 member_openid，和主人 user_openid
+          // 不同源，isOwner 永远 false；不能落到含糊的「仅主人可操作」，直接明确禁止。
+          // 必须放在任何主人判断/会话读取/图片渲染之前。
+          if (group) {
+            commandReply(route, "⛔ /总结 仅限私聊使用，群聊不可用");
+            return true;
+          }
           if (ownerOpenId() === "" || !isOwner(actorId)) {
             commandReply(route, "⛔ 仅主人可操作");
             return true;
@@ -1178,9 +1199,12 @@ export function apply(ctx: Context): void {
             openid.length > 8 ? `${openid.slice(0, 4)}…${openid.slice(-4)}` : openid;
           if (cmd.action === "list") {
             const list = targets.map((t) => `${t.kind === "group" ? "群" : "私聊"} ${mask(t.id)}`).join("、");
+            // 用户 m23000：群里只读查看保持开放（openid 已脱敏），但要明确告诉
+            // 群成员「改状态」必须走确认流程，避免把查看回执误当权限授权。
+            const groupHint = group ? "（群内修改请用 /通知 开/关，需主人确认）" : "";
             commandReply(
               route,
-              `📋 通知目标：${targets.length} 个（${list || "无"}）；当前聊天${inList ? "在内" : "不在内"}`,
+              `📋 通知目标：${targets.length} 个（${list || "无"}）；当前聊天${inList ? "在内" : "不在内"}${groupHint}`,
             );
             return true;
           }
