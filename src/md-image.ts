@@ -38,6 +38,10 @@ export interface MdToken {
   ordered?: boolean;
   lang?: string;
   href?: string;
+  /** table：表头单元格（每个单元格自带 inline tokens）。 */
+  header?: MdToken[];
+  /** table：数据行，每行是单元格数组。 */
+  rows?: MdToken[][];
 }
 
 /** 大声失败专用错误：message 含可透出给主人的真实原因。 */
@@ -136,17 +140,22 @@ export type DrawOp =
   | { kind: "quote"; runs: TextRun[] }
   | { kind: "listItem"; ordered: boolean; marker: string; runs: TextRun[] }
   | { kind: "codeblock"; code: string }
+  | { kind: "tableRow"; cells: TextRun[][]; headerRow: boolean }
   | { kind: "rule" }
   | { kind: "gap"; height: number };
 
 export interface LaidLine {
-  kind: "heading" | "body" | "quote" | "list" | "code" | "rule" | "gap" | "truncated";
+  kind: "heading" | "body" | "quote" | "list" | "code" | "table" | "rule" | "gap" | "truncated";
   runs?: TextRun[];
   fontSize: number;
   lineHeight: number;
   height?: number;
   indent?: number;
   depth?: number;
+  /** 表格行：单元格文本（按列画，列宽均分）。 */
+  cells?: TextRun[][];
+  /** 表格行是否为表头（加粗 + 上/下边线）。 */
+  headerRow?: boolean;
 }
 
 /** CJK / 全角 / 常见 emoji 视为宽字符。 */
@@ -263,7 +272,13 @@ export function inlineRuns(tokens: MdToken[] | undefined, inherited: Partial<Tex
   const out: TextRun[] = [];
   for (const tok of tokens ?? []) {
     if (tok.type === "text" || tok.type === "escape" || tok.type === "del") {
-      out.push({ text: tok.text ?? "", ...inherited });
+      // marked 的列表项内 inline 外面还包一层 text token（lead 在验收图里发现
+      // 「**codearts**」星号没被吃掉），有内层 tokens 就递归展开，不能取 raw text。
+      if (tok.tokens?.length) {
+        out.push(...inlineRuns(tok.tokens, inherited));
+      } else {
+        out.push({ text: tok.text ?? "", ...inherited });
+      }
     } else if (tok.type === "strong") {
       out.push(...inlineRuns(tok.tokens, { ...inherited, bold: true }));
     } else if (tok.type === "em") {
@@ -299,8 +314,76 @@ function splitNewlines(runs: TextRun[]): TextRun[][] {
 }
 
 /**
+ * 渲染前宽松修复（用户 m20530 截图：marked 把坏格式表格当普通段落画，
+ * 表格分隔线 `|---|` 原样出现在图里）。只修 marked 一定不认的形态，不重排正常 markdown：
+ * - 分隔行列数少于/多于表头、单元格缺空格、全角破折号 → 按**表头列数**重建成 `| --- | --- |`；
+ * - 表头缺首竖线 → 补上（marked 的 table 规则要求表头与分隔行同列数）。
+ *
+ * 关键：marked 的分隔行**列数必须与表头一致**，否则整块回落成 paragraph（这正是
+ * 用户截图里 `|---|` 原样出现的根因）。所以这里以表头为准重建分隔行，而不是把分隔行
+ * 自身的列数规范化。
+ */
+export function repairMarkdown(md: string): string {
+  const lines = String(md ?? "").split("\n");
+  const out: string[] = [...lines];
+  for (let i = 0; i < lines.length; i++) {
+    const next = lines[i + 1] ?? "";
+    const cur = lines[i] ?? "";
+    // 表头 + 分隔行成对处理：表头补竖线、分隔行按表头列数重建。
+    if (cur.trim() !== "" && cur.includes("|") && isDelimiterLine(next)) {
+      const width = cellsOf(cur).length;
+      if (width > 0) {
+        out[i] = normalizeHeader(cur);
+        out[i + 1] = delimiterOf(width);
+      }
+      i += 1;
+      continue;
+    }
+    // 孤立分隔行（表头已被前一轮处理过或本就正常）：只做全角→半角 + 补空格。
+    if (isDelimiterLine(cur) && cur.includes("|")) {
+      out[i] = normalizeDelimiter(cur);
+    }
+  }
+  return out.join("\n");
+}
+
+/** 分隔行判定：只由竖线/冒号/破折号/空白组成且含破折号（裸 --- 归水平线，不在此列）。 */
+function isDelimiterLine(line: string): boolean {
+  const t = line.trim();
+  if (t === "") return false;
+  if (!/[—–－-]/.test(t)) return false;
+  return /^[|:—–－\- ]*$/.test(t);
+}
+
+/** 拆单元格：去首尾空壳（首尾竖线产生的空串），保留中间空单元格。 */
+function cellsOf(line: string): string[] {
+  const parts = line.trim().split("|");
+  if (parts.length > 0 && parts[0]!.trim() === "") parts.shift();
+  if (parts.length > 0 && parts[parts.length - 1]!.trim() === "") parts.pop();
+  return parts.map((c) => c.trim());
+}
+
+/** 按列数生成标准分隔行。 */
+function delimiterOf(width: number): string {
+  return `| ${Array.from({ length: width }, () => "---").join(" | ")} |`;
+}
+
+/** 分离行宽松化（保留自身列数，仅统一破折号与空格）。 */
+function normalizeDelimiter(line: string): string {
+  const width = cellsOf(line).length;
+  return width > 0 ? delimiterOf(width) : line;
+}
+
+/** 表头补首竖线（缺尾竖线补「 |」，marked 认得更稳）。 */
+function normalizeHeader(line: string): string {
+  const cells = cellsOf(line);
+  if (cells.length === 0) return line;
+  return `| ${cells.join(" | ")} |`;
+}
+
+/**
  * md token AST → 绘制指令（纯函数，token 形状来自 marked，但模块不 import marked）。
- * 表格/图片等不支持的结构按普通文本行画（用户定案）。
+ * 表格/图片等不支持的结构按普通文本行画（用户定案）；列表项内的围栏代码特判成代码块。
  */
 export function tokensToOps(tokens: MdToken[]): DrawOp[] {
   const ops: DrawOp[] = [];
@@ -313,11 +396,37 @@ export function tokensToOps(tokens: MdToken[]): DrawOp[] {
       }
       case "paragraph":
       case "text":
-      case "html":
-      case "table": {
+      case "html": {
         const runs = inlineRuns(tok.tokens);
         const fallback = runs.length ? runs : [{ text: (tok.text ?? tok.raw ?? "").replace(/<[^>]+>/g, "") }];
         for (const seg of splitNewlines(fallback)) if (seg.length) ops.push({ kind: "paragraph", runs: seg });
+        break;
+      }
+      case "table": {
+        // 用户 m20530 截图：表格曾按普通段落画，`|---|` 分隔线原样出现在图里。
+        // marked 的 table token 是 { header: cell[], rows: cell[][] }，每个 cell 自带
+        // inline tokens；这里逐格取 runs，交给 layoutDocument 按列宽排。
+        const cellsOfRow = (cells: MdToken[] | undefined): TextRun[][] =>
+          (cells ?? []).map((cell) => {
+            const runs = inlineRuns(cell.tokens);
+            return runs.length ? runs : [{ text: cell.text ?? "" }];
+          });
+        const headerCells = cellsOfRow(tok.header);
+        const width = headerCells.length;
+        if (width > 0) {
+          ops.push({ kind: "tableRow", cells: headerCells, headerRow: true });
+          for (const row of tok.rows ?? []) {
+            const cells = cellsOfRow(row);
+            // 行短于表头补空格子、长于表头截断：列数必须一致才能对齐画。
+            const padded = cells.slice(0, width);
+            while (padded.length < width) padded.push([]);
+            ops.push({ kind: "tableRow", cells: padded, headerRow: false });
+          }
+        } else {
+          // 兜底（token 形状不认识）：退回当普通段落画，至少不丢内容。
+          const fallback = [{ text: (tok.text ?? tok.raw ?? "").replace(/<[^>]+>/g, "") }];
+          for (const seg of splitNewlines(fallback)) if (seg.length) ops.push({ kind: "paragraph", runs: seg });
+        }
         break;
       }
       case "blockquote": {
@@ -335,7 +444,18 @@ export function tokensToOps(tokens: MdToken[]): DrawOp[] {
       case "list": {
         (tok.items ?? []).forEach((item, i) => {
           const marker = tok.ordered ? `${(tok.depth ?? 0) + i + 1}. ` : "• ";
-          const runs = [{ text: marker }, ...inlineRuns(item.tokens)];
+          const runs: TextRun[] = [{ text: marker }];
+          const inline: MdToken[] = [];
+          for (const it of item.tokens ?? []) {
+            if (it.type === "code") {
+              // marked 把列表项内的围栏代码作为 code token 直接挂在 item.tokens 上；
+              // 不特判就会把 ``` 当普通文字画出来（用户 m20530 截图）。
+              ops.push({ kind: "codeblock", code: String(it.text ?? "") });
+            } else {
+              inline.push(it);
+            }
+          }
+          runs.push(...inlineRuns(inline));
           ops.push({ kind: "listItem", ordered: !!tok.ordered, marker, runs });
         });
         break;
@@ -402,6 +522,18 @@ export function layoutDocument(ops: DrawOp[], opts: LayoutOptions): LaidLine[] {
         }
       }
       lines.push({ kind: "gap", fontSize: 0, lineHeight: 0, height: 6 });
+      continue;
+    }
+    if (op.kind === "tableRow") {
+      // 表格按单行高度布局，列宽在绘制时均分（cells 保留 runs 原样，便于测试断言）。
+      lines.push({
+        kind: "table",
+        cells: op.cells,
+        headerRow: op.headerRow,
+        fontSize: opts.fontPx,
+        lineHeight: bodyLh,
+        indent: 0,
+      });
       continue;
     }
     const depth = op.kind === "heading" ? Math.min(3, Math.max(1, op.depth)) : 0;
@@ -619,6 +751,42 @@ function drawPage(
       ctx.fillStyle = "#f3f3f3";
       ctx.fillRect(opts.padding, y, inner, h);
     }
+    if (line.kind === "table") {
+      const cells = line.cells ?? [];
+      if (cells.length > 0) {
+        // 列宽均分；表头行加粗 + 顶部/底部边线，数据行底部细线（用户定案：看得到表格结构）。
+        const colW = inner / cells.length;
+        if (line.headerRow) {
+          ctx.fillStyle = "#f7f7f7";
+          ctx.fillRect(opts.padding, y, inner, h);
+        }
+        let cx = opts.padding + 6;
+        for (const cell of cells) {
+          let tx = cx;
+          for (const run of cell) {
+            const family = run.code ? monoFamily : cjkFamily;
+            ctx.font = `${line.headerRow ? "bold " : ""}${line.fontSize}px "${family}"`;
+            ctx.fillStyle = "#222222";
+            ctx.fillText(run.text, tx, y + 4);
+            tx += measureWidth(run.text, line.fontSize, !!run.code);
+          }
+          cx += colW;
+        }
+        ctx.strokeStyle = line.headerRow ? "#999999" : "#dddddd";
+        ctx.beginPath();
+        ctx.moveTo(opts.padding, y + h - 1);
+        ctx.lineTo(opts.width - opts.padding, y + h - 1);
+        ctx.stroke();
+        if (line.headerRow) {
+          ctx.beginPath();
+          ctx.moveTo(opts.padding, y + 1);
+          ctx.lineTo(opts.width - opts.padding, y + 1);
+          ctx.stroke();
+        }
+        y += h;
+        continue;
+      }
+    }
     let x = opts.padding + (line.indent ?? 0);
     for (const run of line.runs ?? []) {
       const family = run.code ? monoFamily : cjkFamily;
@@ -643,7 +811,7 @@ async function renderWithDeps(
   const cjkFamily = registerCjkFont(canvas, deps);
   const monoFamily = monoFamilyOf(canvas, cjkFamily);
 
-  const tokens = marked.lexer(String(md ?? ""));
+  const tokens = marked.lexer(repairMarkdown(String(md ?? "")));
   const ops = tokensToOps(tokens);
   const lines = layoutDocument(ops, {
     width: opts.width,

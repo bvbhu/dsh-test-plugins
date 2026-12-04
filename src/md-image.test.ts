@@ -6,13 +6,14 @@ import {
   measureWidth,
   MD_DEFAULTS,
   MdImageUnavailableError,
-  type MdToken,
+  repairMarkdown,
   paginateLines,
   probeMdImage,
   renderMarkdownPages,
   resolveCjkFontPath,
   tokensToOps,
   wrapRuns,
+  type MdToken,
 } from "./md-image.js";
 
 const fakePng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -69,6 +70,61 @@ describe("md-image 纯函数", () => {
     ]);
   });
 
+  it("inlineRuns：text token 内嵌 inline 时递归展开（列表项内 **粗** / *斜* / `code`）", () => {
+    // marked 的真实形状：list_item.tokens = [{ type:"text", tokens:[strong,text,codespan,text,em] }]
+    // 不递归就会把星号/反引号当字面画（lead 验收 docs/md-image-verify-1.png 发现）。
+    const runs = inlineRuns([
+      {
+        type: "text",
+        text: "**粗** 与 *斜* 与 `code`",
+        tokens: [
+          { type: "strong", tokens: [{ type: "text", text: "粗" }] },
+          { type: "text", text: " 与 " },
+          { type: "em", tokens: [{ type: "text", text: "斜" }] },
+          { type: "text", text: " 与 " },
+          { type: "codespan", text: "code" },
+        ],
+      },
+    ]);
+    expect(runs).toEqual([
+      { text: "粗", bold: true },
+      { text: " 与 " },
+      { text: "斜", italic: true },
+      { text: " 与 " },
+      { text: "code", code: true },
+    ]);
+    expect(JSON.stringify(runs)).not.toContain("**");
+  });
+
+  it("tokensToOps：列表项内 inline 格式生效（不显示字面星号）", () => {
+    const ops = tokensToOps([
+      {
+        type: "list",
+        ordered: false,
+        items: [
+          {
+            type: "list_item",
+            tokens: [
+              {
+                type: "text",
+                text: "**codearts**：签名脚本已接入",
+                tokens: [
+                  { type: "strong", tokens: [{ type: "text", text: "codearts" }] },
+                  { type: "text", text: "：签名脚本已接入" },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ]);
+    const item = ops.find((o) => o.kind === "listItem");
+    expect(item).toBeDefined();
+    expect(JSON.stringify(item)).not.toContain("**");
+    const runs = item?.kind === "listItem" ? item.runs : [];
+    expect(runs.some((r) => r.text === "codearts" && r.bold)).toBe(true);
+  });
+
   it("tokensToOps：heading / paragraph / quote / list / code / hr / 表格回落", () => {
     const tokens: MdToken[] = [
       { type: "heading", depth: 2, tokens: [{ type: "text", text: "标题" }] },
@@ -110,6 +166,90 @@ describe("md-image 纯函数", () => {
     expect(lines.some((l) => l.kind === "code" && l.runs?.[0]?.code)).toBe(true);
   });
 
+  it("tokensToOps：列表项内围栏代码 → codeblock（不把 ``` 画成文字，用户 m20530 截图）", () => {
+    const ops = tokensToOps([
+      {
+        type: "list",
+        ordered: false,
+        items: [
+          {
+            type: "list_item",
+            tokens: [
+              { type: "text", text: "项" },
+              { type: "code", text: "x=1" },
+            ],
+          },
+        ],
+      },
+    ]);
+    expect(ops.some((o) => o.kind === "codeblock" && o.code === "x=1")).toBe(true);
+    const item = ops.find((o) => o.kind === "listItem");
+    expect(item).toBeDefined();
+    expect(JSON.stringify(item)).not.toContain("```");
+  });
+
+  it("tokensToOps：marked 真实表格 token → tableRow（表头 + 数据行，不再画 |---|）", () => {
+    const ops = tokensToOps([
+      {
+        type: "table",
+        header: [
+          { type: "text", tokens: [{ type: "text", text: "渠道" }] },
+          { type: "text", tokens: [{ type: "text", text: "状态" }] },
+        ],
+        rows: [
+          [
+            { type: "text", tokens: [{ type: "text", text: "codearts" }] },
+            { type: "text", tokens: [{ type: "text", text: "✅" }] },
+          ],
+        ],
+      },
+    ]);
+    const rows = ops.filter((o) => o.kind === "tableRow");
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({ headerRow: true });
+    expect(rows[1]).toMatchObject({ headerRow: false });
+    if (rows[0]!.kind === "tableRow") {
+      expect(rows[0]!.cells.map((c) => c.map((r) => r.text).join(""))).toEqual(["渠道", "状态"]);
+    }
+    // 分隔线绝不能作为正文出现在任何 op 里
+    expect(JSON.stringify(ops)).not.toContain("---");
+  });
+
+  it("tokensToOps：表格行短于表头时补空格子（列数对齐才画得正）", () => {
+    const ops = tokensToOps([
+      {
+        type: "table",
+        header: [
+          { type: "text", tokens: [{ type: "text", text: "a" }] },
+          { type: "text", tokens: [{ type: "text", text: "b" }] },
+        ],
+        rows: [[{ type: "text", tokens: [{ type: "text", text: "1" }] }]],
+      },
+    ]);
+    const rows = ops.filter((o) => o.kind === "tableRow");
+    if (rows[1]!.kind === "tableRow") expect(rows[1]!.cells).toHaveLength(2);
+  });
+
+  it("layoutDocument：tableRow → table 行，保留 headerRow 标记", () => {
+    const lines = layoutDocument(
+      [
+        { kind: "tableRow", headerRow: true, cells: [[{ text: "h1" }], [{ text: "h2" }]] },
+        { kind: "tableRow", headerRow: false, cells: [[{ text: "v1" }], [{ text: "v2" }]] },
+      ],
+      {
+        width: 760,
+        padding: 24,
+        fontPx: 17,
+        lineHeightRatio: 1.55,
+        headingSizes: MD_DEFAULTS.headingSizes,
+        codeFontPx: 15,
+      },
+    );
+    expect(lines.filter((l) => l.kind === "table")).toHaveLength(2);
+    expect(lines[0]!.headerRow).toBe(true);
+    expect(lines[1]!.headerRow).toBe(false);
+  });
+
   it("paginateLines：按高度切页，最多 3 张末页加「…（已截断）」", () => {
     const lines = Array.from({ length: 400 }, () => ({
       kind: "body" as const,
@@ -122,6 +262,40 @@ describe("md-image 纯函数", () => {
     const short = paginateLines(lines.slice(0, 10), { maxHeight: 3600 });
     expect(short).toHaveLength(1);
     expect(short[0]!.some((l) => l.kind === "truncated")).toBe(false);
+  });
+});
+
+describe("repairMarkdown：渲染前宽松修复坏格式表格（用户 m20530 定案）", () => {
+  it("分隔行无空格 |---|---| 且列数与表头一致 → 补齐为 | --- | --- |", () => {
+    expect(repairMarkdown("| 渠道 | 状态 |\n|---|---|\n| A | ok |")).toBe(
+      "| 渠道 | 状态 |\n| --- | --- |\n| A | ok |",
+    );
+  });
+
+  it("分隔行全角破折号 | ——— | → 按表头列数重建为半角 ---", () => {
+    // 关键：marked 要求分隔行列数与表头一致，所以按表头（2 列）重建而不是沿用分隔行自身的 1 列。
+    expect(repairMarkdown("| 渠道 | 状态 |\n| ——— |\n| A | ok |")).toBe(
+      "| 渠道 | 状态 |\n| --- | --- |\n| A | ok |",
+    );
+  });
+
+  it("表头缺首竖线（下一行是分隔行）→ 补上首尾竖线，分隔行按表头 2 列重建", () => {
+    expect(repairMarkdown("渠道 | 状态\n---|---|---\nA | ok")).toBe("| 渠道 | 状态 |\n| --- | --- |\nA | ok");
+  });
+
+  it("分隔行单竖线 |---| → 按表头列数重建（1 列分隔对不上 2 列表头）", () => {
+    expect(repairMarkdown("| 渠道 | 状态 |\n|---|\n| A | ok |")).toBe(
+      "| 渠道 | 状态 |\n| --- | --- |\n| A | ok |",
+    );
+  });
+
+  it("正常 markdown 原样不动（含裸 --- 水平线、正常表格、围栏代码）", () => {
+    const md = "# 标题\n\n正文\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\n```\nx\n```\n\n---\n";
+    expect(repairMarkdown(md)).toBe(md);
+  });
+
+  it("普通段落后跟裸 ---（水平线）不当表头修复", () => {
+    expect(repairMarkdown("正文\n---\n后续")).toBe("正文\n---\n后续");
   });
 });
 
