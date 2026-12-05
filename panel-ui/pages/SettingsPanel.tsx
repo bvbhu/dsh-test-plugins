@@ -2332,38 +2332,43 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
             ＋ 添加映射
           </button>
         </div>
-        {/* 默认模型：未命中映射时使用；留空则跟随父会话（用户 m10569 定案）。 */}
-        <React.Fragment key="default">
-          <span className="k">默认模型</span>
-          <span className="v">
-            <SettingsSelect
-              label="默认模型"
-              value={defaultValue}
-              busy={busy}
-              emptyLabel="跟随父会话模型"
-              popoverClassName="bot-popover"
-              options={modelOptions(defaultValue).map((name) => ({ value: name, label: labelOf(name) }))}
-              onChange={(next) => setValue(sectionOf(defaultSpec), defaultSpec, next)}
-            />
-            <span className="hint subagent-hint">未命中映射时使用；留空则跟随父会话</span>
+        {/* 默认模型：未命中映射时使用；留空则跟随父会话（用户 m10569 定案）。
+            2026-12-05 用户定案：与 P4 规则行同款一行紧凑排布，说明移到行尾小字。 */}
+        <div className="subagent-model-line">
+          <span className="k" title="未命中映射时使用；留空则跟随父会话">默认模型</span>
+          <SettingsSelect
+            className="ruleField subagent-model-field"
+            label="默认模型"
+            value={defaultValue}
+            busy={busy}
+            emptyLabel="跟随父会话模型"
+            popoverClassName="bot-popover"
+            options={modelOptions(defaultValue).map((name) => ({ value: name, label: labelOf(name) }))}
+            onChange={(next) => setValue(sectionOf(defaultSpec), defaultSpec, next)}
+          />
+          <span className="hint subagent-hint">未命中映射时使用</span>
+        </div>
+        {/* 并发超限替代模型：已创建的子代理首帧前 CAPACITY 时临时改用（用户 m10569 定案）。
+            2026-12-05 用户定案：与默认模型行同款紧凑排布，完整说明放在 label title。 */}
+        <div className="subagent-model-line">
+          <span
+            className="k"
+            title="已创建的子代理遇到首帧前 CAPACITY 时临时改用此模型；留空则不兜底"
+          >
+            并发超限替代模型
           </span>
-        </React.Fragment>
-        {/* 并发超限替代模型：已创建的子代理首帧前 CAPACITY 时临时改用（用户 m10569 定案）。 */}
-        <React.Fragment key="fallback">
-          <span className="k">并发超限替代模型</span>
-          <span className="v">
-            <SettingsSelect
-              label="并发超限替代模型"
-              value={fallbackValue}
-              busy={busy}
-              emptyLabel="不兜底"
-              popoverClassName="bot-popover"
-              options={modelOptions(fallbackValue).map((name) => ({ value: name, label: labelOf(name) }))}
-              onChange={(next) => setValue(sectionOf(fallbackSpec), fallbackSpec, next)}
-            />
-            <span className="hint subagent-hint">已创建的子代理遇到首帧前 CAPACITY 时临时改用此模型；留空则不兜底</span>
-          </span>
-        </React.Fragment>
+          <SettingsSelect
+            className="ruleField subagent-model-field"
+            label="并发超限替代模型"
+            value={fallbackValue}
+            busy={busy}
+            emptyLabel="不兜底"
+            popoverClassName="bot-popover"
+            options={modelOptions(fallbackValue).map((name) => ({ value: name, label: labelOf(name) }))}
+            onChange={(next) => setValue(sectionOf(fallbackSpec), fallbackSpec, next)}
+          />
+          <span className="hint subagent-hint">留空则不兜底</span>
+        </div>
         <ul className="rows model-map-rows">
           {rows.map((row, i) => (
             <li key={i} className="rowCard model-map-row">
@@ -2372,6 +2377,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                     Provider=任意 → from=逻辑名；具体 → from=provider/model（后端 parentModelKeysOf 双键查）。
                     回填只读渲染（splitMapFrom），用户操作才走 changeMap*——老值不会被清。 */}
                 <SettingsSelect
+                  className="ruleField"
                   label="父会话 Provider"
                   value={splitMapFrom(row.from).provider}
                   busy={busy}
@@ -2384,6 +2390,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                   onChange={(next) => patch(i, "from", changeMapProvider(row.from, next))}
                 />
                 <SettingsSelect
+                  className="ruleField"
                   label="父会话模型"
                   value={splitMapFrom(row.from).model}
                   busy={busy}
@@ -2398,6 +2405,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                 />
                 <span className="model-map-arrow">→</span>
                 <SettingsSelect
+                  className="ruleField"
                   label="子代理模型"
                   value={row.to}
                   busy={busy}

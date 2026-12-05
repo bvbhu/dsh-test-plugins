@@ -2294,7 +2294,11 @@ body {
   gap: 8px;
   min-width: 0;
 }
-.model-map-line .settings-select,
+/* 2026-12-05 对齐 P4 规则行：select 直接复用 .ruleField 的 30px/12px 度量，
+ * 这里只补列宽弹性；suggestion 仍保留原有 flex 行为。 */
+.model-map-line .settings-select {
+  flex: 1 1 auto;
+}
 .model-map-line .settings-suggestion {
   flex: 1 1 auto;
   min-width: 0;
@@ -2310,10 +2314,30 @@ body {
 .model-map-empty {
   margin: 8px 0 0;
 }
-/* 子代理卡（用户 m10569 定案）：下拉下方的行为说明小字 + 卡底优先级说明。 */
+/* 子代理卡（用户 m10569 定案）：默认模型/兜底模型改成一行紧凑排布
+ * （2026-12-05 用户定案，对齐 P4 规则行 .ruleField 的 30px/12px 度量）；
+ * 完整说明放在标签 title，行尾只留一句短提示，不占下拉下方一整行。 */
+.subagent-model-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin-top: 8px;
+}
+.subagent-model-line .k {
+  flex: 0 0 128px;
+  line-height: 30px;
+  min-height: 30px;
+  white-space: nowrap;
+}
+.subagent-model-field {
+  flex: 0 1 420px;
+  width: min(100%, 420px);
+}
 .subagent-hint {
-  display: block;
-  margin-top: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
 }
 .subagent-priority {
   margin-top: 8px;

@@ -109,9 +109,13 @@ describe("设置页长标签卡片布局类", () => {
     expect(css).toContain(".binding-readonly-grid {");
     expect(css).toContain(".binding-readonly-value {");
     expect(css).toContain(".binding-unbind");
-    // 4 条 UI 测试草稿逻辑按要求保留（只进本地草稿，页面已无保存入口）。
-    expect(panelTs).toContain("private:10001");
-    expect(panelTs).toContain("group:20004");
+    // 2026-12-05 用户定案：示例数据已移除，空表如实显示为空。
+    // 原断言锁的是 4 条假绑定（private:10001 / group:20004 等），随示例一起删除。
+    // 现在守的是「不再伪造示例」：不得出现示例草稿的构造与提示文案。
+    // （历史注释里可能仍提到这些 id，所以只断言真正的代码形态，不断言注释。）
+    expect(panelTs).not.toContain("const samples: BindingDraftRow[]");
+    expect(panelTs).not.toContain("仅界面示例");
+    expect(panelTs).not.toContain("以下为 4 条测试绑定");
   });
 
   it("会话绑定只读行仍如实展示目标 / 会话 / 人设前缀（静默态照旧可见）", () => {
@@ -909,7 +913,8 @@ describe("设置页长标签卡片布局类", () => {
     expect(constantsTs).not.toContain("私聊 / 群聊多目标");
     expect(constantsTs).toContain("40034105");
     // ⚠️ 群聊绑定 / 群会话 / /绑定 一律保留：本单只收「作为通知目标」的口子。
-    expect(panelTs).toContain('route: "group:20002"');
+    // 2026-12-05 用户定案移除示例数据后，那条假 route 字面量不再存在；
+    // 改为断言「新增绑定表单仍在」（它才是这段真正要守的能力），不锁具体示例值。
     expect(panelTs).toContain("addTargetKind");
     expect(panelTs).toContain('placeholder="手工填写 openid（好友/群）"');
   });
