@@ -6,6 +6,8 @@ import { describe, expect, it } from "vitest";
 import {
   buildKeyboard,
   groupMembersUrl,
+  interactionAckBody,
+  interactionAckUrl,
   parseAttachments,
   parseGroupMembersResponse,
   parseInteractionEvent,
@@ -184,6 +186,113 @@ describe("交互事件 INTERACTION_CREATE", () => {
     expect(parseInteractionEvent({ op: 0, t: "READY", d: {} })).toBeNull();
     expect(parseInteractionEvent({ op: 0, t: "INTERACTION_CREATE", d: {} })).toBeNull(); // 缺 id
     expect(parseInteractionEvent(null)).toBeNull();
+  });
+
+  // 2026-12-05 修协议 bug：官方 INTERACTION_CREATE 的 chat_type 是**整数**
+  // （1=群聊 / 2=单聊），不是字符串。原实现只认 "group" 字符串，群交互全被
+  // 判成 private —— targetId 取成 user_openid，群点击直接走错分支。
+  it("chat_type 整数 1 = 群聊（原实现会误判成私聊）", () => {
+    const r = parseInteractionEvent({
+      op: 0,
+      t: "INTERACTION_CREATE",
+      d: {
+        id: "int-num",
+        chat_type: 1,
+        group_openid: "G-num",
+        user_openid: "U-num",
+        data: { resolved: { button_data: "/总结 x" } },
+      },
+    })!;
+    expect(r.messageType).toBe("group");
+    expect(r.targetId).toBe("G-num");
+  });
+
+  it("chat_type 整数 2 = 单聊", () => {
+    const r = parseInteractionEvent({
+      op: 0,
+      t: "INTERACTION_CREATE",
+      d: { id: "i-num2", chat_type: 2, user_openid: "U2", data: { resolved: { button_data: "/x" } } },
+    })!;
+    expect(r.messageType).toBe("private");
+    expect(r.targetId).toBe("U2");
+  });
+
+  it("scene 字段优先于 chat_type（官方新版字段 c2c/group）", () => {
+    const r = parseInteractionEvent({
+      op: 0,
+      t: "INTERACTION_CREATE",
+      d: {
+        id: "i-scene",
+        scene: "group",
+        chat_type: 2, // 故意冲突：scene 更可靠
+        group_openid: "G-scene",
+        data: { resolved: { button_data: "/x" } },
+      },
+    })!;
+    expect(r.messageType).toBe("group");
+    expect(r.targetId).toBe("G-scene");
+  });
+
+  // 2026-12-05 修协议 bug：群交互的点击人官方字段是 `group_member_openid`，
+  // 不是普通群消息里的 `member_openid`。原实现只读 member_openid → 拿不到人，
+  // 无法做「仅主人可操作」校验。
+  it("群交互点击人读 group_member_openid（原实现读 member_openid 拿不到）", () => {
+    const r = parseInteractionEvent({
+      op: 0,
+      t: "INTERACTION_CREATE",
+      d: {
+        id: "i-member",
+        chat_type: 1,
+        group_openid: "G1",
+        group_member_openid: "M1",
+        data: { resolved: { button_data: "/x" } },
+      },
+    })!;
+    expect(r.userId).toBe("M1");
+    expect(r.targetId).toBe("G1");
+  });
+
+  it("group_member_openid 缺失时回落 member_openid（兼容老字段）", () => {
+    const r = parseInteractionEvent({
+      op: 0,
+      t: "INTERACTION_CREATE",
+      d: { id: "i-old", chat_type: 1, group_openid: "G1", member_openid: "M-old", data: { resolved: { button_data: "/x" } } },
+    })!;
+    expect(r.userId).toBe("M-old");
+  });
+});
+
+// 2026-12-05 补：回调按钮（action.type=1）与交互 ACK。
+describe("回调按钮 + 交互 ACK", () => {
+  it("callback:true → action.type=1（能触发 INTERACTION_CREATE）", () => {
+    const kb = buildKeyboard([{ id: "c1", label: "允许", data: "apr:abc:allow", callback: true }]);
+    const action = kb.content.rows[0]!.buttons[0]!["action"] as Record<string, unknown>;
+    expect(action["type"]).toBe(1);
+  });
+
+  it("缺省仍是 action.type=2（不改变既有 /列表 卡片行为）", () => {
+    const kb = buildKeyboard([{ id: "c2", label: "总结", data: "/总结 x" }]);
+    const action = kb.content.rows[0]!.buttons[0]!["action"] as Record<string, unknown>;
+    expect(action["type"]).toBe(2);
+  });
+
+  it("group_id 只挂在回调按钮上（同组点击后其余变灰）", () => {
+    const kb = buildKeyboard([
+      { id: "a", label: "允许", data: "apr:1:allow", callback: true, groupId: "g-1" },
+      { id: "b", label: "拒绝", data: "apr:1:deny", callback: true, groupId: "g-1" },
+      { id: "c", label: "指令", data: "/x" },
+    ]);
+    const btns = kb.content.rows[0]!.buttons;
+    expect((btns[0]!["action"] as Record<string, unknown>)["group_id"]).toBe("g-1");
+    expect((btns[1]!["action"] as Record<string, unknown>)["group_id"]).toBe("g-1");
+    // 非回调按钮不带 group_id（官方：仅 action.type=1 有效）。
+    expect((btns[2]!["action"] as Record<string, unknown>)["group_id"]).toBeUndefined();
+  });
+
+  it("interactionAckUrl / interactionAckBody 形状", () => {
+    expect(interactionAckUrl("int-1")).toBe("https://api.bot.qq.com/interactions/int-1");
+    expect(interactionAckBody()).toEqual({ code: 0 });
+    expect(interactionAckBody(4)).toEqual({ code: 4 });
   });
 });
 

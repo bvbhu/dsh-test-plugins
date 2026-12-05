@@ -722,6 +722,23 @@ export interface QqbotButton {
    * 所以按钮必须能分行。缺省 / 同号 = 同一行（旧行为：全部按钮挤在一行）。
    */
   row?: number;
+  /**
+   * `true` = 回调按钮（官方 `action.type=1`），点击后平台发 `INTERACTION_CREATE`。
+   *
+   * 2026-12-05 修协议 bug 新增。官方两种按钮的语义完全不同：
+   * - `type=1` 回调按钮：点击 → 平台推 `INTERACTION_CREATE` 事件 → 插件 ACK 并执行。
+   *   **这是唯一可靠的回调通路**，也是「提问/授权按钮」必须用的类型。
+   * - `type=2` 指令按钮：点击 → 把 `data` 填进输入框（要 `enter=true` 才自动发送，
+   *   且官方限定「仅单聊、版本 8983+」）。**不产生 INTERACTION_CREATE**。
+   *
+   * 缺省 `false`（保持 `type=2`），以免改变既有 `/列表` 卡片行为。
+   */
+  callback?: boolean;
+  /**
+   * 同组按钮 id（仅回调按钮有效）：同组任一按钮点击后其余变灰。
+   * 官方 Button schema 的 `action.group_id`。
+   */
+  groupId?: string;
 }
 
 /**
@@ -743,6 +760,18 @@ export function buildKeyboard(buttons: readonly QqbotButton[]): {
       rowIndex.set(key, at);
       rows.push([]);
     }
+    // 按钮动作类型（2026-12-05 修协议 bug）：见 QqbotButton.callback 的注释。
+    // 原实现硬编码 `type=2`，导致按钮只能「插入文本」而不能真正回调。
+    const action: Record<string, unknown> = {
+      type: b.callback === true ? 1 : 2,
+      permission: { type: 2 },
+      data: b.data,
+      unsupport_tips: b.unsupportTips ?? "当前版本不支持该操作，请升级 QQ",
+    };
+    // `group_id` 仅对回调按钮有效：同组任一按钮点击后其余变灰（官方 Button schema）。
+    if (b.callback === true && typeof b.groupId === "string" && b.groupId !== "") {
+      action.group_id = b.groupId;
+    }
     rows[at]!.push({
       id: b.id,
       render_data: {
@@ -750,12 +779,7 @@ export function buildKeyboard(buttons: readonly QqbotButton[]): {
         visited_label: b.visitedLabel ?? b.label,
         style: b.style ?? 0,
       },
-      action: {
-        type: 2,
-        permission: { type: 2 },
-        data: b.data,
-        unsupport_tips: b.unsupportTips ?? "当前版本不支持该操作，请升级 QQ",
-      },
+      action,
     });
   }
   return { content: { rows: rows.map((buttonsInRow) => ({ buttons: buttonsInRow })) } };
@@ -772,6 +796,35 @@ export function sendWithButtonsBody(
     return { ...sendMarkdownBody(text), keyboard };
   }
   return { msg_type: 0, content: text, keyboard };
+}
+
+/**
+ * 交互事件 ACK 的 URL（2026-12-05 补，官方要求）。
+ *
+ * 出处：<https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/interactions_interaction_id.put.html>
+ * `PUT /interactions/{interaction_id}`，**同一 id 只能回应一次**（50 QPS）。
+ *
+ * ⚠️ 为什么必须 ACK：收到 `INTERACTION_CREATE` 后不回这个接口，**QQ 客户端会一直
+ * 转圈直到超时**。旧代码只订阅了事件却从不 ACK（因为按钮还是 `type=2` 不触发交互），
+ * 一旦切到回调按钮（`type=1`），不 ACK 必现转圈。
+ */
+export function interactionAckUrl(interactionId: string): string {
+  return `${QQBOT_API_BASE}/interactions/${encodeURIComponent(interactionId)}`;
+}
+
+/**
+ * 交互 ACK 的 body。`code` 语义（官方枚举）：
+ * - `0` 成功
+ * - `1` 操作失败
+ * - `2` 操作频繁
+ * - `3` 重复操作
+ * - `4` 没有权限
+ * - `5` 仅管理员可操作
+ */
+export function interactionAckBody(
+  code: 0 | 1 | 2 | 3 | 4 | 5 = 0,
+): { code: number } {
+  return { code };
 }
 
 /**
@@ -982,18 +1035,49 @@ export function parseInteractionEvent(payload: unknown): QqbotInteraction | null
   const resolved = d.data !== null && typeof d.data === "object" ? (d.data as Record<string, unknown>) : null;
   const r = resolved?.resolved !== null && typeof resolved?.resolved === "object" ? (resolved!.resolved as Record<string, unknown>) : null;
   const data = typeof r?.button_data === "string" ? r.button_data : typeof r?.button_id === "string" ? r.button_id : "";
-  const chatType = typeof d.chat_type === "string" ? d.chat_type : "";
-  const messageType: "private" | "group" = chatType === "group" ? "group" : "private";
+  // 群/私聊判定（2026-12-05 修协议 bug）：官方 `INTERACTION_CREATE` 的 `chat_type`
+  // 是**整数** `1=群聊 / 2=单聊`，不是字符串。原实现只认 `d.chat_type === "group"`，
+  // 于是所有群交互都被判成 `private` —— 群点击会被当成私聊，`targetId` 也取错。
+  //
+  // 判定优先级（从可靠到兜底）：
+  //   ① `d.scene`（官方新版字段，字符串 `c2c` | `group` | `guild`）—— 最明确；
+  //   ② `d.chat_type` 整数 1=群 / 2=单聊，兼容旧字符串 "group" / "c2c"；
+  //   ③ 字段存在性兜底：有 `group_openid` 就是群。
+  const scene = typeof d.scene === "string" ? d.scene.trim().toLowerCase() : "";
+  const chatTypeRaw = d.chat_type;
+  const chatTypeNum =
+    typeof chatTypeRaw === "number"
+      ? chatTypeRaw
+      : typeof chatTypeRaw === "string" && /^\d+$/.test(chatTypeRaw.trim())
+        ? Number(chatTypeRaw.trim())
+        : undefined;
+  const chatTypeStr = typeof chatTypeRaw === "string" ? chatTypeRaw.trim().toLowerCase() : "";
+  const isGroup =
+    scene === "group" ||
+    chatTypeNum === 1 ||
+    chatTypeStr === "group" ||
+    // 兜底：官方群交互一定带 group_openid；没有 scene/chat_type 时按它判。
+    (chatTypeNum === undefined && chatTypeStr === "" && typeof d.group_openid === "string");
+  const messageType: "private" | "group" = isGroup ? "group" : "private";
   const groupOpenId = typeof d.group_openid === "string" ? d.group_openid : "";
   const userOpenId = typeof d.user_openid === "string" ? d.user_openid : "";
   const targetId = messageType === "group" ? groupOpenId : userOpenId;
   if (targetId === "") return null;
-  const author = d.user_openid !== undefined ? undefined : d.member_openid;
-  const userId = userOpenId !== "" ? userOpenId : typeof author === "string" ? author : "";
+  // 点击人 openid（2026-12-05 修协议 bug）：群交互的点击人官方字段是
+  // **`group_member_openid`**，不是普通群消息里的 `member_openid`。原实现只读
+  // `member_openid`，群按钮点击拿不到人 → 无法做主人校验。两者都兼容。
+  const clickerOpenId =
+    userOpenId !== ""
+      ? userOpenId
+      : typeof d.group_member_openid === "string" && d.group_member_openid !== ""
+        ? d.group_member_openid
+        : typeof d.member_openid === "string"
+          ? d.member_openid
+          : "";
   return {
     id,
     data,
-    userId: userId === "" ? targetId : userId,
+    userId: clickerOpenId === "" ? targetId : clickerOpenId,
     targetId,
     messageType,
   };

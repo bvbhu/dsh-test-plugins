@@ -37,6 +37,8 @@ import {
   buildHeartbeat,
   buildIdentify,
   parseAccessTokenResponse,
+  interactionAckBody,
+  interactionAckUrl,
   parseAttachments,
   parseGatewayEvent,
   parseGroupMembersResponse,
@@ -2169,7 +2171,37 @@ export function apply(ctx: Context): void {
         // 能力拓展（用户 2026-12-01 定案）：按钮交互 INTERACTION_CREATE → 单独事件，
         // 与消息事件分开，避免下游把交互当用户发言。
         const interaction = parseInteractionEvent(obj);
-        if (interaction) emitter.emit("asOne:bot-interaction", interaction);
+        if (interaction) {
+          // 2026-12-05 补 ACK（官方硬要求）：收到 INTERACTION_CREATE 后必须
+          // `PUT /interactions/{id}` 回 `{code}`，否则 **QQ 客户端一直转圈到超时**。
+          //
+          // 为什么放在 emit 之前：ACK 只表示「平台知道我们收到了」，与业务处理结果无关。
+          // 先 ACK 再分发，即使业务逻辑慢/抛错，用户也不会看到转圈卡死。
+          // 业务侧要表达「无权限 / 重复点击」时，另行发消息说明（ACK 的 code 已固定为 0）。
+          void ackInteraction(interaction.id).catch((err: unknown) => {
+            ctx.logger?.warn?.("[as-one] 交互 ACK 失败:", err);
+          });
+          emitter.emit("asOne:bot-interaction", interaction);
+        }
+      };
+
+      /**
+       * 交互事件 ACK（2026-12-05 新增）。
+       *
+       * 官方：`PUT /interactions/{interaction_id}`，body `{code}`，同一 id 只能回应一次。
+       * 失败只 warn 不抛 —— ACK 是「让客户端停止转圈」的礼节，失败不该影响业务。
+       */
+      const ackInteraction = async (interactionId: string): Promise<void> => {
+        const token = await ensureAccessToken();
+        await fetchJson(interactionAckUrl(interactionId), {
+          method: "PUT",
+          headers: {
+            Authorization: `QQBot ${token}`,
+            "X-Union-Appid": credential.appId,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(interactionAckBody(0)),
+        });
       };
 
       const onClose = () => {
