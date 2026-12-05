@@ -688,6 +688,11 @@ export function createChannelsDomain(
         // 到期时刻（store 层 already 收口，2026-12-02 daily-banwatch 根因修复：
         // 这里传的是点击时刻，无条件覆盖会把真实领取时刻改写成点击时刻，
         // 上游 expireAt 为 null 时按改写后 claimed+24h 推 → 到期整体后移）。
+        // 落库失败原因（2026-12-05 用户定案：不能只打一行 console 就完事）。
+        // 为什么**不把 status 改成 failed**：积分已经真实入账，把成功签到判成失败
+        // 会让「全部签到」摘要出现假的「失败:CodeArts」，用户会去重试一个已成功的事。
+        // 正确做法是照常算 claimed/already，同时把「记账坏了」暴露到面板（persist_warning）。
+        let persistWarning: string | undefined;
         if (confirm && (status === "claimed" || status === "already")) {
           try {
             markCodeartsCheckin(ctx.db, acc.username, {
@@ -697,10 +702,12 @@ export function createChannelsDomain(
               already: status === "already",
             });
           } catch (err) {
-            // 记账失败不影响签到本身（积分已入账），只写日志。
+            const reason = err instanceof Error ? err.message : String(err);
+            // 记账失败不影响签到本身（积分已入账），但仍然要留日志 + 回传给面板。
             console.error(
-              `[as-one] codearts 签到时间落库失败(${acc.username}): ${err instanceof Error ? err.message : String(err)}`,
+              `[as-one] codearts 签到时间落库失败(${acc.username}): ${reason}`,
             );
+            persistWarning = reason;
           }
         }
         return {
@@ -708,6 +715,7 @@ export function createChannelsDomain(
           status,
           message: res.message,
           ...(res.credit > 0 ? { credit: res.credit } : {}),
+          ...(persistWarning === undefined ? {} : { persist_warning: persistWarning }),
         };
       } catch (err) {
         return { ...baseRow, status: "failed", message: checkinErrText(err) };

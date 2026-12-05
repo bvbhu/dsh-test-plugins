@@ -484,9 +484,13 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
   // 2026-12-01）：bot.channel.snowLuma.* 四个字段连同 bot-channel 行的托管逻辑
   // 一起下线，表里不再登记；QQ 通道改走官方机器人（bot.channel.qqbot.*）。
   // Yunzai 托管(src/bot-mhy-row.ts)。
+  // 2026-12-05 修正：默认值原指向 `D:\projects\bot\yunzai-qqbot\app`（2026-11-30 目录
+  // 迁移**之前**的老位置）。迁移后统一在 `~/.as-one/runtimes/yunzai/app`，与
+  // `src/bot-mhy-row.ts` 的 `defaultYunzaiDir()` 同口径。
+  // 说明：这里只是「缺键时的播种值」，既有安装态的库里早已存着真实路径，不受影响。
   {
     key: "bot.mhy.yunzai.dir",
-    def: "D:\\projects\\bot\\yunzai-qqbot\\app",
+    def: "C:\\Users\\Administrator\\.as-one\\runtimes\\yunzai\\app",
     kind: "str",
     label: "目录",
   },

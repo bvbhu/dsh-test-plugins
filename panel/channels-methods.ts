@@ -111,6 +111,18 @@ daily_credit?: number;
  * 第一个签上之后,后面的账号直接 `skipped`,不再打上游。
  */
 device_checked_in?: boolean;
+/**
+ * 签到成功但**记账落库失败**的原因（2026-12-05 用户定案：落库失败不能静默）。
+ *
+ * 背景：`markCodeartsCheckin` 把领取时刻写进凭据 `raw_json.checkin`，额度探针
+ * 靠它从真实领取时刻算 24h 积分到期；写失败时旧实现只 `console.error` 一行，
+ * 面板上看不出任何异常，探针只能从查询时刻粗估（误差可达一天）。
+ *
+ * 语义：`status` 仍是 `claimed`/`already`（**积分确实到账了**，不能因为记账失败
+ * 就把签到判成 failed）；本字段只是把「记账坏了」这件事暴露给面板。
+ * 出现本字段时前端应提示用户（额度到期时间可能不准）。
+ */
+persist_warning?: string;
 }
 
 
@@ -430,6 +442,17 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
           summary.errors = rows
             .filter((r) => r.status === "failed")
             .map((r) => String(r.message ?? "").slice(0, 300));
+          // 记账落库失败（2026-12-05 用户定案）：积分已到账，但凭据里的领取时刻没写进去，
+          // 额度探针只能从查询时刻粗估到期（误差可达一天）。必须在汇总里说出来，
+          // 否则用户永远不知道「额度显示不准」是记账坏了导致的。
+          const persistFailed = rows.filter(
+            (r) => typeof r.persist_warning === "string" && r.persist_warning !== "",
+          );
+          if (persistFailed.length > 0) {
+            summary.message =
+              `签到成功但 ${persistFailed.length} 个账号的领取时刻落库失败` +
+              `（额度到期时间可能不准）：${persistFailed[0]!.persist_warning!.slice(0, 200)}`;
+          }
         } catch (err) {
           summary.message = `签到失败:${err instanceof Error ? err.message : String(err)}`.slice(0, 300);
         }

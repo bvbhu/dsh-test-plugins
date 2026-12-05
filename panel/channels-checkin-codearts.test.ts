@@ -110,3 +110,88 @@ describe("CodeArts already 分支不移动领取/到期时刻", () => {
 		expect(Number(checkin["expire_at_ms"])).toBe(Number(checkin["claimed_at_ms"]) + 86_400_000);
 	});
 });
+
+// ── 落库失败不能静默（2026-12-05 用户定案）──────────────────────────────
+//
+// 背景：旧实现落库失败只 `console.error` 一行，面板上完全看不出来。后果是额度探针
+// 读不到真实领取时刻，只能从**查询时刻**粗估 24h 积分到期，误差可达一天，而用户
+// 毫无线索。
+//
+// 关键语义（别改坏）：积分**已经真实到账**，所以 `status` 必须保持 claimed/already，
+// 绝不能因为「记账坏了」就把成功签到判成 failed —— 那会让用户去重试一件已完成的事。
+// 只把原因挂到 `persist_warning` 上，由汇总文案提示。
+describe("CodeArts 签到落库失败要可见", () => {
+	it("落库抛错 → status 仍是 claimed，且带 persist_warning（积分已到账不能判失败）", async () => {
+		let credentialsBroken = false;
+		const ctx = {
+			db: {
+				credential: {
+					get: () => ({ provider: "codearts", username: "u", raw_json: JSON.stringify({ accessKey: "ak", secretKey: "sk" }) }),
+					// 模拟写库抛错（磁盘满 / 库锁 / schema 漂移）
+					update: () => {
+						credentialsBroken = true;
+						throw new Error("database is locked");
+					},
+				},
+				setting: { get: () => null },
+			},
+			registry: {
+				getProvider: () => ({ protocol: "codearts", baseUrl: null }),
+				getAccount: () => null,
+				listProviders: () => [],
+			},
+			vault: {
+				list: async () => [
+					{ provider: "codearts", username: "u", raw: { accessKey: "ak", secretKey: "sk" } },
+				],
+				secret: async () => "sk",
+			},
+		} as unknown as PanelContext;
+
+		const domain = makeDomain(ctx);
+		const { codeartsIdeCheckin } = await import("@as-one/core/src/connectors/codearts-ide.js");
+		(codeartsIdeCheckin as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+			ok: true,
+			code: 0,
+			already: false,
+			credit: 100,
+			expireAt: null,
+			message: "领取成功",
+		});
+
+		// console.error 会打一行（保留现场），这里静音避免污染测试输出。
+		const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			const res = await domain.methods.checkinClaim("codearts", true);
+			const row = ((res.accounts ?? []) as unknown as Array<Record<string, unknown>>)[0];
+			expect(credentialsBroken).toBe(true);
+			// 核心断言 1：签到本身算成功（积分确实领到了）
+			expect(row?.["status"]).toBe("claimed");
+			expect(row?.["credit"]).toBe(100);
+			// 核心断言 2：记账坏了必须暴露出来
+			expect(String(row?.["persist_warning"] ?? "")).toContain("database is locked");
+			// 核心断言 3：现场仍然要留日志
+			expect(spy).toHaveBeenCalled();
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	it("落库成功 → 不带 persist_warning（不能误报）", async () => {
+		const { ctx } = makeCtx(null);
+		const domain = makeDomain(ctx);
+		const { codeartsIdeCheckin } = await import("@as-one/core/src/connectors/codearts-ide.js");
+		(codeartsIdeCheckin as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+			ok: true,
+			code: 0,
+			already: false,
+			credit: 100,
+			expireAt: null,
+			message: "领取成功",
+		});
+		const res = await domain.methods.checkinClaim("codearts", true);
+		const row = ((res.accounts ?? []) as unknown as Array<Record<string, unknown>>)[0];
+		expect(row?.["status"]).toBe("claimed");
+		expect("persist_warning" in (row ?? {})).toBe(false);
+	});
+});

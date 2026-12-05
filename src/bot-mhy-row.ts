@@ -47,6 +47,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { connect as netConnect } from "node:net";
 import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ChildProcess } from "node:child_process";
@@ -63,8 +64,27 @@ export const name = "@bvbhu/as-one/bot-mhy";
 // 删 schema 即解决；asOneMhySettings 已随 volatile Config 一并删除）。
 export const inject = ["asOneBotChannel", "asOneCore"];
 
-/** Yunzai app 目录（trss-yunzai 3.1.3，可裸跑 `node app.js`）。 */
-const DEFAULT_YUNZAI_DIR = "D:\\projects\\bot\\yunzai-qqbot\\app";
+/**
+ * Yunzai app 目录（trss-yunzai 3.1.3，可裸跑 `node app.js`）。
+ *
+ * 2026-12-05 修正：原默认值指向 `D:\projects\bot\yunzai-qqbot\app`，那是 2026-11-30
+ * 目录迁移**之前**的老位置。迁移后运行目录统一在 `~/.as-one/runtimes/` 下（见
+ * AGENTS.md「迁移 SnowLuma / Yunzai 运行目录」），实测库里的值也已经是新路径。
+ * 默认值留在老路径上的风险：一旦 `bot.mhy.yunzai.dir` 被清空或换新机器，
+ * 会指向一个不再维护的老目录，签到静默失效。
+ *
+ * ⚠️ 不能 import `bot-bindings.ts` 的 `asOneHome()` —— 两个都是行文件，arch R1
+ * 禁止行间互 import。这里把同一套口径（`AS_ONE_HOME` 环境变量优先，否则
+ * `~/.as-one`）就地展开，并用 `join` 拼，用户搬数据目录时仍能跟随。
+ */
+function defaultYunzaiDir(env: NodeJS.ProcessEnv = process.env): string {
+  const override = String(env["AS_ONE_HOME"] ?? "").trim();
+  const home = override !== "" ? override : join(homedir(), ".as-one");
+  return join(home, "runtimes", "yunzai", "app");
+}
+const DEFAULT_YUNZAI_DIR = defaultYunzaiDir();
+/** 测试用：把默认真值露出来，避免测试里再写一份拼路径逻辑走样。 */
+export { defaultYunzaiDir };
 /** server.yaml 缺 port 时的兜底端口（trss-yunzai 默认 2536）。 */
 const DEFAULT_YUNZAI_PORT = 2536;
 /** 心跳间隔缺省 60s。 */

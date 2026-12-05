@@ -36,6 +36,10 @@ import {
   type CompactTriggerCompaction,
 } from "./compact-trigger.js";
 import { rerouteSettingsFrom } from "./reroute.js";
+// 2026-12-05 用户定案：mhybot 只保留米签到、不提供聊天，`asone-chat` 插件已归档，
+// `panel-runtime.json` 没有消费者 → 下面这组导入暂时不用（写入点在下方 large 注释块里）。
+// 保留 import 而不删，是为了恢复那段代码时一行都不用改；`panel-runtime.ts` 模块本身也保持原样。
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
 import {
   buildPanelRuntime,
   readBotApiToken,
@@ -258,37 +262,49 @@ export function apply(ctx: Context): void {
       );
 
       /**
-       * 面板运行坐标落盘（用户 2026-12-01 定案 batch3 §C1）：
-       * yunzai 侧的 asone-chat 插件跨进程，只能靠这个文件找到聊天接口。
-       * 地址拿不到 → baseUrl=null + warn（不猜端口），插件侧会回落自己的配置。
+       * 面板运行坐标落盘（用户 2026-12-01 定案 batch3 §C1）—— **2026-12-05 起停用**。
+       *
+       * 原用途：yunzai 侧的 `asone-chat` 插件跨进程，靠 `panel-runtime.json` 找到
+       * 面板聊天接口。
+       *
+       * 为什么停用（用户 2026-12-05 定案）：mhybot 只保留米游社签到，**不再提供
+       * 聊天服务**，`asone-chat` 插件已从运行目录移除并归档到
+       * `D:\projects\bot\asone-chat-archive\`。没有消费者再读这个文件，继续写只会
+       * 每次启动多落一个孤儿文件。
+       *
+       * 保留代码（注释而非删除）的理由：将来若重新需要跨进程暴露面板坐标，这段是
+       * 现成的正确实现（`resolvePanelBaseUrlFromHost` 的三路兜底 + 不猜端口）。
+       * 恢复时取消注释即可，`panel-runtime.ts` 模块本身保持原样。
+       *
+       * ⚠️ 恢复前先确认 `panel-runtime.json` 的**读取方**确实回来了，否则写它没有意义。
        */
-      try {
-        const host = ctx as unknown as {
-          webApp?: { getAdvertisedUrl?: () => string | null };
-          webServer?: {
-            getOrigin?: () => string | null;
-            address?: () => { address?: string | null; port?: number | string | null } | null;
-          };
-        };
-        const baseUrl = resolvePanelBaseUrlFromHost({
-          webAppUrl: host.webApp?.getAdvertisedUrl?.() ?? undefined,
-          webServerOrigin: host.webServer?.getOrigin?.bind(host.webServer),
-          webServerAddress: host.webServer?.address?.bind(host.webServer),
-          env: process.env,
-        });
-        const coords = buildPanelRuntime({ baseUrl, token: readBotApiToken(runtime.getSetting) });
-        const result = writePanelRuntimeIfChanged(coords, { logger: ctx.logger });
-        if (baseUrl === null) {
-          ctx.logger?.warn?.(
-            "[as-one] 拿不到面板地址（webServer/webApp 未提供），panel-runtime.json 的 baseUrl 写为 null；" +
-              "yunzai 侧将回落自己的配置",
-          );
-        } else if (result.written) {
-          ctx.logger?.info?.(`[as-one] 面板运行坐标已写入：${baseUrl}`);
-        }
-      } catch (err) {
-        ctx.logger?.warn?.("[as-one] 面板运行坐标写入跳过:", err);
-      }
+      // try {
+      //   const host = ctx as unknown as {
+      //     webApp?: { getAdvertisedUrl?: () => string | null };
+      //     webServer?: {
+      //       getOrigin?: () => string | null;
+      //       address?: () => { address?: string | null; port?: number | string | null } | null;
+      //     };
+      //   };
+      //   const baseUrl = resolvePanelBaseUrlFromHost({
+      //     webAppUrl: host.webApp?.getAdvertisedUrl?.() ?? undefined,
+      //     webServerOrigin: host.webServer?.getOrigin?.bind(host.webServer),
+      //     webServerAddress: host.webServer?.address?.bind(host.webServer),
+      //     env: process.env,
+      //   });
+      //   const coords = buildPanelRuntime({ baseUrl, token: readBotApiToken(runtime.getSetting) });
+      //   const result = writePanelRuntimeIfChanged(coords, { logger: ctx.logger });
+      //   if (baseUrl === null) {
+      //     ctx.logger?.warn?.(
+      //       "[as-one] 拿不到面板地址（webServer/webApp 未提供），panel-runtime.json 的 baseUrl 写为 null；" +
+      //         "yunzai 侧将回落自己的配置",
+      //     );
+      //   } else if (result.written) {
+      //     ctx.logger?.info?.(`[as-one] 面板运行坐标已写入：${baseUrl}`);
+      //   }
+      // } catch (err) {
+      //   ctx.logger?.warn?.("[as-one] 面板运行坐标写入跳过:", err);
+      // }
 
       return () => {
         // 逆注册顺序:压缩 → 面板路由（子 fiber 销毁时摘 adapter）。

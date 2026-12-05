@@ -253,15 +253,6 @@ function bindingsFingerprint(): string {
   }
 }
 
-/**
- * 自定义菜单上次写成功时的指纹（task-102 G 项）。
- * 纯 bot_setting 键，不进 panel/constants.ts 的可见设置项（开发者侧记账，不面向用户）。
- *
- * task-115：菜单写入已移除，本键只作为历史遗留保留（不再读写），删掉它会让既有安装态
- * 留下一个无主键 —— 无害，故不动。
- */
-const MENU_FP_SETTING_KEY = "bot.menu.fingerprint";
-
 /** 绑定表投影（给面板/菜单派生用；读不到当空表，不抛）。 */
 function panelBindings(): Array<{ route: string; session: string }> {
   try {
