@@ -53,6 +53,22 @@ export interface ResolvedModel {
   provider: string | undefined;
   model: string | undefined;
   source: "arguments" | "parent-map" | "agent.model" | "default" | "fallback";
+  /**
+   * **容量查询专用的**模型引用（2026-12-05 用户定案修正）。
+   *
+   * 为什么需要它：并发上限的口径是「逻辑模型的容量 = 所有成员容量之和」
+   * （用户 2026-11 定案，见 {@link SubagentCapOf} 注释）。但 `provider/model`
+   * 必须解析成**真实路由**才能注入/调度 —— 一旦把逻辑名 `auto` 提前解析成
+   * `mrouter/deepseek-v4-1-flash` 这种链上第一条，`capOf` 就只能看到**单个成员**
+   * 的容量（实测 2），而不是 11 个成员之和（几十）。
+   *
+   * 实测后果：主会话（`deepseek-flash`）占 1、子代理占 2，报 `3/2` 拒绝创建 ——
+   * 用户明确否决这个行为（「理论并发上限很高，逻辑模型并发是所有成员相加」）。
+   *
+   * 所以：`provider/model` 走真实路由（注入/调度用），本字段保留**逻辑模型名**
+   * （容量计算用）。缺省时容量计算回落 `provider/model`。
+   */
+  capacityRef?: { provider: string | undefined; model: string | undefined };
 }
 
 /** 逻辑模型名 → 一个具体运行成员（由装配层用 scheduler.chain 解析）。 */
@@ -160,7 +176,15 @@ export function applyModelMapFromParent(
     return null;
   }
   if (inject) exec.arguments = withModel(exec.arguments, ref);
-  return { provider: ref.provider, model: ref.model, source: "parent-map" };
+  return {
+    provider: ref.provider,
+    model: ref.model,
+    source: "parent-map",
+    // 容量按**逻辑模型名**算（所有成员之和），不能塌缩到链上第一条真实路由。
+    // `as-one` 是宿主唯一认识的 provider（`src/llm-adapter.ts:64 AS_ONE_PROVIDER`）；
+    // 这里内联字面量而不 import —— 本文件是纯逻辑组件，不依赖适配器模块。
+    capacityRef: { provider: "as-one", model: target },
+  };
 }
 
 /**
@@ -189,7 +213,14 @@ export function applyDefaultModel(
     : (opts.resolveLogical?.(raw) ?? null);
   if (ref === null) return null;
   if (inject) exec.arguments = withModel(exec.arguments, ref);
-  return { provider: ref.provider, model: ref.model, source: "default" };
+  return {
+    provider: ref.provider,
+    model: ref.model,
+    source: "default",
+    // 与 `applyModelMapFromParent` 同口径：裸逻辑名时容量按逻辑模型算（成员之和）。
+    // 若 `raw` 本身带斜杠（`provider/model` 真实路由），容量就按该路由算，不设 capacityRef。
+    ...(raw.includes("/") ? {} : { capacityRef: { provider: "as-one", model: raw } }),
+  };
 }
 
 /** 请求期兜底：设置在 `subagent.fallback_model` 的逻辑模型名。 */
@@ -234,6 +265,13 @@ export function resolveModel(exec: {
 }
 
 function display(resolved: ResolvedModel): string {
+  // 报错文案用**容量口径**的名字（逻辑模型名），因为那是用户配置里认得的名字，
+  // 也是真正被算满的那个维度。`auto` 比 `mrouter/deepseek-v4-1-flash` 有用得多。
+  const ref = resolved.capacityRef;
+  if (ref !== undefined) {
+    if (ref.model === undefined) return "当前模型";
+    return ref.provider !== undefined ? `${ref.provider}/${ref.model}` : ref.model;
+  }
   if (resolved.model === undefined) return "当前模型";
   return resolved.provider !== undefined
     ? `${resolved.provider}/${resolved.model}`
@@ -309,23 +347,36 @@ export function applySubagentLimit(
     const injected = applyModelMapFromParent(e, effectiveOptions, false)
       ?? applyDefaultModel(e, effectiveOptions, false);
     const resolved = injected ?? resolveModel(e);
+    // 容量口径（2026-12-05 用户定案修正）：
+    //   容量/占用一律按 `capacityRef`（逻辑模型名，如 `as-one/auto`）算，
+    //   而不是按 `resolved.provider/model`（那可能是链上第一条真实路由，容量只有 2）。
+    //
+    // 用户定案原话：「理论并发上限很高（逻辑模型并发是所有成员相加）」。
+    // 原实现把 `auto` 提前解析成 `mrouter/deepseek-v4-1-flash`，导致：
+    //   - capOf 只看到单个成员容量（2），不是 11 个成员之和；
+    //   - usage 用 `mrouter/xxx` 去匹配 ledger 里的真实租约，主会话占用被算进来，
+    //     于是主会话 1 + 子代理 2 = `3/2` 直接拒绝创建。
+    // 现在 `capacityRef` 让两条口径各归各位：注入/调度用真实路由，容量用逻辑名。
+    const capProvider = resolved.capacityRef?.provider ?? resolved.provider;
+    const capModel = resolved.capacityRef?.model ?? resolved.model;
     // 限制 = 该模型的总并发容量(启用凭据数 × 每凭据并发;逻辑模型取成员之和)。
     // 查不到容量 → 不拦截(没有并发信息就不该凭猜测拦人)。
-    const limit = capOf(resolved.provider, resolved.model);
+    const limit = capOf(capProvider, capModel);
     if (limit === null) return next();
 
     // 占用口径统一为「该模型上所有在途」—— 主会话对同一模型的占用也算在内,
     // 因为它同样消耗模型的并发名额(不再有「主会话是否计入」这个设置项)。
-    const used = capacity.usage(resolved.provider, resolved.model);
+    const used = capacity.usage(capProvider, capModel);
     if (used >= limit) throw limitError(resolved, used, limit);
 
-    // 放行：预留一个名额。
+    // 放行：预留一个名额。预留也用容量口径的 key，与 usage 对称，
+    // 否则 pending 记在真实路由上、查询却查逻辑名，同样对不上。
     const reservation: Reservation = {
-      provider: resolved.provider,
-      model: resolved.model,
+      provider: capProvider,
+      model: capModel,
       state: "open",
     };
-    capacity.reserve(resolved.provider, resolved.model);
+    capacity.reserve(capProvider, capModel);
 
     try {
       return await startContext.run(reservation, next);

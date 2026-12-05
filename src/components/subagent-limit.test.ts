@@ -78,7 +78,13 @@ describe("applyDefaultModel", () => {
   it("没有显式模型时注入逻辑模型解析出的真实模型", () => {
     const exec = execWith({});
     const r = applyDefaultModel(exec, { getSetting: settings({ "subagent.default_model": "deepseek-flash" }), resolveLogical });
-    expect(r).toEqual({ provider: "trae", model: "deepseek-v4.1-flash", source: "default" });
+    expect(r).toEqual({
+      provider: "trae",
+      model: "deepseek-v4.1-flash",
+      source: "default",
+      // `deepseek-flash` 也是裸逻辑名 → 容量按 `as-one/deepseek-flash` 算。
+      capacityRef: { provider: "as-one", model: "deepseek-flash" },
+    });
     expect(exec.arguments).toMatchObject({ provider: "trae", model: "deepseek-v4.1-flash" });
   });
 
@@ -113,7 +119,13 @@ describe("冻结参数（宿主真实形态）不得抛 Cannot add property", ()
       getSetting: settings({ "subagent.model_map": '[{"from":"deepseek-flash","to":"auto"}]' }),
       resolveLogical,
     });
-    expect(r).toEqual({ provider: "trae", model: "deepseek-v4.1-flash", source: "parent-map" });
+    expect(r).toEqual({
+      provider: "trae",
+      model: "deepseek-v4.1-flash",
+      source: "parent-map",
+      // 逻辑名 `auto` → 真实路由用于注入，但容量口径保留逻辑名（成员之和）。
+      capacityRef: { provider: "as-one", model: "auto" },
+    });
     // 回写：必须是新对象，工具实体读的正是 exec.arguments（pipeline.ts:280）。
     expect(exec.arguments).not.toBe(frozen);
     expect(exec.arguments).toMatchObject({
@@ -133,7 +145,13 @@ describe("冻结参数（宿主真实形态）不得抛 Cannot add property", ()
       getSetting: settings({ "subagent.default_model": "auto" }),
       resolveLogical,
     });
-    expect(r).toEqual({ provider: "trae", model: "deepseek-v4.1-flash", source: "default" });
+    expect(r).toEqual({
+      provider: "trae",
+      model: "deepseek-v4.1-flash",
+      source: "default",
+      // `default_model` 是裸逻辑名 → 容量按 `as-one/auto` 算（成员之和）。
+      capacityRef: { provider: "as-one", model: "auto" },
+    });
     expect(exec.arguments).not.toBe(frozen);
     expect(exec.arguments).toMatchObject({ provider: "trae", model: "deepseek-v4.1-flash" });
     expect(frozen).not.toHaveProperty("provider");
@@ -247,18 +265,21 @@ describe("创建期只解析不回写（用户 m22777 定案）", () => {
     expect(exec.arguments).not.toHaveProperty("model");
   });
 
-  it("映射命中时容量仍按目标模型查（拦住绕开并发上限的路）", async () => {
+  it("映射命中时容量按**逻辑模型名**查，不塌缩到链上第一条真实路由", async () => {
     const limit = mountLimit({
       getSetting: settings({ "subagent.model_map": '[{"from":"deepseek-flash","to":"auto"}]' }),
       resolveLogical,
     });
     const exec = { name: "subagent", arguments: { prompt: "x" }, agent: { model: { current: () => ({ provider: "as-one", model: "deepseek-flash" }) } } };
     await limit.fire(exec);
-    // 目标是 auto → 真实路由 trae/deepseek-v4.1-flash，必须按它查容量。
-    expect(limit.capQueries).toEqual(["trae/deepseek-v4.1-flash"]);
+    // 用户 2026-12-05 定案：「理论并发上限很高（逻辑模型并发是所有成员相加）」。
+    // 所以容量必须查 `as-one/auto`（逻辑名 → capOf 求和 11 个成员），
+    // **不是** `trae/deepseek-v4.1-flash`（链上第一条，容量只有 2）。
+    // 旧断言锁的是错误行为，已按定案改正。
+    expect(limit.capQueries).toEqual(["as-one/auto"]);
   });
 
-  it("default_model 命中时同样不回写", async () => {
+  it("default_model 命中时同样不回写，容量按逻辑模型名查", async () => {
     const limit = mountLimit({
       getSetting: settings({ "subagent.default_model": "auto" }),
       resolveLogical,
@@ -266,7 +287,7 @@ describe("创建期只解析不回写（用户 m22777 定案）", () => {
     const exec = { name: "subagent", arguments: { prompt: "y" } };
     await limit.fire(exec);
     expect(exec.arguments).toEqual({ prompt: "y" });
-    expect(limit.capQueries).toEqual(["trae/deepseek-v4.1-flash"]);
+    expect(limit.capQueries).toEqual(["as-one/auto"]);
   });
 
   it("父会话不在映射表里：既不回写，容量按父会话模型算", async () => {
@@ -348,5 +369,94 @@ describe("并发名额必须归还（防槽位泄漏）", () => {
     }
     // 若泄漏，第 4 次就会因 3/3 被 ABORTED 拦下。
     await expect(h.fire(exec, () => ({ ok: true }))).resolves.toBeDefined();
+  });
+});
+
+// ── 容量口径：逻辑模型按成员之和，主会话不挤占子代理名额 ──────────────────
+//
+// 用户 2026-12-05 定案：「理论并发上限很高（逻辑模型并发是所有成员相加）」。
+//
+// 原实现把映射目标 `auto` 用 `scheduler.chain("auto")[0]` 解析成链上第一条真实路由
+// （`mrouter/deepseek-v4-1-flash`），于是：
+//   1. `capOf` 只看到**单个成员**的容量（实测 2），不是 11 个成员之和；
+//   2. `usage` 用那条真实路由去匹配 ledger，主会话（`deepseek-flash` 也跑在这条链上）
+//      的占用被算进来 → 主会话 1 + 子代理 2 = 报 `3/2` 拒绝创建。
+//
+// 现在 `capacityRef` 让两条口径各归各位：注入/调度用真实路由，容量用逻辑名。
+describe("容量按逻辑模型算（主会话不挤占子代理名额）", () => {
+  const settings = (table: Record<string, string>) => (key: string) => table[key] ?? null;
+  const resolveLogical = (name: string) =>
+    name === "auto" ? { provider: "trae", model: "deepseek-v4.1-flash" } : null;
+
+  function mount() {
+    const listeners = new Map<string, (payload: unknown, next: () => unknown) => unknown>();
+    const ctx = {
+      on(event: string, listener: (payload: unknown, next: () => unknown) => unknown) {
+        listeners.set(event, listener);
+      },
+      logger: { warn() {} },
+    };
+    const usage = new Map<string, number>();
+    const capacity = {
+      usage: (provider?: string, model?: string) => usage.get(`${provider}/${model}`) ?? 0,
+      reserve: (provider?: string, model?: string) => {
+        const k = `${provider}/${model}`;
+        usage.set(k, (usage.get(k) ?? 0) + 1);
+      },
+      unreserve: (provider?: string, model?: string) => {
+        const k = `${provider}/${model}`;
+        usage.set(k, Math.max(0, (usage.get(k) ?? 0) - 1));
+      },
+      reset: () => usage.clear(),
+    } as unknown as Parameters<typeof applySubagentLimit>[1];
+    const capQueries: string[] = [];
+    // 模拟真实 capOf：逻辑名 `auto` → 11 个成员之和（给个大数）；真实路由 → 只有 2。
+    const capOf = (provider?: string, model?: string) => {
+      capQueries.push(`${provider}/${model}`);
+      if (model === "auto") return 30;
+      return 2;
+    };
+    applySubagentLimit(ctx as never, capacity, capOf, {
+      getSetting: settings({ "subagent.model_map": '[{"from":"deepseek-flash","to":"auto"}]' }),
+      resolveLogical,
+    });
+    return {
+      capQueries,
+      usage,
+      fire: (exec: unknown, next: () => unknown) => {
+        const listener = listeners.get("tools/execute");
+        if (listener === undefined) throw new Error("tools/execute 监听器未注册");
+        return listener(exec, next);
+      },
+    };
+  }
+
+  const exec = {
+    name: "subagent",
+    arguments: { prompt: "x" },
+    agent: { model: { current: () => ({ provider: "as-one", model: "deepseek-flash" }) } },
+  };
+
+  it("映射到 auto → capOf 收到的是 `as-one/auto`，不是链上第一条真实路由", async () => {
+    const h = mount();
+    await h.fire(exec, () => ({ ok: true }));
+    expect(h.capQueries).toEqual(["as-one/auto"]);
+  });
+
+  it("上限按逻辑模型算（30），连续 5 次创建都不会被 2 卡住", async () => {
+    const h = mount();
+    // 若按真实路由算（limit=2），第 3 次就会报 3/2 被拒。
+    for (let i = 0; i < 5; i++) {
+      await expect(h.fire(exec, () => ({ ok: true }))).resolves.toBeDefined();
+    }
+  });
+
+  it("主会话跑在同一条真实路由上，不占用子代理的逻辑模型名额", async () => {
+    const h = mount();
+    // 模拟主会话在 ledger 里占着 `trae/deepseek-v4.1-flash`（ledger 记真实路由）。
+    // 子代理查的是 `as-one/auto`，两者不匹配 → 主会话占用不计入。
+    h.usage.set("trae/deepseek-v4.1-flash", 1);
+    await expect(h.fire(exec, () => ({ ok: true }))).resolves.toBeDefined();
+    expect(h.capQueries).toEqual(["as-one/auto"]);
   });
 });

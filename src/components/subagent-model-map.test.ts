@@ -141,6 +141,8 @@ describe("applyModelMapFromParent 四层优先级", () => {
       provider: "p",
       model: "fast-real",
       source: "parent-map",
+      // 注入用真实路由，容量口径保留逻辑名 `fast`（成员之和）。
+      capacityRef: { provider: "as-one", model: "fast" },
     });
     expect(exec.arguments).toMatchObject({ provider: "p", model: "fast-real" });
   });
@@ -213,7 +215,7 @@ describe("applySubagentLimit 集成四层顺序", () => {
   it("映射命中优先于 default_model，且按最终模型查并发", async () => {
     const { host, getHandler } = collect();
     const capOf = vi.fn((provider?: string, model?: string) =>
-      provider === "p" && model === "fast-real" ? 1 : null,
+      provider === "as-one" && model === "fast" ? 1 : null,
     );
     const capacity = {
       usage: vi.fn(() => 0),
@@ -244,7 +246,9 @@ describe("applySubagentLimit 集成四层顺序", () => {
     // 这里断言「原参数一字未动」，同时断言容量仍按**目标模型**查（拦截口径不能偏）。
     expect(exec.arguments).toEqual({});
     expect(toolInput).toBe(exec.arguments);
-    expect(capOf).toHaveBeenCalledWith("p", "fast-real");
+    // 2026-12-05 用户定案：容量按**逻辑模型名**算（成员之和），不塌缩到链上第一条。
+    // 映射目标是裸逻辑名 `fast` → 容量查 `as-one/fast`，由 capOf 求和所有成员。
+    expect(capOf).toHaveBeenCalledWith("as-one", "fast");
   });
 
   it("映射未命中时 default_model 生效（层③）", async () => {
