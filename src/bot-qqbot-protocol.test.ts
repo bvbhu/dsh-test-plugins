@@ -522,6 +522,43 @@ describe("parseSceneExt：message_scene.ext → 开关投影（task-102）", () 
     expect("switches" in plain).toBe(false);
     expect("notify" in plain).toBe(false);
   });
+
+  // 2026-12-05 修「能开不能关」：官方文档（PUT /v2/menu 的 Switch 表）写明
+  // 「用户切换开关状态后会发送一条消息」，打开带 `switch_id=1`、**关闭不携带**。
+  // 所以关闭也是一条消息，只是正文为空（QQ 客户端不允许发空消息）且 ext 里没那个键。
+  // 原实现只认 ext 里的键，把关闭动作当普通消息丢了 → 点了没回执、关不掉。
+  it("parseGatewayEvent：关闭开关（空正文 + 无附件 + 单聊 + ext 无开关键）也识别为开关事件", () => {
+    const off = parseGatewayEvent({
+      op: 0,
+      t: "C2C_MESSAGE_CREATE",
+      d: { content: "", author: { user_openid: "U1" }, message_scene: { ext: "msg_idx=7" } },
+    })!;
+    // 关键：帧上必须带 switches（空数组）+ notify=false，调用方据此进开关处理分支。
+    expect(off.switches).toEqual([]);
+    expect(off.notify).toBe(false);
+  });
+
+  it("parseGatewayEvent：空正文但有附件 → 不是开关关闭（纯图片消息）", () => {
+    const img = parseGatewayEvent({
+      op: 0,
+      t: "C2C_MESSAGE_CREATE",
+      d: {
+        content: "",
+        author: { user_openid: "U1" },
+        attachments: [{ url: "https://cdn/a.png", content_type: "image/png", filename: "a.png" }],
+      },
+    })!;
+    expect("switches" in img).toBe(false);
+  });
+
+  it("parseGatewayEvent：群聊空正文不当作开关关闭（群不参与通知推送）", () => {
+    const grp = parseGatewayEvent({
+      op: 0,
+      t: "GROUP_AT_MESSAGE_CREATE",
+      d: { content: "", author: { member_openid: "M1" }, group_openid: "G1" },
+    })!;
+    expect("switches" in grp).toBe(false);
+  });
 });
 
 // ---------------------------------------------------------------------------

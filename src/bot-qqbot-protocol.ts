@@ -452,16 +452,36 @@ export function parseGatewayEvent(payload: unknown, opts?: ParseGatewayOptions):
   // msg_elements，quotedText 恒空 —— /总结 只能总结绑定会话。这里解析出来，
   // **字段出现即表示引用了别人**（空串 = 引用了但没读到正文，回执据此自证）。
   const quote = parseQuoted(d);
-  // 自定义菜单 switch 回传（task-102 G 项）：官方只在「开启」时带 `notify=1`，
-  // 关闭不携带。`menuSwitch` 用来把「本次是菜单开关动作」与「普通消息没带该键」区分开。
+  // 自定义菜单 switch 回传（task-102 G 项；2026-12-05 修「关不掉」缺陷）。
+  //
+  // 官方文档（PUT /v2/menu 的 Switch 表）原文：**用户切换开关状态后会发送一条消息**，
+  // 打开时 ext 带 `<switch_id>=1`，**关闭后不会携带这个标识**。
+  // 也就是说：开和关**都会发消息**，区别只在 ext 里有没有那个键。
+  //
+  // 原实现把 `isSwitchEvent` 定义为「ext 里出现 notify=1」，于是关闭动作被当成
+  // 普通消息丢掉（`handleMenuSwitch` 首行 `frame.switches === undefined` 直接 return），
+  // 表现就是「能开不能关、点了没回执」。注释写着「调用方要结合 isSwitchEvent 区分」，
+  // 但实现做不到 —— 这是注释与实现自相矛盾。
+  //
+  // 关闭事件的识别依据（按可靠性排序）：
+  //   ① ext 里出现本插件登记的 switch 键 → 一定是开关动作（开）；
+  //   ② **正文为空 + 无附件 + 单聊** → 只能是开关动作（关）。
+  //      依据：QQ 客户端不允许发送空消息；纯图片/表情消息一定带 attachments 或
+  //      content 里的 face 标签，所以这两个条件一起把「真空正文」圈定得很窄。
   const scene = parseSceneExt(d.message_scene);
+  const emptyBodySwitchOff =
+    p.t === "C2C_MESSAGE_CREATE" &&
+    content === "" &&
+    attachments.length === 0 &&
+    scene.switches.length === 0;
+  const isSwitchEvent = scene.isSwitchEvent || emptyBodySwitchOff;
   const extras = {
     ...(attachments.length > 0 ? { attachments } : {}),
     ...(messageId !== undefined ? { messageId } : {}),
     ...(quote.quoted ? { quotedText: quote.text } : {}),
     ...(quote.userId !== "" ? { quotedUserId: quote.userId } : {}),
     // 开关事件才带这两项，避免给所有帧塞无意义字段。
-    ...(scene.isSwitchEvent ? { switches: scene.switches, notify: scene.notify } : {}),
+    ...(isSwitchEvent ? { switches: scene.switches, notify: scene.notify } : {}),
   };
 
   if (p.t === "C2C_MESSAGE_CREATE") {

@@ -80,8 +80,10 @@ async function fetchToken() {
     body: JSON.stringify({ appId, clientSecret: secret }),
   });
   const body = await resp.json();
-  const token = body?.accessToken;
-  if (typeof token !== "string" || token === "") {
+  // ⚠️ 字段名是**下划线** `access_token`（官方 `getAppAccessToken` 响应形状），
+  // 不是驼峰。这里与 `src/bot-qqbot-protocol.ts:532 parseAccessTokenResponse` 保持一致。
+  const token = typeof body?.access_token === "string" ? body.access_token : "";
+  if (token === "") {
     console.error(`✗ 换 access_token 失败：${JSON.stringify({ code: body?.code ?? resp.status })}`);
     process.exit(2);
   }
