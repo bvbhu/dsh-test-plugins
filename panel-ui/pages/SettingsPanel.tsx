@@ -905,9 +905,11 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     setSessionTitles(next);
   }
 
-  /** 绑定表读取（只读展示；失败只在卡内提示）。用户 2026-12-01 批 2 定案：
-   *  4 条 UI 测试草稿保留（绑定区仍要先能看到行长什么样），但它们只进本地草稿、
-   *  页面已无保存入口，因此不会再落盘。 */
+  /** 绑定表读取（只读展示；失败只在卡内提示）。
+   *
+   *  2026-12-05 用户定案：**移除示例数据**。原来表为空时会填 3–4 条假绑定
+   *  （`private:10001` 之类）只供预览行长，但用户看到的是"目标是 —、会话是（静默，不路由）"
+   *  这种无意义占位，反而分不清真绑定和假数据。现在空表就显示空表。 */
   async function loadBindings(): Promise<void> {
     try {
       const r = await rendererApi.getBotBindings();
@@ -919,16 +921,9 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
         void loadSessionTitles(realRows);
         return;
       }
-      // 用户 2026-12-01 定案：绑定区重做前先填 3–4 条测试数据供查看。
-      // 只进 UI 草稿（未写 bot-bindings.json）；页面已只读，不会再保存。
-      const samples: BindingDraftRow[] = [
-        { route: "private:10001", session: "", wakeWords: [], schedule: null },
-        { route: "group:20002", session: "", wakeWords: [], schedule: null },
-        { route: "private:10003", session: "", wakeWords: [], schedule: null },
-        { route: "group:20004", session: "", wakeWords: [], schedule: null },
-      ];
-      setBindingsDraft(samples);
-      setBindingsMsg("以下为 4 条测试绑定（仅界面示例，未写入 bot-bindings.json）。");
+      // 空表：如实显示空，不再塞示例行。
+      setBindingsDraft([]);
+      setBindingsMsg("");
     } catch (e) {
       setBindingsMsg(`读取绑定表失败:${errText(e)}`);
     }
