@@ -12,8 +12,9 @@
 
 import { buildSubagentModelRoutes, subagentModelDepsOf } from "./subagent-model-api.js";
 import { applySubagentLimit } from "./components/subagent-limit.js";
-import { lookupModelMap, modelMapOf } from "./components/subagent-model-map.js";
+import { modelMapOf, subagentRouteOfModelMap } from "./components/subagent-model-map.js";
 import { createCapacityView } from "./components/capacity.js";
+import { AS_ONE_PROVIDER } from "./llm-adapter.js";
 import type { AsOneRuntime } from "./setup.js";
 import type { Context } from "./context-types.js";
 import type { AsOneCoreService } from "./core-service.js";
@@ -49,12 +50,16 @@ export function apply(ctx: Context): void {
         }
       };
       // 创建后自动改模型（用户 m22777 定案）:拿父会话当前模型 → 查 subagent.model_map
-      // → 解析成真实路由,交给 subagent-model-api 在 agent/created 里写进 child Session。
-      // 走这条路是因为创建期注入会被宿主 assertAllowedModelSelection() 拒绝。
+      // → 把**目标逻辑模型名**交给 subagent-model-api，在 agent/created 里写进 child Session。
       //
-      // 父会话模型从 `Session.requestHeader()?.config` 读（宿主正规读法，app.asar 里
-      // 多处插件都这么取）；读不到（父会话已休眠/尚无请求头）就**不动手**——
-      // 宁可跟随父会话，也不猜一个模型塞进去。
+      // ⚠️ 关键：这里必须返回 `{provider: "as-one", model: <逻辑模型名>}`，**绝不能**把
+      // 逻辑名解析成网关内部的真实路由（如 `{provider:"mrouter", model:"deepseek-v4-1-flash"}`）。
+      // 原因（2026-12-05 实测报错）：`mrouter` 是 as-one 网关内部的调度代号，DSH 宿主
+      // 根本没有注册它的 adapter，写进 Session 后宿主会直接抛
+      //   no adapter registered for provider "mrouter"
+      // 宿主只认 `as-one` 这一个 provider（`src/llm-adapter.ts:64` AS_ONE_PROVIDER），
+      // 逻辑模型名由 as-one 网关在自己的 chain 里解析。**容量计算才需要真实路由**
+      // （`subagent-limit.ts` 的 `capOf` 查 `real_model` 表），两者口径不同，别混用。
       const autoModelFor = (parentSessionId: string): { provider: string; model: string } | undefined => {
         const sessionsService = (ctx as unknown as {
           get?(name: string): unknown;
@@ -68,9 +73,7 @@ export function apply(ctx: Context): void {
         const provider = typeof config?.provider === "string" ? config.provider.trim() : "";
         const keys = provider === "" ? [model] : [`${provider}/${model}`, model];
         const entries = modelMapOf(runtime.getSetting, (m) => ctx.logger?.warn?.(m));
-        const target = lookupModelMap(entries, keys);
-        if (target === undefined || target === "") return undefined;
-        return resolveLogicalModel(target) ?? undefined;
+        return subagentRouteOfModelMap(entries, keys, AS_ONE_PROVIDER);
       };
       // 注入 runtime.db.subagentModelPending:休眠子代理的待切换选择持久化在这里,
       // 下次真实 agent/created 时 drain 写入 child Session 的 model/selection。

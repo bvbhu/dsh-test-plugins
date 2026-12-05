@@ -98,3 +98,34 @@ export function lookupModelMap(
   }
   return undefined;
 }
+
+/**
+ * 父会话模型 → 子代理应写进 `model/selection` 的 **DSH 侧路由**。
+ *
+ * 用户 2026-12-05 定案：「指向逻辑模型 auto，而不是链上真实模型」。
+ *
+ * 为什么必须补 `as-one` 这个 provider（2026-12-05 实测事故）：
+ * 曾经把映射目标经 `scheduler.chain(name)[0]` 解析成网关内部真实路由
+ * （如 `{provider:"mrouter", model:"deepseek-v4-1-flash"}`）写进子会话，宿主直接抛
+ *   no adapter registered for provider "mrouter"
+ * —— `mrouter` 只是 as-one 网关内部的调度代号，DSH 宿主没注册它的 adapter。
+ * 宿主只认 `as-one` 一个 provider（`src/llm-adapter.ts:64` AS_ONE_PROVIDER），
+ * 逻辑模型名由 as-one 网关在自己的 chain 里解析。
+ *
+ * ⚠️ 与并发容量口径的区别：`subagent-limit.ts` 的 `capOf` **需要**真实路由
+ * （查 `real_model` 表的并发列），那里继续用 `resolveLogical`。两者不能混用。
+ *
+ * @param entries - 已解析的映射表（`parseModelMap` 保证 to 不含 `/`）
+ * @param parentModelKeys - 父会话模型的候选键（`provider/model` 与裸逻辑名）
+ * @param provider - 宿主侧 as-one 的 provider id
+ * @returns 目标路由；未命中或 to 为空（跟随父会话）时 undefined
+ */
+export function subagentRouteOfModelMap(
+  entries: readonly SubagentModelMapEntry[],
+  parentModelKeys: readonly string[],
+  provider: string,
+): { provider: string; model: string } | undefined {
+  const target = lookupModelMap(entries, parentModelKeys);
+  if (target === undefined || target === "") return undefined;
+  return { provider, model: target };
+}

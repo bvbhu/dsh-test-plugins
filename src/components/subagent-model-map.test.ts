@@ -4,7 +4,44 @@ import {
   applyModelMapFromParent,
   type ResolvedModel,
 } from "./subagent-limit.js";
-import { parseModelMap, lookupModelMap } from "./subagent-model-map.js";
+import { parseModelMap, lookupModelMap, subagentRouteOfModelMap } from "./subagent-model-map.js";
+
+// ── 用户 2026-12-05 定案：指向逻辑模型 auto，而不是链上真实模型 ──────────
+// 事故背景：曾把映射目标经 `scheduler.chain(name)[0]` 解析成网关内部真实路由
+// （`{provider:"mrouter", model:"deepseek-v4-1-flash"}`）写进子会话，DSH 宿主直接抛
+//   no adapter registered for provider "mrouter"
+// 宿主只认 `as-one` 一个 provider，逻辑模型名由网关自己解析 chain。
+describe("subagentRouteOfModelMap（写进子会话的路由）", () => {
+  const entries = [{ from: "deepseek-flash", to: "auto" }];
+
+  it("命中映射 → 返回 as-one/auto（逻辑模型名），绝不返回链上真实模型", () => {
+    const route = subagentRouteOfModelMap(entries, ["as-one/deepseek-flash", "deepseek-flash"], "as-one");
+    expect(route).toEqual({ provider: "as-one", model: "auto" });
+    // 回归钉子：绝不能是网关内部 provider（mrouter 等），否则宿主找不到 adapter。
+    expect(route?.provider).not.toBe("mrouter");
+    expect(route?.model).not.toBe("deepseek-v4-1-flash");
+    expect(route?.model).not.toContain("/");
+  });
+
+  it("未命中 → undefined（跟随父会话，不动手）", () => {
+    expect(subagentRouteOfModelMap(entries, ["as-one/other", "other"], "as-one")).toBeUndefined();
+  });
+
+  it("to 为空串（显式「跟随父会话」）→ undefined", () => {
+    expect(
+      subagentRouteOfModelMap([{ from: "deepseek-flash", to: "" }], ["deepseek-flash"], "as-one"),
+    ).toBeUndefined();
+  });
+
+  it("用 provider/model 形态的 from 也能命中", () => {
+    const r = subagentRouteOfModelMap(
+      [{ from: "trae/deepseek-v4.1-flash", to: "auto" }],
+      ["trae/deepseek-v4.1-flash", "deepseek-v4.1-flash"],
+      "as-one",
+    );
+    expect(r).toEqual({ provider: "as-one", model: "auto" });
+  });
+});
 
 function execWith(parent?: unknown) {
   return {
