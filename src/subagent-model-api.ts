@@ -254,6 +254,18 @@ export interface SubagentModelDeps {
    * 禁用切换(休眠走 pending 持久化 + 下次唤醒 drain),此字段仅供诊断。
    */
   isSessionLive(sessionId: string): boolean;
+  /**
+   * 创建后自动改模型（用户 m22777 定案）：子代理刚被 `agent/created` 创建出来时，
+   * 按**父会话模型**查 `subagent.model_map` 得到目标路由，直接写进 child Session。
+   *
+   * 为什么不在创建期注入：宿主 `assertAllowedModelSelection()`
+   * (`dsh-tool-subagent/src/model-selection.ts:136-150`) 在会话没有 per-session
+   * policy 时只放行父会话那条精确路由，as-one 注入的任何 provider/model 都会被
+   * 拒（实测 `child LLM route "mrouter/deepseek-v4-1-flash" is not allowed for this Session`）。
+   * `model/selection` 事件不经过那道校验，所以「先正常建、再改」是唯一可行路径。
+   * @returns 目标路由；父会话不在映射表里则 undefined（保持跟随父会话）
+   */
+  autoModelFor?(parentSessionId: string): { provider: string; model: string } | undefined;
   logger?: { warn?(message: string, error?: unknown): void };
 }
 
@@ -293,8 +305,13 @@ const EMPTY_CATALOG: ModelCatalog = {
  * 服务按**每次调用时**解析,不在装配时捕获:as-one 可能与 session-controller
  * 同时挂载,装配那刻 `ctx.get('sessionController')` 还是 undefined,而请求到来时
  * 它已经就绪。惰性解析避开这个插件顺序竞态。
+ * @param autoModelFor 创建后自动改模型的目标解析（装配层注入，见 `SubagentModelDeps.autoModelFor`）。
  */
-export function subagentModelDepsOf(ctx: Context, pendingStore?: PendingStoreLike): SubagentModelDeps {
+export function subagentModelDepsOf(
+  ctx: Context,
+  pendingStore?: PendingStoreLike,
+  autoModelFor?: SubagentModelDeps["autoModelFor"],
+): SubagentModelDeps {
   const host = ctx as unknown as { get(name: string): unknown };
   const logger = ctx.logger as SubagentModelDeps["logger"];
   /** 复刻宿主的 per-session 串行链,避免并发切换交错写事件。 */
@@ -337,10 +354,38 @@ export function subagentModelDepsOf(ctx: Context, pendingStore?: PendingStoreLik
     // A 方案 drain:这次是子代理**真实唤醒**(带着真实用户消息),把之前休眠时
     // 持久化的 pending 选择写进它的 Session。不注册 pre-step、不取消请求 ——
     // 用户发的消息照常执行,选择只影响本次/后续请求的模型。写完即删行。
-    if (id === undefined) return;
+    //
+    // 没有 pending 时**不 return**：还要走下面的「创建后自动改模型」。
     const store = storeOf();
-    const pending = store?.get(id);
-    if (pending === undefined) return;
+    const pending = id === undefined || id === "" ? undefined : store?.get(id);
+    if (pending === undefined) {
+      // 创建后自动改模型（用户 m22777 定案）。只有子代理会话才处理。
+      //
+      // 动机：创建期注入会被宿主 `assertAllowedModelSelection()` 拒绝，所以让子代理
+      // 按父会话路由正常创建，建完在这里换成 `subagent.model_map` 的目标。
+      // 写 `model/selection` 不经过那道校验。
+      const autoHeader = session.header;
+      const parentSessionId = autoHeader?.parentSession;
+      if (autoHeader?.origin === "subagent" && parentSessionId !== undefined) {
+        const target = autoModelFor?.(parentSessionId);
+        if (target !== undefined) {
+          const autoSelection: ModelSelection = { provider: target.provider, model: target.model };
+          try {
+            const appendAuto = session.append;
+            appendAuto.call(session, "model/selection", autoSelection);
+            const sessionsForAutoFlush = sessionsOf();
+            if (typeof sessionsForAutoFlush?.flush === "function") {
+              void sessionsForAutoFlush.flush(session).catch((error: unknown) => {
+                logger?.warn?.("[as-one] flush session after auto model switch failed:", error);
+              });
+            }
+          } catch (error) {
+            logger?.warn?.("[as-one] append auto model selection on subagent creation failed:", error);
+          }
+        }
+      }
+      return;
+    }
     const selection: ModelSelection = {
       provider: pending.provider,
       model: pending.model,
@@ -361,7 +406,7 @@ export function subagentModelDepsOf(ctx: Context, pendingStore?: PendingStoreLik
       });
     }
     try {
-      store?.delete(id);
+      if (id !== undefined && id !== "") store?.delete(id);
     } catch (error) {
       logger?.warn?.("[as-one] delete drained pending model switch failed:", error);
     }

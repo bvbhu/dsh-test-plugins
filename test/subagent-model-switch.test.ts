@@ -287,10 +287,76 @@ describe("subagentModelDepsOf.selectModel(绕过 subagent 守卫)", () => {
     const store = pendingStore();
     const harness = ctxWithEvents({ sessions: { get: () => undefined, flush }, llm: llm() });
     subagentModelDepsOf(harness.ctx, store);
+    // 没有 header 的 session 不满足「origin === 'subagent'」,自动改模型也不动手。
     harness.emit("agent/created", { agent: { id: "cold", session } });
     expect(session.append).not.toHaveBeenCalled();
     expect(flush).not.toHaveBeenCalled();
     expect(store.delete).not.toHaveBeenCalled();
+  });
+
+  // ── 创建后自动改模型（用户 m22777 定案）────────────────────────────
+  // 创建期注入会被宿主 `assertAllowedModelSelection()` 拒绝,所以改由这里在
+  // `agent/created` 时写 `model/selection`。
+  describe("autoModelFor 创建后自动改模型", () => {
+    const childHeader = { origin: "subagent", parentSession: "parent-1" };
+
+    it("子代理会话命中映射 → 写 model/selection 并 flush", () => {
+      const session = liveSession({ header: childHeader });
+      const flush = vi.fn().mockResolvedValue(true);
+      const harness = ctxWithEvents({ sessions: { get: () => undefined, flush }, llm: llm() });
+      const autoModelFor = vi.fn(() => ({ provider: "as-one", model: "auto" }));
+      subagentModelDepsOf(harness.ctx, pendingStore(), autoModelFor);
+
+      harness.emit("agent/created", { agent: { id: "child-1", session } });
+
+      expect(autoModelFor).toHaveBeenCalledWith("parent-1");
+      expect(session.append).toHaveBeenCalledWith("model/selection", {
+        provider: "as-one",
+        model: "auto",
+      });
+      expect(flush).toHaveBeenCalled();
+    });
+
+    it("非子代理会话 / 无父会话 → 一律不动手", () => {
+      const autoModelFor = vi.fn(() => ({ provider: "as-one", model: "auto" }));
+      const rootSession = liveSession({ header: { origin: "user" } });
+      const orphan = liveSession({ header: { origin: "subagent" } });
+      const harness = ctxWithEvents({ sessions: { get: () => undefined, flush: async () => true }, llm: llm() });
+      subagentModelDepsOf(harness.ctx, pendingStore(), autoModelFor);
+
+      harness.emit("agent/created", { agent: { id: "root", session: rootSession } });
+      harness.emit("agent/created", { agent: { id: "orphan", session: orphan } });
+
+      expect(autoModelFor).not.toHaveBeenCalled();
+      expect(rootSession.append).not.toHaveBeenCalled();
+      expect(orphan.append).not.toHaveBeenCalled();
+    });
+
+    it("父会话不在映射表里（autoModelFor 返回 undefined）→ 不写", () => {
+      const session = liveSession({ header: childHeader });
+      const harness = ctxWithEvents({ sessions: { get: () => undefined, flush: async () => true }, llm: llm() });
+      subagentModelDepsOf(harness.ctx, pendingStore(), () => undefined);
+
+      harness.emit("agent/created", { agent: { id: "child-2", session } });
+
+      expect(session.append).not.toHaveBeenCalled();
+    });
+
+    it("pending drain 优先：有 pending 时不再套用自动映射", () => {
+      const session = liveSession({ header: childHeader });
+      const store = pendingStore([
+        { session_id: "child-3", provider: "as-one", model: "free", reasoning_effort: null, changed_at: 1 },
+      ]);
+      const autoModelFor = vi.fn(() => ({ provider: "as-one", model: "auto" }));
+      const harness = ctxWithEvents({ sessions: { get: () => undefined, flush: async () => true }, llm: llm() });
+      subagentModelDepsOf(harness.ctx, store, autoModelFor);
+
+      harness.emit("agent/created", { agent: { id: "child-3", session } });
+
+      expect(session.append).toHaveBeenCalledTimes(1);
+      expect(session.append).toHaveBeenCalledWith("model/selection", { provider: "as-one", model: "free" });
+      expect(autoModelFor).not.toHaveBeenCalled();
+    });
   });
 
   it("agent/disposed 后缓存失效 → 休眠走 pending 表(仍可切换,不抛)", async () => {

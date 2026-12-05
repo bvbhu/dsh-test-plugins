@@ -10,6 +10,7 @@ import { describe, it, expect } from "vitest";
 import {
   applyDefaultModel,
   applyModelMapFromParent,
+  applySubagentLimit,
   fallbackModelOf,
   limitError,
   resolveModel,
@@ -169,5 +170,107 @@ describe("limitError 不可重试", () => {
     expect(err.name).toBe("AbortedError");
     expect(err.message).toContain("as-one/auto");
     expect(err.message).toContain("2/2");
+  });
+});
+
+describe("创建期只解析不回写（用户 m22777 定案）", () => {
+  // 为什么必须经 `applySubagentLimit` 断言：上面那些用例直接调导出函数（默认
+  // `inject = true`），改的是 `handler` 里传 `false` 之后的行为 —— 不经 handler
+  // 的用例永远抓不到回写，改动前会「恰好通过」。
+  //
+  // 背景：宿主 `assertAllowedModelSelection()`（`dsh-tool-subagent/src/model-selection.ts:136-150`）
+  // 在没有 per-session policy 时只放行父会话那条精确路由，as-one 一旦把
+  // provider/model 写进 `exec.arguments` 就会被拒：
+  //   child LLM route "mrouter/deepseek-v4-1-flash" is not allowed for this Session
+  // 所以创建期只解析目标（供并发容量口径用），真正换模型交给
+  // `src/subagent-model-api.ts` 在 `agent/created` 里写 `model/selection`。
+
+  const settings = (table: Record<string, string>) => (key: string) => table[key] ?? null;
+  const resolveLogical = (name: string) =>
+    name === "auto" ? { provider: "trae", model: "deepseek-v4.1-flash" } : null;
+
+  /** 造一个最小 host：只收 `tools/execute` 监听器，返回按序调用它的口子。 */
+  function mountLimit(routeOptions: Parameters<typeof applySubagentLimit>[3]) {
+    const listeners = new Map<string, (payload: unknown, next: () => unknown) => unknown>();
+    const ctx = {
+      on(event: string, listener: (payload: unknown, next: () => unknown) => unknown) {
+        listeners.set(event, listener);
+      },
+      logger: { warn() {} },
+    };
+    const usage = new Map<string, number>();
+    const capacity = {
+      usage: (provider?: string, model?: string) => usage.get(`${provider}/${model}`) ?? 0,
+      reserve: (provider?: string, model?: string) => {
+        const k = `${provider}/${model}`;
+        usage.set(k, (usage.get(k) ?? 0) + 1);
+      },
+      unreserve: (provider?: string, model?: string) => {
+        const k = `${provider}/${model}`;
+        usage.set(k, Math.max(0, (usage.get(k) ?? 0) - 1));
+      },
+      reset: () => usage.clear(),
+    } as unknown as Parameters<typeof applySubagentLimit>[1];
+    // capOf 记录被查的是哪个模型 —— 这是「容量按目标模型算」的证据。
+    const capQueries: string[] = [];
+    const capOf = (provider?: string, model?: string) => {
+      capQueries.push(`${provider}/${model}`);
+      return null; // 不限制，避免拦截干扰断言
+    };
+    applySubagentLimit(ctx as never, capacity, capOf, routeOptions);
+    return {
+      capQueries,
+      fire: (exec: unknown) => {
+        const listener = listeners.get("tools/execute");
+        if (listener === undefined) throw new Error("tools/execute 监听器未注册");
+        return listener(exec, () => ({ ok: true }));
+      },
+    };
+  }
+
+  it("映射命中时 exec.arguments 不含 provider/model（不触发宿主 policy 校验）", async () => {
+    const limit = mountLimit({
+      getSetting: settings({ "subagent.model_map": '[{"from":"deepseek-flash","to":"auto"}]' }),
+      resolveLogical,
+    });
+    const exec = { name: "subagent", arguments: { prompt: "x" }, agent: { model: { current: () => ({ provider: "as-one", model: "deepseek-flash" }) } } };
+    await limit.fire(exec);
+    // 红线：一个字段都不许加。加了宿主就拒建。
+    expect(exec.arguments).toEqual({ prompt: "x" });
+    expect(exec.arguments).not.toHaveProperty("provider");
+    expect(exec.arguments).not.toHaveProperty("model");
+  });
+
+  it("映射命中时容量仍按目标模型查（拦住绕开并发上限的路）", async () => {
+    const limit = mountLimit({
+      getSetting: settings({ "subagent.model_map": '[{"from":"deepseek-flash","to":"auto"}]' }),
+      resolveLogical,
+    });
+    const exec = { name: "subagent", arguments: { prompt: "x" }, agent: { model: { current: () => ({ provider: "as-one", model: "deepseek-flash" }) } } };
+    await limit.fire(exec);
+    // 目标是 auto → 真实路由 trae/deepseek-v4.1-flash，必须按它查容量。
+    expect(limit.capQueries).toEqual(["trae/deepseek-v4.1-flash"]);
+  });
+
+  it("default_model 命中时同样不回写", async () => {
+    const limit = mountLimit({
+      getSetting: settings({ "subagent.default_model": "auto" }),
+      resolveLogical,
+    });
+    const exec = { name: "subagent", arguments: { prompt: "y" } };
+    await limit.fire(exec);
+    expect(exec.arguments).toEqual({ prompt: "y" });
+    expect(limit.capQueries).toEqual(["trae/deepseek-v4.1-flash"]);
+  });
+
+  it("父会话不在映射表里：既不回写，容量按父会话模型算", async () => {
+    const limit = mountLimit({
+      getSetting: settings({ "subagent.model_map": "[]" }),
+      resolveLogical,
+    });
+    const exec = { name: "subagent", arguments: { prompt: "z" }, agent: { model: { current: () => ({ provider: "as-one", model: "some-other" }) } } };
+    await limit.fire(exec);
+    expect(exec.arguments).toEqual({ prompt: "z" });
+    expect(limit.capQueries).toEqual(["as-one/some-other"]);
   });
 });

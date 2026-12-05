@@ -125,6 +125,12 @@ function defaultWarn(message: string): void {
  * 在 `applyDefaultModel` 之前调用，因此优先级天然低于显式 `arguments.model`。
  * 目标逻辑模型解析不到成员 → 当未命中，回落到下一优先级（default/跟随），
  * 只 warn 一次，绝不抛错打断子代理创建（用户 2026-12-03 09:53 定案）。
+ *
+ * `inject = false`（用户 m22777 定案）只解析、不回写 `exec.arguments`：子代理会被
+ * 宿主按父会话路由正常创建，再由 `src/subagent-model-api.ts` 在 `agent/created`
+ * 里写 `model/selection` 换成目标模型。为什么不回写——宿主 `assertAllowedModelSelection()`
+ * (`dsh-tool-subagent/src/model-selection.ts:136-150`) 在没有 per-session policy 时
+ * 只放行父会话那条精确路由，as-one 注入的任何 provider/model 都会被拒。
  */
 export function applyModelMapFromParent(
   exec: {
@@ -132,6 +138,7 @@ export function applyModelMapFromParent(
     agent?: { model?: { current?: () => unknown } };
   },
   opts: SubagentRouteOptions,
+  inject = true,
 ): ResolvedModel | null {
   if (modelNameOf(exec) !== undefined) return null;
   const keys = parentModelKeysOf(exec);
@@ -152,7 +159,7 @@ export function applyModelMapFromParent(
     );
     return null;
   }
-  exec.arguments = withModel(exec.arguments, ref);
+  if (inject) exec.arguments = withModel(exec.arguments, ref);
   return { provider: ref.provider, model: ref.model, source: "parent-map" };
 }
 
@@ -161,10 +168,13 @@ export function applyModelMapFromParent(
  *
  * 返回值是**注入后的**目标；无法解析（没配 / 逻辑模型没有成员）时原样返回。
  * 只在创建期生效；创建期的并发拦截（ABORTED）仍然照旧。
+ *
+ * `inject = false` 语义与 `applyModelMapFromParent` 相同：只解析不回写。
  */
 export function applyDefaultModel(
   exec: { arguments?: unknown },
   opts: SubagentRouteOptions,
+  inject = true,
 ): ResolvedModel | null {
   const explicit = modelNameOf(exec);
   if (explicit !== undefined) return null;
@@ -178,7 +188,7 @@ export function applyDefaultModel(
       })()
     : (opts.resolveLogical?.(raw) ?? null);
   if (ref === null) return null;
-  exec.arguments = withModel(exec.arguments, ref);
+  if (inject) exec.arguments = withModel(exec.arguments, ref);
   return { provider: ref.provider, model: ref.model, source: "default" };
 }
 
@@ -284,10 +294,20 @@ export function applySubagentLimit(
     };
     if (!e.name || !toolNames.has(e.name)) return next();
 
-    // 创建期注入优先级（用户 2026-12-03 09:53 定案 m12301）：
+    // 创建期模型解析（用户 2026-12-03 09:53 定案 m12301，2026-12-05 m22777 调整）：
     //   显式 arguments.model > 父会话模型映射 > subagent.default_model > 跟随父会话。
-    // 两步注入都只在调用方没显式指定模型时生效；创建期容量拦截语义不变（ABORTED）。
-    const injected = applyModelMapFromParent(e, effectiveOptions) ?? applyDefaultModel(e, effectiveOptions);
+    //
+    // 2026-12-05 m22777：**只解析、不回写 `exec.arguments`**。原因：宿主
+    // `assertAllowedModelSelection()` 在会话没有 per-session policy 时只放行父会话
+    // 那条精确路由，as-one 注入的任何 provider/model 都会被拒（实测
+    // `child LLM route "mrouter/deepseek-v4-1-flash" is not allowed for this Session`）。
+    // 改为让子代理按父会话路由正常创建，再由 `src/subagent-model-api.ts` 的
+    // `agent/created` 监听器写 `model/selection` 换成映射目标。
+    //
+    // 解析结果仍然保留：并发拦截必须按**目标模型**的容量算（`capOf(resolved…)`），
+    // 否则子代理换成别的模型后就绕开了该模型的并发上限。
+    const injected = applyModelMapFromParent(e, effectiveOptions, false)
+      ?? applyDefaultModel(e, effectiveOptions, false);
     const resolved = injected ?? resolveModel(e);
     // 限制 = 该模型的总并发容量(启用凭据数 × 每凭据并发;逻辑模型取成员之和)。
     // 查不到容量 → 不拦截(没有并发信息就不该凭猜测拦人)。

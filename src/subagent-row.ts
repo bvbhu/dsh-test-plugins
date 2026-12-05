@@ -12,6 +12,7 @@
 
 import { buildSubagentModelRoutes, subagentModelDepsOf } from "./subagent-model-api.js";
 import { applySubagentLimit } from "./components/subagent-limit.js";
+import { lookupModelMap, modelMapOf } from "./components/subagent-model-map.js";
 import { createCapacityView } from "./components/capacity.js";
 import type { AsOneRuntime } from "./setup.js";
 import type { Context } from "./context-types.js";
@@ -32,15 +33,7 @@ export function apply(ctx: Context): void {
 
   ctx.effect(
     () => {
-      // 注入 runtime.db.subagentModelPending:休眠子代理的待切换选择持久化在这里,
-      // 下次真实 agent/created 时 drain 写入 child Session 的 model/selection。
-      const subagentModelRoutes = buildSubagentModelRoutes(
-        subagentModelDepsOf(ctx, runtime.db.subagentModelPending),
-      );
-      // 容量视图包装 rt.ledger（真实在途账本），组件只按 setting 表的开关/配额裁决。
-      const capacity = createCapacityView(runtime.ledger);
-      // 子代理并发限制 = 模型自身的并发容量（启用凭据数 × 每凭据并发；逻辑模型取成员之和）。
-      // 2026-11 用户定案：不再有任何 subagentLimit.* 设置项。
+      // 逻辑模型名 → 真实路由（映射表目标解析 + 并发容量口径共用）。
       const resolveLogicalModel = (name: string): { provider: string; model: string } | null => {
         const slash = name.indexOf("/");
         if (slash > 0) {
@@ -55,6 +48,38 @@ export function apply(ctx: Context): void {
           return null;
         }
       };
+      // 创建后自动改模型（用户 m22777 定案）:拿父会话当前模型 → 查 subagent.model_map
+      // → 解析成真实路由,交给 subagent-model-api 在 agent/created 里写进 child Session。
+      // 走这条路是因为创建期注入会被宿主 assertAllowedModelSelection() 拒绝。
+      //
+      // 父会话模型从 `Session.requestHeader()?.config` 读（宿主正规读法，app.asar 里
+      // 多处插件都这么取）；读不到（父会话已休眠/尚无请求头）就**不动手**——
+      // 宁可跟随父会话，也不猜一个模型塞进去。
+      const autoModelFor = (parentSessionId: string): { provider: string; model: string } | undefined => {
+        const sessionsService = (ctx as unknown as {
+          get?(name: string): unknown;
+        }).get?.("sessions") as { get?(id: string): unknown } | undefined;
+        const parentSession = sessionsService?.get?.(parentSessionId) as {
+          requestHeader?(): { config?: { provider?: unknown; model?: unknown } } | undefined;
+        } | undefined;
+        const config = parentSession?.requestHeader?.()?.config;
+        const model = typeof config?.model === "string" ? config.model.trim() : "";
+        if (model === "") return undefined;
+        const provider = typeof config?.provider === "string" ? config.provider.trim() : "";
+        const keys = provider === "" ? [model] : [`${provider}/${model}`, model];
+        const entries = modelMapOf(runtime.getSetting, (m) => ctx.logger?.warn?.(m));
+        const target = lookupModelMap(entries, keys);
+        if (target === undefined || target === "") return undefined;
+        return resolveLogicalModel(target) ?? undefined;
+      };
+      // 注入 runtime.db.subagentModelPending:休眠子代理的待切换选择持久化在这里,
+      // 下次真实 agent/created 时 drain 写入 child Session 的 model/selection。
+      const deps = subagentModelDepsOf(ctx, runtime.db.subagentModelPending, autoModelFor);
+      const subagentModelRoutes = buildSubagentModelRoutes(deps);
+      // 容量视图包装 rt.ledger（真实在途账本），组件只按 setting 表的开关/配额裁决。
+      const capacity = createCapacityView(runtime.ledger);
+      // 子代理并发限制 = 模型自身的并发容量（启用凭据数 × 每凭据并发；逻辑模型取成员之和）。
+      // 2026-11 用户定案：不再有任何 subagentLimit.* 设置项。
       const disposeSubagentLimit = applySubagentLimit(ctx, capacity, runtime.subagentCapOf, {
         getSetting: runtime.getSetting,
         resolveLogical: resolveLogicalModel,

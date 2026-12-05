@@ -194,17 +194,18 @@ describe("applySubagentLimit 集成四层顺序", () => {
       }),
     );
     const exec = execWith({ provider: "p", model: "auto" });
-    const original = exec.arguments;
     // 模拟宿主：中间件返回后，工具实体读的正是 `exec.arguments`（pipeline.ts:280）。
     let toolInput: unknown;
     await getHandler()(exec, () => {
       toolInput = exec.arguments;
       return "ok";
     });
-    expect(exec.arguments).toMatchObject({ provider: "p", model: "fast-real" });
-    // 必须换成新对象：原对象是宿主冻结的入参，改它会在 strict 模式下抛错。
-    expect(exec.arguments).not.toBe(original);
-    // 回写生效：宿主执行工具时读到的是注入后的参数。
+    // 2026-12-05 用户 m22777 定案：创建期**只解析不回写** —— 宿主
+    // `assertAllowedModelSelection()` 在无 per-session policy 时只放行父会话那条
+    // 精确路由，写进去一律被拒。换模型改由 `src/subagent-model-api.ts` 在
+    // `agent/created` 里写 `model/selection`。
+    // 这里断言「原参数一字未动」，同时断言容量仍按**目标模型**查（拦截口径不能偏）。
+    expect(exec.arguments).toEqual({});
     expect(toolInput).toBe(exec.arguments);
     expect(capOf).toHaveBeenCalledWith("p", "fast-real");
   });
@@ -226,9 +227,11 @@ describe("applySubagentLimit 集成四层顺序", () => {
         "subagent.default_model": "q/default-real",
       }),
     );
+    // 参数是 `execWith` 给的 `{provider:"p",model:"other"}` 父会话模型，arguments 本来就是 {}。
     const exec = execWith({ provider: "p", model: "other" });
     await getHandler()(exec, () => "ok");
-    expect(exec.arguments).toMatchObject({ provider: "q", model: "default-real" });
+    // 同上（m22777）：只解析不回写，arguments 保持 {}。
+    expect(exec.arguments).toEqual({});
   });
 
   it("空 to 命中时 default_model 不生效（层② 压过层③）", async () => {
