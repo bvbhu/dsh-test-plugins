@@ -136,6 +136,7 @@ const SETTINGS_TABS = [
   { key: "policy", label: "策略" },
   { key: "misc", label: "其他" },
   { key: "bot", label: "Bot" },
+  { key: "yunzai", label: "Yunzai" },
 ] as const;
 type SettingsTab = (typeof SETTINGS_TABS)[number]["key"];
 
@@ -1351,6 +1352,13 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
         tabLoadedRef.current.bot = true;
         void loadBindings();
         void refreshAllBotFiles();
+        void loadSigninCandidates();
+      }
+    } else if (activeTab === "yunzai") {
+      // 2026-12-06：yunzai 独立页也要签到账号名单（自动签到名单卡）。
+      // 用户可能直接点 Yunzai 而从不经过 Bot 页，所以必须自己触发一次。
+      if (!tabLoadedRef.current.yunzai) {
+        tabLoadedRef.current.yunzai = true;
         void loadSigninCandidates();
       }
     }
@@ -2798,25 +2806,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                           {botSpec("bot.channel.qqbot.markdown") ? botField("bot.channel", botSpec("bot.channel.qqbot.markdown")!) : null}
                         </div>
                       </div>
-                      <div className="robot-account-card">
-                        <div className="robot-account-head">
-                          <h3>yunzai 机器人</h3>
-                          <span className={`pill${(botDraft["bot.mhy"]?.["bot.mhy.qqbot.appId"] ?? "").trim() !== "" ? " ok" : ""}`}>
-                            {(botDraft["bot.mhy"]?.["bot.mhy.qqbot.appId"] ?? "").trim() !== "" ? "已配置" : "未配置"}
-                          </span>
-                        </div>
-                        <div className="kv-grid">
-                          {botSpec("bot.mhy.qqbot.appId") ? botField("bot.mhy", botSpec("bot.mhy.qqbot.appId")!) : null}
-                          {botSecretField("bot.mhy", "bot.mhy.qqbot.secret", "粘贴 yunzai 机器人 ClientSecret")}
-                          {/* 批 4（round-004 标注「复制」）：dsh 卡那两行原样保留，
-                              这里复制人设下拉但键指向 yunzai 自己的键。
-                              Markdown 回复开关已摘掉（用户 2026-12-01 定案「先摘掉，以后再做」）：
-                              yunzai 通道当前没有 markdown 发送能力（唯一出站路径是
-                              bot-signin-push.ts 的 { msg_type: 0, content } 纯文本），
-                              留着开关点了没反应比没有更误导；键 bot.mhy.qqbot.markdown 保留作预留。 */}
-                          {botSelectRow("bot.mhy", "bot.mhy.persona", "聊天人设", "（不注入）", personaOptions())}
-                        </div>
-                      </div>
                     </div>
                     {/* 本地聊天接口令牌（用户 2026-12-01 定案）：yunzai 侧调
                         POST /as-one/api/bot/chat 时带 x-as-one-bot-token；留空只放行 127.0.0.1。
@@ -2835,20 +2824,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                     <p className="setting-card-intro">
                       空 = 不自动建会话；填了根目录后，未绑定的聊天会按 <code>&lt;根&gt;/dsh</code>、<code>&lt;根&gt;/yunzai</code> 自动建会话。
                     </p>
-                    {/* QQ 菜单 / 指令面板（用户 m21111 / m21115 定案）：as-one 已移除
-                        「写菜单/面板」能力（不再 PUT /v2/menu、不再 DELETE /v2/panels），
-                        菜单与面板改由用户在 QQ 开发后台网页手动配置。这里只读展示读到的
-                        当前配置（照配的做）。开关键 bot.commandpanel.enabled 仅保留展示，
-                        不再触发任何写入。 */}
-                    <div className="card-subhead"><h3>QQ 菜单 / 指令面板（只读）</h3></div>
-                    <div className="kv-grid">
-                      {botSpec("bot.commandpanel.enabled") ? botField("bot.commandpanel", botSpec("bot.commandpanel.enabled")!) : null}
-                    </div>
-                    <p className="setting-card-intro">
-                      该开关为历史保留项（键名不变以免丢失已安装态的值）：as-one 已不再写菜单，
-                      开关值仅作展示，不影响下方读取。
-                    </p>
-                    <CommandPanelReadSection />
                   </section>
                   {/* 图片留存（用户 2026-12-02 定案）：bot.media.keep.count / bot.media.keep.days，
                       src/bot-channel-row.ts 的 pruneMediaDir 读取（compact-fix 落地）。
@@ -2973,140 +2948,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                   </section>
                   {/* 全局通知接收目标卡已整体移除（用户 2026-12-01 EditHere 标注 8）：
                       bot.notify.targets 仍由后端读取，改由 QQ `/绑定` 命令自动登记。 */}
-                  {/* Yunzai：托管 + 签到 + 聊天人设/工作区（用户 2026-12-01 定案，
-                      docs/bot-settings-page-impl.md「二」）。
-                      主人 QQ 行与「通知接收目标（人+群）」子块已按标注 1/3 移除；
-                      appId/secret 已在「机器人账号」卡出现，这里排除避免重复（标注 2）。 */}
-                  <section id="bot-yunzai" className="card setting-card">
-                    <div className="card-head"><h2>Yunzai</h2></div>
-                    {/* 进程状态（batch5 §G）：compact-fix 在 supervisor 连续失败后写入
-                        bot.mhy.yunzai.status；页面只读展示，不提供编辑入口。 */}
-                    {yunzaiStatus !== "" ? (
-                      <p className="setting-card-intro bot-yunzai-status">进程：{yunzaiStatus}</p>
-                    ) : null}
-                    <div className="kv-grid">
-                      {botSpecsOf("bot.mhy")
-                        .filter(
-                          (s) =>
-                            ![
-                              "bot.mhy.master",
-                              "bot.mhy.persona",
-                              // 旧聊天工作区键（batch5 §D1）：只作后端兼容读（新键
-                              // bot.chat.workspace 非空优先），设置页不再投影它。
-                              "bot.mhy.workspace",
-                              "bot.mhy.notify.targets",
-                              "bot.mhy.qqbot.appId",
-                              "bot.mhy.qqbot.secret",
-                              "bot.mhy.signin.enabled",
-                              "bot.mhy.signin.time",
-                              "bot.mhy.qqbot.markdown", // yunzai 通道无 markdown 发送能力，UI 不投影（批 4 摘除）
-                              "bot.mhy.signin.ltuids", // 只在下面的「自动签到名单」块里展示（batch5 §C2）
-                              "bot.mhy.yunzai.status", // 只在卡片顶部显示状态行（batch5 §G）
-                            ].includes(s.key),
-                        )
-                        .map((s) => botField("bot.mhy", s))}
-                      {/* 自动签到时间（批 3，round-004 标注 2）：原签到开关与时刻两项
-                          在页面上合并为一项文本；enabled 由前端推导写回（有值=启用，
-                          清空=关闭，time 保留）。键与后端不动。 */}
-                      <span className="k">自动签到时间</span>
-                      <span className="v">
-                        <input
-                          className="input"
-                          type="text"
-                          inputMode="numeric"
-                          placeholder="HH:MM，留空=关闭自动签到"
-                          value={signinTimeDisplay(botDraft)}
-                          disabled={busy}
-                          onChange={(ev) => {
-                            const next = ev.target.value;
-                            setBotValue("bot.mhy", { key: "bot.mhy.signin.time", kind: "str", label: "自动签到时间" } as SettingSpec, next);
-                            setBotValue("bot.mhy", { key: "bot.mhy.signin.enabled", kind: "bool", label: "自动签到时间" } as SettingSpec, next !== "");
-                          }}
-                        />
-                      </span>
-                    </div>
-                    {/* 自动签到名单（用户 m17546 / task-57 重设计）：平铺全部账号，
-                        每行一个「自动签到」开关（初值 = 后端 enabled）+「删除账号」
-                        危险按钮；开关只改本地草稿，仍需「保存名单」落盘。手输入口
-                        收进「高级/手动添加」折叠区。 */}
-                    <div className="card-subhead"><h3>自动签到名单</h3></div>
-                    <div className="bot-signin-list">
-                      <div className="fieldRow">
-                        <button
-                          type="button"
-                          className="btn"
-                          onClick={() => void loadSigninCandidates()}
-                        >
-                          刷新列表
-                        </button>
-                        <button
-                          type="button"
-                          className="btn primary"
-                          onClick={saveSigninLtuids}
-                        >
-                          保存名单
-                        </button>
-                      </div>
-                      <details className="signin-advanced">
-                        <summary>高级 / 手动添加</summary>
-                        <div className="fieldRow">
-                          <input
-                            className="field"
-                            type="text"
-                            placeholder="输入 ltuid（可逗号分隔多个）"
-                            value={signinDraft}
-                            onChange={(e) => setSigninDraft(e.target.value)}
-                          />
-                          <button
-                            type="button"
-                            className="btn"
-                            onClick={addSigninLtuids}
-                          >
-                            添加
-                          </button>
-                        </div>
-                      </details>
-                      {signinCandidates === null ? (
-                        <div className="hint">签到账号列表读取中…</div>
-                      ) : null}
-                      {signinCandidates !== null && signinCandidates.accounts.length === 0 ? (
-                        <div className="hint">未发现账号（可展开「高级 / 手动添加」手输）。</div>
-                      ) : null}
-                      {signinCandidates !== null ? (
-                        signinCandidates.accounts.map((acc) => (
-                          <div className="bot-signin-account" key={acc.ltuid}>
-                            <div className="bot-signin-account-name">
-                              <span className="signin-account-title">
-                                米游社 {acc.ltuid}
-                                {acc.nick !== null && acc.nick !== "" ? `（${acc.nick}）` : ""}
-                              </span>
-                              <label className="signin-toggle">
-                                <input
-                                  type="checkbox"
-                                  checked={signinEnabledDraft[acc.ltuid] === true}
-                                  onChange={() => switchSigninEnabled(acc.ltuid)}
-                                />
-                                自动签到
-                              </label>
-                              <button
-                                type="button"
-                                className="rowBtn danger"
-                                onClick={() => void deleteSigninAccountRow(acc.ltuid)}
-                              >
-                                删除账号
-                              </button>
-                            </div>
-                            {acc.games.length > 0 ? (
-                              <div className="bot-signin-account-games">
-                                {acc.games.map((g) => `${g.game} ${g.uid}`).join(" / ")}
-                              </div>
-                            ) : null}
-                          </div>
-                        ))
-                      ) : null}
-                      {signinMsg !== "" ? <div className="hint">{signinMsg}</div> : null}
-                    </div>
-                  </section>
                   {/* 提示音：总开关 + 事件→音效映射（用户 m04768 定案，bot_setting 键 bot.chime.*）
                       ⚠️ 本卡片标签带「（内置名或音频文件路径）」长说明，比常规标签长
                       得多；全局标签列 172px + nowrap 会让长标签横向溢出压到右侧
@@ -3315,6 +3156,173 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                 </div>
               ) : null
             ) : null}
+
+            {/* 2026-12-06 用户定案（EditHere 标注）：yunzai 相关设置全部移到独立的
+                「Yunzai」页（与 Bot 并列），Bot 页只保留 dsh 机器人相关内容。 */}
+            {activeTab === "yunzai" ? (
+              botData ? (
+                <div className="settings-body bot-settings">
+                  <section id="bot-yunzai-account" className="card setting-card">
+                    <div className="card-head"><h2>yunzai 机器人</h2></div>
+                    <div className="robot-accounts">
+                      <div className="robot-account-card">
+                        <div className="robot-account-head">
+                          <h3>yunzai 机器人</h3>
+                          <span className={`pill${(botDraft["bot.mhy"]?.["bot.mhy.qqbot.appId"] ?? "").trim() !== "" ? " ok" : ""}`}>
+                            {(botDraft["bot.mhy"]?.["bot.mhy.qqbot.appId"] ?? "").trim() !== "" ? "已配置" : "未配置"}
+                          </span>
+                        </div>
+                        <div className="kv-grid">
+                          {botSpec("bot.mhy.qqbot.appId") ? botField("bot.mhy", botSpec("bot.mhy.qqbot.appId")!) : null}
+                          {botSecretField("bot.mhy", "bot.mhy.qqbot.secret", "粘贴 yunzai 机器人 ClientSecret")}
+                          {/* 批 4（round-004 标注「复制」）：dsh 卡那两行原样保留，
+                              这里复制人设下拉但键指向 yunzai 自己的键。
+                              Markdown 回复开关已摘掉（用户 2026-12-01 定案「先摘掉，以后再做」）：
+                              yunzai 通道当前没有 markdown 发送能力（唯一出站路径是
+                              bot-signin-push.ts 的 { msg_type: 0, content } 纯文本），
+                              留着开关点了没反应比没有更误导；键 bot.mhy.qqbot.markdown 保留作预留。 */}
+                          {botSelectRow("bot.mhy", "bot.mhy.persona", "聊天人设", "（不注入）", personaOptions())}
+                        </div>
+                      </div>
+                    </div>
+                  </section>
+                  {/* Yunzai：托管 + 签到 + 聊天人设/工作区（用户 2026-12-01 定案，
+                      docs/bot-settings-page-impl.md「二」）。
+                      主人 QQ 行与「通知接收目标（人+群）」子块已按标注 1/3 移除；
+                      appId/secret 已在「机器人账号」卡出现，这里排除避免重复（标注 2）。 */}
+                  <section id="bot-yunzai" className="card setting-card">
+                    <div className="card-head"><h2>Yunzai</h2></div>
+                    {/* 进程状态（batch5 §G）：compact-fix 在 supervisor 连续失败后写入
+                        bot.mhy.yunzai.status；页面只读展示，不提供编辑入口。 */}
+                    {yunzaiStatus !== "" ? (
+                      <p className="setting-card-intro bot-yunzai-status">进程：{yunzaiStatus}</p>
+                    ) : null}
+                    <div className="kv-grid">
+                      {botSpecsOf("bot.mhy")
+                        .filter(
+                          (s) =>
+                            ![
+                              "bot.mhy.master",
+                              "bot.mhy.persona",
+                              // 旧聊天工作区键（batch5 §D1）：只作后端兼容读（新键
+                              // bot.chat.workspace 非空优先），设置页不再投影它。
+                              "bot.mhy.workspace",
+                              "bot.mhy.notify.targets",
+                              "bot.mhy.qqbot.appId",
+                              "bot.mhy.qqbot.secret",
+                              "bot.mhy.signin.enabled",
+                              "bot.mhy.signin.time",
+                              "bot.mhy.qqbot.markdown", // yunzai 通道无 markdown 发送能力，UI 不投影（批 4 摘除）
+                              "bot.mhy.signin.ltuids", // 只在下面的「自动签到名单」块里展示（batch5 §C2）
+                              "bot.mhy.yunzai.status", // 只在卡片顶部显示状态行（batch5 §G）
+                            ].includes(s.key),
+                        )
+                        .map((s) => botField("bot.mhy", s))}
+                      {/* 自动签到时间（批 3，round-004 标注 2）：原签到开关与时刻两项
+                          在页面上合并为一项文本；enabled 由前端推导写回（有值=启用，
+                          清空=关闭，time 保留）。键与后端不动。 */}
+                      <span className="k">自动签到时间</span>
+                      <span className="v">
+                        <input
+                          className="input"
+                          type="text"
+                          inputMode="numeric"
+                          placeholder="HH:MM，留空=关闭自动签到"
+                          value={signinTimeDisplay(botDraft)}
+                          disabled={busy}
+                          onChange={(ev) => {
+                            const next = ev.target.value;
+                            setBotValue("bot.mhy", { key: "bot.mhy.signin.time", kind: "str", label: "自动签到时间" } as SettingSpec, next);
+                            setBotValue("bot.mhy", { key: "bot.mhy.signin.enabled", kind: "bool", label: "自动签到时间" } as SettingSpec, next !== "");
+                          }}
+                        />
+                      </span>
+                    </div>
+                    {/* 自动签到名单（用户 m17546 / task-57 重设计）：平铺全部账号，
+                        每行一个「自动签到」开关（初值 = 后端 enabled）+「删除账号」
+                        危险按钮；开关只改本地草稿，仍需「保存名单」落盘。手输入口
+                        收进「高级/手动添加」折叠区。 */}
+                    <div className="card-subhead"><h3>自动签到名单</h3></div>
+                    <div className="bot-signin-list">
+                      <div className="fieldRow">
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => void loadSigninCandidates()}
+                        >
+                          刷新列表
+                        </button>
+                        <button
+                          type="button"
+                          className="btn primary"
+                          onClick={saveSigninLtuids}
+                        >
+                          保存名单
+                        </button>
+                      </div>
+                      <details className="signin-advanced">
+                        <summary>高级 / 手动添加</summary>
+                        <div className="fieldRow">
+                          <input
+                            className="field"
+                            type="text"
+                            placeholder="输入 ltuid（可逗号分隔多个）"
+                            value={signinDraft}
+                            onChange={(e) => setSigninDraft(e.target.value)}
+                          />
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={addSigninLtuids}
+                          >
+                            添加
+                          </button>
+                        </div>
+                      </details>
+                      {signinCandidates === null ? (
+                        <div className="hint">签到账号列表读取中…</div>
+                      ) : null}
+                      {signinCandidates !== null && signinCandidates.accounts.length === 0 ? (
+                        <div className="hint">未发现账号（可展开「高级 / 手动添加」手输）。</div>
+                      ) : null}
+                      {signinCandidates !== null ? (
+                        signinCandidates.accounts.map((acc) => (
+                          <div className="bot-signin-account" key={acc.ltuid}>
+                            <div className="bot-signin-account-name">
+                              <span className="signin-account-title">
+                                米游社 {acc.ltuid}
+                                {acc.nick !== null && acc.nick !== "" ? `（${acc.nick}）` : ""}
+                              </span>
+                              <label className="signin-toggle">
+                                <input
+                                  type="checkbox"
+                                  checked={signinEnabledDraft[acc.ltuid] === true}
+                                  onChange={() => switchSigninEnabled(acc.ltuid)}
+                                />
+                                自动签到
+                              </label>
+                              <button
+                                type="button"
+                                className="rowBtn danger"
+                                onClick={() => void deleteSigninAccountRow(acc.ltuid)}
+                              >
+                                删除账号
+                              </button>
+                            </div>
+                            {acc.games.length > 0 ? (
+                              <div className="bot-signin-account-games">
+                                {acc.games.map((g) => `${g.game} ${g.uid}`).join(" / ")}
+                              </div>
+                            ) : null}
+                          </div>
+                        ))
+                      ) : null}
+                      {signinMsg !== "" ? <div className="hint">{signinMsg}</div> : null}
+                    </div>
+                  </section>
+                </div>
+              ) : null
+            ) : null}
           </div>
 
           {/* 底部保存栏:静态 footer,不遮挡卡片(复用全站按钮)。 */}
@@ -3343,7 +3351,9 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
               </button>
               {/* Bot 设置页保存文案按用户 2026-12-01 定案改为「保存本页设置」；
                   Qoder 手动到期已改在 P2 调度优先级页配置，不再需要调度页双按钮。 */}
-              {activeTab === "bot" ? (
+              {/* Bot / Yunzai 两页共用 bot 设置草稿与 saveBot() 写通道
+                  （2026-12-06：yunzai 设置拆到独立页后，保存按钮必须同样走 saveBot）。 */}
+              {activeTab === "bot" || activeTab === "yunzai" ? (
                 <button
                   type="button"
                   className="primaryButton"

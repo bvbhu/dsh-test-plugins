@@ -845,14 +845,18 @@ describe("设置页长标签卡片布局类", () => {
     expect(css).toContain(".binding-add-head {");
   });
 
-  it("QQ 菜单/指令面板只读入口（task-118：用户 m21111 / m21115 定案移除写能力）", () => {
-    // 键名保留（改名会丢已安装态的值），label 改为只读语义。
+  it("QQ 菜单/指令面板：配置键保留，但设置页卡片已移除（2026-12-06 用户定案）", () => {
+    // 配置键与常量**必须保留**：改名会丢已安装态的值，后端行为也不受影响。
     expect(constantsTs).toContain('key: "bot.commandpanel.enabled"');
     expect(constantsTs).toContain('kind: "bool"');
     expect(constantsTs).toContain('"读取 QQ 菜单/面板"');
     expect(constantsTs).not.toContain('"自定义菜单同步"');
-    expect(panelTs).toContain('botSpec("bot.commandpanel.enabled")');
-    // 只读展示区：读取按钮 + 状态 + 内容清单；不再有「同步/写入」字样。
+    // 2026-12-06 用户定案：整张「QQ 菜单 / 指令面板（只读）」卡从 Bot 页移除，
+    // 因此设置页不再投影这个键、也不再渲染该子块。
+    expect(panelTs).not.toContain('botSpec("bot.commandpanel.enabled")');
+    expect(panelTs).not.toContain('<CommandPanelReadSection />');
+    expect(panelTs).not.toContain('QQ 菜单 / 指令面板（只读）');
+    // 只读组件与后端链路仍保留（未被渲染，可供将来恢复；不影响任何写入能力）。
     expect(panelTs).toContain("function CommandPanelReadSection");
     expect(panelTs).toContain("rendererApi.commandPanelState()");
     expect(panelTs).toContain("rendererApi.syncCommandPanel()");
