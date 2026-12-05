@@ -25,7 +25,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Context } from "./context-types.js";
@@ -1463,7 +1463,41 @@ export function apply(ctx: Context): void {
        * 返回 true = 本帧已消费（不再进 LLM，也不发「收到」）。
        */
       const handleMenuSwitch = (frame: AsOneBotFrame): boolean => {
-        if (frame.switches === undefined) return false;
+        // ⚠️ 取证（2026-12-05，**只读不改行为**）：用户反馈「接收通知按钮关闭不生效」。
+        // 官方文档只说「关闭后不携带该标识」，**没说关闭时到底发不发消息、正文是什么**。
+        // 我之前的假设（空正文 + 无附件 + 单聊 = 关闭）没有实证 —— 先落盘拿真数据。
+        //
+        // 为什么写文件而不是 ctx.logger：as-one 的行日志只进 stdout，不落盘
+        // （`~/.dsh/logs/` 下只有别的插件的目录），用户看不到，没法据此判断。
+        // 这条诊断只在私聊且未识别为开关时触发，量极小；拿到数据后整段删除。
+        if (frame.switches === undefined) {
+          if (frame.messageType === "private") {
+            try {
+              const id = String(frame.targetId ?? "");
+              const raw = frame.raw as { d?: Record<string, unknown> } | undefined;
+              const d = raw?.d ?? {};
+              const scene = d["message_scene"] as Record<string, unknown> | undefined;
+              const atts = (frame as { attachments?: unknown[] }).attachments;
+              const line = JSON.stringify({
+                at: new Date().toISOString(),
+                targetTail6: id.slice(-6),
+                textLen: String(frame.text ?? "").length,
+                text: String(frame.text ?? "").slice(0, 80),
+                attachments: Array.isArray(atts) ? atts.length : 0,
+                ext: typeof scene?.ext === "string" ? String(scene.ext).slice(0, 200) : null,
+                sceneKeys: scene !== undefined ? Object.keys(scene) : [],
+                dKeys: Object.keys(d),
+                hasMsgId: frame.messageId !== undefined,
+              });
+              const dir = join(asOneHome(), "logs");
+              mkdirSync(dir, { recursive: true });
+              appendFileSync(join(dir, "switch-probe.jsonl"), line + "\n");
+            } catch {
+              /* 取证失败绝不影响主流程 */
+            }
+          }
+          return false;
+        }
         const kind = frame.messageType;
         const id = String(frame.targetId ?? "");
         if (id === "") return false;
