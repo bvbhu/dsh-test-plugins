@@ -25,7 +25,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Context } from "./context-types.js";
@@ -1463,83 +1463,31 @@ export function apply(ctx: Context): void {
        * 返回 true = 本帧已消费（不再进 LLM，也不发「收到」）。
        */
       const handleMenuSwitch = (frame: AsOneBotFrame): boolean => {
-        // ⚠️ 取证（2026-12-05，**只读不改行为**）：用户反馈「接收通知按钮关闭不生效」。
-        // 官方文档只说「关闭后不携带该标识」，**没说关闭时到底发不发消息、正文是什么**。
-        // 我之前的假设（空正文 + 无附件 + 单聊 = 关闭）没有实证 —— 先落盘拿真数据。
+        // 2026-12-05 用户定案：通知开关已改为 `/开启通知`、`/关闭通知` 两条指令
+        // （见 handleBindingCommand 的 notify 分支）。菜单 switch 不再使用。
         //
-        // 为什么写文件而不是 ctx.logger：as-one 的行日志只进 stdout，不落盘
-        // （`~/.dsh/logs/` 下只有别的插件的目录），用户看不到，没法据此判断。
-        // 这条诊断只在私聊且未识别为开关时触发，量极小；拿到数据后整段删除。
-        if (frame.switches === undefined) {
-          if (frame.messageType === "private") {
-            try {
-              const id = String(frame.targetId ?? "");
-              const raw = frame.raw as { d?: Record<string, unknown> } | undefined;
-              const d = raw?.d ?? {};
-              const scene = d["message_scene"] as Record<string, unknown> | undefined;
-              const atts = (frame as { attachments?: unknown[] }).attachments;
-              const line = JSON.stringify({
-                at: new Date().toISOString(),
-                targetTail6: id.slice(-6),
-                textLen: String(frame.text ?? "").length,
-                text: String(frame.text ?? "").slice(0, 80),
-                attachments: Array.isArray(atts) ? atts.length : 0,
-                // ext 原始值（可能是 null / 空串 / 真字符串）
-                extRaw: scene !== undefined && "ext" in scene ? scene["ext"] : "<无该键>",
-                extType: typeof scene?.["ext"],
-                // message_scene.source —— 可能标明消息来源（如菜单/快捷入口）
-                sceneSource: scene !== undefined && "source" in scene ? scene["source"] : "<无该键>",
-                // d.message_type 原始值
-                messageType: d["message_type"] ?? "<无>",
-                sceneKeys: scene !== undefined ? Object.keys(scene) : [],
-                dKeys: Object.keys(d),
-                hasMsgId: frame.messageId !== undefined,
-              });
-              const dir = join(asOneHome(), "logs");
-              mkdirSync(dir, { recursive: true });
-              appendFileSync(join(dir, "switch-probe.jsonl"), line + "\n");
-            } catch {
-              /* 取证失败绝不影响主流程 */
-            }
-          }
-          return false;
-        }
+        // 为什么废弃 switch：探针实测 4 条真实点击记录，**点击后 `message_scene.ext`
+        // 恒为 null**，平台根本不向机器人推消息 —— UI 会变、平台侧也记了，但服务端
+        // 无从感知，所以「关闭」永远不生效（开启之所以曾经生效，是别处写入的目标）。
+        //
+        // 这里保留检测但**不再写库**：若仍有旧 switch 回传（理论上不会），
+        // 明确告知用户改用指令，避免静默。
+        if (frame.switches === undefined) return false;
         const kind = frame.messageType;
         const id = String(frame.targetId ?? "");
         if (id === "") return false;
-        const route = { kind, id } as const;
-        // 群不参与通知推送（用户 2026-12-04 定案）：QQ 官方机器人未取得「群主动消息」权限前，
-        // 群主动推送一律 40034105（实测）。后端 renderNotifyTargets 只落私聊 → 群里开开关
-        // **写不进任何东西**。所以这里必须**如实告知**，不能回「已开启」——那是撒谎
-        // （用户以为开了，后端根本没写）。
-        //
-        // 为什么是「明确告知」而不是「静默忽略」（task-112 二选一里的方案 B）：
-        // 开关是**平台级菜单**，用户在群里点它必然期待一个回执；静默会让人以为没生效而反复点。
-        // 明说「群里不可用、去私聊开」才是有用信息。
-        if (kind === "group") {
-          commandReply(route, "⛔ 接收通知仅在私聊可用（群不参与通知推送）");
-          return true;
-        }
-        const want = frame.notify === true;
-        const targets = readNotifyTargetsRaw();
-        const inList = targets.some((t) => t.kind === kind && t.id === id);
-        if (want === inList) {
-          // 幂等：状态没变就只回一句确认，不重复写库（菜单重复点击很常见）。
-          commandReply(route, `✅ 通知已${want ? "开启" : "关闭"}（当前聊天）`);
-          return true;
-        }
-        const next = want ? [...targets, { kind, id }] : targets.filter((t) => !(t.kind === kind && t.id === id));
-        const before = readSetting(NOTIFY_TARGETS_SETTING_KEY);
-        writeNotifyTargets(next);
-        const after = readSetting(NOTIFY_TARGETS_SETTING_KEY);
-        if (before === after && after !== renderNotifyTargets(next)) {
-          ctx.logger?.warn?.("[as-one] 菜单开关写通知目标失败：写库未生效");
-          commandReply(route, "❌ 通知开关写库失败，请查看日志");
-          return true;
-        }
-        commandReply(route, `✅ 已${want ? "开启" : "关闭"}当前聊天的通知`);
+        commandReply(
+          { kind, id } as const,
+          "ℹ️ 菜单开关已停用：请直接发 /开启通知 或 /关闭通知",
+        );
         return true;
       };
+      /**
+       * 旧实现（已废弃，保留注释说明历史）：
+       *
+       * 曾经这里按 `frame.notify` 增删通知目标，并区分群/私聊给出不同回执。
+       * 废弃原因是平台行为与文档不符 —— 见上面的实测说明。
+       */
       /**
        * 指令权限表（用户 m23000 定案：指令必须有权限边界；新增指令必须同步更新这张表）：
        *
@@ -1551,11 +1499,16 @@ export function apply(ctx: Context): void {
        * | /绑定 <session>    | 主人可用                | 主人私聊确认后执行                     |
        * | /绑定（不带参）    | 提示用法                | 提示用法（纯提示，不写状态）           |
        * | /通知（只读查看）  | 任何人（脱敏）          | 任何人（脱敏）                         |
-       * | /通知 开/关        | **已停用**（改菜单）    | **已停用**（改菜单）                   |
+       * | /开启通知          | 任何人（开本聊天）      | **禁止**（群主动消息 40034105）        |
+       * | /关闭通知          | 任何人（关本聊天）      | **禁止**（同上）                       |
        *
        * task-102（用户 m25000 定案）：群里**只允许 /绑定**，其余指令在函数开头统一拦截。
-       * 群内写 bot_setting / bot-bindings 的路径必须走 pendingGroupBinds 主人确认；
-       * 通知开关改由自定义菜单 switch 回传（见 handleMenuSwitch，无需确认）。
+       * 群内写 bot_setting / bot-bindings 的路径必须走 pendingGroupBinds 主人确认。
+       *
+       * 通知开关（2026-12-05 用户定案改版）：**不再走菜单 switch**，改为
+       * `/开启通知`、`/关闭通知` 两条独立指令 + 两个 `send_message` 菜单项。
+       * 依据：探针实测 4 条真实点击记录，switch 点击后 `message_scene.ext` 恒为 null，
+       * **平台不向机器人推送任何消息** —— UI 会变，但服务端无从感知，关闭永远不生效。
        */
       const handleBindingCommand = (frame: AsOneBotFrame): boolean => {
         const group = frame.messageType === "group";
@@ -1784,15 +1737,39 @@ export function apply(ctx: Context): void {
             commandReply(
               route,
               `📋 通知目标：${targets.length} 个（${list || "无"}）；当前聊天${inList ? "在内" : "不在内"}` +
-                "（开关请用输入框上方的「接收通知」菜单）",
+                "\n开关请用输入框上方的「开启通知」/「关闭通知」菜单，或直接发 /开启通知、/关闭通知",
             );
             return true;
           }
-          // 写入已被菜单 switch 取代：明确拒绝，不做任何写库。
-          commandReply(
-            route,
-            "⚠️ /通知 开/关 已停用：请在输入框上方「接收通知」菜单里切换（菜单开关即时生效）",
-          );
+          // 写入（2026-12-05 用户定案）：`/开启通知`、`/关闭通知` 真正落库。
+          //
+          // 为什么不再走菜单 switch：实测证明 switch 点击**不给机器人推消息**
+          // （UI 变了、ext 恒 null），服务端感知不到，所以只能改成指令式开关。
+          //
+          // 群仍然拒绝：官方未授予「群主动消息」权限，写进群目标也发不出去（40034105），
+          // 写进去就是撒谎。这条约束与菜单 switch 时代一致，只是换了入口。
+          const want = cmd.action === "on";
+          if (group) {
+            commandReply(route, "⛔ 接收通知仅在私聊可用（群不参与通知推送）");
+            return true;
+          }
+          if (want === inList) {
+            // 幂等：状态没变就只回一句确认，不重复写库（重复点菜单很常见）。
+            commandReply(route, `✅ 通知已${want ? "开启" : "关闭"}（当前聊天）`);
+            return true;
+          }
+          const next: NotifyTarget[] = want
+            ? [...targets, { kind, id }]
+            : targets.filter((t) => !(t.kind === kind && t.id === id));
+          const before = readSetting(NOTIFY_TARGETS_SETTING_KEY);
+          writeNotifyTargets(next);
+          const after = readSetting(NOTIFY_TARGETS_SETTING_KEY);
+          if (before === after && after !== renderNotifyTargets(next)) {
+            ctx.logger?.warn?.("[as-one] 通知开关写通知目标失败：写库未生效");
+            commandReply(route, "❌ 通知开关写库失败，请查看日志");
+            return true;
+          }
+          commandReply(route, `✅ 已${want ? "开启" : "关闭"}当前聊天的通知`);
           return true;
         }
         // batch5 §A1（用户 2026-12-01 晚间定案）：群里 `/绑定` 不再校验发指令者是不是        // 主人（member_openid 与私聊 user_openid 不同源，无法判断），改为向主人私聊

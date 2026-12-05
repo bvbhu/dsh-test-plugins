@@ -585,23 +585,55 @@ describe("/通知 只读查看（task-102 E 项：开关写入改菜单 switch�
 		f.dispose();
 	});
 
-	it("私聊 /通知：只读查看（脱敏）；/通知 开|关 已停用、绝不写库", async () => {
+	it("私聊 /通知：只读查看（脱敏）；/开启通知、/关闭通知 真正落库", async () => {
 		const f = await ready({ "bot.owner.openid": OPEN_USER });
-		// task-102 E：`/通知 开` 不再是写入口，回「请用菜单开关」且不写 targets。
-		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/通知 开", author: { user_openid: OPEN_USER } } });
+		// 2026-12-05 用户定案改版：通知开关不再走菜单 switch（实测平台不推送消息），
+		// 改为 `/开启通知` / `/关闭通知` 两条独立指令，真正写库。
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/开启通知", author: { user_openid: OPEN_USER } } });
 		await vi.waitFor(() => expect(f.sent.length).toBe(1));
-		expect(f.sent[0]!.text).toContain("已停用");
-		expect(f.sent[0]!.text).toContain("接收通知");
-		expect(f.store.get("bot.notify.targets")).toBeUndefined();
+		expect(f.sent[0]!.text).toContain("已开启");
+		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([
+			{ kind: "private", id: OPEN_USER },
+		]);
+
 		// 查看：谁发都能看，openid 只露首尾各 4 位。
 		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/通知", author: { user_openid: OPEN_USER_B } } });
 		await vi.waitFor(() => expect(f.sent.length).toBe(2));
 		expect(f.sent[1]!.text).toContain("📋 通知目标");
-		expect(f.sent[1]!.text).toContain("接收通知");
-		// `/通知 关` 同样停用。
-		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/通知 关", author: { user_openid: OPEN_USER } } });
+		expect(f.sent[1]!.text).toContain("开启通知");
+
+		// `/关闭通知` 真正移除目标（这是旧菜单 switch 做不到的事）。
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/关闭通知", author: { user_openid: OPEN_USER } } });
 		await vi.waitFor(() => expect(f.sent.length).toBe(3));
-		expect(f.sent[2]!.text).toContain("已停用");
+		expect(f.sent[2]!.text).toContain("已关闭");
+		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([]);
+		f.dispose();
+	});
+
+	it("重复 /开启通知 → 幂等回执，不重复登记", async () => {
+		const f = await ready({
+			"bot.owner.openid": OPEN_USER,
+			"bot.notify.targets": JSON.stringify([{ kind: "private", id: OPEN_USER }]),
+		});
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/开启通知", author: { user_openid: OPEN_USER } } });
+		await vi.waitFor(() => expect(f.sent.length).toBe(1));
+		expect(f.sent[0]!.text).toContain("已开启");
+		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([
+			{ kind: "private", id: OPEN_USER },
+		]);
+		f.dispose();
+	});
+
+	it("群里 /开启通知 → 拒绝（群主动消息 40034105），不写目标", async () => {
+		const f = await ready({ "bot.owner.openid": OPEN_USER });
+		f.sock.message({
+			op: 0,
+			t: "GROUP_AT_MESSAGE_CREATE",
+			s: 2,
+			d: { content: "/开启通知", group_openid: OPEN_GROUP, author: { member_openid: OPEN_USER_B } },
+		});
+		await vi.waitFor(() => expect(f.sent.length).toBe(1));
+		expect(f.sent[0]!.text).toContain("仅限私聊使用");
 		expect(f.store.get("bot.notify.targets")).toBeUndefined();
 		f.dispose();
 	});
@@ -2526,8 +2558,15 @@ describe("task-108/task-115：/列表 只列最近活跃的 20 个", () => {
 	});
 });
 
-describe("task-102 F/G：菜单 switch 开关通知", () => {
-	it("notify=1 → 登记当前私聊为目标，并回「已开启」", async () => {
+describe("菜单 switch 已废弃（2026-12-05 用户定案：改 /开启通知、/关闭通知）", () => {
+	/**
+	 * 实测依据：探针落盘 4 条真实点击记录，`switch` 点击后 `message_scene.ext` 恒为 null，
+	 * **平台不向机器人推消息** —— UI 会变，服务端无从感知，所以关闭永远不生效。
+	 *
+	 * 现在仍然解析 switch 帧（兼容），但**只回迁移提示、绝不写库**，
+	 * 避免用户以为点开关有用。
+	 */
+	it("私聊 notify=1 → 不再写库，只提示改用指令", async () => {
 		const f = await ready({ "bot.owner.openid": OPEN_USER });
 		f.sock.message({
 			op: 0,
@@ -2536,25 +2575,10 @@ describe("task-102 F/G：菜单 switch 开关通知", () => {
 			d: { content: "", author: { user_openid: OPEN_USER }, message_scene: { ext: "notify=1" } },
 		});
 		await vi.waitFor(() => expect(f.sent.length).toBe(1));
-		expect(f.sent[0]!.text).toContain("已开启");
-		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([{ kind: "private", id: OPEN_USER }]);
-		f.dispose();
-	});
-
-	it("目标已在列表里再 notify=1 → 幂等（不重复登记，照常回执）", async () => {
-		const f = await ready({
-			"bot.owner.openid": OPEN_USER,
-			"bot.notify.targets": JSON.stringify([{ kind: "private", id: OPEN_USER }]),
-		});
-		f.sock.message({
-			op: 0,
-			t: "C2C_MESSAGE_CREATE",
-			s: 2,
-			d: { content: "", author: { user_openid: OPEN_USER }, message_scene: { ext: "notify=1" } },
-		});
-		await vi.waitFor(() => expect(f.sent.length).toBe(1));
-		expect(f.sent[0]!.text).toContain("已开启");
-		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([{ kind: "private", id: OPEN_USER }]);
+		expect(f.sent[0]!.text).toContain("已停用");
+		expect(f.sent[0]!.text).toContain("/开启通知");
+		// 关键：switch 帧不再产生任何写库
+		expect(f.store.get("bot.notify.targets")).toBeUndefined();
 		f.dispose();
 	});
 
@@ -2572,12 +2596,7 @@ describe("task-102 F/G：菜单 switch 开关通知", () => {
 	});
 });
 
-describe("task-112：群里 notify 开关不再谎报「已开启」", () => {
-	/**
-	 * 群里收到 notify=1 的菜单开关回传。
-	 * 后端 renderNotifyTargets 只落私聊（用户 2026-12-04 定案：群主动消息 40034105），
-	 * 所以群里开开关**写不进任何东西**——回执必须如实说「不可用」，不能回「已开启」。
-	 */
+describe("task-112 延续：群里 notify 开关同样不写库", () => {
 	function groupSwitch(extra: Record<string, unknown> = {}) {
 		return {
 			op: 0,
@@ -2593,15 +2612,12 @@ describe("task-112：群里 notify 开关不再谎报「已开启」", () => {
 		};
 	}
 
-	it("群里 notify=1 → 不回「已开启」，改回「仅在私聊可用」，且不写任何通知目标", async () => {
+	it("群里 notify=1 → 只回迁移提示，绝不写任何通知目标", async () => {
 		const f = await ready({ "bot.owner.openid": OPEN_USER });
 		f.sock.message(groupSwitch());
 		await vi.waitFor(() => expect(f.sent.length).toBe(1));
-		expect(f.sent[0]!.text).not.toContain("已开启");
-		expect(f.sent[0]!.text).not.toContain("已关闭");
-		expect(f.sent[0]!.text).toContain("仅在私聊可用");
+		expect(f.sent[0]!.text).toContain("已停用");
 		expect(f.sent[0]!.target).toEqual({ kind: "group", id: OPEN_GROUP });
-		// 群条目不该落库（哪怕是旧残留也不该被这次开关写回去）。
 		expect(String(f.store.get("bot.notify.targets") ?? "")).not.toContain("group");
 		f.dispose();
 	});
@@ -2613,21 +2629,6 @@ describe("task-112：群里 notify 开关不再谎报「已开启」", () => {
 		expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(0);
 		await new Promise((r) => setTimeout(r, 30));
 		expect(f.sent.filter((s) => s.text === "收到")).toHaveLength(0);
-		f.dispose();
-	});
-
-	it("私聊 notify=1 → 正常回「已开启」，且写出的目标只有 private", async () => {
-		const f = await ready({ "bot.owner.openid": OPEN_USER });
-		f.sock.message({
-			op: 0,
-			t: "C2C_MESSAGE_CREATE",
-			s: 2,
-			d: { content: "", author: { user_openid: OPEN_USER }, message_scene: { ext: "notify=1" } },
-		});
-		await vi.waitFor(() => expect(f.sent.length).toBe(1));
-		expect(f.sent[0]!.text).toContain("已开启");
-		expect(f.sent[0]!.target).toEqual({ kind: "private", id: OPEN_USER });
-		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([{ kind: "private", id: OPEN_USER }]);
 		f.dispose();
 	});
 });

@@ -227,8 +227,24 @@ export function parseBindingCommand(text: string): BindingCommand {
 		const split = splitSessionRef(deliverMatch[1]);
 		return { kind: "deliver", sessionRef: split.id, rest: split.rest };
 	}
-	// /通知 [开|关]：task-102 起**只保留 list**（开关写入改菜单 switch）；
-	// on/off 仍解析出来，由调用方回「请用菜单开关」并拒绝写入（不静默当聊天）。
+	// 通知开关（2026-12-05 用户定案）：拆成 `/开启通知` / `/关闭通知` 两条独立指令。
+	//
+	// 为什么废掉菜单 switch 和旧的 `/通知 [开|关]`：
+	// 实测（探针落盘 4 条真实记录）证明 **switch 类型的开关点击不会给机器人推任何消息**
+	// —— UI 会变、平台侧也记了，但 `C2C_MESSAGE_CREATE` 里 `message_scene.ext` 恒为 null，
+	// 服务端无从感知。所以「接收通知」既不能靠 switch 关，也不该留一个只能开不能关的开关。
+	// 改为两条 send_message 菜单项，点击填入指令、用户发出即生效，行为确定可验证。
+	//
+	// 优先级：必须先匹配这两条，再落到下面的 `/通知`（否则会被当成未知指令）。
+	if (lower === "开启通知" || lower === "通知开" || lower === "通知开启") {
+		return { kind: "notify", action: "on" };
+	}
+	if (lower === "关闭通知" || lower === "通知关" || lower === "通知关闭") {
+		return { kind: "notify", action: "off" };
+	}
+	// `/通知` 只读查看（保留）：列当前通知目标。
+	// 旧的 `开|关` 后缀已停用（改上面的独立指令），但仍解析出来由调用方给出迁移提示，
+	// 免得老用户以为是坏消息。
 	if (lower === "通知" || lower === "notify") return { kind: "notify", action: "list" };
 	const notifyAction = normalizedBody.match(/^(?:通知|notify)[\s:：]*(开|关|on|off)$/i);
 	if (notifyAction?.[1]) {
