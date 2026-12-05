@@ -1484,7 +1484,13 @@ export function apply(ctx: Context): void {
                 textLen: String(frame.text ?? "").length,
                 text: String(frame.text ?? "").slice(0, 80),
                 attachments: Array.isArray(atts) ? atts.length : 0,
-                ext: typeof scene?.ext === "string" ? String(scene.ext).slice(0, 200) : null,
+                // ext 原始值（可能是 null / 空串 / 真字符串）
+                extRaw: scene !== undefined && "ext" in scene ? scene["ext"] : "<无该键>",
+                extType: typeof scene?.["ext"],
+                // message_scene.source —— 可能标明消息来源（如菜单/快捷入口）
+                sceneSource: scene !== undefined && "source" in scene ? scene["source"] : "<无该键>",
+                // d.message_type 原始值
+                messageType: d["message_type"] ?? "<无>",
                 sceneKeys: scene !== undefined ? Object.keys(scene) : [],
                 dKeys: Object.keys(d),
                 hasMsgId: frame.messageId !== undefined,
