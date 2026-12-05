@@ -356,21 +356,16 @@ export function createPanelHost(rt: AsOneRuntime, options: PanelHostOptions = {}
         } catch {
           // 旧文件损坏：退回模板骨架重建，不把损坏内容带进新文件。
         }
-        // 防误清空（用户 m07743 截图暴露的 2026-11-29 绑定被清空回归）：
-        // 面板 UI 在 draft 为空时保存按钮已 disabled，正常操作不会提交空数组；
-        // 若仍收到空数组且现有文件 bindings 是非空数组，说明是误写/异常路径，
-        // 拒绝覆盖真源，要求逐条删除或手动编辑。文件损坏/不存在/读失败时 doc
-        // 仍是模板骨架（空 bindings），此保护不触发，维持原重建行为。
-        if (
-          normalized.length === 0 &&
-          Array.isArray(doc.bindings) &&
-          doc.bindings.length > 0
-        ) {
-          return {
-            ok: false,
-            message: "拒绝保存空绑定表：现有绑定非空，请先逐条删除或手动编辑 bot-bindings.json",
-          };
-        }
+        // 防误清空保护已于 2026-12-05 移除（用户定案：「移除保护」）。
+        //
+        // 原实现：`normalized.length === 0 && 现有非空` → 拒绝写入，理由是 2026-11-29
+        // 出过「绑定被清空」回归（m07743）。但这条保护把合法的「删掉最后一条绑定」
+        // 也一起拦死了 —— 面板上只要只有 1 条绑定，「解除绑定」就必然失败，
+        // 也无法换绑（先清空再建新的）。用户实测截图：`解除失败:拒绝保存空绑定表`。
+        //
+        // 为什么是保护选错了层面：空表是**合法目标状态**（用户就是想全删），
+        // 而那次回归的真实原因是**前端 draft 被异常重置**，属于 UI 层 bug，
+        // 应该在 UI 层校验，不该让数据层拒绝合法写入。
         doc.bindings = normalized;
         mkdirSync(dirname(file), { recursive: true });
         writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, "utf8");

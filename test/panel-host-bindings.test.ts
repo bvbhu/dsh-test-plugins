@@ -43,17 +43,27 @@ async function fixture(bindings: unknown[], extra: Record<string, unknown> = {})
 	};
 }
 
-describe("panel-host botBindings.save 防误清空（用户 m07743 / 2026-11-29 回归）", () => {
-	it("现有非空绑定 + 传入空数组 → ok:false，且文件一字不改", async () => {
+describe("panel-host botBindings.save 允许清空（2026-12-05 用户定案移除保护）", () => {
+	/**
+	 * 历史：2026-11-29 出过「绑定被清空」回归（m07743），当时的修法是在数据层
+	 * 拒绝写入空数组。但那条保护把**合法的「删掉最后一条绑定」也拦死了** ——
+	 * 面板上只要只有 1 条绑定，「解除绑定」必然失败，也无法换绑。
+	 * 用户实测报错：`解除失败:拒绝保存空绑定表`。定案「移除保护」。
+	 *
+	 * 空表是**合法目标状态**；那次回归的真实原因是前端 draft 被异常重置，
+	 * 属于 UI 层问题，应在 UI 层校验，不该让数据层拒绝合法写入。
+	 */
+	it("现有非空绑定 + 传入空数组 → 正常清空（删最后一条/换绑都走这条）", async () => {
 		const f = await fixture([
 			{ route: "private:10001", session: "session-abc", mode: "chat", wakeWords: ["爱莉"] },
 			{ route: "group:180568043", session: "session-group", mode: "group-assistant" },
 		]);
 		try {
 			const result = f.save([]);
-			expect(result.ok).toBe(false);
-			expect(result.message).toContain("拒绝保存空绑定表");
-			expect(readFileSync(f.file, "utf8")).toBe(f.text); // 真源未被改写
+			expect(result.ok).toBe(true);
+			expect(result.message).toContain("已保存 0 条绑定");
+			const after = JSON.parse(readFileSync(f.file, "utf8")) as { bindings: unknown[] };
+			expect(after.bindings).toEqual([]);
 		} finally {
 			f.dispose();
 		}
