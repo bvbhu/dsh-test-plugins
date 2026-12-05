@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -12,6 +12,9 @@ import {
 	bindingsFilePath,
 	chatKeyOf,
 	formatInterval,
+	isSubagentSession,
+	listAllSessions,
+	listWorkspaces,
 	loadBindings,
 	matchWakeWord,
 	normalizeBinding,
@@ -346,5 +349,161 @@ describe("提示词前缀：模式说明按绑定 / 聊天人设按来源 bot（
 			if (prevHome === undefined) delete process.env.AS_ONE_HOME;
 			else process.env.AS_ONE_HOME = prevHome;
 		}
+	});
+});
+
+/**
+ * 会话识别数据源修正（用户 m21113 实测：`/列表` 报 588，实际不到 100）。
+ *
+ * 权威口径（2026-12-05 读 DSH 安装内实现核对，不靠猜）：
+ * - 「会话存在」= `~/.dsh/sessions/<slug>/<id>/session[.vN].jsonl[.zstd]` 这份落盘日志；
+ *   projcache 只是投影缓存，用户手删日志/目录后条目仍留着 → 必须**以磁盘为准**。
+ * - 目录名两种都有：`session-<uuid>` 与**裸 `<uuid>`**。
+ * - 子代理：projcache `rows.subagent.val.identity` 优先，缺条目时读会话头
+ *   `origin:"subagent"` / `delegationDepth>0` 兜底。
+ * - 已归档：`~/.dsh/storages/workspace.json` 的 `global.archivedSessionIds`
+ *   （归档**不删日志**，所以必须显式排除）。
+ */
+describe("会话索引：以磁盘真实会话为准（m21113）", () => {
+	/** 造 projcache 条目（title/cwd；subagent=true 写 identity）。 */
+	function writeProj(
+		home: string,
+		items: Array<{ id: string; title?: string; cwd?: string; subagent?: boolean }>,
+	): void {
+		const proj = join(home, "storages", "session_projcache", "sessions");
+		mkdirSync(proj, { recursive: true });
+		for (const it of items) {
+			const rows: Record<string, unknown> = {
+				title: { ver: 1, seq: 1, val: it.title ?? "" },
+				subagent: it.subagent
+					? { ver: 2, seq: 1, val: { identity: { mode: "continuable" } } }
+					: { ver: 2, seq: 1, val: {} },
+			};
+			writeFileSync(
+				join(proj, `${it.id}.json`),
+				JSON.stringify({ record: { rows, identity: it.cwd !== undefined ? { cwd: it.cwd } : {} } }),
+				"utf8",
+			);
+		}
+	}
+	/** 写 workspace.json 的归档集合（DSH 的归档真源）。 */
+	function writeArchived(home: string, ids: string[]): void {
+		mkdirSync(join(home, "storages"), { recursive: true });
+		writeFileSync(
+			join(home, "storages", "workspace.json"),
+			JSON.stringify({ global: { archivedSessionIds: ids } }),
+			"utf8",
+		);
+	}
+	/** 新布局会话目录：目录名 = 会话 id，里面放一份明文 JSONL 日志（首行=会话头）。 */
+	function mkSessionDir(home: string, slug: string, id: string, header: Record<string, unknown> = {}): string {
+		const dir = join(home, "sessions", slug, id);
+		mkdirSync(dir, { recursive: true });
+		const line = JSON.stringify({
+			type: "session",
+			version: 4,
+			id,
+			createdAt: 1,
+			isSeeded: false,
+			delegationDepth: 0,
+			...header,
+		});
+		writeFileSync(join(dir, "session.v4.jsonl"), `${line}\n`, "utf8");
+		return dir;
+	}
+	const envOf = (home: string): NodeJS.ProcessEnv => ({ DSH_HOME: home } as NodeJS.ProcessEnv);
+
+	it("projcache 有条目但磁盘没有会话目录 → 不计入（幽灵条目）", () => {
+		const home = mkTmp();
+		writeProj(home, [
+			{ id: "session-ghost1", title: "幽灵一号", cwd: "D:\\projects\\gone" },
+			{ id: "session-ghost2", title: "幽灵二号" },
+		]);
+		expect(listAllSessions(envOf(home))).toEqual([]);
+		// 幽灵条目也不该被搜索/前缀解析命中（绑定到一个不存在的会话等于静默失效）。
+		expect(searchSessions("幽灵", envOf(home))).toEqual([]);
+		expect(resolveSessionRef("session-ghost1", envOf(home))).toBe("");
+	});
+
+	it("裸 uuid 与 session- 前缀两种目录名都认（旧代码只扫 session- 会漏掉裸 uuid）", () => {
+		const home = mkTmp();
+		const bare = "59aef3e5-0a30-458e-afff-cc2b037b64b2";
+		mkSessionDir(home, "--D-projects-as-one--", bare);
+		mkSessionDir(home, "--D-projects-as-one--", "session-prefixed1");
+		writeProj(home, [
+			{ id: bare, title: "裸 uuid 会话", cwd: "D:\\projects\\as-one" },
+			{ id: "session-prefixed1", title: "带前缀会话", cwd: "D:\\projects\\as-one" },
+		]);
+		const ids = listAllSessions(envOf(home)).map((s) => s.id);
+		expect(ids).toContain(bare);
+		expect(ids).toContain("session-prefixed1");
+		expect(ids).toHaveLength(2);
+	});
+
+	it("子代理（projcache rows.subagent.val.identity）→ 排除", () => {
+		const home = mkTmp();
+		mkSessionDir(home, "--tmp--", "session-sub1");
+		mkSessionDir(home, "--tmp--", "session-user1");
+		writeProj(home, [
+			{ id: "session-sub1", title: "子代理", subagent: true },
+			{ id: "session-user1", title: "真会话" },
+		]);
+		const env = envOf(home);
+		expect(listAllSessions(env).map((s) => s.id)).toEqual(["session-user1"]);
+		expect(isSubagentSession("session-sub1", env)).toBe(true);
+		expect(isSubagentSession("session-user1", env)).toBe(false);
+	});
+
+	it("子代理（projcache 缺条目 → 读会话头 origin/delegationDepth 兜底）→ 排除", () => {
+		const home = mkTmp();
+		mkSessionDir(home, "--tmp--", "session-headsub", { origin: "subagent", delegationDepth: 1 });
+		mkSessionDir(home, "--tmp--", "session-plain");
+		// 故意不写 projcache：只能靠解压/读取会话头判定。
+		const env = envOf(home);
+		expect(listAllSessions(env).map((s) => s.id)).toEqual(["session-plain"]);
+		expect(isSubagentSession("session-headsub", env)).toBe(true);
+	});
+
+	it("已归档（workspace.json global.archivedSessionIds）→ 排除", () => {
+		const home = mkTmp();
+		mkSessionDir(home, "--tmp--", "session-archived1");
+		mkSessionDir(home, "--tmp--", "session-live1");
+		writeProj(home, [
+			{ id: "session-archived1", title: "归档了" },
+			{ id: "session-live1", title: "在用的" },
+		]);
+		writeArchived(home, ["session-archived1"]);
+		expect(listAllSessions(envOf(home)).map((s) => s.id)).toEqual(["session-live1"]);
+	});
+
+	it("as-one 自建 qq-* 桥接会话 → 不进 /列表，但工作区仍可被「选位置」列出", () => {
+		const home = mkTmp();
+		// 目录名是 encodeSegment(id)：`:` → `~003A`。
+		mkSessionDir(home, "_no-cwd", "qq-chat~003Aprivate~003A3187192488");
+		mkSessionDir(home, "--tmp--", "session-real1");
+		writeProj(home, [{ id: "session-real1", title: "真会话", cwd: "D:\\projects\\real" }]);
+		const env = envOf(home);
+		const ids = listAllSessions(env).map((s) => s.id);
+		expect(ids).toEqual(["session-real1"]);
+		// qq-* 的目录名解码回真实 id（`:` 还原）—— 不会以编码形态混进来。
+		expect(ids).not.toContain("qq-chat~003Aprivate~003A3187192488");
+		// 工作区列表不受过滤影响（qq-* 那个会话没有 cwd → 只有真会话的工作区）。
+		expect(listWorkspaces(env)).toContain("D:\\projects\\real");
+	});
+
+	it("排序：最近活跃倒序（会话日志 mtime），同时间戳按标题再按 id", () => {
+		const home = mkTmp();
+		const older = mkSessionDir(home, "--tmp--", "session-old");
+		const newer = mkSessionDir(home, "--tmp--", "session-new");
+		writeProj(home, [
+			{ id: "session-old", title: "乙" },
+			{ id: "session-new", title: "甲" },
+		]);
+		const base = new Date(Date.now() - 5 * 60_000);
+		utimesSync(join(older, "session.v4.jsonl"), base, base);
+		utimesSync(join(newer, "session.v4.jsonl"), new Date(base.getTime() + 60_000), new Date(base.getTime() + 60_000));
+		const list = listAllSessions(envOf(home));
+		expect(list.map((s) => s.id)).toEqual(["session-new", "session-old"]);
+		expect(list[0]!.updatedAt).toBeGreaterThan(list[1]!.updatedAt!);
 	});
 });

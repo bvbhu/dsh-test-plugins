@@ -98,6 +98,8 @@ export interface CanvasContext {
   font: string;
   fillStyle: string;
   strokeStyle: string;
+  /** 线宽（task-119：分隔线/表格内线用细线，默认 1）。 */
+  lineWidth?: number;
   textBaseline: string;
   fillText(text: string, x: number, y: number): void;
   fillRect(x: number, y: number, w: number, h: number): void;
@@ -106,24 +108,94 @@ export interface CanvasContext {
   lineTo(x: number, y: number): void;
   stroke(): void;
   measureText(text: string): { width: number };
+  /**
+   * 圆角矩形路径（task-119：代码块/行内代码底色用圆角）。
+   * **可选**：`@napi-rs/canvas` 1.2 支持，测试替身可以不给 —— 缺省时调用方退化成
+   * `fillRect`（直角），视觉略糙但不影响任何内容与布局。
+   */
+  roundRect?(x: number, y: number, w: number, h: number, radii: number | number[]): void;
+  /** 填充当前路径（与 {@link roundRect} 配套；缺省时调用方退化成 fillRect）。 */
+  fill?(): void;
 }
 
 export interface MarkedLike {
   lexer(md: string): MdToken[];
 }
 
-/** 绘制参数（与 lead 定案一致）。 */
+/**
+ * 绘制参数（与 lead 定案一致）。
+ *
+ * task-119（用户 m21131「主要优化字体和样式」）在此调整：
+ * - `headingSizes` 由 3 档扩到 **6 档**（h4-h6 以前全按 19 画，大小一样分不出层级）；
+ * - 新增 `headingLineHeightRatio` / `codeLineHeightRatio`：标题行高收紧（大字不留太多空白）、
+ *   代码块略松（代码要透气，且折行后要看得清哪行属于同一行）；
+ * - 新增 `theme`：所有颜色集中一处，绘制侧不再散落十六进制字面量。
+ */
 export const MD_DEFAULTS = {
   width: 760,
   fontPx: 17,
   lineHeightRatio: 1.55,
+  /** 标题行高比例（比正文紧：大字号自带留白，再按 1.55 会散开）。 */
+  headingLineHeightRatio: 1.3,
+  /** 代码块行高比例（比正文松：等宽字折行后需要一眼分清行）。 */
+  codeLineHeightRatio: 1.5,
   padding: 24,
   maxHeight: 3600,
   maxPages: 3,
-  headingSizes: [26, 22, 19] as const,
+  /** h1..h6 字号（task-119）：h4-h6 以前全按 19 画，图上分不出层级。
+   *  现在六档**严格递减**（26/23/20/18/17/16，与 GitHub 的 h6 < 正文同思路），
+   *  h6 比正文小一号但仍加粗，靠「粗 + 略小」保住「这是标题」的语义。 */
+  headingSizes: [26, 23, 20, 18, 17, 16] as const,
   codeFontPx: 15,
   timeoutMs: 8000,
   truncatedSuffix: "…（已截断）",
+  /** 行内代码底色内边距（左右/上下，px）。 */
+  codePadX: 3,
+  codePadY: 2,
+  /** 圆角半径（px）：代码块外框、行内代码底色。 */
+  codeRadius: 6,
+  inlineCodeRadius: 3,
+} as const;
+
+/**
+ * 配色（task-119）：原来只有白底 + `#222` + 两个灰底，标题与正文同色、链接与正文同色，
+ * 视觉上完全没有层级。这里按「同一个色系的深浅」铺开，避免花花绿绿：
+ * 正文近黑、标题更深更实、次要信息（引用/语言标签）中灰、边框极淡。
+ */
+export const MD_THEME = {
+  background: "#ffffff",
+  /** 正文：比纯黑柔一点，长文不刺眼。 */
+  text: "#1f2328",
+  /** 标题：比正文更实（配合字号形成层级）。 */
+  heading: "#111418",
+  /** 引用正文（灰）。 */
+  quoteText: "#57606a",
+  /** 引用块左侧竖线。 */
+  quoteBar: "#d0d7de",
+  /** 代码文字。 */
+  codeText: "#24292f",
+  /** 代码块底 / 行内代码底（行内更浅一档，避免和代码块撞色）。 */
+  codeBlockBg: "#f6f8fa",
+  inlineCodeBg: "#eff1f3",
+  /** 行内代码文字（偏红棕，和正文明确区分）。 */
+  inlineCodeText: "#953800",
+  /** 代码块左侧强调竖条。 */
+  codeBar: "#c9d1d9",
+  /** 代码块圆角边框。 */
+  codeBorder: "#e1e4e8",
+  /** 代码块语言标签。 */
+  codeLangText: "#8b949e",
+  /** 表格表头底 / 斑马纹底。 */
+  tableHeadBg: "#f2f4f6",
+  tableStripeBg: "#fafbfc",
+  /** 表格外框（比内线深一档，一眼看出表格边界）。 */
+  tableBorder: "#c9d1d9",
+  /** 表格内线。 */
+  tableInnerBorder: "#e4e7eb",
+  /** 分隔线：比原来 #ccc 更淡，只作节奏感。 */
+  rule: "#e6e8eb",
+  /** 链接文字 + 下划线。 */
+  link: "#0969da",
 } as const;
 
 export interface TextRun {
@@ -132,14 +204,20 @@ export interface TextRun {
   italic?: boolean;
   code?: boolean;
   quote?: boolean;
+  /**
+   * 链接文字（task-119，用户 m21131）：以前链接与正文同色、无任何标记，
+   * 「[DeepSeek 平台](https://…)」在图上跟普通文字没区别。现在画成蓝色 + 手绘下划线。
+   * 只影响绘制颜色/装饰，**不影响换行宽度**（同一字体，宽度口径不变）。
+   */
+  link?: boolean;
 }
 
 export type DrawOp =
   | { kind: "heading"; depth: number; runs: TextRun[] }
   | { kind: "paragraph"; runs: TextRun[] }
   | { kind: "quote"; runs: TextRun[] }
-  | { kind: "listItem"; ordered: boolean; marker: string; runs: TextRun[] }
-  | { kind: "codeblock"; code: string }
+  | { kind: "listItem"; ordered: boolean; marker: string; runs: TextRun[]; /** 列表嵌套层级（task-119：子项缩进）。 */ listDepth?: number }
+  | { kind: "codeblock"; code: string; /** 围栏语言标签（task-119：画在代码块右上角）。 */ lang?: string }
   | { kind: "tableRow"; cells: TextRun[][]; headerRow: boolean }
   | { kind: "rule" }
   | { kind: "gap"; height: number };
@@ -152,6 +230,20 @@ export interface LaidLine {
   height?: number;
   indent?: number;
   depth?: number;
+  /** 列表缩进层级（task-119）：子项每层缩进 18px，画的时候 marker 与正文都跟着走。 */
+  listDepth?: number;
+  /** 代码块语言标签（task-119）：只有块内**第一行**带它，绘制侧据此画右上角小字。 */
+  codeLang?: string;
+  /**
+   * **代码块/引用块的块级视觉分组**（task-119）：同一个块的所有行共享一个 groupKey，
+   * 绘制侧据此把连续行画成「一个圆角框 + 一条左侧强调竖条」，而不是逐行画条纹。
+   * 缺省 = 不属于任何块。
+   */
+  blockGroup?: string;
+  /** 该行是否为所在块的**首行**（画圆角上沿、语言标签、上内边距）。 */
+  blockFirst?: boolean;
+  /** 该行是否为所在块的**末行**（画圆角下沿、下内边距）。 */
+  blockLast?: boolean;
   /** 表格行：单元格原始 runs（按列画，列宽均分）。 */
   cells?: TextRun[][];
   /**
@@ -271,7 +363,8 @@ function mergeRuns(runs: TextRun[]): TextRun[] {
       !!last.bold === !!run.bold &&
       !!last.italic === !!run.italic &&
       !!last.code === !!run.code &&
-      !!last.quote === !!run.quote
+      !!last.quote === !!run.quote &&
+      !!last.link === !!run.link
     ) {
       last.text += run.text;
     } else {
@@ -348,9 +441,16 @@ export function inlineRuns(tokens: MdToken[] | undefined, inherited: Partial<Tex
     } else if (tok.type === "codespan") {
       out.push({ text: tok.text ?? "", ...inherited, code: true });
     } else if (tok.type === "link" || tok.type === "linkImage" || tok.type === "image") {
-      // 链接/图片只显示文字（用户定案：不画下划线，不支持图片）。
-      out.push(...inlineRuns(tok.tokens, inherited));
-      if (tok.text && !tok.tokens?.length) out.push({ text: tok.text, ...inherited });
+      // task-119（用户 m21131）：链接文字画成蓝色 + 下划线。**只影响绘制**，
+      // 宽度口径不变（同一字体），所以折行与布局完全不受影响。
+      // 图片仍不支持（只画 alt 文字，且不当作链接：点不开也没意义）。
+      if (tok.type === "link") {
+        const linkRuns = inlineRuns(tok.tokens, { ...inherited, link: true });
+        out.push(...(linkRuns.length ? linkRuns : [{ text: tok.text ?? "", ...inherited, link: true }]));
+      } else {
+        out.push(...inlineRuns(tok.tokens, inherited));
+        if (tok.text && !tok.tokens?.length) out.push({ text: tok.text, ...inherited });
+      }
     } else if (tok.type === "br") {
       out.push({ text: "\n", ...inherited });
     } else if (tok.tokens?.length) {
@@ -452,7 +552,9 @@ export function tokensToOps(tokens: MdToken[]): DrawOp[] {
   for (const tok of tokens ?? []) {
     switch (tok.type) {
       case "heading": {
-        const depth = Math.min(3, Math.max(1, tok.depth ?? 1));
+        // task-119：以前 clamp 到 1..3，于是 h4/h5/h6 全按 h3 的字号画 → 图上分不出层级。
+        // 现在保留到 6 档（headingSizes 已有 6 个字号）。
+        const depth = Math.min(6, Math.max(1, tok.depth ?? 1));
         ops.push({ kind: "heading", depth, runs: inlineRuns(tok.tokens) });
         break;
       }
@@ -504,6 +606,8 @@ export function tokensToOps(tokens: MdToken[]): DrawOp[] {
         break;
       }
       case "list": {
+        // task-119：嵌套列表按层缩进（以前子项与父项同一缩进，看不出从属关系）。
+        const listDepth = Math.max(0, Math.min(3, tok.depth ?? 0));
         (tok.items ?? []).forEach((item, i) => {
           const marker = tok.ordered ? `${(tok.depth ?? 0) + i + 1}. ` : "• ";
           const runs: TextRun[] = [{ text: marker }];
@@ -512,18 +616,26 @@ export function tokensToOps(tokens: MdToken[]): DrawOp[] {
             if (it.type === "code") {
               // marked 把列表项内的围栏代码作为 code token 直接挂在 item.tokens 上；
               // 不特判就会把 ``` 当普通文字画出来（用户 m20530 截图）。
-              ops.push({ kind: "codeblock", code: String(it.text ?? "") });
+              ops.push({ kind: "codeblock", code: String(it.text ?? ""), ...(it.lang ? { lang: String(it.lang) } : {}) });
+            } else if (it.type === "list") {
+              // 嵌套列表：先画父项自己的文字，再把子列表整体递归出去（顺序不能反）。
+              ops.push({ kind: "listItem", ordered: !!tok.ordered, marker, runs: [...runs, ...inlineRuns(inline)], listDepth });
+              inline.length = 0;
+              runs.length = 1;
+              ops.push(...tokensToOps([it]));
+              return;
             } else {
               inline.push(it);
             }
           }
           runs.push(...inlineRuns(inline));
-          ops.push({ kind: "listItem", ordered: !!tok.ordered, marker, runs });
+          ops.push({ kind: "listItem", ordered: !!tok.ordered, marker, runs, listDepth });
         });
         break;
       }
       case "code": {
-        ops.push({ kind: "codeblock", code: String(tok.text ?? "") });
+        // task-119：围栏语言标签（```ts）画在代码块右上角，让人一眼知道是什么语言。
+        ops.push({ kind: "codeblock", code: String(tok.text ?? ""), ...(tok.lang ? { lang: String(tok.lang) } : {}) });
         break;
       }
       case "hr": {
@@ -551,6 +663,10 @@ export interface LayoutOptions {
   lineHeightRatio: number;
   headingSizes: readonly number[];
   codeFontPx: number;
+  /** 标题行高比例（缺省用 MD_DEFAULTS.headingLineHeightRatio）。 */
+  headingLineHeightRatio?: number;
+  /** 代码块行高比例（缺省用 MD_DEFAULTS.codeLineHeightRatio）。 */
+  codeLineHeightRatio?: number;
   measure?: WidthMeasure;
 }
 
@@ -559,31 +675,67 @@ export function layoutDocument(ops: DrawOp[], opts: LayoutOptions): LaidLine[] {
   const measure = opts.measure ?? measureWidth;
   const inner = opts.width - opts.padding * 2;
   const bodyLh = Math.ceil(opts.fontPx * opts.lineHeightRatio);
+  const headingLhRatio = opts.headingLineHeightRatio ?? MD_DEFAULTS.headingLineHeightRatio;
+  const codeLhRatio = opts.codeLineHeightRatio ?? MD_DEFAULTS.codeLineHeightRatio;
+  const codePadX = MD_DEFAULTS.codePadX;
+  const codePadY = MD_DEFAULTS.codePadY;
   const lines: LaidLine[] = [];
+  /** 代码块分组计数器（同一块的每一行共享 blockGroup，绘制侧据此画一个圆角框）。 */
+  let blockSeq = 0;
   for (const op of ops) {
     if (op.kind === "gap") {
       lines.push({ kind: "gap", fontSize: 0, lineHeight: 0, height: op.height });
       continue;
     }
     if (op.kind === "rule") {
-      lines.push({ kind: "rule", fontSize: 0, lineHeight: 0, height: 12 });
+      lines.push({ kind: "rule", fontSize: 0, lineHeight: 0, height: 16 });
       continue;
     }
     if (op.kind === "codeblock") {
+      // task-119：原来代码块是「每行铺一条灰底」，视觉上像一堆横条；现在整块共享
+      // blockGroup，绘制侧画成一个圆角框 + 左侧强调竖条 + 右上角语言标签。
+      // 内边距（上下 codePadY、左右 codePadX*2）算进 indent 与可用宽度里，
+      // 否则文字会贴到圆角边框上。
+      const group = `code-${blockSeq++}`;
+      const codeIndent = codePadX * 2;
+      const codeInner = Math.max(1, inner - codeIndent);
+      const codeLh = Math.ceil(opts.codeFontPx * codeLhRatio);
       lines.push({ kind: "gap", fontSize: 0, lineHeight: 0, height: 6 });
-      for (const codeLine of op.code.split(/\r?\n/)) {
-        const wrapped = wrapRuns([{ text: codeLine, code: true }], inner, measure, opts.codeFontPx);
-        for (const w of wrapped) {
-          lines.push({
+      const codeLines: LaidLine[] = [];
+      const rawLines = op.code.replace(/\r?\n+$/, "").split(/\r?\n/);
+      for (const [li, codeLine] of rawLines.entries()) {
+        const wrapped = wrapRuns([{ text: codeLine, code: true }], codeInner, measure, opts.codeFontPx);
+        for (const [wi, w] of wrapped.entries()) {
+          codeLines.push({
             kind: "code",
             runs: w,
             fontSize: opts.codeFontPx,
-            lineHeight: Math.ceil(opts.codeFontPx * opts.lineHeightRatio),
-            indent: 8,
+            lineHeight: codeLh,
+            indent: codeIndent,
+            blockGroup: group,
+            // 语言标签只挂在块内第一行（绘制侧在右上角画一次）。
+            ...(li === 0 && wi === 0 && op.lang ? { codeLang: op.lang } : {}),
           });
         }
       }
-      lines.push({ kind: "gap", fontSize: 0, lineHeight: 0, height: 6 });
+      // 空代码块（```\n```）也要有可见的框，否则图上看不出这里有个块。
+      if (codeLines.length === 0) {
+        codeLines.push({
+          kind: "code",
+          runs: [],
+          fontSize: opts.codeFontPx,
+          lineHeight: codeLh,
+          indent: codeIndent,
+          blockGroup: group,
+          ...(op.lang ? { codeLang: op.lang } : {}),
+        });
+      }
+      codeLines[0]!.blockFirst = true;
+      codeLines[codeLines.length - 1]!.blockLast = true;
+      // 上下内边距：用两段 gap 撑出圆角框内的呼吸空间。注意 gap 不参与 blockGroup，
+      // 所以绘制侧要按「块首行上沿 - codePadY」与「块末行下沿 + codePadY」画框。
+      lines.push(...codeLines);
+      lines.push({ kind: "gap", fontSize: 0, lineHeight: 0, height: 8 });
       continue;
     }
     if (op.kind === "tableRow") {
@@ -607,22 +759,40 @@ export function layoutDocument(ops: DrawOp[], opts: LayoutOptions): LaidLine[] {
       });
       continue;
     }
-    const depth = op.kind === "heading" ? Math.min(3, Math.max(1, op.depth)) : 0;
+    const depth = op.kind === "heading" ? Math.min(opts.headingSizes.length, Math.max(1, op.depth)) : 0;
     const fontPx = depth ? opts.headingSizes[depth - 1]! : opts.fontPx;
-    const lh = Math.ceil(fontPx * opts.lineHeightRatio);
-    for (const seg of splitNewlines(op.runs)) {
-      const wrapped = wrapRuns(seg, inner, measure, fontPx);
+    // task-119：标题行高比正文紧（大字自带留白），代码块比正文松。
+    const lh = Math.ceil(fontPx * (depth ? headingLhRatio : opts.lineHeightRatio));
+    // 列表按层缩进（每层 18px）；引用与正文不缩进。
+    const listIndent = op.kind === "listItem" ? Math.max(0, Math.min(3, op.listDepth ?? 0)) * 18 : 0;
+    const availWidth = Math.max(1, inner - listIndent);
+    // task-119：标题一律加粗（Markdown 语义如此）。h5/h6 与正文同号，
+    // 靠粗体区分层级（用户 m21131 认可的做法）。粗体在**折行之前**打上，
+    // 所以 measure 与 draw 看到的是同一个 bold 标志（m23200 的同串不变量不破）。
+    const opRuns = depth ? op.runs.map((r) => ({ ...r, bold: true })) : op.runs;
+    // 引用块：整块共享 blockGroup，绘制侧画一条贯穿的左侧竖线 + 轻微底色。
+    const quoteGroup = op.kind === "quote" ? `quote-${blockSeq++}` : undefined;
+    const quoteLines: LaidLine[] = [];
+    for (const seg of splitNewlines(opRuns)) {
+      const wrapped = wrapRuns(seg, availWidth, measure, fontPx);
       for (const w of wrapped) {
-        lines.push({
+        quoteLines.push({
           kind: op.kind === "heading" ? "heading" : op.kind === "listItem" ? "list" : op.kind === "quote" ? "quote" : "body",
           runs: w,
           fontSize: fontPx,
           lineHeight: lh,
-          indent: 0,
+          indent: op.kind === "quote" ? 14 : listIndent,
           depth: depth || undefined,
+          ...(op.kind === "listItem" ? { listDepth: op.listDepth ?? 0 } : {}),
+          ...(quoteGroup ? { blockGroup: quoteGroup } : {}),
         });
       }
     }
+    if (quoteGroup && quoteLines.length > 0) {
+      quoteLines[0]!.blockFirst = true;
+      quoteLines[quoteLines.length - 1]!.blockLast = true;
+    }
+    lines.push(...quoteLines);
   }
   return lines;
 }
@@ -673,7 +843,13 @@ export function paginateLines(
   return capped;
 }
 
-/** 系统字体候选（用户 2026-12-03 08:34 定案：仅在用户字体目录找不到时使用）。 */
+/**
+ * 系统字体候选（用户 2026-12-03 08:34 定案：仅在用户字体目录找不到时使用）。
+ *
+ * ⚠️ 候选里**刻意不含宋体（simsun.ttc / 宋体）**：宋体是屏幕可读性最差的默认衬线字体，
+ * 长图阅读非常难受（用户 m21131：「主要优化字体和样式」）。
+ * Windows 上最终落到雅黑（msyh.ttc/msyhbd.ttc）或黑体（simhei.ttf）这一类无衬线黑体。
+ */
 const SYSTEM_FONT_CANDIDATES = [
   "C:\\Windows\\Fonts\\msyh.ttc",
   "C:\\Windows\\Fonts\\msyhbd.ttc",
@@ -688,13 +864,27 @@ export function userFontDirOf(deps: MdImageDeps = {}): string {
 }
 
 /**
- * 字体查找顺序（用户 2026-12-03 08:34 定案）：
+ * 字体查找顺序（用户 2026-12-03 08:34 定案；task-119 补 Windows 优先项）：
  * 1. ~/.as-one/fonts/ 下第一个可用 .ttf/.otf/.ttc（按文件名排序；含 Regular 者优先）；
  * 2. 系统字体（Windows msyh.ttc → msyhbd.ttc → simhei.ttf）；
  * 3. 都没有 → 抛 MdImageUnavailableError（大声失败，文案含目录路径）。
+ *
+ * 注：这里只做**文件路径**层面的解析；按字体名直接用系统已装字体的那一档在
+ * {@link registerCjkFont} 里（顺序上排在用户字体目录之后）。
  */
 export function resolveCjkFontPath(deps: MdImageDeps = {}): FontResolution {
   if (deps.resolveFont) return deps.resolveFont(deps);
+  const userPath = userFontPathOf(deps);
+  if (userPath) return { path: userPath, family: "AsOneCjk" };
+  const systemPath = systemFontPathOf(deps);
+  if (systemPath) return { path: systemPath, family: "AsOneCjk" };
+  throw new MdImageUnavailableError(
+    `未找到可用中文字体（请把 .ttf/.otf 放进 ${userFontDirOf(deps)} 或 ~/.as-one/fonts/）`,
+  );
+}
+
+/** 用户字体目录里第一个可用字体文件（没有则 null）。 */
+function userFontPathOf(deps: MdImageDeps = {}): string | null {
   const userDir = userFontDirOf(deps);
   try {
     // 用户字体优先；多个字体时含 Regular 的排前面（其余按文件名排序稳定）。
@@ -707,22 +897,59 @@ export function resolveCjkFontPath(deps: MdImageDeps = {}): FontResolution {
       });
     for (const name of names) {
       const path = join(userDir, name);
-      if (existsSync(path)) return { path, family: "AsOneCjk" };
+      if (existsSync(path)) return path;
     }
   } catch {
-    // 目录不存在=情况 2，继续系统字体。
+    // 目录不存在 → 交给下一档（系统字体）。
   }
-  for (const path of deps.systemFonts ?? SYSTEM_FONT_CANDIDATES) {
-    if (existsSync(path)) return { path, family: "AsOneCjk" };
-  }
-  throw new MdImageUnavailableError(
-    `未找到可用中文字体（请把 .ttf/.otf 放进 ${userDir} 或 ~/.as-one/fonts/）`,
-  );
+  return null;
 }
 
-/** 注册字体到 canvas；注册失败大声抛错，含字体路径。 */
-export function registerCjkFont(canvas: CanvasLike, deps: MdImageDeps = {}): string {
-  const font = resolveCjkFontPath(deps);
+/** 系统字体候选里第一个存在的文件（没有则 null）。 */
+function systemFontPathOf(deps: MdImageDeps = {}): string | null {
+  for (const path of deps.systemFonts ?? SYSTEM_FONT_CANDIDATES) {
+    if (existsSync(path)) return path;
+  }
+  return null;
+}
+
+/**
+ * 系统里**已可直接按字体名使用**的 CJK 无衬线黑体（task-119）。
+ *
+ * 为什么要有这一档：`@napi-rs/canvas` 在 Windows/macOS/Linux 都会枚举系统字体，
+ * `Microsoft YaHei` / `PingFang SC` / `Noto Sans CJK SC` 这些**按名字直接就能用**，
+ * 不必再 `registerFromPath` 挂文件 —— 省掉「.ttc 集合只能取首个 face」的坑。
+ * 顺序即优先级：Windows 雅黑 → 苹方 → 思源黑体 → 其它黑体。
+ * **刻意不含宋体**（见 {@link SYSTEM_FONT_CANDIDATES} 的说明）。
+ */
+const NATIVE_CJK_FAMILIES = [
+  "Microsoft YaHei",
+  "Microsoft YaHei UI",
+  "PingFang SC",
+  "Noto Sans CJK SC",
+  "Source Han Sans SC",
+  "Noto Sans SC",
+  "WenQuanYi Micro Hei",
+  "Heiti SC",
+  "SimHei",
+];
+
+/**
+ * 找一个系统里已可直接按名使用的中文黑体家族；找不到返回空串。
+ * 比对时忽略大小写（canvas 枚举出来的家族名大小写不固定）。
+ */
+export function nativeCjkFamilyOf(canvas: CanvasLike): string {
+  const families = (canvas.GlobalFonts?.families ?? []).map((f) => String(f.family));
+  const lower = families.map((f) => f.toLowerCase());
+  for (const want of NATIVE_CJK_FAMILIES) {
+    const idx = lower.indexOf(want.toLowerCase());
+    if (idx >= 0) return families[idx]!;
+  }
+  return "";
+}
+
+/** 把字体文件注册到 canvas；失败大声抛错（含路径）。 */
+function registerFontPath(canvas: CanvasLike, font: FontResolution): string {
   try {
     const registered = canvas.GlobalFonts.registerFromPath(font.path, font.family);
     if (registered) return font.family;
@@ -734,11 +961,54 @@ export function registerCjkFont(canvas: CanvasLike, deps: MdImageDeps = {}): str
   throw new MdImageUnavailableError(`字体注册失败（${font.path}）：canvas 未返回 family`);
 }
 
-/** 选等宽字体家族：consolas / Courier New 有则用一个，否则回落主字体。 */
+/**
+ * 选一个能用的中文字体家族（task-119）。
+ *
+ * 顺序：
+ * 1. **注入的** `deps.resolveFont`（测试用）；
+ * 2. **用户字体目录**里的字体（用户自己放的 OFL 字体，意图明确，优先）；
+ * 3. **系统里已可直接按名使用**的 CJK 黑体（Windows 雅黑 / 苹方 / 思源黑体）——
+ *    这一档就是 lead 要求的「Windows 上确保用微软雅黑而不是宋体」；
+ * 4. **系统字体文件**（msyh.ttc / simhei.ttf 等）注册。
+ *
+ * 全都拿不到 → 抛 MdImageUnavailableError（大声失败，文案含目录路径）。
+ */
+export function registerCjkFont(canvas: CanvasLike, deps: MdImageDeps = {}): string {
+  if (deps.resolveFont) return registerFontPath(canvas, deps.resolveFont(deps));
+  const userPath = userFontPathOf(deps);
+  if (userPath) return registerFontPath(canvas, { path: userPath, family: "AsOneCjk" });
+  const native = nativeCjkFamilyOf(canvas);
+  if (native) return native;
+  const systemPath = systemFontPathOf(deps);
+  if (systemPath) return registerFontPath(canvas, { path: systemPath, family: "AsOneCjk" });
+  throw new MdImageUnavailableError(
+    `未找到可用中文字体（请把 .ttf/.otf 放进 ${userFontDirOf(deps)} 或 ~/.as-one/fonts/）`,
+  );
+}
+
+/**
+ * 选等宽字体家族（task-119）：Cascadia Code/Mono → Consolas → JetBrains Mono →
+ * Menlo → Source Code Pro → DejaVu Sans Mono → Courier New → 回落主字体。
+ *
+ * 现状核实（task-119）：Windows 上 canvas 能枚举到 `Consolas`，所以**等宽字是有的**，
+ * 「等宽缺失时行内代码与正文无区别」只在没装等宽字体的机器上成立。
+ * 回落主字体时行内代码确实会和正文长得一样 —— 现在行内代码另有**底色 + 专用字色**
+ * （见 {@link MD_THEME}.inlineCodeBg / inlineCodeText），所以即使回落也仍然可辨认。
+ */
 export function monoFamilyOf(canvas: CanvasLike, cjkFamily: string): string {
-  const families = new Set((canvas.GlobalFonts.families ?? []).map((f) => String(f.family).toLowerCase()));
-  if (families.has("consolas")) return "Consolas";
-  if (families.has("courier new")) return "Courier New";
+  const families = new Set((canvas.GlobalFonts?.families ?? []).map((f) => String(f.family).toLowerCase()));
+  for (const want of [
+    "Cascadia Code",
+    "Cascadia Mono",
+    "Consolas",
+    "JetBrains Mono",
+    "Menlo",
+    "Source Code Pro",
+    "DejaVu Sans Mono",
+    "Courier New",
+  ]) {
+    if (families.has(want.toLowerCase())) return want;
+  }
   return cjkFamily;
 }
 
@@ -770,72 +1040,204 @@ async function loadMarked(deps: MdImageDeps): Promise<MarkedLike> {
   }
 }
 
+/**
+ * 填充圆角矩形（task-119）。canvas 支持 `roundRect` 才走圆角，否则退化直角 ——
+ * 测试替身不实现这两个方法也能跑，视觉略糙但不影响任何内容与布局。
+ */
+function fillRounded(ctx: CanvasContext, x: number, y: number, w: number, h: number, r: number, fill: string): void {
+  if (w <= 0 || h <= 0) return;
+  ctx.fillStyle = fill;
+  if (typeof ctx.roundRect === "function" && typeof ctx.fill === "function") {
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, r);
+    ctx.fill();
+    return;
+  }
+  ctx.fillRect(x, y, w, h);
+}
+
+/** 描边圆角矩形（代码块边框）；同样按能力退化。 */
+function strokeRounded(ctx: CanvasContext, x: number, y: number, w: number, h: number, r: number, color: string): void {
+  if (w <= 0 || h <= 0) return;
+  ctx.strokeStyle = color;
+  if (typeof ctx.lineWidth === "number") ctx.lineWidth = 1;
+  if (typeof ctx.roundRect === "function") {
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, r);
+    ctx.stroke();
+    return;
+  }
+  ctx.beginPath();
+  ctx.moveTo(x, y);
+  ctx.lineTo(x + w, y);
+  ctx.lineTo(x + w, y + h);
+  ctx.lineTo(x, y + h);
+  ctx.lineTo(x, y);
+  ctx.stroke();
+}
+
+/** 画一条水平线（分隔线/表格内线用）。 */
+function hLine(ctx: CanvasContext, x1: number, x2: number, y: number, color: string, width = 1): void {
+  ctx.strokeStyle = color;
+  if (typeof ctx.lineWidth === "number") ctx.lineWidth = width;
+  ctx.beginPath();
+  ctx.moveTo(x1, y);
+  ctx.lineTo(x2, y);
+  ctx.stroke();
+}
+
+/** 画一条竖线（表格竖内线/引用竖条/代码强调条用）。 */
+function vLine(ctx: CanvasContext, x: number, y1: number, y2: number, color: string, width = 1): void {
+  ctx.strokeStyle = color;
+  if (typeof ctx.lineWidth === "number") ctx.lineWidth = width;
+  ctx.beginPath();
+  ctx.moveTo(x, y1);
+  ctx.lineTo(x, y2);
+  ctx.stroke();
+}
+
 /** 画一页：返回 PNG 字节。 */
 function drawPage(
   canvas: CanvasLike,
   lines: LaidLine[],
-  opts: { width: number; padding: number; title?: string; fontPx: number; headingSizes: readonly number[]; lineHeightRatio: number },
+  opts: {
+    width: number;
+    padding: number;
+    title?: string;
+    fontPx: number;
+    headingSizes: readonly number[];
+    lineHeightRatio: number;
+    headingLineHeightRatio?: number;
+  },
   cjkFamily: string,
   monoFamily: string,
   totalPages: number,
   pageIndex: number,
   measure: WidthMeasure = measureWidth,
 ): Uint8Array {
-  const header = opts.title ? Math.ceil(opts.headingSizes[0] * opts.lineHeightRatio) + 12 : 0;
+  const headingLhRatio = opts.headingLineHeightRatio ?? MD_DEFAULTS.headingLineHeightRatio;
+  const header = opts.title ? Math.ceil(opts.headingSizes[0] * headingLhRatio) + 14 : 0;
   // LaidLine.height 只用于 gap/rule；文本行没有 height 字段。
-  const bodyHeight = lines.reduce(
-    (sum, l) => sum + ("height" in l && typeof l.height === "number" ? l.height : l.lineHeight),
-    0,
-  );
+  const lineHeightOf = (l: LaidLine): number =>
+    "height" in l && typeof l.height === "number" ? l.height : l.lineHeight;
+  const bodyHeight = lines.reduce((sum, l) => sum + lineHeightOf(l), 0);
   const height = Math.max(1, Math.ceil(header + bodyHeight + opts.padding * 2));
   const surface = canvas.createCanvas(opts.width, height);
   const ctx = surface.getContext("2d");
   ctx.textBaseline = "top";
-  ctx.fillStyle = "#ffffff";
+  ctx.fillStyle = MD_THEME.background;
   ctx.fillRect(0, 0, surface.width, surface.height);
+
+  const inner = opts.width - opts.padding * 2;
+  const left = opts.padding;
+  const right = opts.width - opts.padding;
 
   let y = opts.padding;
   if (opts.title) {
     ctx.font = fontFor(opts.headingSizes[0], cjkFamily, true);
-    ctx.fillStyle = "#1a1a1a";
+    ctx.fillStyle = MD_THEME.heading;
     const label = totalPages > 1 ? `${opts.title}（${pageIndex + 1}/${totalPages}）` : opts.title!;
-    ctx.fillText(label, opts.padding, y);
+    ctx.fillText(label, left, y);
     y += header;
   }
 
-  const inner = opts.width - opts.padding * 2;
+  // 预先算每行顶部 y（块级装饰要跨行画，必须先把几何算齐再画）。
+  const tops: number[] = [];
+  let acc = y;
   for (const line of lines) {
-    const h = "height" in line && typeof line.height === "number" ? line.height : line.lineHeight;
+    tops.push(acc);
+    acc += lineHeightOf(line);
+  }
+  /** 表格斑马纹用：数据行序号（表头不计）。 */
+  let tableRowSeq = 0;
+
+  /**
+   * 表格分组：连续的 table 行算**一块表格**（表头行 + 数据行）。
+   * 外框要按整块画，不能逐行画 —— 否则相邻两行各画一个框，看着像两个表格。
+   */
+  const tableGroups: Array<{ first: number; last: number }> = [];
+  {
+    let i = 0;
+    while (i < lines.length) {
+      if (lines[i]!.kind === "table") {
+        const first = i;
+        while (i < lines.length && lines[i]!.kind === "table") i += 1;
+        tableGroups.push({ first, last: i - 1 });
+        continue;
+      }
+      i += 1;
+    }
+  }
+
+  /**
+   * 块级装饰第一遍：代码块圆角框、引用块贯穿竖条。
+   * 为什么先画：这些是**背景**，文字必须压在上面，否则底色会盖住字。
+   */
+  const groupRange = new Map<string, { first: number; last: number; kind: LaidLine["kind"] }>();
+  lines.forEach((line, i) => {
+    const g = line.blockGroup;
+    if (!g) return;
+    const hit = groupRange.get(g);
+    if (hit) hit.last = i;
+    else groupRange.set(g, { first: i, last: i, kind: line.kind });
+  });
+  for (const [, range] of groupRange) {
+    const firstLine = lines[range.first]!;
+    const lastLine = lines[range.last]!;
+    const top = tops[range.first]!;
+    const bottom = tops[range.last]! + lineHeightOf(lastLine);
+    if (range.kind === "code") {
+      // 代码块：圆角底 + 1px 边框 + 左侧 3px 强调竖条。
+      const bh = bottom - top + MD_DEFAULTS.codePadY * 2;
+      const by = top - MD_DEFAULTS.codePadY;
+      fillRounded(ctx, left, by, inner, bh, MD_DEFAULTS.codeRadius, MD_THEME.codeBlockBg);
+      strokeRounded(ctx, left, by, inner, bh, MD_DEFAULTS.codeRadius, MD_THEME.codeBorder);
+      fillRounded(ctx, left, by + 1, 3, Math.max(1, bh - 2), 1.5, MD_THEME.codeBar);
+      // 语言标签：块内第一行右上角，小字灰色（不占布局高度，纯装饰）。
+      if (firstLine.codeLang) {
+        const lang = firstLine.codeLang.trim();
+        if (lang !== "") {
+          ctx.font = fontFor(11, monoFamily, false);
+          ctx.fillStyle = MD_THEME.codeLangText;
+          const w = measure(lang, 11, true, false, false);
+          ctx.fillText(lang, right - 10 - w, by + 4);
+        }
+      }
+      continue;
+    }
+    if (range.kind === "quote") {
+      // 引用块：一条贯穿整块的左侧竖条（原来一行一条，看起来像断线）。
+      vLine(ctx, left + 4, top + 2, bottom - 2, MD_THEME.quoteBar, 3);
+    }
+  }
+
+  for (const [i, line] of lines.entries()) {
+    const h = lineHeightOf(line);
+    const top = tops[i]!;
     if (line.kind === "rule") {
-      ctx.strokeStyle = "#cccccc";
-      ctx.beginPath();
-      ctx.moveTo(opts.padding, y + h / 2);
-      ctx.lineTo(opts.width - opts.padding, y + h / 2);
-      ctx.stroke();
-      y += h;
+      // 分隔线：比原来更淡，只留节奏感（用户 m21131）。
+      hLine(ctx, left, right, top + h / 2, MD_THEME.rule);
       continue;
     }
-    if (line.kind === "gap") {
-      y += h;
-      continue;
-    }
-    if (line.kind === "code") {
-      ctx.fillStyle = "#f3f3f3";
-      ctx.fillRect(opts.padding, y, inner, h);
-    }
+    if (line.kind === "gap") continue;
     if (line.kind === "table") {
       const cells = line.cells ?? [];
       if (cells.length > 0) {
-        // 列宽均分；表头行加粗 + 顶部/底部边线，数据行底部细线（用户定案：看得到表格结构）。
-        // 用户 m23000：每格改为逐行画 cellLines（layoutDocument 已按 cellW=colW-12 折行），
+        // 列宽均分；表头底色更深，数据行斑马纹；外框比内线深一档（一眼看出表格边界）。
+        // 用户 m23000：每格逐行画 cellLines（layoutDocument 已按 cellW=colW-12 折行），
         // 行高 h=最多行数×lineHeight，因此内容不会溢出被裁。
         const colW = inner / cells.length;
+        const rowIndex = line.headerRow ? -1 : tableRowSeq;
         if (line.headerRow) {
-          ctx.fillStyle = "#f7f7f7";
-          ctx.fillRect(opts.padding, y, inner, h);
+          ctx.fillStyle = MD_THEME.tableHeadBg;
+          ctx.fillRect(left, top, inner, h);
+        } else if (rowIndex % 2 === 1) {
+          ctx.fillStyle = MD_THEME.tableStripeBg;
+          ctx.fillRect(left, top, inner, h);
         }
+        if (!line.headerRow) tableRowSeq += 1;
         const rows = line.cellLines ?? cells.map((cell) => [cell]);
-        let cx = opts.padding + 6;
+        let cx = left + 6;
         for (let ci = 0; ci < cells.length; ci++) {
           const cellRows = rows[ci] ?? [];
           for (let ri = 0; ri < cellRows.length; ri++) {
@@ -844,40 +1246,82 @@ function drawPage(
               const family = run.code ? monoFamily : cjkFamily;
               const bold = !!line.headerRow || !!run.bold;
               ctx.font = fontFor(line.fontSize, family, bold, !!run.italic);
-              ctx.fillStyle = "#222222";
-              ctx.fillText(run.text, tx, y + ri * line.lineHeight + 4);
+              ctx.fillStyle = run.quote ? MD_THEME.quoteText : run.code ? MD_THEME.inlineCodeText : MD_THEME.text;
+              ctx.fillText(run.text, tx, top + ri * line.lineHeight + 4);
               tx += measure(run.text, line.fontSize, !!run.code, bold, !!run.italic);
             }
           }
           cx += colW;
         }
-        ctx.strokeStyle = line.headerRow ? "#999999" : "#dddddd";
-        ctx.beginPath();
-        ctx.moveTo(opts.padding, y + h - 1);
-        ctx.lineTo(opts.width - opts.padding, y + h - 1);
-        ctx.stroke();
-        if (line.headerRow) {
-          ctx.beginPath();
-          ctx.moveTo(opts.padding, y + 1);
-          ctx.lineTo(opts.width - opts.padding, y + 1);
-          ctx.stroke();
+        // 内线：每行底边（淡）；表头下边线深一档。
+        hLine(ctx, left, right, top + h - 0.5, MD_THEME.tableInnerBorder);
+        if (line.headerRow) hLine(ctx, left, right, top + 0.5, MD_THEME.tableBorder);
+        // 竖内线（列间），让多列表格的结构更清楚。
+        for (let ci = 1; ci < cells.length; ci++) {
+          vLine(ctx, left + colW * ci, top, top + h, MD_THEME.tableInnerBorder);
         }
-        y += h;
+        y = top + h;
         continue;
       }
     }
-    let x = opts.padding + (line.indent ?? 0);
+    let x = left + (line.indent ?? 0);
+    const underlineWidths: Array<{ x: number; w: number }> = [];
+    // 代码块里的 run 也带 code:true，但代码块**已有整块底色**，
+    // 再给每行铺一次行内代码底色会变成一条条横纹（看着像没画完的条纹）。
+    const inCodeBlock = line.kind === "code";
     for (const run of line.runs ?? []) {
       const family = run.code ? monoFamily : cjkFamily;
       const bold = !!run.bold;
       const italic = !!run.italic;
+      const w = measure(run.text, line.fontSize, !!run.code, bold, italic);
       ctx.font = fontFor(line.fontSize, family, bold, italic);
-      ctx.fillStyle = run.quote ? "#666666" : run.code ? "#333333" : "#222222";
-      ctx.fillText(run.text, x, y);
+      // 行内代码：先铺圆角底色再画字（用户 m21131：要底色，不只是改文字色）。
+      if (run.code && !inCodeBlock) {
+        fillRounded(
+          ctx,
+          x - MD_DEFAULTS.codePadX,
+          top - MD_DEFAULTS.codePadY + 1,
+          w + MD_DEFAULTS.codePadX * 2,
+          line.fontSize + MD_DEFAULTS.codePadY * 2,
+          MD_DEFAULTS.inlineCodeRadius,
+          MD_THEME.inlineCodeBg,
+        );
+        ctx.font = fontFor(line.fontSize, family, bold, italic);
+      }
+      ctx.fillStyle = run.link
+        ? MD_THEME.link
+        : run.quote
+          ? MD_THEME.quoteText
+          : inCodeBlock
+            ? MD_THEME.codeText
+            : run.code
+              ? MD_THEME.inlineCodeText
+              : line.kind === "heading"
+                ? MD_THEME.heading
+                : MD_THEME.text;
+      ctx.fillText(run.text, x, top);
+      if (run.link) underlineWidths.push({ x, w });
       // lead m23200：x 推进必须与布局折行同一 measure/同一字体口径，否则画出来的字比布局预估宽 → 溢出右边框。
-      x += measure(run.text, line.fontSize, !!run.code, bold, italic);
+      x += w;
     }
-    y += h;
+    // 链接下划线（canvas 没有 text-decoration，手绘）：画在字下方 ~1.15 字号处。
+    if (underlineWidths.length > 0) {
+      const uy = top + Math.round(line.fontSize * 1.16);
+      for (const u of underlineWidths) hLine(ctx, u.x, u.x + u.w, uy, MD_THEME.link, 1);
+    }
+    y = top + h;
+  }
+
+  // 表格外框（task-119）：比内线深一档，一眼看出表格边界（用户 m21131「外框内线区分」）。
+  // 画在所有行之后 → 盖住行底边线，四边连成完整一圈。
+  for (const g of tableGroups) {
+    const lastLine = lines[g.last]!;
+    const top = tops[g.first]!;
+    const bottom = tops[g.last]! + lineHeightOf(lastLine);
+    hLine(ctx, left, right, top + 0.5, MD_THEME.tableBorder);
+    hLine(ctx, left, right, bottom - 0.5, MD_THEME.tableBorder);
+    vLine(ctx, left + 0.5, top, bottom, MD_THEME.tableBorder);
+    vLine(ctx, right - 0.5, top, bottom, MD_THEME.tableBorder);
   }
   return surface.toBuffer("image/png");
 }
@@ -912,6 +1356,8 @@ async function renderWithDeps(
     padding: MD_DEFAULTS.padding,
     fontPx: MD_DEFAULTS.fontPx,
     lineHeightRatio: MD_DEFAULTS.lineHeightRatio,
+    headingLineHeightRatio: MD_DEFAULTS.headingLineHeightRatio,
+    codeLineHeightRatio: MD_DEFAULTS.codeLineHeightRatio,
     headingSizes: MD_DEFAULTS.headingSizes,
     codeFontPx: MD_DEFAULTS.codeFontPx,
     measure,
@@ -933,6 +1379,7 @@ async function renderWithDeps(
         fontPx: MD_DEFAULTS.fontPx,
         headingSizes: MD_DEFAULTS.headingSizes,
         lineHeightRatio: MD_DEFAULTS.lineHeightRatio,
+        headingLineHeightRatio: MD_DEFAULTS.headingLineHeightRatio,
       },
       cjkFamily,
       monoFamily,

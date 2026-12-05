@@ -28,46 +28,63 @@ describe("/通知 指令解析（用户 m20822 定案：通知目标彻底解耦
   it("未知 /通知 参数仍回落 none，不吞普通聊天", () => {
     expect(parseBindingCommand("/通知 开启")).toEqual({ kind: "none" });
     expect(parseBindingCommand("/通知 some/group")).toEqual({ kind: "none" });
-    expect(parseBindingCommand("通知 开")).toEqual({ kind: "none" });
+    // task-115（用户 m21123 定案）：**只认带 `/` 的写法**，不做无斜杠兼容。
+    // 客户端从指令面板点击后填入输入框的文本本身就带 `/`（用户实测确认），
+    // 所以「通知」这类裸词一律普通聊天，照常进 LLM。
+    expect(parseBindingCommand("通知")).toEqual({ kind: "none" });
+    expect(parseBindingCommand("通知 开启")).toEqual({ kind: "none" });
   });
 });
 
 // ---------------------------------------------------------------------------
 // task-102（用户 m25000 定案）：新增 /list（按钮卡片）与 /投递（一次性投递）。
+// task-115（用户 m21111 / m21115 / m21123 定案）：`/list` 改名 `/列表`、`/投递` 改名 `/追问`，
+// 旧词不再接受；解析**只认带 `/` 的写法**（无斜杠兼容已按 m21123 撤销）。
 // ---------------------------------------------------------------------------
-describe("task-102：/list 与 /投递 指令解析", () => {
-  it("/list 与 /列表 等价，页码缺省 1", () => {
-    expect(parseBindingCommand("/list")).toEqual({ kind: "list", page: 1 });
+describe("task-115：/列表 与 /追问 指令解析（只认带 `/` 的写法）", () => {
+  it("/列表 页码缺省 1；全角 ／ 与旧 # 前缀同样识别；`/list` 不再接受", () => {
     expect(parseBindingCommand("/列表")).toEqual({ kind: "list", page: 1 });
-    expect(parseBindingCommand("/LIST")).toEqual({ kind: "list", page: 1 });
-    expect(parseBindingCommand("／list")).toEqual({ kind: "list", page: 1 });
-    expect(parseBindingCommand("#list")).toEqual({ kind: "list", page: 1 });
+    expect(parseBindingCommand("／列表")).toEqual({ kind: "list", page: 1 });
+    expect(parseBindingCommand("#列表")).toEqual({ kind: "list", page: 1 });
+    expect(parseBindingCommand("/LIST")).toEqual({ kind: "none" });
+    expect(parseBindingCommand("/list")).toEqual({ kind: "none" });
   });
 
-  it("/list <页码>：数字页码生效，非法/<=0 一律回落 1（不报错）", () => {
-    expect(parseBindingCommand("/list 3")).toEqual({ kind: "list", page: 3 });
+  it("/列表 <页码>：数字页码生效，非法/<=0 一律回落 1（不报错）", () => {
+    expect(parseBindingCommand("/列表 3")).toEqual({ kind: "list", page: 3 });
     expect(parseBindingCommand("/列表：2")).toEqual({ kind: "list", page: 2 });
-    expect(parseBindingCommand("/list abc")).toEqual({ kind: "list", page: 1 });
-    expect(parseBindingCommand("/list 0")).toEqual({ kind: "list", page: 1 });
-    expect(parseBindingCommand("/list -2")).toEqual({ kind: "list", page: 1 });
+    expect(parseBindingCommand("/列表 abc")).toEqual({ kind: "list", page: 1 });
+    expect(parseBindingCommand("/列表 0")).toEqual({ kind: "list", page: 1 });
+    expect(parseBindingCommand("/列表 -2")).toEqual({ kind: "list", page: 1 });
+    // `/list` 已下线：连带页码也不再解析。
+    expect(parseBindingCommand("/list 3")).toEqual({ kind: "none" });
   });
 
-  it("/投递 <sessionId> 解析出 sessionRef（兼容 /deliver / /send）", () => {
-    expect(parseBindingCommand("/投递 session-1")).toEqual({ kind: "deliver", sessionRef: "session-1" });
-    expect(parseBindingCommand("/投递：session-1")).toEqual({ kind: "deliver", sessionRef: "session-1" });
-    expect(parseBindingCommand("/deliver session-1")).toEqual({ kind: "deliver", sessionRef: "session-1" });
-    expect(parseBindingCommand("／投递　session-1")).toEqual({ kind: "deliver", sessionRef: "session-1" });
-    expect(parseBindingCommand("#投递 session-1")).toEqual({ kind: "deliver", sessionRef: "session-1" });
-  });
-
-  it("/投递 不带参 → 回落 none（避免把「投递」两字当指令吞掉普通聊天）", () => {
+  it("/追问 <sessionId> 解析出 sessionRef（`/投递` / `/deliver` / `/send` 均不再接受）", () => {
+    expect(parseBindingCommand("/追问 session-1")).toEqual({ kind: "deliver", sessionRef: "session-1" });
+    expect(parseBindingCommand("/追问：session-1")).toEqual({ kind: "deliver", sessionRef: "session-1" });
+    expect(parseBindingCommand("／追问　session-1")).toEqual({ kind: "deliver", sessionRef: "session-1" });
+    expect(parseBindingCommand("#追问 session-1")).toEqual({ kind: "deliver", sessionRef: "session-1" });
+    // 不带参 → 回用法提示（由调用方回「未找到该完整 session id」）。
+    expect(parseBindingCommand("/追问")).toEqual({ kind: "deliver", sessionRef: "" });
+    // 旧词全部下线（用户 m21115 定案：两套文案并存只会让人以为坏了）。
+    expect(parseBindingCommand("/投递 session-1")).toEqual({ kind: "none" });
+    expect(parseBindingCommand("/deliver session-1")).toEqual({ kind: "none" });
+    expect(parseBindingCommand("/send session-1")).toEqual({ kind: "none" });
     expect(parseBindingCommand("/投递")).toEqual({ kind: "none" });
-    expect(parseBindingCommand("投递 session-1")).toEqual({ kind: "none" });
   });
 
-  it("普通聊天里出现 list / 投递 字样不被误判（必须行首带前缀）", () => {
+  it("无斜杠写法一律不识别（m21123）：普通聊天不能被当成指令吞掉", () => {
+    expect(parseBindingCommand("列表")).toEqual({ kind: "none" });
+    expect(parseBindingCommand("列表 3")).toEqual({ kind: "none" });
+    expect(parseBindingCommand("追问 session-1")).toEqual({ kind: "none" });
+    expect(parseBindingCommand("追问：session-1")).toEqual({ kind: "none" });
+    expect(parseBindingCommand("投递 session-1")).toEqual({ kind: "none" });
+    // 真正的误伤防线：「列表里的第三个」这类普通聊天照常进 LLM。
+    expect(parseBindingCommand("列表里的第三个")).toEqual({ kind: "none" });
     expect(parseBindingCommand("check the list")).toEqual({ kind: "none" });
     expect(parseBindingCommand("这个要投递到哪里")).toEqual({ kind: "none" });
+    // `/home/user/list` 是路径不是指令。
     expect(parseBindingCommand("/home/user/list")).toEqual({ kind: "none" });
   });
 });
@@ -95,13 +112,14 @@ describe("parseBindingCommand（用户 2026-12-01 12:03 定案 D）", () => {
   });
 
   it("无 # 前缀的 bind 写法一律 none：普通聊天不能被当成指令吞掉", () => {
-    expect(parseBindingCommand("bind sk-abc123")).toEqual({ kind: "none" });
-    expect(parseBindingCommand("bind:sk-abc123")).toEqual({ kind: "none" });
-    expect(parseBindingCommand("bind me a coffee")).toEqual({ kind: "none" });
-    expect(parseBindingCommand("bind 一下这个")).toEqual({ kind: "none" });
-    expect(parseBindingCommand("BIND sk-abc123")).toEqual({ kind: "none" });
+    // task-115（用户 m21123 定案）：解析**只认带 `/`（或旧 `#`）前缀的写法**，
+    // 无前缀一律普通聊天。这同时天然消除了误伤风险 —— 「bind me a coffee」
+    // 不会被当指令吞掉，所以也不需要任何「词后必须跟空白」的额外收紧。
     expect(parseBindingCommand("unbind 一下")).toEqual({ kind: "none" });
     expect(parseBindingCommand("status")).toEqual({ kind: "none" });
+    expect(parseBindingCommand("bind")).toEqual({ kind: "none" });
+    expect(parseBindingCommand("bind sk-abc123")).toEqual({ kind: "none" });
+    expect(parseBindingCommand("bind me a coffee")).toEqual({ kind: "none" });
   });
 
   // 用户 m19811 定案（2026-12-03 23:xx）：前缀改 `/`，对齐 QQ 客户端 `/` 指令菜单；
@@ -137,8 +155,8 @@ describe("parseBindingCommand（用户 2026-12-01 12:03 定案 D）", () => {
       expect(parseBindingCommand("/ 总结")).toEqual({ kind: "summary", ref: "" });
       expect(parseBindingCommand("/")).toEqual({ kind: "none" });
       expect(parseBindingCommand("/别的")).toEqual({ kind: "none" });
-      // 注意：带前缀的 `/bind ...` 一定按指令处理——这正是强制前缀的意义，
-      // 无前缀的「bind me a coffee」才照常进 LLM（见上方兼容用例）。
+      // 注意：带前缀的 `/bind ...` 一定按指令处理——这正是强制前缀的意义；
+      // 无前缀的「bind me a coffee」一律 none 照常进 LLM（见上方用例）。
     });
 
     it("/解绑 与 /状态 已移除（m18681），一律 none", () => {

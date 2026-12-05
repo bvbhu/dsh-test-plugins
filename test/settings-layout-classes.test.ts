@@ -841,41 +841,48 @@ describe("设置页长标签卡片布局类", () => {
     expect(css).toContain(".binding-add-head {");
   });
 
-  it("QQ 自定义菜单设置入口（task-102 G 项：取代指令面板；用户 m25000 定案）", () => {
-    // 开关登记：bot.commandpanel.enabled（bool，缺省开）+ 页面开关投影。
-    // task-102：键名沿用（改名会丢既有安装态的值），label 改为「自定义菜单同步」。
+  it("QQ 菜单/指令面板只读入口（task-118：用户 m21111 / m21115 定案移除写能力）", () => {
+    // 键名保留（改名会丢已安装态的值），label 改为只读语义。
     expect(constantsTs).toContain('key: "bot.commandpanel.enabled"');
     expect(constantsTs).toContain('kind: "bool"');
-    expect(constantsTs).toContain('"自定义菜单同步"');
+    expect(constantsTs).toContain('"读取 QQ 菜单/面板"');
+    expect(constantsTs).not.toContain('"自定义菜单同步"');
     expect(panelTs).toContain('botSpec("bot.commandpanel.enabled")');
-    // 只读状态 + 同步按钮（写接口 5 QPM，只由按钮触发，默认路径不发写请求）。
-    expect(panelTs).toContain("function CommandPanelSyncSection");
+    // 只读展示区：读取按钮 + 状态 + 内容清单；不再有「同步/写入」字样。
+    expect(panelTs).toContain("function CommandPanelReadSection");
     expect(panelTs).toContain("rendererApi.commandPanelState()");
     expect(panelTs).toContain("rendererApi.syncCommandPanel()");
-    expect(panelTs).toContain("同步自定义菜单");
-    expect(panelTs).toContain("自定义菜单");
-    // 结果如实显示：已更新（N 项）/无变化/失败 — 原文。
-    // task-102：菜单是全局的，不再有单聊/群聊分组，scopeLabel 已删。
-    expect(panelTs).toContain("已更新（");
-    expect(panelTs).toContain("无变化");
-    expect(panelTs).toContain("失败 — ");
-    expect(panelTs).not.toContain("scopeLabel");
+    expect(panelTs).toContain("读取当前菜单");
+    expect(panelTs).not.toContain("同步自定义菜单");
+    expect(panelTs).not.toContain("CommandPanelSyncSection");
+    // 明确告知用户在 QQ 开发后台手动配置、此处只读取展示。
+    expect(panelTs).toContain("QQ 开发后台网页");
+    expect(panelTs).toContain("此处仅读取展示");
+    // 结果如实显示：菜单 / 指令面板按 scope 列；失败原文不吞。
+    expect(panelTs).toContain("自定义菜单：");
+    expect(panelTs).toContain("指令面板（");
+    expect(panelTs).toContain("读取失败 — ");
     // 面板方法链：types 声明 → overview 实现 → panel dispatch → api 薄封装。
     expect(panelTypesTs).toContain("commandPanelState(): Promise<CommandPanelStateRead>");
-    expect(panelTypesTs).toContain("syncCommandPanel(): Promise<CommandPanelSyncRead>");
+    expect(panelTypesTs).toContain("syncCommandPanel(): Promise<CommandPanelRead>");
     expect(panelOverviewTs).toContain("async commandPanelState()");
     expect(panelOverviewTs).toContain("async syncCommandPanel()");
     expect(panelPanelTs).toContain('case "commandPanelState"');
     expect(panelPanelTs).toContain('case "syncCommandPanel"');
     expect(apiTs).toContain('call<CommandPanelStateRead>("commandPanelState")');
-    expect(apiTs).toContain('call<CommandPanelSyncRead>("syncCommandPanel")');
-    // 宿主注入：panel-host 组装 commandPanel 窄槽（state + sync），底层走 syncBotMenu。
+    expect(apiTs).toContain('call<CommandPanelRead>("syncCommandPanel")');
+    // 宿主注入：commandPanel 窄槽只剩只读 state + read，**不再调用 syncBotMenu**。
     expect(panelHostTs).toContain("commandPanel:");
-    expect(panelHostTs).toContain("syncBotMenu");
+    expect(panelHostTs).toContain("readGatewayMenu");
+    expect(panelHostTs).not.toContain("syncBotMenu");
     expect(panelHostTs).not.toContain("syncCommandPanels");
-    // CSS：同步区样式。
+    // 绝对不许再有写请求路径。
+    expect(panelHostTs).not.toContain('"PUT"');
+    expect(panelHostTs).not.toContain('"DELETE"');
+    // CSS：只读展示区样式。
     expect(css).toContain(".command-panel-sync {");
     expect(css).toContain(".command-panel-actions");
+    expect(css).toContain(".command-panel-list {");
   });
 
   it("task-111：通知目标只支持私聊，群条目被丢弃（用户 2026-12-04 定案 / QQ 群主动消息 40034105）", () => {

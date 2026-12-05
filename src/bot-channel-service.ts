@@ -93,6 +93,20 @@ export interface AsOneBotFrame {
    * `false` = 官方语义下的「关闭」（关闭时 ext 不携带该键）。
    */
   notify?: boolean;
+  /**
+   * **本条消息就是一条会话完成通知**时，通知对应的**会话 id**
+   * （由 bot-notify 行发出时填写）。
+   *
+   * 用途（task-115，用户 m21119 定案）：`/总结` 不带 session id 也没有引用时，
+   * 回落到「最近一条完成通知对应的会话」——bot-notify 的完成通知是**先文字通知、
+   * 再推总结图片**两步走，主人最近看到的那条「✅ 会话完成」文字消息本身就代表该会话，
+   * 直接回 `/总结` 即可。
+   *
+   * 为什么带 session id 而不是只带标签：标签要靠 `searchSessions` 反查，同名/改标题都会
+   * 落空；通知生产者本来就握着 sessionId，直接传没有歧义，也不用第二套匹配规则。
+   * 普通消息不带该字段。
+   */
+  noticeSessionId?: string;
 }
 
 /** 一条聊天记录消息（OneBot 历史消息规范化结果；移植自旧桥 lib/history.js）。 */

@@ -39,7 +39,7 @@ import type {
   ChimeAssetRead,
   ClientPathsResult,
   CommandPanelStateRead,
-  CommandPanelSyncRead,
+  CommandPanelRead,
   DataDirInfo,
   DeploymentList,
   DiscoverChannelResult,
@@ -92,7 +92,7 @@ export type {
   ChimeAssetRead,
   ClientPathsResult,
   CommandPanelStateRead,
-  CommandPanelSyncRead,
+  CommandPanelRead,
   DataDirInfo,
   DeploymentList,
   DiscoverChannelResult,
@@ -459,18 +459,20 @@ export function createPanelApi(): PanelRendererApi {
       return call<ChimeAssetRead>("readChimeAsset", arg);
     },
     /**
-     * QQ 指令面板只读状态（task-80 / 用户 m20069 定案）：开关、绑定表指纹、
-     * 将会写入的元素数与绑定条数。默认路径不发任何写请求（平台写接口 10 QPM）。
+     * QQ 菜单 / 指令面板只读状态（用户 m21111 定案）：历史开关值与绑定条数，
+     * 仅展示。不发任何请求（as-one 已移除写菜单/面板能力）。
      */
     async commandPanelState() {
       return call<CommandPanelStateRead>("commandPanelState");
     },
     /**
-     * 触发一次 QQ 指令面板同步（task-80）：c2c + group 两块，失败只落进
-     * 结果；开关关闭/通道不支持时后端回 ok:false + 明确错误，前端如实显示。
+     * **读取** QQ 当前自定义菜单与各 scope 指令面板（用户 m21111 / m21115 定案）。
+     * 只读：后端只发 GET /v2/menu 与 GET /v2/panels?scope=，绝不写；失败只落进
+     * 错误（ok:false + error），前端如实显示。
+     * 方法名沿用历史的 `syncCommandPanel`（改名会牵动面板方法集合，属 Ask first）。
      */
     async syncCommandPanel() {
-      return call<CommandPanelSyncRead>("syncCommandPanel");
+      return call<CommandPanelRead>("syncCommandPanel");
     },
     // 请求日志
     async getRequestLog() {

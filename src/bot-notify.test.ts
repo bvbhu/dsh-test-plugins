@@ -4,11 +4,12 @@
  * 余下的 qq-* 前缀与排队判定沿用行内既有逻辑（queuedInputCountOf 私有，按行内
  * 观察点验证其语义不变）。
  */
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { invalidateBindingsCache } from "./bot-bindings.js";
+import { clearNoticeSessions, noticeSessionOf } from "./bot-notice-store.js";
 import { shouldSkipCompletionForSubagents } from "./bot-notify-row.js";
 
 /** 通知目标夹具（用户 m11906：官方 bot 只认 openid；纯数字 QQ号无映射会被跳过）。 */
@@ -94,6 +95,8 @@ function fixture(
   botSetting?: Record<string, string>,
   /** task-109：额外绑定路由（如群路由，用于验证「群不参与推送」）。 */
   extraRoutes: Array<{ route: string; session: string }> = [],
+  /** task-117 补充单：额外通知目标（验证完成通知的会话「按 route 记、不串」）。 */
+  extraTargets: string[] = [],
 ) {
   // 缺省 owner 绑定：让 sendOwner 的 bindings 门控放行；额外路由按需追加。
   pointBindingsAt([
@@ -120,7 +123,13 @@ function fixture(
         return Promise.resolve({ messageId: "img-1" });
       },
     },
-    asOneBotConfig: { isWakeupGloballyEnabled: () => true, notifyTargets: () => [{ kind: "private", id: OWNER_OPENID }] },
+    asOneBotConfig: {
+      isWakeupGloballyEnabled: () => true,
+      notifyTargets: () => [
+        { kind: "private", id: OWNER_OPENID },
+        ...extraTargets.map((id) => ({ kind: "private", id })),
+      ],
+    },
     asOneCore: {
       subagentSessions,
       runtime: {
@@ -810,118 +819,7 @@ describe("bot-notify 自定义菜单路由", () => {
  * - 本轮没有助手正文 → 静默跳过（不是失败，不制造噪音）；
  * - 渲染/发送失败 → 必须回明确文案，不静默。
  */
-describe("task-102 H：完成时直接推送总结图片", () => {
-	it("有绑定 + 有助手正文 → sendImage 推到绑定路由", async () => {
-		// 真渲染需要 @napi-rs/canvas + marked（可选依赖，测试环境不装）。
-		// 这里只验证「完成 → 渲染 → 发图」这条接线，所以把渲染器换成假实现。
-		const md = await import("./md-image.js");
-		const pagesSpy = vi.spyOn(md, "renderMarkdownPages").mockResolvedValue([
-			new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
-		]);
-		try {
-			const f = fixture();
-			const { apply } = await import("./bot-notify-row.js");
-			apply(f.ctx as never);
-			// 先让行收集到本轮助手正文（完成推送用它渲染）。
-			f.emitSession({ header: { id: "session-a" } }, {
-				type: "assistant/message",
-				data: { message: { content: [{ type: "text", text: "# 结论\n一切都好" }] } },
-			});
-			f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
-			// 等 fire-and-forget 的渲染 + 发送完成。
-			await vi.waitFor(() => expect(f.images).toHaveLength(1));
-			expect(f.images[0]).toMatchObject({ kind: "private", id: OWNER_OPENID });
-			// 渲染用的是本轮助手正文（不是「没有助手回复」的兜底文案）。
-			expect(pagesSpy).toHaveBeenCalledTimes(1);
-			expect(String(pagesSpy.mock.calls[0]![0])).toContain("一切都好");
-		} finally {
-			pagesSpy.mockRestore();
-		}
-	});
-
-	it("渲染失败 → 回明确文案（不静默）", async () => {
-		const md = await import("./md-image.js");
-		const pagesSpy = vi
-			.spyOn(md, "renderMarkdownPages")
-			.mockRejectedValue(new Error("缺少依赖：@napi-rs/canvas"));
-		try {
-			const f = fixture();
-			const { apply } = await import("./bot-notify-row.js");
-			apply(f.ctx as never);
-			f.emitSession({ header: { id: "session-a" } }, {
-				type: "assistant/message",
-				data: { message: { content: [{ type: "text", text: "正文" }] } },
-			});
-			f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
-			await vi.waitFor(() => expect(f.sent.some((t) => t.includes("推送失败"))).toBe(true));
-			const failed = f.sent.find((t) => t.includes("推送失败"))!;
-			expect(failed).toContain("缺少依赖");
-			expect(failed).toContain("/总结");
-		} finally {
-			pagesSpy.mockRestore();
-		}
-	});
-
-	it("没有助手正文 → 只发完成通知，不推图片、也不报错", async () => {
-		const f = fixture();
-		const { apply } = await import("./bot-notify-row.js");
-		apply(f.ctx as never);
-		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
-		await new Promise((r) => setTimeout(r, 30));
-		expect(f.sent).toHaveLength(1);
-		expect(f.sent[0]).toContain("✅ 会话完成");
-		expect(f.images).toHaveLength(0);
-		// 关键：没有「推送失败」噪音。
-		expect(f.sent.join("\n")).not.toContain("推送失败");
-	});
-});
-
-/**
- * task-109（用户 2026-12-04 定案 + 缺陷修复）：完成推送的三个口径。
- *
- * 1. **群不作为推送目标** —— QQ 官方机器人未取得「群主动消息」权限，往群里主动发
- *    消息/图片一律被平台拒（40034105 无权限，2026-12-04 实测）。所以群路由
- *    **直接跳过**（不是「试一把再失败」），跳过只记一次日志，不弹用户可见失败；
- * 2. **逐路由独立 try/catch** —— 一个路由失败不影响其它路由，只有全部可推路由
- *    都失败才回用户可见的失败文案（且带真实原因）；
- * 3. **总结正文按轮取值** —— 上一轮有正文、本轮没有 → 什么都不推（不把旧文本
- *    当本轮总结推出去；截图实证推出来的是旧会话的「【模式说明】超级助理模式…」）。
- */
-describe("task-109：完成推送（群闸 / 逐路由独立 / 按轮取值）", () => {
-	/** 真渲染要 @napi-rs/canvas + marked（测试环境不装），这里换假实现。 */
-	async function mockRenderer(pages = 1) {
-		const md = await import("./md-image.js");
-		const spy = vi.spyOn(md, "renderMarkdownPages").mockResolvedValue(
-			Array.from({ length: pages }, () => new Uint8Array([0x89, 0x50, 0x4e, 0x47])),
-		);
-		return spy;
-	}
-
-	/**
-	 * 造一个「自定义通知目标 + 自定义 sendImage」的夹具。
-	 *
-	 * 注意：`bot` / `config` 是行在 apply() 时从 ctx.get 取的（一次性快照），
-	 * 所以替换 services 必须在 apply() **之前**做。
-	 */
-	function pushFixture(
-		targets: Array<{ kind: "private" | "group"; id: string }>,
-		extraRoutes: Array<{ route: string; session: string }>,
-		sendImage?: (target: unknown, png: Uint8Array) => Promise<unknown>,
-	) {
-		const f = fixture(new Set(), undefined, {}, extraRoutes);
-		f.services.asOneBotConfig = {
-			...(f.services.asOneBotConfig as Record<string, unknown>),
-			notifyTargets: () => targets,
-		};
-		if (sendImage) {
-			f.services.asOneBotChannel = {
-				...(f.services.asOneBotChannel as Record<string, unknown>),
-				sendImage,
-			};
-		}
-		return f;
-	}
-
+describe("task-117（用户 m21115 定案）：完成时只发通知，不再自动推图", () => {
 	/** 本轮助手正文事件（行按轮收集，见 turnText）。 */
 	function assistantTurn(f: ReturnType<typeof fixture>, text: string): void {
 		f.emitSession({ header: { id: "session-a" } }, {
@@ -930,143 +828,126 @@ describe("task-109：完成推送（群闸 / 逐路由独立 / 按轮取值）",
 		});
 	}
 
-	it("群路由直接跳过：不推图、不弹失败、只记一次日志", async () => {
-		const pagesSpy = await mockRenderer();
+	it("有助手正文 → 只发一行完成通知，不渲染、不推图", async () => {
+		// 真渲染需要 @napi-rs/canvas + marked（可选依赖，测试环境不装）。
+		// 这里 spy 住渲染器：只发通知的定案下它根本不该被调用。
+		const md = await import("./md-image.js");
+		const pagesSpy = vi.spyOn(md, "renderMarkdownPages");
 		try {
-			const images: unknown[] = [];
-			const f = pushFixture(
-				[
-					{ kind: "private", id: OWNER_OPENID },
-					{ kind: "group", id: OPENID_GROUP },
-				],
-				[{ route: `group:${OPENID_GROUP}`, session: "session-a" }],
-				async (target) => {
-					images.push(target);
-					return { messageId: "img-1" };
-				},
-			);
+			const f = fixture();
 			const { apply } = await import("./bot-notify-row.js");
 			apply(f.ctx as never);
-			assistantTurn(f, "正文");
+			assistantTurn(f, "# 结论\n一切都好");
 			f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
-			await vi.waitFor(() => expect(images).toHaveLength(1));
-			// 只推私聊那条：群路由被跳过（平台层面不可行，不试）。
-			expect(images[0]).toMatchObject({ kind: "private", id: OWNER_OPENID });
-			// 关键：群里推不了不是「失败」，不弹用户可见失败文案。
-			expect(f.sent.join("\n")).not.toContain("推送失败");
-			// 跳过只记一次日志（同 route 去重）。
-			expect(f.logs.filter((l) => l.includes("40034105"))).toHaveLength(1);
-			// 再来一轮也不重复刷日志。
-			assistantTurn(f, "正文2");
-			f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
-			await vi.waitFor(() => expect(images).toHaveLength(2));
-			expect(f.logs.filter((l) => l.includes("40034105"))).toHaveLength(1);
-		} finally {
-			pagesSpy.mockRestore();
-		}
-	});
-
-	it("逐路由独立：一个路由失败不影响另一个（成功的路由照常收到图）", async () => {
-		const pagesSpy = await mockRenderer();
-		try {
-			const images: unknown[] = [];
-			const f = pushFixture(
-				[
-					{ kind: "private", id: "p1-openid" },
-					{ kind: "private", id: "p2-openid" },
-				],
-				[
-					{ route: "private:p1-openid", session: "session-a" },
-					{ route: "private:p2-openid", session: "session-a" },
-				],
-				async (target) => {
-					const id = (target as { id?: string }).id;
-					if (id === "p1-openid") throw new Error("目标接口拒绝：限流");
-					images.push(target);
-					return { messageId: "img-2" };
-				},
-			);
-			const { apply } = await import("./bot-notify-row.js");
-			apply(f.ctx as never);
-			assistantTurn(f, "正文");
-			f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
-			await vi.waitFor(() => expect(images).toHaveLength(1));
-			expect(images[0]).toMatchObject({ kind: "private", id: "p2-openid" });
-			// 有一个路由成功 → 不回失败文案（用户已经收到总结了）。
+			await vi.waitFor(() => expect(f.sent).toHaveLength(1));
+			expect(f.sent[0]).toContain("✅ 会话完成");
+			// 关键：不再自动渲染 / 推图（总结改按需：引用通知回「总结」或 /总结）。
+			expect(f.images).toHaveLength(0);
+			expect(pagesSpy).not.toHaveBeenCalled();
 			expect(f.sent.join("\n")).not.toContain("推送失败");
 		} finally {
 			pagesSpy.mockRestore();
 		}
 	});
 
-	it("全部可推路由都失败 → 回一次明确文案（含真实原因）", async () => {
-		const pagesSpy = await mockRenderer();
-		try {
-			const f = pushFixture(
-				[{ kind: "private", id: "p1-openid" }],
-				[{ route: "private:p1-openid", session: "session-a" }],
-				async () => {
-					throw new Error("目标接口拒绝：限流");
-				},
-			);
-			const { apply } = await import("./bot-notify-row.js");
-			apply(f.ctx as never);
-			assistantTurn(f, "正文");
-			f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
-			await vi.waitFor(() => expect(f.sent.some((t) => t.includes("推送失败"))).toBe(true));
-			const failed = f.sent.find((t) => t.includes("推送失败"))!;
-			expect(failed).toContain("目标接口拒绝");
-			expect(failed).toContain("/总结");
-		} finally {
-			pagesSpy.mockRestore();
-		}
+	it("没有助手正文 → 仍只发完成通知", async () => {
+		const f = fixture();
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		await new Promise((r) => setTimeout(r, 30));
+		expect(f.sent).toHaveLength(1);
+		expect(f.sent[0]).toContain("✅ 会话完成");
+		expect(f.images).toHaveLength(0);
 	});
 
-	it("上一轮有正文、本轮没有 → 不推送（不把旧文本当本轮总结）", async () => {
-		const pagesSpy = await mockRenderer();
-		try {
-			const images: unknown[] = [];
-			const f = pushFixture([{ kind: "private", id: OWNER_OPENID }], [], async (target) => {
-				images.push(target);
-				return { messageId: "img-1" };
-			});
-			const { apply } = await import("./bot-notify-row.js");
-			apply(f.ctx as never);
-			// 第一轮：有正文 → 推一次。
-			assistantTurn(f, "第一轮的正文");
-			f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
-			await vi.waitFor(() => expect(images).toHaveLength(1));
-			// 第二轮：没有助手正文 → 什么都不推（关键：不能再推第一轮的旧文本）。
-			f.emitSession({ header: { id: "session-a" } }, { type: "turn/start", data: {} });
-			f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
-			await new Promise((r) => setTimeout(r, 30));
-			expect(images).toHaveLength(1);
-			expect(pagesSpy).toHaveBeenCalledTimes(1);
-		} finally {
-			pagesSpy.mockRestore();
-		}
+	it("上一轮有正文、本轮没有 → 通知照发（按轮快照仍生效，供 /总结 按需取）", async () => {
+		const f = fixture();
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		// 第一轮：有正文。
+		assistantTurn(f, "第一轮的正文");
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		await vi.waitFor(() => expect(f.sent).toHaveLength(1));
+		// 第二轮：turn/start 清掉缓冲 + 没有 assistant/message → 不把旧文本当本轮内容。
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/start", data: {} });
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		await new Promise((r) => setTimeout(r, 30));
+		// 两轮都只发通知，各一行。
+		expect(f.sent).toHaveLength(2);
+		expect(f.sent[1]).toContain("✅ 会话完成");
+		expect(f.images).toHaveLength(0);
+		// 第二轮通知后的 /总结（回单字「1」= 取总结）不能拿到第一轮的旧文本 → 回兜底文案。
+		f.emitFrame("private", OWNER_OPENID, "1");
+		await vi.waitFor(() => expect(f.sent).toHaveLength(3));
+		expect(f.sent[2]).toContain("还没有可总结的助手回复");
 	});
 
-	it("本轮正文只认本轮：第二轮推的是第二轮的正文", async () => {
-		const pagesSpy = await mockRenderer();
-		try {
-			const f = pushFixture([{ kind: "private", id: OWNER_OPENID }], []);
-			const { apply } = await import("./bot-notify-row.js");
-			apply(f.ctx as never);
-			assistantTurn(f, "第一轮的正文");
-			f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
-			// 等第一轮**推送完成**（图已发出），再开第二轮：
-			// 行里有「同一会话并发完成」的 busy 闸，第一轮还在飞时第二轮会被挡掉。
-			await vi.waitFor(() => expect(f.images).toHaveLength(1));
-			expect(pagesSpy).toHaveBeenCalledTimes(1);
-			assistantTurn(f, "第二轮的正文");
-			f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
-			await vi.waitFor(() => expect(f.images).toHaveLength(2));
-			expect(pagesSpy).toHaveBeenCalledTimes(2);
-			expect(String(pagesSpy.mock.calls[1]![0])).toContain("第二轮的正文");
-			expect(String(pagesSpy.mock.calls[1]![0])).not.toContain("第一轮的正文");
-		} finally {
-			pagesSpy.mockRestore();
-		}
+	it("本轮有正文时 /总结 按需出图拿到的是**本轮**正文", async () => {
+		const f = fixture();
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		assistantTurn(f, "第一轮的正文");
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		await vi.waitFor(() => expect(f.sent).toHaveLength(1));
+		assistantTurn(f, "第二轮的正文");
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		await vi.waitFor(() => expect(f.sent).toHaveLength(2));
+		// 完成通知本身不带图（只发通知）；按需回单字「1」（= 取总结）走本轮快照。
+		f.emitFrame("private", OWNER_OPENID, "1");
+		await vi.waitFor(() => expect(f.sent).toHaveLength(3));
+		expect(f.sent[2]).toContain("第二轮的正文");
+		expect(f.sent[2]).not.toContain("第一轮的正文");
+	});
+});
+
+/**
+ * task-117 补充单（lead m06651）：「最近一条完成通知」的生产者。
+ *
+ * 背景：`/总结` 第 3 级回落（既没带 session id、也没引用通知）要读「最近一条完成通知
+ * 对应的会话」。完成通知由**本行**发出，所以通知发出时就把「这条通知属于哪个会话」
+ * 记进共享记录（`src/bot-notice-store.ts`）；通道行读它做回落。
+ *
+ * 旧的 `AsOneBotFrame.noticeSessionId` 那条路走不通：QQ 官方机器人不会把机器人自己
+ * 主动发出的消息再回灌成入站帧 → 通道行永远收不到这个字段。
+ */
+describe("task-117 补充单（lead m06651）：完成通知记「最近完成通知的会话」", () => {
+	beforeEach(() => {
+		clearNoticeSessions();
+	});
+
+	it("完成通知发出后 → 该 route 能读到这条通知对应的会话 id", async () => {
+		const f = fixture();
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		await vi.waitFor(() => expect(f.sent).toHaveLength(1));
+		expect(noticeSessionOf(`private:${OWNER_OPENID}`)).toBe("session-a");
+	});
+
+	it("按 route 记：两个通知目标各记各的，A 的会话不串到 B", async () => {
+		const other = "owner-openid-bbb";
+		const f = fixture(new Set(), undefined, undefined, [], [other]);
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		await vi.waitFor(() => expect(f.sent).toHaveLength(2));
+		expect(noticeSessionOf(`private:${OWNER_OPENID}`)).toBe("session-a");
+		expect(noticeSessionOf(`private:${other}`)).toBe("session-a");
+		// B 侧只看到自己的通知，落到自己 route 的记录里；换会话后再看仍是最新那条。
+		f.emitSession({ header: { id: "session-b" } }, { type: "turn/end", data: {} });
+		await vi.waitFor(() => expect(f.sent).toHaveLength(4));
+		expect(noticeSessionOf(`private:${other}`)).toBe("session-b");
+		expect(noticeSessionOf(`private:${OWNER_OPENID}`)).toBe("session-b");
+	});
+
+	it("没发完成通知的回合（qq- 前缀）→ 不记", async () => {
+		const f = fixture();
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession({ header: { id: "qq-123" } }, { type: "turn/end", data: {} });
+		await new Promise((r) => setTimeout(r, 30));
+		expect(f.sent).toHaveLength(0);
+		expect(noticeSessionOf(`private:${OWNER_OPENID}`)).toBe("");
 	});
 });

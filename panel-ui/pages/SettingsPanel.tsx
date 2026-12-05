@@ -62,8 +62,8 @@ import type {
   BotSettingsRead,
   BotTargetList,
   BotWorkspaceEntry,
+  CommandPanelRead,
   CommandPanelStateRead,
-  CommandPanelSyncRead,
   DeploymentItem,
   LogicalModelGroup,
   RequestLogContentMode,
@@ -556,92 +556,111 @@ function CopyButton(props: { value: string; onError?: (message: string) => void 
 }
 
 /**
- * QQ 自定义菜单同步区（task-102 G 项，用户 m25000 定案：**取代指令面板**）。
- * 只读状态（开关/绑定表指纹/菜单项预览）+「同步自定义菜单」按钮。
- * 平台写接口 5 QPM，同步只由按钮触发，默认路径不发任何写请求；
- * 同步时会顺带删除本插件托管过的旧指令面板（面板已废弃）。
- * 开关切换后重拉只读状态；失败如实显示后端原文，不吞不假成功。
+ * QQ 菜单 / 指令面板**只读**展示区（用户 m21111 / m21115 定案）。
+ *
+ * 背景：as-one 已移除「写菜单/面板」的能力 —— 菜单与指令面板改由用户在 QQ 开发后台
+ * 网页**手动配置**；这里只**读取**展示（方便「照配的做」）。只发 GET（/v2/menu 与
+ * /v2/panels?scope=），绝不写；失败如实显示后端原文，不假成功。
  */
-function CommandPanelSyncSection(props: { enabled: boolean }): React.JSX.Element {
+function CommandPanelReadSection(): React.JSX.Element {
   const [state, setState] = React.useState<CommandPanelStateRead | null>(null);
-  const [syncing, setSyncing] = React.useState(false);
-  const [results, setResults] = React.useState<CommandPanelSyncRead | null>(null);
-  const [syncMsg, setSyncMsg] = React.useState("");
+  const [reading, setReading] = React.useState(false);
+  const [result, setResult] = React.useState<CommandPanelRead | null>(null);
+  const [readMsg, setReadMsg] = React.useState("");
 
   async function loadState(): Promise<void> {
     try {
       setState(await rendererApi.commandPanelState());
     } catch {
-      setState({ ok: false, error: "读取自定义菜单状态失败" });
+      setState({ ok: false, error: "读取菜单状态失败" });
     }
   }
 
   React.useEffect(() => {
     void loadState();
-  }, [props.enabled]);
+  }, []);
 
-  async function syncNow(): Promise<void> {
-    setSyncing(true);
-    setSyncMsg("");
+  async function readNow(): Promise<void> {
+    setReading(true);
+    setReadMsg("");
     try {
       const r = await rendererApi.syncCommandPanel();
       if (r.ok) {
-        setResults(r);
-        void loadState();
+        setResult(r);
       } else {
-        setResults(null);
-        setSyncMsg(r.error || "同步失败");
+        setResult(null);
+        setReadMsg(r.error || "读取失败");
       }
     } catch (err) {
-      setResults(null);
-      setSyncMsg(`同步请求失败：${err instanceof Error ? err.message : String(err)}`);
+      setResult(null);
+      setReadMsg(`读取请求失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      setSyncing(false);
+      setReading(false);
     }
   }
+
+  /** scope → 中文名（c2c=单聊，group=群聊；其余原样显示）。 */
+  const scopeLabel = (scope: string): string =>
+    scope === "c2c" ? "单聊" : scope === "group" ? "群聊" : scope;
 
   return (
     <div className="command-panel-sync">
       <p className="setting-card-intro">
-        {state === null
-          ? "读取中…"
-          : state.ok
-            ? `自定义菜单同步：${state.enabled ? "已开启" : "已关闭"} · 当前绑定 ${state.bindings} 条 · 将写入 ${state.items} 项`
-            : `读取失败：${state.error}`}
-        {state !== null && state.ok && state.fingerprint !== ""
-          ? `（绑定表指纹 ${state.fingerprint}）`
-          : ""}
+        菜单与指令面板请在 <strong>QQ 开发后台网页</strong>手动配置；此处仅读取展示（照配的做）。
+        {state !== null && state.ok ? ` 当前开关：${state.enabled ? "开" : "关"}（历史值，仅展示）。` : ""}
+        {state !== null && !state.ok ? ` 读取状态失败：${state.error}` : ""}
       </p>
       <div className="command-panel-actions">
-        <button
-          type="button"
-          className="primary"
-          disabled={syncing || !state?.ok}
-          onClick={() => void syncNow()}
-        >
-          {syncing ? "同步中…" : "同步自定义菜单"}
+        <button type="button" className="primary" disabled={reading} onClick={() => void readNow()}>
+          {reading ? "读取中…" : "读取当前菜单"}
         </button>
       </div>
-      {syncMsg !== "" ? (
-        <p className="ui-err command-panel-msg">{syncMsg}</p>
+      {readMsg !== "" ? <p className="ui-err command-panel-msg">{readMsg}</p> : null}
+      {result !== null && result.ok ? (
+        <div className="command-panel-read">
+          <p className="command-panel-result">
+            {result.menu.error !== undefined
+              ? `自定义菜单：读取失败 — ${result.menu.error}`
+              : `自定义菜单：${result.menu.count} 项`}
+          </p>
+          {result.menu.items.length > 0 ? (
+            <ul className="command-panel-list">
+              {result.menu.items.map((item, i) => (
+                <li key={i}>
+                  <code className="setting-key">{item.name}</code>
+                  <span className="hint">
+                    {item.type}
+                    {item.detail !== "" ? ` · ${item.detail}` : ""}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          {result.panels.map((p) => (
+            <div key={p.scope}>
+              <p className="command-panel-result">
+                {`指令面板（${scopeLabel(p.scope)}）：${
+                  p.error !== undefined ? `读取失败 — ${p.error}` : `${p.count} 个`
+                }`}
+              </p>
+              {p.items.length > 0 ? (
+                <ul className="command-panel-list">
+                  {p.items.map((panel) => (
+                    <li key={panel.id}>
+                      <code className="setting-key">{panel.name !== "" ? panel.name : panel.remark !== "" ? panel.remark : panel.id}</code>
+                      <span className="hint">
+                        {panel.itemCount > 0 ? `${panel.itemCount} 个元素` : "无元素"}
+                        {panel.remark !== "" ? ` · ${panel.remark}` : ""}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+            </div>
+          ))}
+          <p className="hint">读取于 {new Date(result.readAt).toLocaleString()}</p>
+        </div>
       ) : null}
-      {results !== null && results.ok
-        ? results.results.map((r, i) => (
-            <p
-              key={i}
-              className={
-                r.status === "failed" ? "ui-err command-panel-result" : "command-panel-result"
-              }
-            >
-              {/* 菜单是全局的（不分单聊/群聊），所以不再显示 scope 前缀。 */}
-              {r.status === "updated"
-                ? `已更新（${r.items} 项）`
-                : r.status === "unchanged"
-                  ? "无变化"
-                  : `失败 — ${r.error || "未知错误"}`}
-            </p>
-          ))
-        : null}
     </div>
   );
 }
@@ -2813,19 +2832,20 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                     <p className="setting-card-intro">
                       空 = 不自动建会话；填了根目录后，未绑定的聊天会按 <code>&lt;根&gt;/dsh</code>、<code>&lt;根&gt;/yunzai</code> 自动建会话。
                     </p>
-                    {/* QQ 自定义菜单（task-102 G 项，用户 m25000 定案：**取代指令面板**）：
-                        单聊走 PUT /v2/menu 的三条固定入口（会话列表 / 总结 / 接收通知 switch），
-                        旧的 /v2/panels 指令面板在同步时会被删除、不再注册。
-                        写接口 5 QPM，所以同步只由「同步自定义菜单」按钮触发，默认路径
-                        不发任何写请求；只读状态（开关/指纹/菜单项）先展示，
-                        让用户点之前知道会同步成什么样。开关与按钮同卡就近放置。 */}
-                    <div className="card-subhead"><h3>自定义菜单</h3></div>
+                    {/* QQ 菜单 / 指令面板（用户 m21111 / m21115 定案）：as-one 已移除
+                        「写菜单/面板」能力（不再 PUT /v2/menu、不再 DELETE /v2/panels），
+                        菜单与面板改由用户在 QQ 开发后台网页手动配置。这里只读展示读到的
+                        当前配置（照配的做）。开关键 bot.commandpanel.enabled 仅保留展示，
+                        不再触发任何写入。 */}
+                    <div className="card-subhead"><h3>QQ 菜单 / 指令面板（只读）</h3></div>
                     <div className="kv-grid">
                       {botSpec("bot.commandpanel.enabled") ? botField("bot.commandpanel", botSpec("bot.commandpanel.enabled")!) : null}
                     </div>
-                    <CommandPanelSyncSection
-                      enabled={(botDraft["bot.commandpanel"]?.["bot.commandpanel.enabled"] ?? "1") !== "0"}
-                    />
+                    <p className="setting-card-intro">
+                      该开关为历史保留项（键名不变以免丢失已安装态的值）：as-one 已不再写菜单，
+                      开关值仅作展示，不影响下方读取。
+                    </p>
+                    <CommandPanelReadSection />
                   </section>
                   {/* 图片留存（用户 2026-12-02 定案）：bot.media.keep.count / bot.media.keep.days，
                       src/bot-channel-row.ts 的 pruneMediaDir 读取（compact-fix 落地）。

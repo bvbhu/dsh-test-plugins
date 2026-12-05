@@ -71,8 +71,8 @@ import type {
   BotTargetList,
   BotWorkspaceEntry,
   ChimeAssetRead,
+  CommandPanelRead,
   CommandPanelStateRead,
-  CommandPanelSyncRead,
   DataDirInfo,
   GatewayStatus,
   InflightLogicalGroup,
@@ -216,15 +216,15 @@ export interface OverviewDomain {
      */
     readChimeAsset(arg: { kind: "builtin" | "external"; value: string }): Promise<ChimeAssetRead>;
     /**
-     * QQ 指令面板只读状态（task-80 / 用户 m20069 定案）：开关、绑定表指纹、
-     * 将会写入的元素数与绑定条数。通道未接入时返回 ok:false + 明确错误。
+     * QQ 自定义菜单 / 指令面板只读状态（用户 m21111 定案）：历史开关值 + 绑定条数，
+     * 仅展示。通道未接入时返回 ok:false + 明确错误。
      */
     commandPanelState(): Promise<CommandPanelStateRead>;
     /**
-     * 触发一次 QQ 指令面板同步（task-80）：c2c + group 两块，失败只落进
-     * 结果；开关关闭/通道不支持时 ok:false + 明确错误。写接口 10 QPM，只由按钮触发。
+     * **读取** QQ 当前菜单与各 scope 指令面板（用户 m21111 定案：只读，仅 GET）。
+     * 方法名沿用 `syncCommandPanel`（改名牵动面板方法集合，属 Ask first）。
      */
-    syncCommandPanel(): Promise<CommandPanelSyncRead>;
+    syncCommandPanel(): Promise<CommandPanelRead>;
     getRequestLog(): Promise<RequestLogStatus>;
     setRequestLog(patch: { enabled?: boolean; content_mode?: RequestLogContentMode }): Promise<ApiResult>;
     getDataDir(): Promise<DataDirInfo>;
@@ -1732,36 +1732,37 @@ function validateSettingWrites(
     },
 
     /**
-     * QQ 指令面板只读状态（task-80 / 用户 m20069 定案）：与通道行
-     * GET /as-one/bot/commands 同口径，委托宿主注入的 commandPanel.state()。
+     * QQ 自定义菜单 / 指令面板**只读状态**（用户 m21111 / m21115 定案：as-one 移除
+     * 写能力）。只回历史开关值与绑定条数，不发任何网络请求。
      * 通道未接入（宿主没注入）时如实返回 ok:false，不假成功。
      */
     async commandPanelState(): Promise<CommandPanelStateRead> {
       if (!ctx.commandPanel) {
-        return { ok: false, error: "当前通道未接入指令面板（通道行未加载）" };
+        return { ok: false, error: "当前通道未接入 QQ 菜单读取（通道行未加载）" };
       }
       try {
         const s = ctx.commandPanel.state();
-        return { ok: true, enabled: s.enabled, fingerprint: s.fingerprint, items: s.items, bindings: s.bindings };
+        return { ok: true, enabled: s.enabled, bindings: s.bindings };
       } catch (err) {
         return { ok: false, error: String(err) };
       }
     },
 
     /**
-     * 触发一次 QQ 指令面板同步（task-80）：委托宿主注入的 commandPanel.sync()。
-     * 平台写接口 10 QPM 且并发会报 40030009，所以只由用户点按钮触发；失败
-     * （含开关关闭、通道不支持）如实回 ok:false + error，前端按块显示。
+     * **读取** QQ 当前自定义菜单与各 scope 指令面板（用户 m21111 定案：只读）。
+     *
+     * 方法名沿用历史的 `syncCommandPanel`（改名牵动面板方法集合，属 Ask first），
+     * 但语义变为只发 GET（GET /v2/menu + GET /v2/panels?scope=），不再写任何东西。
+     * 失败（含未配置凭据、通道不支持读）如实回 ok:false + error，前端不假成功。
      */
-    async syncCommandPanel(): Promise<CommandPanelSyncRead> {
+    async syncCommandPanel(): Promise<CommandPanelRead> {
       if (!ctx.commandPanel) {
-        return { ok: false, error: "当前通道未接入指令面板（通道行未加载）" };
+        return { ok: false, error: "当前通道未接入 QQ 菜单读取（通道行未加载）" };
       }
       try {
-        const results = await ctx.commandPanel.sync();
-        return { ok: true, results };
+        return await ctx.commandPanel.read();
       } catch (err) {
-        return { ok: false, error: String(err) };
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
     },
 

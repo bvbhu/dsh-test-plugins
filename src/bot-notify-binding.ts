@@ -148,6 +148,11 @@ function normalizeArg(raw: string): string {
  * 「bind me a coffee」这类普通聊天误判成指令，把正常对话吞掉（用户要求的就是
  * 带前缀写法）。普通聊天一律走 none，照常进 LLM。
  *
+ * task-115（用户 m21123 定案）复核过这一点：QQ 指令面板会把 `name` 的前导 `/` 剥掉再存
+ * （实测 `GET /v2/panels/{id}` 读回是 `列表`），但**客户端点击后填入输入框的文本是带 `/` 的**
+ * （用户实测确认行为）。所以解析侧**只认带斜杠的写法**，不做无斜杠兼容 —— 那条路既是
+ * 历史踩过的坑（误吞普通聊天），用户也已确认不需要。
+ *
  * 用户 m19811 定案（2026-12-03）：前缀从 `#` 改为 `/`，对齐 QQ 客户端的 `/` 指令菜单。
  * - `#` 前缀**继续识别**（同一下文逻辑），只是不再出现在任何回执/面板文案里，
  *   避免既有用户习惯断裂；两者都是「行首一个符号 + 指令词」，无歧义。
@@ -157,8 +162,11 @@ function normalizeArg(raw: string): string {
  */
 export function parseBindingCommand(text: string): BindingCommand {
 	const raw = normalizeArg(text);
-	if (!(raw.startsWith("/") || raw.startsWith("#"))) return { kind: "none" };
+	if (!(raw.startsWith("/") || raw.startsWith("／") || raw.startsWith("#") || raw.startsWith("＃"))) {
+		return { kind: "none" };
+	}
 	const body = raw.slice(1).trim();
+	if (body === "") return { kind: "none" };
 	const lower = body.toLowerCase();
 	// 用户 m18681 定案（2026-12-03）：解绑 / 状态 指令移除——面板已覆盖
 	// （绑定表可解绑、绑定表展示登记态），指令不再识别，普通聊天照常进 LLM。
@@ -168,16 +176,19 @@ export function parseBindingCommand(text: string): BindingCommand {
 	if (lower === "绑定" || lower === "bind") return { kind: "bind", sessionRef: "" };
 	const m = body.match(/^(?:绑定|bind)[\s:：]+(.+)$/i);
 	if (m?.[1]) return { kind: "bind", sessionRef: normalizeArg(m[1]) };
-	// task-102（用户 m25000 定案）：/list [页码] —— 私聊按钮卡片列举会话。
-	// 页码容错：非数字/<=0 一律当第 1 页（用户手打 `/list abc` 不该报错）。
-	if (lower === "list" || lower === "列表") return { kind: "list", page: 1 };
-	const listMatch = body.match(/^(?:list|列表)[\s:：]+(.+)$/i);
+	// task-102（用户 m25000 定案）：/列表 [页码] —— 私聊按钮卡片列举会话。
+	// task-115（用户 m21111 定案）：指令名 `/list` → `/列表`，**`/list` 不再接受**。
+	// 页码容错：非数字/<=0 一律当第 1 页（用户手打 `/列表 abc` 不该报错）。
+	if (lower === "列表") return { kind: "list", page: 1 };
+	const listMatch = body.match(/^(?:列表)[\s:：]+(.+)$/i);
 	if (listMatch?.[1]) {
 		const n = Number.parseInt(normalizeArg(listMatch[1]), 10);
 		return { kind: "list", page: Number.isFinite(n) && n > 0 ? n : 1 };
 	}
-	// task-102（用户 m25000 定案）：/投递 <sessionId> —— 一次性投递模式。
-	const deliverMatch = body.match(/^(?:投递|deliver|send)[\s:：]+(.+)$/i);
+	// task-115（用户 m21115 定案）：/追问 <sessionId> —— 一次性追问模式（原「投递」）。
+	// **`/投递` 不再接受**：用户已确认改名，留着旧词会让两套文案长期并存。
+	if (lower === "追问") return { kind: "deliver", sessionRef: "" };
+	const deliverMatch = body.match(/^(?:追问)[\s:：]+(.+)$/i);
 	if (deliverMatch?.[1]) return { kind: "deliver", sessionRef: normalizeArg(deliverMatch[1]) };
 	// /通知 [开|关]：task-102 起**只保留 list**（开关写入改菜单 switch）；
 	// on/off 仍解析出来，由调用方回「请用菜单开关」并拒绝写入（不静默当聊天）。

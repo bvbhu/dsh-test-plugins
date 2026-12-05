@@ -4,11 +4,12 @@
  *   时旧路径必须删除，清空 wakeWords/schedule 同理；未知扩展字段保留。
  * - readBindingRows 读不到/解析失败 → 拒绝创建绑定，绝不静默丢弃其它 route。
  */
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createAndBindBotSession, bindBotSession } from "./panel-host.js";
+import { createAndBindBotSession, bindBotSession, createPanelHost } from "./panel-host.js";
+import { setupAsOne } from "./setup.js";
 
 const temps: string[] = [];
 
@@ -189,6 +190,39 @@ describe("绑定表损坏拒绝创建", () => {
 		} finally {
 			if (prevHome === undefined) delete process.env.AS_ONE_HOME; else process.env.AS_ONE_HOME = prevHome;
 			if (prevBindings === undefined) delete process.env.AS_ONE_BOT_BINDINGS; else process.env.AS_ONE_BOT_BINDINGS = prevBindings;
+		}
+	});
+});
+
+/**
+ * QQ 菜单 / 指令面板**只读**接线（task-118 / 用户 m21111 / m21115 定案）：
+ * as-one 已移除写能力，面板的 commandPanel.read() 只发 GET；这里钉住
+ * 「失败要如实说、绝不假装成功、绝不先发网络」的前置拒绝路径。
+ */
+describe("commandPanel.read 只读接线（拒绝路径不碰网络）", () => {
+	async function hostWithChannel(): Promise<{
+		read: () => Promise<unknown>;
+		dispose: () => void;
+	}> {
+		const dir = mkTmp();
+		const rt = await setupAsOne({ dbPath: join(dir, "as-one.db"), env: {} });
+		// 通道行加载后才会挂 rt.botChannel；这里给个空壳，面板即认为「通道在」。
+		(rt as unknown as { botChannel?: unknown }).botChannel = {};
+		const host = createPanelHost(rt, { gatewayPort: 4000 });
+		return { read: () => host.ctx.commandPanel!.read(), dispose: () => rt.dispose() };
+	}
+
+	it("凭据未配置时先拒绝（在读凭据/发网络之前）", async () => {
+		const h = await hostWithChannel();
+		// 钉住「绝不先发网络」：bot-menu 的只读实现已接入（task-117），
+		// 所以拒绝点从「尚未接入」前移到「未配置凭据」——两者都在发网络之前。
+		const fetchSpy = vi.spyOn(globalThis, "fetch");
+		try {
+			await expect(h.read()).rejects.toThrow(/未配置机器人凭据/);
+			expect(fetchSpy).not.toHaveBeenCalled();
+		} finally {
+			fetchSpy.mockRestore();
+			h.dispose();
 		}
 	});
 });

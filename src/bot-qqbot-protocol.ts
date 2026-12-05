@@ -1065,10 +1065,13 @@ export function menuRemark(fingerprint: string): string {
 /**
  * 本插件的固定菜单（用户 m25000 定案：三条）。
  * 名字都控制在显示宽度 10 以内（中文 4 字 = 8 宽）。
+ * task-115（用户 m21111/m21115）：`/list` → `/列表`、`/投递` → `/追问` —— 指令改名后
+ * 菜单 data 必须跟着走（虽然 m21111 起菜单改由 QQ 开发后台手动维护，这里仍是
+ * buildGatewayMenu 的唯一真源，后台手动配置按它抄）。
  */
 export function buildGatewayMenu(): QqbotMenuItem[] {
   return [
-    { type: "send_message", name: "会话列表", data: "/list" },
+    { type: "send_message", name: "会话列表", data: "/列表" },
     { type: "send_message", name: "总结", data: "/总结" },
     { type: "switch", name: "接收通知", switch: { switch_id: "notify", default: false } },
   ];

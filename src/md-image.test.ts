@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   fontFor,
   inlineRuns,
@@ -7,7 +10,11 @@ import {
   makeCanvasMeasure,
   measureWidth,
   MD_DEFAULTS,
+  MD_THEME,
   MdImageUnavailableError,
+  monoFamilyOf,
+  nativeCjkFamilyOf,
+  registerCjkFont,
   repairMarkdown,
   paginateLines,
   probeMdImage,
@@ -16,6 +23,7 @@ import {
   tokensToOps,
   wrapRuns,
   type MdToken,
+  type CanvasLike,
 } from "./md-image.js";
 
 const fakePng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -83,7 +91,7 @@ describe("md-image 纯函数", () => {
     expect(lines[0]![2]).toMatchObject({ code: true });
   });
 
-  it("inlineRuns：strong / em / codespan / link 只取文字", () => {
+  it("inlineRuns：strong / em / codespan / link 只取文字（link 额外打 link 标记）", () => {
     const runs = inlineRuns([
       { type: "text", text: "前" },
       { type: "strong", tokens: [{ type: "text", text: "粗" }] },
@@ -96,7 +104,8 @@ describe("md-image 纯函数", () => {
       { text: "粗", bold: true },
       { text: "斜", italic: true },
       { text: "code", code: true },
-      { text: "链接" },
+      // task-119：链接 run 额外带 link 标记，绘制侧据此上蓝色 + 下划线（用户 m21131）。
+      { text: "链接", link: true },
     ]);
   });
 
@@ -645,5 +654,300 @@ describe("大声失败（用户 2026-12-03 08:34 定案）", () => {
     });
     expect(probe.ok).toBe(false);
     if (!probe.ok) expect(probe.reason).toContain("@napi-rs/canvas");
+  });
+});
+
+/* ------------------------------------------------------------------ *
+ * task-119（用户 m21131「主要优化字体和样式」）：字体选择
+ * ------------------------------------------------------------------ */
+
+/** 只关心字体枚举的 canvas 替身。 */
+function fontCanvasStub(
+  families: string[],
+  onRegister?: (path: string, family: string) => string | null,
+): CanvasLike {
+  return {
+    createCanvas: () => {
+      throw new Error("字体测试不该创建画布");
+    },
+    GlobalFonts: {
+      registerFromPath: (path: string, family: string) =>
+        onRegister ? onRegister(path, family) : family,
+      families: families.map((family) => ({ family })),
+    },
+  };
+}
+
+describe("task-119：字体选择（Windows 优先雅黑/思源黑体，绝不落宋体）", () => {
+  it("nativeCjkFamilyOf：Windows 先微软雅黑，其次思源黑体；只有宋体时返回空", () => {
+    expect(nativeCjkFamilyOf(fontCanvasStub(["Microsoft YaHei", "Noto Sans CJK SC"]))).toBe("Microsoft YaHei");
+    expect(nativeCjkFamilyOf(fontCanvasStub(["Noto Sans CJK SC", "SimHei"]))).toBe("Noto Sans CJK SC");
+    // 宋体（SimSun）**不在**候选里：屏幕可读性最差，绝不能落上去。
+    expect(nativeCjkFamilyOf(fontCanvasStub(["SimSun", "Times New Roman"]))).toBe("");
+  });
+
+  it("monoFamilyOf：Cascadia > Consolas > JetBrains Mono > 都没有才回落主字体", () => {
+    expect(monoFamilyOf(fontCanvasStub(["Cascadia Code", "Consolas"]), "CJK")).toBe("Cascadia Code");
+    expect(monoFamilyOf(fontCanvasStub(["Consolas"]), "CJK")).toBe("Consolas");
+    expect(monoFamilyOf(fontCanvasStub(["JetBrains Mono"]), "CJK")).toBe("JetBrains Mono");
+    expect(monoFamilyOf(fontCanvasStub(["Arial"]), "CJK")).toBe("CJK");
+  });
+
+  it("registerCjkFont：用户字体目录优先（注册该文件）", () => {
+    const dir = mkdtempSync(join(tmpdir(), "as-one-fonts-"));
+    writeFileSync(join(dir, "NotoSansCJKsc-Regular.otf"), "dummy");
+    const seen: string[] = [];
+    const family = registerCjkFont(
+      fontCanvasStub(["Microsoft YaHei"], (path) => {
+        seen.push(path);
+        return "AsOneCjk";
+      }),
+      { userFontDir: dir },
+    );
+    expect(family).toBe("AsOneCjk");
+    expect(seen[0]).toContain("NotoSansCJKsc-Regular.otf");
+  });
+
+  it("registerCjkFont：用户字体目录为空 + 系统已装雅黑 → 直接按名用，不注册文件", () => {
+    const dir = mkdtempSync(join(tmpdir(), "as-one-fonts-"));
+    let registered = 0;
+    const family = registerCjkFont(
+      fontCanvasStub(["Microsoft YaHei", "Consolas"], () => {
+        registered += 1;
+        return "AsOneCjk";
+      }),
+      { userFontDir: dir, systemFonts: [join(dir, "missing.ttf")] },
+    );
+    expect(family).toBe("Microsoft YaHei");
+    expect(registered).toBe(0);
+  });
+
+  it("registerCjkFont：注入 resolveFont 时用注入的 family", () => {
+    const family = registerCjkFont(fontCanvasStub([]), {
+      resolveFont: () => ({ path: "C:\\fake\\f.ttf", family: "Injected" }),
+    });
+    expect(family).toBe("Injected");
+  });
+
+  it("registerCjkFont：完全没有可用字体 → 抛错且文案含字体目录", () => {
+    const dir = mkdtempSync(join(tmpdir(), "as-one-fonts-"));
+    expect(() =>
+      registerCjkFont(fontCanvasStub(["Consolas"]), {
+        userFontDir: dir,
+        systemFonts: [join(dir, "missing.ttf")],
+      }),
+    ).toThrow(/\/fonts\//);
+  });
+});
+
+/* ------------------------------------------------------------------ *
+ * task-119：样式（底色 / 竖条 / 斑马纹 / 链接下划线 / 标题粗体）
+ * ------------------------------------------------------------------ */
+
+interface DrawLog {
+  fills: Array<{ color: string; x: number; y: number; w: number; h: number; rounded: boolean }>;
+  strokes: Array<{ color: string; x1: number; y1: number; x2: number; y2: number }>;
+  texts: Array<{ text: string; color: string; font: string }>;
+}
+
+/** 记录所有绘制调用的 canvas 替身（能看出底色、线条、字体串）。 */
+function recordingCanvas(log: DrawLog): CanvasLike {
+  const ctx = {
+    font: "",
+    fillStyle: "",
+    strokeStyle: "",
+    lineWidth: 1,
+    textBaseline: "",
+    _path: [] as Array<[number, number]>,
+    _rect: null as null | { x: number; y: number; w: number; h: number; r: number },
+    fillText(text: string) {
+      log.texts.push({ text, color: ctx.fillStyle, font: ctx.font });
+    },
+    fillRect(x: number, y: number, w: number, h: number) {
+      log.fills.push({ color: ctx.fillStyle, x, y, w, h, rounded: false });
+    },
+    beginPath() {
+      ctx._path = [];
+      ctx._rect = null;
+    },
+    moveTo(x: number, y: number) {
+      ctx._path.push([x, y]);
+    },
+    lineTo(x: number, y: number) {
+      ctx._path.push([x, y]);
+    },
+    roundRect(x: number, y: number, w: number, h: number, r: number) {
+      ctx._rect = { x, y, w, h, r };
+    },
+    fill() {
+      if (ctx._rect) {
+        log.fills.push({ color: ctx.fillStyle, ...ctx._rect, rounded: true });
+      }
+    },
+    stroke() {
+      for (let i = 1; i < ctx._path.length; i++) {
+        log.strokes.push({
+          color: ctx.strokeStyle,
+          x1: ctx._path[i - 1]![0],
+          y1: ctx._path[i - 1]![1],
+          x2: ctx._path[i]![0],
+          y2: ctx._path[i]![1],
+        });
+      }
+    },
+    measureText(text: string) {
+      return { width: text.length * 10 };
+    },
+  };
+  return {
+    createCanvas: (width: number, height: number) => ({
+      width,
+      height,
+      getContext: () => ctx as never,
+      toBuffer: () => fakePng,
+    }),
+    GlobalFonts: {
+      registerFromPath: (_path: string, family: string) => family,
+      families: [{ family: "AsOneCjk" }, { family: "Consolas" }],
+    },
+  };
+}
+
+/** 覆盖全部样式的 marked token（标题/行内代码/链接/粗斜体/引用/代码块/表格/分隔线/嵌套列表）。 */
+const styleTokens: MdToken[] = [
+  { type: "heading", depth: 4, text: "四级标题", tokens: [{ type: "text", text: "四级标题" }] },
+  {
+    type: "paragraph",
+    text: "",
+    tokens: [
+      { type: "text", text: "行内" },
+      { type: "codespan", text: "code()" },
+      { type: "text", text: "与" },
+      { type: "link", text: "链接", href: "https://example.com", tokens: [{ type: "text", text: "链接" }] },
+      { type: "strong", tokens: [{ type: "text", text: "粗" }] },
+      { type: "em", tokens: [{ type: "text", text: "斜" }] },
+    ],
+  },
+  {
+    type: "blockquote",
+    tokens: [{ type: "paragraph", text: "引用一行", tokens: [{ type: "text", text: "引用一行" }] }],
+  },
+  { type: "code", lang: "ts", text: "const a = 1;" },
+  {
+    type: "table",
+    header: [
+      { type: "text", text: "列A", tokens: [{ type: "text", text: "列A" }] },
+      { type: "text", text: "列B", tokens: [{ type: "text", text: "列B" }] },
+    ],
+    rows: [
+      [
+        { type: "text", text: "1", tokens: [{ type: "text", text: "1" }] },
+        { type: "text", text: "2", tokens: [{ type: "text", text: "2" }] },
+      ],
+      [
+        { type: "text", text: "3", tokens: [{ type: "text", text: "3" }] },
+        { type: "text", text: "4", tokens: [{ type: "text", text: "4" }] },
+      ],
+    ],
+  },
+  { type: "hr" },
+  {
+    type: "list",
+    ordered: false,
+    items: [
+      {
+        type: "text",
+        text: "父项",
+        tokens: [
+          { type: "text", text: "父项" },
+          {
+            type: "list",
+            depth: 1,
+            ordered: false,
+            items: [{ type: "text", text: "子项", tokens: [{ type: "text", text: "子项" }] }],
+          },
+        ],
+      },
+    ],
+  },
+];
+
+async function renderWithLog(log: DrawLog): Promise<void> {
+  await renderMarkdownPages("占位", { width: 760, maxHeight: 3600 }, {
+    importers: {
+      canvas: async () => recordingCanvas(log),
+      marked: async () => ({ lexer: () => styleTokens }),
+    },
+    resolveFont: () => ({ path: "C:\\fake\\f.ttf", family: "AsOneCjk" }),
+  });
+}
+
+describe("task-119：样式（行内代码底色 / 引用竖条 / 代码块圆角 / 表格斑马纹 / 链接下划线 / 标题粗体）", () => {
+  it("行内代码有圆角底色，代码块有圆角框 + 左侧强调条 + 语言标签", async () => {
+    const log: DrawLog = { fills: [], strokes: [], texts: [] };
+    await renderWithLog(log);
+    const inlineBg = log.fills.find((f) => f.color === MD_THEME.inlineCodeBg);
+    expect(inlineBg).toBeTruthy();
+    expect(inlineBg!.rounded).toBe(true);
+    // 代码块里的行**不再**铺行内代码底色（否则每行一条横纹，像没画完）。
+    expect(log.fills.filter((f) => f.color === MD_THEME.inlineCodeBg)).toHaveLength(1);
+    expect(log.fills.some((f) => f.color === MD_THEME.codeBlockBg && f.rounded)).toBe(true);
+    expect(log.fills.some((f) => f.color === MD_THEME.codeBar)).toBe(true);
+    // 语言标签画在代码块右上角。
+    const lang = log.texts.find((t) => t.text === "ts");
+    expect(lang).toBeTruthy();
+    expect(lang!.color).toBe(MD_THEME.codeLangText);
+    // 代码块正文用代码色（不是行内代码的棕红）。
+    const codeText = log.texts.find((t) => t.text.includes("const a"));
+    expect(codeText).toBeTruthy();
+    expect(codeText!.color).toBe(MD_THEME.codeText);
+  });
+
+  it("引用块左侧竖条、表格斑马纹 + 表头底色 + 竖内线、分隔线变淡", async () => {
+    const log: DrawLog = { fills: [], strokes: [], texts: [] };
+    await renderWithLog(log);
+    expect(log.strokes.some((s) => s.color === MD_THEME.quoteBar)).toBe(true);
+    expect(log.fills.some((f) => f.color === MD_THEME.tableHeadBg)).toBe(true);
+    expect(log.fills.some((f) => f.color === MD_THEME.tableStripeBg)).toBe(true);
+    expect(log.strokes.some((s) => s.color === MD_THEME.tableInnerBorder)).toBe(true);
+    expect(log.strokes.some((s) => s.color === MD_THEME.rule)).toBe(true);
+    // 表格外框：四边连成完整一圈（比内线深一档）。
+    const frame = log.strokes.filter((s) => s.color === MD_THEME.tableBorder);
+    expect(frame.length).toBeGreaterThanOrEqual(4);
+    expect(frame.some((s) => s.x1 === s.x2)).toBe(true);
+    expect(frame.some((s) => s.y1 === s.y2)).toBe(true);
+  });
+
+  it("链接文字变蓝且带下划线", async () => {
+    const log: DrawLog = { fills: [], strokes: [], texts: [] };
+    await renderWithLog(log);
+    const linkText = log.texts.find((t) => t.text === "链接");
+    expect(linkText).toBeTruthy();
+    expect(linkText!.color).toBe(MD_THEME.link);
+    expect(log.strokes.some((s) => s.color === MD_THEME.link)).toBe(true);
+  });
+
+  it("标题一律加粗，h1-h6 字号分档（h4-h6 以前都一样大）", async () => {
+    const log: DrawLog = { fills: [], strokes: [], texts: [] };
+    await renderWithLog(log);
+    const heading = log.texts.find((t) => t.text === "四级标题");
+    expect(heading).toBeTruthy();
+    expect(heading!.font.startsWith("bold ")).toBe(true);
+    expect(heading!.font).toContain(`${MD_DEFAULTS.headingSizes[3]}px`);
+
+    // 六档标题字号严格递减（h4-h6 以前都一样大）。
+    const sizes = MD_DEFAULTS.headingSizes;
+    expect(sizes).toHaveLength(6);
+    for (let i = 1; i < sizes.length; i++) {
+      expect(sizes[i - 1]!).toBeGreaterThan(sizes[i]!);
+    }
+  });
+
+  it("嵌套列表按层缩进（子项比父项更深）", async () => {
+    const ops = tokensToOps(styleTokens);
+    const listOps = ops.filter((o) => o.kind === "listItem");
+    const depths = listOps.map((o) => (o.kind === "listItem" ? o.listDepth ?? 0 : -1));
+    expect(depths).toContain(0);
+    expect(depths).toContain(1);
   });
 });

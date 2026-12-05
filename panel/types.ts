@@ -1357,16 +1357,18 @@ export interface ChimeAssetErr {
 export type ChimeAssetRead = ChimeAssetOk | ChimeAssetErr;
 
 /**
- * QQ 指令面板只读状态（task-80 / 用户 m20069 定案）：与通道行
- * GET /as-one/bot/commands 同口径。enabled=开关；fingerprint=绑定表
- * mtimeMs:size（空串=表不存在，前端可提示「绑定表未就绪」）；items=
- * 将会写入的元素数；bindings=绑定条数。通道未接入时 ok:false + 明确错误。
+ * QQ 自定义菜单 / 指令面板 只读状态（用户 m21111 / m21115 定案）。
+ *
+ * 背景：as-one **已移除「写菜单 / 面板」的能力**，菜单与指令面板改由用户在 QQ
+ * 开发后台网页**手动配置**；设置页只做读取展示（照配的做）。
+ * `bot.commandpanel.enabled` 键名保留（改名会丢已安装态值），但已**不影响任何请求**
+ * —— 面板现在只发 GET。
  */
 export interface CommandPanelStateOk {
   ok: true;
+  /** 历史开关当前值（仅展示，不再触发任何写）。 */
   enabled: boolean;
-  fingerprint: string;
-  items: number;
+  /** 绑定表条数（仅展示）。 */
   bindings: number;
 }
 
@@ -1377,27 +1379,58 @@ export interface CommandPanelStateErr {
 
 export type CommandPanelStateRead = CommandPanelStateOk | CommandPanelStateErr;
 
-/**
- * QQ 指令面板同步结果（task-80）：c2c + group 两块，status 三态
- * （updated/unchanged/failed），failed 带 error 原文。开关关闭或通道不支持
- * 时 ok:false + error（前端如实显示，不吞）。
- */
-export interface CommandPanelSyncOk {
-  ok: true;
-  results: Array<{
-    scope: "c2c" | "group";
-    status: "updated" | "unchanged" | "failed";
-    items: number;
-    error?: string;
-  }>;
+/** 单个自定义菜单项的只读投影。 */
+export interface GatewayMenuItemView {
+  /** 菜单项名称（平台原值）。 */
+  name: string;
+  /** 平台类型：send_message / switch / link / menu。 */
+  type: string;
+  /** 附加说明：send_message 的文本 / `switch_id=default` / 其它为空串。 */
+  detail: string;
 }
 
-export interface CommandPanelSyncErr {
+/** 单个指令面板的只读投影。 */
+export interface GatewayPanelView {
+  /** 面板 id（平台原值）。 */
+  id: string;
+  /** 开发者备注（as-one 托管过的会带 `as-one:commands:` 前缀）。 */
+  remark: string;
+  /** 面板显示名（平台给了才有）。 */
+  name: string;
+  /** 面板内元素数（平台给了才有，否则 0）。 */
+  itemCount: number;
+}
+
+/** 某 scope 下读到的面板；该 scope 读失败时带 error（items 空，不吞错误）。 */
+export interface GatewayPanelsByScope {
+  scope: string;
+  count: number;
+  items: GatewayPanelView[];
+  error?: string;
+}
+
+/**
+ * 读取结果：QQ 当前自定义菜单 + 各 scope 指令面板（**只读**，用户 m21111 定案）。
+ * 所有内容都来自 GET /v2/menu 与 GET /v2/panels?scope=；as-one 不写任何东西。
+ */
+export interface CommandPanelReadOk {
+  ok: true;
+  /** 历史开关当前值（仅展示，不影响请求）。 */
+  enabled: boolean;
+  /** 当前 QQ 自定义菜单；读失败时 error 有值、items 空。 */
+  menu: { count: number; items: GatewayMenuItemView[]; error?: string };
+  /** 各 scope 的指令面板（c2c / group）。 */
+  panels: GatewayPanelsByScope[];
+  /** 读取时刻（ISO 字符串，前端用来显示新鲜度）。 */
+  readAt: string;
+}
+
+export interface CommandPanelReadErr {
   ok: false;
   error: string;
 }
 
-export type CommandPanelSyncRead = CommandPanelSyncOk | CommandPanelSyncErr;
+export type CommandPanelRead = CommandPanelReadOk | CommandPanelReadErr;
 
 // ─────────────────────────── RendererApi ───────────────────────────
 
@@ -1676,19 +1709,19 @@ export interface RendererApi {
    */
   readChimeAsset(arg: { kind: "builtin" | "external"; value: string }): Promise<ChimeAssetRead>;
   /**
-   * QQ 指令面板只读状态（task-80 / 用户 m20069 定案「加按钮 + 开关」）。
-   * 与通道行 GET /as-one/bot/commands 同口径：开关、绑定表指纹、将会写入的
-   * 元素预览数与绑定条数。默认路径不发任何写请求（平台写接口 10 QPM）。
-   * 通道未接入（宿主未注入 commandPanel）时返回 ok:false + 明确错误。
+   * QQ 自定义菜单 / 指令面板**只读状态**（用户 m21111 / m21115 定案：as-one 已移除
+   * 写菜单/面板能力，改由 QQ 开发后台手动配置）。仅返回历史开关值与绑定条数供展示，
+   * 不发任何请求。宿主未注入 commandPanel 时返回 ok:false + 明确错误。
    */
   commandPanelState(): Promise<CommandPanelStateRead>;
   /**
-   * 触发一次 QQ 指令面板同步（task-80）：c2c + group 两块，失败只落进
-   * 结果（前端按块如实显示「单聊：失败 — <error>」）。开关关闭时后端返回
-   * ok:false + 「指令面板同步已关闭」；通道不支持时返回「当前通道不支持
-   * 指令面板同步」。写接口 10 QPM 且并发会报 40030009，只由按钮触发。
+   * **读取** QQ 当前自定义菜单与各 scope 指令面板（用户 m21111 定案：只读）。
+   *
+   * 方法名沿用历史的 `syncCommandPanel`（改名会牵动面板方法集合/协议面，属 Ask first），
+   * 但语义已变为**只发 GET**：`GET /v2/menu` + `GET /v2/panels?scope=`；绝不再
+   * PUT /v2/menu 或 DELETE /v2/panels。失败如实回 ok:false + error，前端不假成功。
    */
-  syncCommandPanel(): Promise<CommandPanelSyncRead>;
+  syncCommandPanel(): Promise<CommandPanelRead>;
   // 请求日志
   getRequestLog(): Promise<RequestLogStatus>;
   setRequestLog(patch: {

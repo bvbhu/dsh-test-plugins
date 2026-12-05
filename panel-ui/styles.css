@@ -5553,8 +5553,8 @@ body {
   margin-top: 10px;
 }
 
-/* QQ 指令面板同步区（task-80 / 用户 m20069 定案）：只读状态说明 + 同步按钮
-   + 逐块结果。失败块走 ui-err 红色，正常块与说明同色系。 */
+/* QQ 菜单 / 指令面板**只读**展示区（用户 m21111 / m21115 定案）：说明 +
+   「读取当前菜单」按钮 + 菜单/面板清单。失败行仍走 ui-err 红色。 */
 .command-panel-sync {
   display: flex;
   flex-direction: column;
@@ -5566,12 +5566,30 @@ body {
   gap: 8px;
 }
 .command-panel-result {
-  margin: 0;
+  margin: 6px 0 0;
   font-size: 12px;
   color: var(--text-secondary, var(--text));
 }
 .command-panel-msg {
   margin: 0;
+}
+/* 读到的菜单项 / 面板清单：每行一个，名称等宽显示、说明弱化。 */
+.command-panel-read {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.command-panel-list {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+}
+.command-panel-list li {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 /* 自动签到名单（§C2）：账号一行 + 其下游戏 UID 一行。 */

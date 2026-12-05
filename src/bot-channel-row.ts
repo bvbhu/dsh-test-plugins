@@ -32,8 +32,6 @@ import type { Context } from "./context-types.js";
 import type { AsOneCoreService } from "./core-service.js";
 
 import { MiniWebSocket } from "./bot-ws-client.js";
-import { ensureGatewayMenu, deleteManagedPanels } from "./bot-menu.js";
-import type { MenuSyncResult } from "./bot-menu.js";
 import { clipPanelText } from "./bot-qqbot-protocol.js";
 import {
   buildHeartbeat,
@@ -128,6 +126,11 @@ import {
   upsertBinding,
 } from "./bot-bindings.js";
 import type { BindingCommand } from "./bot-notify-binding.js";
+// 「最近一条完成通知 → 会话」的共享记录（task-117 补充单，lead m06651）：
+// 完成通知由 bot-notify 行发出，本行的 `/总结` 第 3 级回落要读它 ——
+// 两行不能互相 import（arch.test R1），宿主事件里也没有通知类事件，
+// 所以这份记录放在共享纯模块里：通知行写、本行读。
+import { clearNoticeSessions, noticeSessionOf, rememberNoticeSession } from "./bot-notice-store.js";
 
 export const name = "as-one-bot-channel";
 export const inject = ["webServer", "asOneCore"];
@@ -225,15 +228,19 @@ export function resolveQqbotCredential(db: {
 }
 
 // ---------------------------------------------------------------------------
-// 自定义菜单同步（task-102 G 项，用户 m25000 定案：**取代指令面板**）
+// 菜单/面板同步（task-102 G 项，用户 m25000 定案：用官方菜单取代指令面板）
 //
-// 纯逻辑在 bot-menu.ts（可单测、不依赖宿主）；这里只负责把「凭据 + access_token +
-// 绑定表指纹」这些宿主侧才有的东西接上去，窄投影成 `syncBotMenu()` 挂到
-// asOneBotChannel，让 bot-notify 行的路由与面板调用。
+// task-115（用户 m21111 定案）：**菜单写入已移除**，改由 QQ 开发后台手动维护；
+// 这里只剩「删除早期注册的指令面板」一件事（`DELETE /v2/panels/{id}`）。
 // 菜单是平台侧状态：失败只 warn，绝不影响消息收发与指令解析。
 // ---------------------------------------------------------------------------
 
-/** 绑定表指纹（mtime+size）：文件不存在返回空串（= 强制重写一次）。 */
+/**
+ * 绑定表指纹（mtime+size）：文件不存在返回空串。
+ *
+ * task-115：菜单指纹比对已随菜单写入一起移除，本函数暂留（`syncBotMenu` 不再用它），
+ * 供后续需要「绑定表变没变」的判断复用。
+ */
 function bindingsFingerprint(): string {
   try {
     const file = bindingsFilePath();
@@ -248,6 +255,9 @@ function bindingsFingerprint(): string {
 /**
  * 自定义菜单上次写成功时的指纹（task-102 G 项）。
  * 纯 bot_setting 键，不进 panel/constants.ts 的可见设置项（开发者侧记账，不面向用户）。
+ *
+ * task-115：菜单写入已移除，本键只作为历史遗留保留（不再读写），删掉它会让既有安装态
+ * 留下一个无主键 —— 无害，故不动。
  */
 const MENU_FP_SETTING_KEY = "bot.menu.fingerprint";
 
@@ -636,6 +646,86 @@ export function resetReplyStateForTest(): void {
 	lastInbound.clear();
 	replySeqs.clear();
 	replyLimitWarned.clear();
+	clearNoticeSessions();
+}
+
+/**
+ * 每个 route「最近一条会话完成通知」对应的会话 id（task-115，用户 m21119 定案）。
+ *
+ * 语义：`/总结` 既没带 session id、也没引用某条通知时，回落到**最近一条完成通知对应的
+ * 会话**（= 最新完成的会话）。
+ *
+ * 为什么存 **session id** 而不是通知里的标题：标题要靠 `searchSessions` 反查，同名/改过
+ * 标题都会落空；通知生产者（bot-notify 行）本来就握着 sessionId，直接带过来没有歧义。
+ *
+ * 为什么要按 route 记：两个通知目标（两个 QQ）各自最后看到的完成通知可能不同，
+ * 跨 route 共用一份会让 A 的 `/总结` 总结到 B 刚完成的会话。
+ *
+ * 已知限制（用户 m21119 已确认可接受）：**纯内存、不持久化** —— DSH 重启后第一条
+ * `/总结` 若既不带 id 也没引用，会回「请引用通知或指定 id」；为此引入第二真源不值当。
+ *
+ * 记录本体放在共享纯模块 `src/bot-notice-store.ts`（task-117 补充单，lead m06651）：
+ * 生产者是 **bot-notify 行**（完成通知发出时写入），本行是读者 —— 行间零互 import
+ * （arch.test R1），宿主事件里也没有通知类事件可走。旧实现把 Map 放在本行里，
+ * 通知行够不着 → `/总结` 第 3 级永远是死代码。
+ */
+function rememberLastNotice(routeKey: string, sessionId: string): void {
+	rememberNoticeSession(routeKey, sessionId);
+}
+
+/** 该 route 最近一条完成通知对应的会话 id；没有返回空串。 */
+function lastNoticeOf(routeKey: string): string {
+	return noticeSessionOf(routeKey);
+}
+
+/**
+ * 记一条「最近完成通知」（测试用）。
+ *
+ * 为什么需要它：`noticeSessionId` 的真生产者是 bot-notify 行（它直接构造帧发给本行），
+ * 而测试里的入站帧都走 QQ 网关解析（`parseGatewayEvent` 只认平台报文，不产该字段）。
+ * 所以测试要构造「刚收到一条完成通知」这个前置状态，只能从这里注入。
+ */
+export function rememberLastNoticeForTest(routeKey: string, sessionId: string): void {
+	rememberLastNotice(routeKey, sessionId);
+}
+
+// ---------------------------------------------------------------------------
+// 「最近一条完成通知」回落（task-115，用户 m21119 定案）
+//
+// 用户原话：「要么通过回复通知指定，要么 sessionid 指定；未指定考虑按回复的最近一条
+// 通知（最新完成的会话）或者不支持」。选择「不支持」而不是「猜一个」正是这里的设计
+// 依据 —— 猜错会话的代价（用户以为看到的是 A 的结果、实际是 B）远高于多问一句。
+// ---------------------------------------------------------------------------
+
+/**
+ * 普通聊天里以指令词开头时的剥离规则（task-115，用户 m21121 定案）。
+ *
+ * 说明：真正决定「这条消息是不是指令」的是 `parseBindingCommand`（词后必须紧跟空白/结束）；
+ * 这张表只处理**认成指令之后**剩下的正文该怎么交给 LLM。中文词（总结/列表/通知/追问/
+ * 绑定）都不剥 —— 它们在中文口语里作动词/名词开头的句子太常见，「总结一下这段代码」剥掉
+ * 「总结」就是丢字；而平台的指令面板填的是**整条指令词**，所以「词后紧跟空白」的判据足够。
+ * 英文词保留剥离（`bind me a coffee` → `me a coffee`），这是历史上就有的口径。
+ */
+const CHAT_PREFIX_STRIP = /^(?:bind|deliver|send|list)[\s:：]+\S/i;
+
+/**
+ * 去掉「无斜杠指令」的首词（task-115，用户 m21121 定案）。
+ *
+ * 背景：QQ 平台的 c2c/menu 指令面板会把**前导 `/` 剥掉**再存（实测 `GET /v2/panels/{id}`），
+ * 客户端点击后填进输入框的文本因此可能是 `列表` 也可能仍是 `/列表`。所以解析侧必须两种
+ * 写法都认；但**认出来 ≠ 该把整条消息吞掉**：用户可能是在正常聊天里以该词开头
+ * （「列表里的第三个」「总结一下这段代码」）。
+ *
+ * 口径：认出来之后仍然照常进 LLM，只把**开头那个指令词**剥掉（`列表里的第三个` →
+ * `里的第三个`），并且**仅限英文指令词**（见 {@link CHAT_PREFIX_STRIP}）—— 中文口语里
+ * 「总结一下」的「一下」是实义副词，剥掉就是丢字。
+ */
+export function stripChatCommandPrefix(text: string): string {
+	const raw = String(text ?? "").trim();
+	if (raw === "" || raw.startsWith("/") || raw.startsWith("／") || raw.startsWith("#") || raw.startsWith("＃")) return raw;
+	if (!CHAT_PREFIX_STRIP.test(raw)) return raw;
+	const rest = raw.replace(/^[A-Za-z]+[\s:：]+/, "").trim();
+	return rest === "" ? raw : rest;
 }
 
 /** 回拨某 route 入站记录的 at（测试用：验证 60 分钟 TTL）。 */
@@ -993,7 +1083,8 @@ export function apply(ctx: Context): void {
           case "list":
             return "列表";
           case "deliver":
-            return "投递";
+            // 用户 m21115：用户可见名从「投递」改为「追问」（内部 kind 仍是 deliver）。
+            return "追问";
           case "notify":
             return "通知";
           case "bind":
@@ -1003,26 +1094,30 @@ export function apply(ctx: Context): void {
         }
       };
       /**
-       * `/list` 按钮卡片（task-102 B 项，用户 m25000 定案；task-108 用户 m27000 再定案）。
+       * `/列表` 按钮卡片（task-102 B 项，用户 m25000 定案；task-108 用户 m27000 再定案；
+       * task-115 用户 m21117 三次定案）。
        *
-       * 排版契约（用户 m27000 定案）：
+       * 排版契约（用户 m27000 + m21117 定案）：
        * - **只列最近活跃的 20 个**（`SESSION_RECENT_LIMIT`），按最后活跃时间倒序，
        *   同时间戳再按标题、按 id 排（翻页次序不抖动）；
-       * - 每页 4 个会话，**一行一个会话**，行内两个按钮：`总结` `投递`；
-       * - 正文按 `1. 标题（id前8位）` ~ `4. 标题（id前8位）` 编号，**第 N 条对应第 N 行按钮**
+       * - **每页 5 个会话**（`SESSION_PAGE_SIZE`），**一行一个会话**，行内两个按钮：`总结` `追问`；
+       * - 5 个会话正好占满 QQ 键盘的 5 行（官方上限 5 行 × 5 按钮），**没有第 6 行**放导航
+       *   → 所以**卡片里不再有 `上一页`/`下一页` 按钮**，页码只能手输：`/列表`（第 1 页）、
+       *   `/列表 2`、`/列表 3`……（用户 m21117：「保留分页功能但需要手动输页数」）；
+       * - 正文按 `1. 标题（id前8位）` ~ `5. 标题（id前8位）` 编号，**第 N 条对应第 N 行按钮**
        *   （靠行序对应，所以按钮里不能再塞标题；标题后面补 id 短标识，裁长标题也能认出行）；
-       * - 最后一行 `上一页` `下一页`；合计最多 5 行（QQ 键盘单行 ≤5 按钮、最多 5 行）。
+       * - 标题栏给出页码与总数：`📋 最近活跃 5 个 · 第 2/4 页（共 98 个）`。
        *
        * 按钮 label 为什么用固定短标签：官方对 label 有**字节级**长度限制，超长时按字节截断
        * 会把多字节 UTF-8 劈开 → 用户 m27000 截图里出现 `?`/`书`/`..` 碎片。
-       * 「总结」「投递」各 2 个汉字（6 字节），恒定不截断；标题放正文（纯文本，无字节风险）。
+       * 「总结」「追问」各 2 个汉字（6 字节），恒定不截断；标题放正文（纯文本，无字节风险）。
        *
-       * 按钮 `action.data` 直接是内部指令文本：`/总结 <id>` / `/投递 <id>` / `/list <page>`。
+       * 按钮 `action.data` 直接是内部指令文本：`/总结 <id>` / `/追问 <id>`。
        *
-       * 后续可加 `/list <关键词>`（用户 m27000：本单只做「最近活跃 20 个」，搜索后补）。
+       * 后续可加 `/列表 <关键词>`（用户 m27000：本单只做「最近活跃 20 个」，搜索后补）。
        */
-      const SESSION_PAGE_SIZE = 4;
-      /** `/list` 只列最近活跃的 N 个会话（用户 m27000 定案）。 */
+      const SESSION_PAGE_SIZE = 5;
+      /** `/列表` 只列最近活跃的 N 个会话（用户 m27000 定案）。 */
       const SESSION_RECENT_LIMIT = 20;
       /** 正文里会话标题的显示宽度上限（中文按 2 算）——正文是纯文本，没有字节风险。 */
       const SESSION_TITLE_MAX = 18;
@@ -1037,11 +1132,11 @@ export function apply(ctx: Context): void {
        */
       const shortSessionId = (id: string): string => id.replace(/^session-/, "").slice(0, 8);
       /**
-       * 按钮 id：`sum:`/`del:` + sessionId（用户 m27000 定案：id 必须唯一，不能重复）。
+       * 按钮 id：`sum:`/`ask:` + sessionId（用户 m27000 定案：id 必须唯一，不能重复）。
        * 官方没公开 id 长度上限，保守按 40 封顶：超长时截断 + 8 位 sha1 尾巴（仍唯一）。
        */
       const BUTTON_ID_MAX = 40;
-      const buttonId = (prefix: "sum" | "del", sessionId: string): string => {
+      const buttonId = (prefix: "sum" | "ask", sessionId: string): string => {
         const raw = `${prefix}:${sessionId}`;
         if (raw.length <= BUTTON_ID_MAX) return raw;
         const hash = createHash("sha1").update(raw).digest("hex").slice(0, 8);
@@ -1050,12 +1145,12 @@ export function apply(ctx: Context): void {
       const sendSessionListCard = (route: { kind: "private" | "group"; id: string }, page: number): void => {
         let sessions: Array<{ id: string; title: string }> = [];
         try {
-          // 「全部非子代理会话」：searchSessions("") 返回空（它按标题/ID 匹配），
-          // 这里改用索引全量 —— 复用 searchSessions 的同一份缓存，传空串拿不到，
-          // 所以按 projcache 目录扫一遍标题。见 listAllSessions()。
-          sessions = listAllSessions().filter((s) => !isSubagentSession(s.id));
+          // 可见会话全集：listAllSessions()（task-116 改造后）直接返回**可见子集**
+          // （visibleIds：排除子代理、已归档、qq-* 桥接），无需再过滤 —— 旧的
+          // `.filter((s) => !isSubagentSession(s.id))` 已冗余，删掉。
+          sessions = listAllSessions();
         } catch (err) {
-          ctx.logger?.warn?.("[as-one] /list 读取会话列表失败:", err);
+          ctx.logger?.warn?.("[as-one] /列表 读取会话列表失败:", err);
           commandReply(route, "❌ 读取会话列表失败，请查看日志");
           return;
         }
@@ -1078,6 +1173,8 @@ export function apply(ctx: Context): void {
         const total = ranked.length;
         const recent = ranked.slice(0, SESSION_RECENT_LIMIT).map((r) => r.s);
         const totalPages = Math.max(1, Math.ceil(recent.length / SESSION_PAGE_SIZE));
+        // 页码越界**夹紧**到有效范围（task-115）：手打 `/列表 99` 时直接给最后一页，
+        // 不回错误、不空卡片 —— 用户意图明确（想看更多），顺手满足比让他重打更省事。
         const safePage = Math.min(Math.max(1, page), totalPages);
         const slice = recent.slice((safePage - 1) * SESSION_PAGE_SIZE, safePage * SESSION_PAGE_SIZE);
         const base = (safePage - 1) * SESSION_PAGE_SIZE;
@@ -1100,26 +1197,15 @@ export function apply(ctx: Context): void {
             row: i,
           });
           buttons.push({
-            id: buttonId("del", s.id),
-            label: "投递",
-            data: `/投递 ${s.id}`,
+            id: buttonId("ask", s.id),
+            label: "追问",
+            data: `/追问 ${s.id}`,
             row: i,
           });
         });
-        // 翻页行：单独占一行（会话行之后）。只在有多页时给（单页时点了没意义，还会误导）。
-        const pageRow = slice.length;
-        if (totalPages > 1) {
-          if (safePage > 1) {
-            buttons.push({ id: "prev", label: "上一页", data: `/list ${safePage - 1}`, row: pageRow });
-          }
-          if (safePage < totalPages) {
-            buttons.push({ id: "next", label: "下一页", data: `/list ${safePage + 1}`, row: pageRow });
-          }
-        }
-        const head =
-          total > SESSION_RECENT_LIMIT
-            ? `📋 最近活跃 ${SESSION_RECENT_LIMIT} 个（共 ${total} 个）· 第 ${safePage}/${totalPages} 页`
-            : `📋 会话列表（共 ${total} 个）· 第 ${safePage}/${totalPages} 页`;
+        // 卡片里**不放翻页按钮**（用户 m21117 定案）：5 个会话已占满 5 行键盘，没有第 6 行。
+        // 页码靠参数手输（`/列表 2`），标题栏会写出当前页码与总页数。
+        const head = `📋 最近活跃 ${SESSION_PAGE_SIZE} 个 · 第 ${safePage}/${totalPages} 页（共 ${total} 个）`;
         // 正文（编号）与按钮行序一一对应：正文第 N 条 ↔ 第 N 行按钮（用户 m27000 定案）。
         const cardText = `${head}\n${bodyLines.join("\n")}`;
         const bot = channel;
@@ -1131,28 +1217,33 @@ export function apply(ctx: Context): void {
         void Promise.resolve()
           .then(() => bot.sendWithButtons!(route, cardText, buttons))
           .catch((err: unknown) => {
-            ctx.logger?.warn?.("[as-one] /list 按钮卡片发送失败:", err);
+            ctx.logger?.warn?.("[as-one] /列表 按钮卡片发送失败:", err);
             commandReply(route, `❌ 会话列表卡片发送失败：${err instanceof Error ? err.message : String(err)}`);
           });
       };
       /**
-       * 一次性投递模式（task-102 C 项，用户 m25000 定案）：`/投递 <sessionId>` 之后
-       * 的**下一条**消息转进该会话，**结果不自动回**（要看结果用 /总结）。
+       * 一次性追问模式（task-102 C 项，用户 m25000 定案；task-115 用户 m21115 改名「投递」→「追问」）：
+       * `/追问 <sessionId>` 之后的**下一条**消息转进该会话，**结果不自动回**（要看结果用 /总结）。
        * - 只对当前 route 生效；
-       * - 5 分钟未投递自动失效（避免隔天发一句话莫名进了某个会话）；
-       * - 再次 /投递 直接覆盖。
+       * - 5 分钟未追问自动失效（避免隔天发一句话莫名进了某个会话）；
+       * - 再次 /追问 直接覆盖。
+       *
+       * 内部名保留 `deliver*`（`DeliveryModeEntry` / `deliverMode` / `deliverToSession`）：
+       * `deliver` 在整条链路（解析 kind、bot-notify 的 deliverToSession、bot-assistant 的
+       * 单向投递工具）里都是同一个语义「把消息送进另一个会话」，改名会波及不在本单边界的文件；
+       * 用户可见文案一律用「追问」，两者一一对应。
        */
       interface DeliverModeEntry {
         sessionId: string;
         expiresAt: number;
       }
       const deliverMode = new Map<string, DeliverModeEntry>();
-      /** 投递模式有效期（用户定案「如 5 分钟未投递」）。 */
+      /** 追问模式有效期（用户定案「如 5 分钟未追问」）。 */
       const DELIVER_MODE_TTL_MS = 5 * 60_000;
       const enterDeliverMode = (routeKey: string, sessionId: string): void => {
         deliverMode.set(routeKey, { sessionId, expiresAt: Date.now() + DELIVER_MODE_TTL_MS });
       };
-      /** 取当前 route 的投递目标（过期即清掉），没有则空串。 */
+      /** 取当前 route 的追问目标（过期即清掉），没有则空串。 */
       const takeDeliverTarget = (routeKey: string): string => {
         const entry = deliverMode.get(routeKey);
         if (entry === undefined) return "";
@@ -1312,7 +1403,8 @@ export function apply(ctx: Context): void {
         timer.unref?.();
       };
       /**
-       * 一次性投递（task-102 C 项，用户 m25000 定案）：把消息转进目标会话。
+       * 一次性追问（task-102 C 项，用户 m25000 定案；task-115 用户 m21115 改名「投递」→「追问」）：
+       * 把消息转进目标会话。
        *
        * 与 bot-notify 的 deliverToSession 同一套宿主契约（agent.steer 优先、
        * followup 兜底、buildUserMessage 形状），但**本行不 import bot-relay**
@@ -1335,7 +1427,7 @@ export function apply(ctx: Context): void {
           ? (entry as { agent?: unknown }).agent
           : entry) as Record<string, unknown> | undefined;
         if (!agent || typeof agent !== "object") {
-          commandReply(route, `⚠️ 会话「${sessionLabelOf(sessionId)}」现在没打开，投不进去：先在 DSH 里打开它再投递`);
+          commandReply(route, `⚠️ 会话「${sessionLabelOf(sessionId)}」现在没打开，问不进去：先在 DSH 里打开它再追问`);
           return;
         }
         // 宿主校验要求 user/message 事件带 id + role=user（bot-relay 的注释记录过这个坑），
@@ -1356,11 +1448,11 @@ export function apply(ctx: Context): void {
           } else {
             throw new Error("该会话不接受输入（steer/followup 都不可用）");
           }
-          commandReply(route, `📮 已投递到「${sessionLabelOf(sessionId)}」（结果不自动回，看结果请用 /总结）`);
+          commandReply(route, `📮 已追问「${sessionLabelOf(sessionId)}」（结果不自动回，看结果请用 /总结）`);
         } catch (err) {
           const reason = err instanceof Error ? err.message : String(err);
-          ctx.logger?.warn?.(`[as-one] /投递 失败（${sessionId}）:`, reason);
-          commandReply(route, `❌ 投递失败：${reason.slice(0, 120)}`);
+          ctx.logger?.warn?.(`[as-one] /追问 失败（${sessionId}）:`, reason);
+          commandReply(route, `❌ 追问失败：${reason.slice(0, 120)}`);
         }
       };
       /**
@@ -1420,8 +1512,8 @@ export function apply(ctx: Context): void {
        * | 指令               | 私聊                    | 群聊                                   |
        * | ------------------ | ----------------------- | -------------------------------------- |
        * | /总结              | 主人可用                | **禁止**（member_openid 与主人不同源） |
-       * | /list [页]         | 主人可用（按钮卡片）    | **禁止**                               |
-       * | /投递 <session>    | 主人可用（一次性）      | **禁止**                               |
+       * | /列表 [页]         | 主人可用（按钮卡片）    | **禁止**                               |
+       * | /追问 <session>    | 主人可用（一次性）      | **禁止**                               |
        * | /绑定 <session>    | 主人可用                | 主人私聊确认后执行                     |
        * | /绑定（不带参）    | 提示用法                | 提示用法（纯提示，不写状态）           |
        * | /通知（只读查看）  | 任何人（脱敏）          | 任何人（脱敏）                         |
@@ -1452,14 +1544,14 @@ export function apply(ctx: Context): void {
          * 群聊指令收敛（task-102 A 项，用户 m25000 定案）：
          * **群里只允许 `/绑定 <session>`**，其余指令一律回不可用说明。
          * 这里放在最前面统一拦截 —— 各分支内部原本的「仅限私聊」判断保留（双保险），
-         * 但新指令（/list、/投递）不必再各写一遍。
+         * 但新指令（/列表、/追问）不必再各写一遍。
          */
         if (group && cmd.kind !== "bind") {
           commandReply(route, `⛔ /${commandWordOf(cmd)} 仅限私聊使用，群聊只支持 /绑定 <session id>`);
           return true;
         }
 
-        // /list（task-102 B 项，用户 m25000 定案）：私聊按钮卡片列举会话。
+        // /列表（task-102 B 项，用户 m25000 定案；task-115 改名 /列表）：私聊按钮卡片列举会话。
         if (cmd.kind === "list") {
           if (ownerOpenId() === "" || !isOwner(actorId)) {
             commandReply(route, "⛔ 仅主人可操作");
@@ -1469,7 +1561,8 @@ export function apply(ctx: Context): void {
           return true;
         }
 
-        // /投递（task-102 C 项，用户 m25000 定案）：进入一次性投递模式。
+        // /追问（task-102 C 项，用户 m25000 定案；task-115 用户 m21115 改名「投递」→「追问」）：
+        // 进入一次性追问模式。
         if (cmd.kind === "deliver") {
           if (ownerOpenId() === "" || !isOwner(actorId)) {
             commandReply(route, "⛔ 仅主人可操作");
@@ -1481,7 +1574,7 @@ export function apply(ctx: Context): void {
             return true;
           }
           enterDeliverMode(routeKey, target);
-          commandReply(route, `📮 下一条消息将投递到「${sessionLabelOf(target)}」（只转发，结果不自动回）`);
+          commandReply(route, `📮 下一条消息将追问「${sessionLabelOf(target)}」（只转发，结果不自动回）`);
           return true;
         }
 
@@ -1517,6 +1610,10 @@ export function apply(ctx: Context): void {
           //    看到的还是同一个错误结果、零提示，永远不知道是解析失败还是匹配失败；
           // ③ **没有引用** → 取绑定会话（唯一保留回落的路径，行为不变）。
           // 三种失败各自回一条自证回执（把实际读到的东西截断写出来）。
+          // ③ **没有引用** → 回落「最近一条完成通知」对应的会话（task-115，用户 m21119
+          //    定案：id > 引用 > 最近完成 > 明确提示）；解析走与引用同一套口径。
+          // ④ 连最近通知都没有 → 明确提示，不渲染、不猜绑定会话。
+          //    （旧「无引用回落绑定会话」的行为按 m21119 取消：猜错会话的代价远高于多问一句。）
           let sessionId = "";
           if (ref !== "") {
             sessionId = exactSessionId(ref) ? ref : "";
@@ -1566,9 +1663,13 @@ export function apply(ctx: Context): void {
             }
             sessionId = exact[0]!.id;
           } else {
-            sessionId = parseBindingsSafe().find((b) => b.route === routeKey)?.session ?? "";
+            // ③ 无引用 → 最近一条完成通知对应的会话（用户 m21119：id > 引用 > 最近完成 > 提示）。
+            // 这个 id 由 bot-notify 行在发出通知时直接写入，是**内部可信来源**，
+            // 所以不再做 exactSessionId 磁盘校验（那是给用户手打输入用的防误匹配）。
+            sessionId = lastNoticeOf(routeKey);
             if (sessionId === "") {
-              commandReply(route, "⚠️ 当前路由未绑定会话，请发 /总结 <完整 session id>");
+              // ④ 都没有：明确提示（不静默、不猜绑定会话 —— 用户 m21119 定案）。
+              commandReply(route, "⚠️ 请引用某条「会话完成」通知，或直接用 /总结 <sessionId>");
               return true;
             }
           }
@@ -2028,16 +2129,29 @@ export function apply(ctx: Context): void {
             );
             return;
           }
-          // task-102 C：一次性投递模式——本帧转进目标会话（结果不自动回）。
-          // 必须在 emit 之前拦下：投递的语义是「这条消息不进当前绑定的聊天流」。
+          // task-102 C：一次性追问模式——本帧转进目标会话（结果不自动回）。
+          // 必须在 emit 之前拦下：追问的语义是「这条消息不进当前绑定的聊天流」。
           const deliverRouteKey = frameRoute(frame.messageType, frame.targetId, frame.userId);
           const deliverTarget = takeDeliverTarget(deliverRouteKey);
           if (deliverTarget !== "") {
-            deliverToSession(deliverTarget, String(frame.text ?? ""), frame);
+            deliverToSession(deliverTarget, stripChatCommandPrefix(String(frame.text ?? "")), frame);
             return;
           }
           // 群绑定私聊回执挂的是**发起请求那条群消息**的 msg_id（handleGroupBindConfirmation 内）。
-          emitter.emit("asOne:bot-message", frame);
+          // task-115（用户 m21119 定案）：「最近一条完成通知」记在入站侧 —— bot-notify 的完成
+          // 通知是「先文字通知、再推总结图片」两步走，主人最近看到的「✅ 会话完成」文字消息
+          // 本身就是绑定目标，所以它自带 noticeSessionId 入站，这里记下即可让 `/总结` 不带参就可用。
+          // 放在 emit 之前：下游（LLM 聊天流）不该看到纯通知。
+          if (typeof frame.noticeSessionId === "string" && frame.noticeSessionId.trim() !== "") {
+            rememberLastNotice(frameRoute(frame.messageType, frame.targetId, frame.userId), frame.noticeSessionId.trim());
+            return;
+          }
+          // task-115（用户 m21121 定案）：无斜杠指令词开头时剥掉首词再进聊天流 ——
+          // 指令词本身不该变成 LLM 的输入（`bind me a coffee` → `me a coffee`）。
+          // 中文指令词不剥（见 stripChatCommandPrefix 的注释）。
+          const chatText = stripChatCommandPrefix(String(frame.text ?? ""));
+          if (chatText !== frame.text) emitter.emit("asOne:bot-message", { ...frame, text: chatText });
+          else emitter.emit("asOne:bot-message", frame);
           // 「收到」回执 + 60 秒撤回（task-102 H 项，用户 m25000 定案）：
           // **必须放在 emit 之后**——先让下游拿到消息，别让一次网络往返拖慢投递；
           // 而且它是纯 UX 提示，失败了也只 warn（不影响消息本身）。
@@ -2332,54 +2446,21 @@ export function apply(ctx: Context): void {
         },
 
         /**
-         * 同步 QQ 官方**自定义菜单**（task-102 G 项，用户 m25000 定案）。
-         * 纯逻辑在 bot-menu.ts（PUT /v2/menu，指纹跳过写）。永不抛。
-         * 开关沿用 `bot.commandpanel.enabled`（语义已改为「自定义菜单同步」，见 panel/constants.ts）。
+         * 自定义菜单**同步**（task-102 G 项，用户 m25000 定案；task-115 用户 m21111 改版）。
          *
-         * 首次同步时**顺带删除旧的指令面板**（c2c + group）：用户定案「面板全部删除、
-         * 不再注册」。删除失败只 warn，不阻断菜单本身（菜单才是现在的入口）。
+         * 用户 m21111 定案：**不再由插件写菜单**（`PUT /v2/menu` 移除），菜单改由
+         * QQ 开发后台手动维护。早期注册的指令面板也已按用户定案「全部删除、不再注册」
+         * 清空（`src/bot-menu.ts` 现在只剩只读的 `readGatewayMenu`，写能力整个移除）。
+         *
+         * 所以本方法不再发任何写请求：保留它只为**契约不破**（面板「同步自定义菜单」按钮
+         * 与 `/as-one/bot/commands/sync` 路由都还调它）。返回值说明为什么是空操作，
+         * 让按钮点击有可读结果，而不是假装成功做了些什么。
          */
-        async syncBotMenu(): Promise<MenuSyncResult> {
-          if (!botConfig.isCommandPanelEnabled()) {
-            return { status: "unchanged", items: 0 };
-          }
-          let token = "";
-          try {
-            token = await ensureAccessToken();
-          } catch (err) {
-            const reason = `取 access_token 失败：${err instanceof Error ? err.message : String(err)}`;
-            ctx.logger?.warn?.(`[as-one] 自定义菜单同步跳过（${reason}）`);
-            return { status: "failed", items: 0, error: reason };
-          }
-          // 先清旧面板（用户定案：不再注册任何面板）。这一步与菜单写入互不影响，失败只 warn。
-          try {
-            const cleaned = await deleteManagedPanels({ token, fetchJson });
-            const remained = cleaned.filter((r) => r.status === "failed" || (r.status === "deleted" && r.deleted === 0));
-            if (remained.length > 0) {
-              ctx.logger?.warn?.(
-                `[as-one] 旧指令面板清理未完全成功：${remained.map((r) => `${r.scope} ${r.error ?? "未删除"}`).join("；")}`,
-              );
-            }
-            if (cleaned.some((r) => r.status === "deleted")) {
-              ctx.logger?.info?.(
-                `[as-one] 已删除旧的 QQ 指令面板：${cleaned.filter((r) => r.status === "deleted").map((r) => `${r.scope}×${r.deleted}`).join("、")}`,
-              );
-            }
-            // 面板清了就该重新写菜单：把上次指纹清空，强制本轮写一次。
-            if (cleaned.some((r) => r.status === "deleted")) writeSetting(MENU_FP_SETTING_KEY, "");
-          } catch (err) {
-            ctx.logger?.warn?.("[as-one] 旧指令面板清理失败:", err);
-          }
-          const fingerprint = bindingsFingerprint();
-          const previous = String(readSetting(MENU_FP_SETTING_KEY) ?? "");
-          const result = await ensureGatewayMenu({ token, fingerprint, previousFingerprint: previous, fetchJson });
-          if (result.status === "updated") writeSetting(MENU_FP_SETTING_KEY, fingerprint);
-          if (result.status === "failed") {
-            ctx.logger?.warn?.(`[as-one] 自定义菜单同步失败：${result.error ?? ""}`);
-          }
-          return result;
+        async syncBotMenu(): Promise<{ status: "updated" | "unchanged" | "failed"; items: number; error?: string }> {
+          return { status: "unchanged", items: 0 };
         },
       };
+      // 菜单写入已按用户 m21111 移除，改由 QQ 开发后台手动维护（上面 syncBotMenu 已 return）。
 
       // 构造完成：同步 provide 真服务（下游 inject 行拿到真对象，测试也补丁真对象）。
       ctx.provide("asOneBotChannel", channel);

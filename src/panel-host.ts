@@ -20,6 +20,8 @@
 import type { PanelContext } from "@as-one/panel/src/context.js";
 import { createPanel, dispatchPanel } from "@as-one/panel/src/panel.js";
 import type { Panel, PanelBundle } from "@as-one/panel/src/panel.js";
+import { projectGatewayMenu, projectGatewayPanels, type RawGatewayMenuRead } from "@as-one/panel/src/menu-read.js";
+import type { CommandPanelReadOk } from "@as-one/panel/src/types.js";
 
 import { syncSensenovaPool } from "./setup.js";
 import type { AsOneRuntime } from "./setup.js";
@@ -35,7 +37,12 @@ import {
   sessionTitleOf,
 } from "./bot-bindings.js";
 import type { BotWorkspaceEntry } from "./bot-session-host.js";
-import { buildGatewayMenu } from "./bot-qqbot-protocol.js";
+import * as botMenuModule from "./bot-menu.js";
+import {
+  QQBOT_ACCESS_TOKEN_URL,
+  QQBOT_PANEL_SCOPES,
+  parseAccessTokenResponse,
+} from "./bot-qqbot-protocol.js";
 import {
   deleteBotFile,
   importBotFile,
@@ -77,6 +84,45 @@ export interface PanelHost {
   dispatch(method: string, args: unknown[]): Promise<unknown>;
   ctx: PanelContext;
   bundle: PanelBundle;
+}
+
+/**
+ * bot-menu 只读读取函数的入参契约（task-117 在 `src/bot-menu.ts` 提供
+ * `readGatewayMenu`）。这里只按「token / fetchJson」这一既有约定调用，并额外传
+ * `getToken` 兼容回调式实现；返回的原始 JSON 交给 `panel/menu-read.ts` 的纯投影收窄。
+ * 该函数**必须只发 GET**（GET /v2/menu + GET /v2/panels?scope=），不得写。
+ */
+type ReadGatewayMenuFn = (deps: {
+  token?: string;
+  getToken?: () => Promise<string>;
+  fetchJson: (url: string, init: { method: string; headers?: Record<string, string>; body?: string }) => Promise<unknown>;
+  scopes?: readonly string[];
+}) => Promise<unknown>;
+
+/**
+ * 只读读取用的 fetch 适配：`bot-menu` 的读取实现注入它来发请求。
+ * 原样转发方法/头/体，把响应解析成 JSON（解析失败抛错，由上层如实显示）。
+ */
+const qqFetchJson = async (
+  url: string,
+  init: { method: string; headers?: Record<string, string>; body?: string },
+): Promise<unknown> => {
+  const resp = await fetch(url, { method: init.method, headers: init.headers, body: init.body });
+  return (await resp.json()) as unknown;
+};
+
+/**
+ * 用 appId + secret 换 QQ `access_token`（只读读取前的授权步骤，**不是**菜单写入）。
+ * 失败抛错，由面板层转成 ok:false 展示；绝不打印 token。
+ */
+async function fetchQqAccessToken(appId: string, secret: string): Promise<string> {
+  const resp = await fetch(QQBOT_ACCESS_TOKEN_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ appId, clientSecret: secret }),
+  });
+  const body: unknown = await resp.json();
+  return parseAccessTokenResponse(body).accessToken;
 }
 
 /**
@@ -444,38 +490,53 @@ export function createPanelHost(rt: AsOneRuntime, options: PanelHostOptions = {}
           },
         }
       : {}),
-    // QQ 自定义菜单（task-102 G 项，用户 m25000 定案：**取代指令面板**）：
-    // 通道服务的只读状态与同步触发窄投影到面板，与 botTargets 同款。
-    // 状态与通道行 readState() 同口径（开关读 bot_setting、指纹取绑定表 mtime:size、
-    // 菜单项预览派生）；通道行没挂 syncBotMenu（老装配/测试宿主）时 sync 抛明确错误，
-    // 面板层 catch 成 { ok:false, error }，与 webServer 路由同文案。
+    // QQ 自定义菜单 / 指令面板（用户 m21111 / m21115 定案）：as-one **只读** ——
+    // 菜单与指令面板改由用户在 QQ 开发后台网页手动配置；这里只**读取展示**（照配的做）。
+    // 绝不 PUT /v2/menu、也绝不 DELETE /v2/panels：只发 GET /v2/menu 与
+    // GET /v2/panels?scope=<c2c|group>（scope 必传，漏传会 40030011）。
+    // 读函数在 bot-menu.ts（task-117 契约名 readGatewayMenu）；拿不到时如实报「未接入」，
+    // 绝不退回旧写路径。
     ...(rt.botChannel
       ? {
           commandPanel: {
             state() {
+              // 历史开关值（键名保留以免丢安装态值）+ 绑定条数，均仅展示。
               const enabledRow = rt.db.botSetting.get("bot.commandpanel.enabled");
               const enabled = String(enabledRow?.v ?? "1") !== "0";
-              let fingerprint = "";
-              try {
-                const st = statSync(bindingsFilePath());
-                fingerprint = `${st.mtimeMs}:${st.size}`;
-              } catch { /* 绑定表文件不存在：指纹空串（= 强制重写一次） */ }
-              const bindings = loadBindings().bindings;
-              // task-102：入口从「指令面板元素」改为「自定义菜单项」（三条固定）。
-              const menu = buildGatewayMenu();
-              return { enabled, fingerprint, items: menu.length, bindings: bindings.length };
+              return { enabled, bindings: loadBindings().bindings.length };
             },
-            async sync() {
-              const svc = rt.botChannel as {
-                syncBotMenu?(): Promise<{ status: "updated" | "unchanged" | "failed"; items: number; error?: string }>;
-              };
-              if (typeof svc.syncBotMenu !== "function") {
-                throw new Error("当前通道不支持自定义菜单同步");
+            async read(): Promise<CommandPanelReadOk> {
+              // 先确认只读实现存在，再谈凭据与网络：缺少实现时**一个请求都不发**。
+              const readFn = (botMenuModule as unknown as { readGatewayMenu?: ReadGatewayMenuFn })
+                .readGatewayMenu;
+              if (typeof readFn !== "function") {
+                throw new Error("只读菜单能力尚未接入（缺少 bot-menu.readGatewayMenu），请更新插件后再试");
               }
-              // 面板层契约仍是数组（UI 按 results 渲染）；单条结果包一层。
-              // 菜单是全局的（不分 c2c/group），scope 固定 "c2c" 只为满足既有契约。
-              const one = await svc.syncBotMenu();
-              return [{ scope: "c2c" as const, ...one }];
+              const readSetting = (key: string): string =>
+                String(rt.db.botSetting.get(key)?.v ?? "").trim();
+              const appId = readSetting("bot.channel.qqbot.appId");
+              const secret = readSetting("bot.channel.qqbot.secret");
+              if (appId === "" || secret === "") {
+                throw new Error("未配置机器人凭据（bot.channel.qqbot.appId / secret），无法读取 QQ 菜单");
+              }
+              // 只读读取要先换 access_token（授权用，不是菜单写）。失败如实上抛。
+              const token = await fetchQqAccessToken(appId, secret);
+              // token + getToken 两种契约都传：具体入参由 bot-menu 的只读实现决定（task-117）。
+              const raw = (await readFn({
+                token,
+                getToken: async () => token,
+                fetchJson: qqFetchJson,
+                scopes: QQBOT_PANEL_SCOPES,
+              })) as RawGatewayMenuRead | null;
+              const enabledRow = rt.db.botSetting.get("bot.commandpanel.enabled");
+              return {
+                ok: true,
+                enabled: String(enabledRow?.v ?? "1") !== "0",
+                // 菜单是全局唯一的一份；面板按 scope 各列。
+                menu: projectGatewayMenu(raw?.menu),
+                panels: projectGatewayPanels(raw?.panels),
+                readAt: new Date().toISOString(),
+              };
             },
           },
         }

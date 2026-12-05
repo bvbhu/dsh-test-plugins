@@ -31,9 +31,12 @@
  *
  * 读取按 mtime 缓存：改文件后下一条消息即生效，无需重启。
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
+// 会话日志是 zstd 压缩的 JSONL（DSH 默认 zstd 后端）；只用命名空间引入并做能力探测，
+// 免得在没编入 zstd 的旧 Node 上因为具名导入直接加载失败。
+import * as nodeZlib from "node:zlib";
 
 /** 默认唤醒词（与旧版角色卡一致；群聊命中任一即唤醒）。 */
 export const DEFAULT_WAKE_WORDS = ["爱莉", "爱莉希雅", "昔涟", "elysia", "cyrene"];
@@ -505,7 +508,121 @@ const resolveCache = {
 	titles: new Map<string, string>(),
 	/** 会话 → 工作区（projcache cwd 优先，回退 slug 解码；面板「工作区短名」用）。 */
 	workspaces: new Map<string, string>(),
+	/** 会话 → 最后活跃时间（会话日志 mtime，毫秒）；`/列表` 按它倒序。 */
+	updatedAt: new Map<string, number>(),
+	/** `/列表` 可见子集（已排除子代理 / 已归档 / as-one 自建 `qq-*`）。 */
+	visibleIds: [] as string[],
+	/** 磁盘上判定为「子代理」的会话（projcache identity 优先，缺条目时读会话头兜底）。 */
+	subagentIds: new Set<string>(),
+	/**
+	 * 磁盘上出现过的**全部**会话工作区（含已归档/子代理/qq-*）。
+	 * 与 `workspaces`（只含可见会话）分开：`listWorkspaces` 是一键创建会话的「选位置」
+	 * 数据源，工作区里只要还有任何会话（哪怕都归档了）就该能选到，不能因为过滤而消失。
+	 */
+	allWorkspaces: [] as string[],
 };
+
+/** DSH 存储根（`DSH_HOME` 可覆盖；默认 `~/.dsh`）。 */
+function dshHomeOf(env: NodeJS.ProcessEnv): string {
+	return String(env.DSH_HOME ?? "").trim() || join(homedir(), ".dsh");
+}
+
+/**
+ * 「这个会话真的有落盘日志」的判据 —— 与 DSH `dsh-session-persistence-jsonl` 的
+ * canonical 文件名对齐（2026-12-05 从安装内实现核对，不靠猜）：
+ * v0 = `session.jsonl`，vN = `session.vN.jsonl`，zstd 后端再加 `.zstd` 后缀。
+ * 备份/临时产物（`*.corrupt-bak`、`*.bak-leadforward`）不匹配，不会被当会话。
+ */
+const SESSION_LOG_RE = /^session(?:\.v\d+)?\.jsonl(?:\.zstd)?$/;
+
+/** 旧扁平布局的日志名：`<id>.jsonl[.zstd]`（DSH 早期把日志直接放在项目目录下）。 */
+const LEGACY_FLAT_LOG_RE = /^(.+)\.jsonl(?:\.zstd)?$/;
+
+/**
+ * `sessions/<slug>/<目录名>` 的目录名是 `encodeSegment(id)`：安全字符原样保留，
+ * 其余（含 `:`、`~`）编码成 `~XXXX`。还原成真实会话 id 才能与 projcache / 绑定表对齐。
+ */
+function decodeSessionDirName(name: string): string {
+	return name.replace(/~([0-9A-Fa-f]{4})/g, (_all, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+}
+
+/**
+ * 读 DSH 的**归档**集合（2026-12-05 从安装内实现核对）：真源是 workspace 域的
+ * `global.archivedSessionIds`（`~/.dsh/storages/workspace.json`），**registry 全局**。
+ * 归档**不删会话日志**（解除归档要恢复原位置），所以只靠扫目录是排不掉的，必须显式排除。
+ */
+function readArchivedSessionIds(home: string): Set<string> {
+	const out = new Set<string>();
+	try {
+		const raw = JSON.parse(readFileSync(join(home, "storages", "workspace.json"), "utf8")) as {
+			global?: { archivedSessionIds?: unknown };
+		};
+		const list = raw?.global?.archivedSessionIds;
+		if (Array.isArray(list)) {
+			for (const id of list) if (typeof id === "string" && id.trim() !== "") out.add(id.trim());
+		}
+	} catch {
+		// 没有 workspace.json / 坏掉 → 当作没有归档集合（不误伤全部会话）。
+	}
+	return out;
+}
+
+/**
+ * 读一个会话目录（或旧扁平日志文件）的**会话头**，只取两件与判定有关的事：
+ * 是否子代理、cwd。header 是日志第一行，所以优先只解压前缀，避免为 300 字节的
+ * 头把几十 MB 的日志整份读进内存。
+ *
+ * 子代理依据（与 DSH `archived-session-gate` / 会话头字段一致）：
+ * `origin === "subagent"` 或 `delegationDepth > 0`。
+ * zstd 在旧 Node（<22.15）上不存在时返回 null —— 调用方按「非子代理」处理，不误伤。
+ */
+function readSessionHeaderFlags(target: string): { subagent: boolean; cwd?: string } | null {
+	const decode = (buf: Buffer): string | null => {
+		if (!target.endsWith(".zstd")) return buf.toString("utf8");
+		const dec = (nodeZlib as unknown as { zstdDecompressSync?: (b: Buffer) => Buffer }).zstdDecompressSync;
+		if (typeof dec !== "function") return null;
+		try {
+			return dec(buf).toString("utf8");
+		} catch {
+			return null;
+		}
+	};
+	const parse = (text: string): { subagent: boolean; cwd?: string } | null => {
+		const nl = text.indexOf("\n");
+		const first = nl >= 0 ? text.slice(0, nl) : text;
+		try {
+			const h = JSON.parse(first) as { type?: unknown; origin?: unknown; delegationDepth?: unknown; cwd?: unknown };
+			if (h?.type !== "session") return null;
+			const depth = typeof h.delegationDepth === "number" ? h.delegationDepth : 0;
+			return {
+				subagent: h.origin === "subagent" || depth > 0,
+				...(typeof h.cwd === "string" && h.cwd.trim() !== "" ? { cwd: h.cwd.trim() } : {}),
+			};
+		} catch {
+			return null;
+		}
+	};
+	// 头部很小，先读 1 MiB 前缀；解压失败（首帧跨过前缀）再退回整份读。
+	try {
+		const size = statSync(target).size;
+		const fd = openSync(target, "r");
+		try {
+			const head = Buffer.alloc(Math.min(size, 1 << 20));
+			readSync(fd, head, 0, head.length, 0);
+			const text = decode(head);
+			if (text !== null) {
+				const parsed = parse(text);
+				if (parsed !== null) return parsed;
+			}
+		} finally {
+			closeSync(fd);
+		}
+		const text = decode(readFileSync(target));
+		return text === null ? null : parse(text);
+	} catch {
+		return null;
+	}
+}
 
 /**
  * slug 目录名 → 工作区名（best-effort 解码）。
@@ -520,66 +637,159 @@ function decodeWorkspaceSlug(slug: string): string {
 	return text.replace(/~0020/g, " ");
 }
 
-/** 扫 DSH 会话目录 + 投影缓存，得到 id、标题与工作区索引。 */
+/** 扫 DSH 会话目录 + 投影缓存，得到 id、标题、工作区与活跃时间索引。 */
 function refreshSessionIndex(env: NodeJS.ProcessEnv): void {
 	const now = Date.now();
 	const home = String(env.DSH_HOME ?? "").trim() || join(homedir(), ".dsh");
 	if (resolveCache.home === home && now - resolveCache.at < 30_000) return;
 	resolveCache.home = home;
 	resolveCache.at = now;
-	const ids = new Set<string>();
-	const titles = new Map<string, string>();
-	/** slug → 该 slug 下扫到的会话 id（projcache 缺 cwd 时回退用）。 */
-	const slugOf = new Map<string, string>();
+
+	/**
+	 * **真实会话存储为准**（用户 m21113 实测：`/列表` 报了 588，实际不到 100）：
+	 * 唯一权威来源是 `~/.dsh/sessions/<slug>/<id>/session.vN.jsonl.zstd` 这些落盘会话，
+	 * 而不是 projcache 索引 —— 后者只是投影缓存，用户手动删掉日志/目录后条目还会留着，
+	 * 于是 1025 条里 690 条纯属幽灵（磁盘上根本没有这个会话）。
+	 *
+	 * 两种目录名都要认：`session-<uuid>` 与**裸 `<uuid>`**（实测 346 个里 235 个是裸 uuid）。
+	 * 旧扁平布局（`sessions/<slug>/<id>.jsonl[.zstd]`）与「项目目录下直接是会话 id 的文件」
+	 * 也照旧兼容。
+	 *
+	 * 值里带 `logPath`（该会话的 canonical 日志文件绝对路径，供「解压会话头兜底」用）
+	 * 与 `updatedAt`（日志 mtime）。
+	 */
+	const disk = new Map<string, { slug: string; logPath: string; updatedAt: number }>();
 	try {
 		const sessionsDir = join(home, "sessions");
 		for (const slug of readdirSync(sessionsDir)) {
-			const dir = join(sessionsDir, slug);
-			let entries: string[] = [];
+			let entries: Array<{ name: string; isDir: boolean; isFile: boolean }> = [];
 			try {
-				entries = readdirSync(dir);
+				entries = readdirSync(join(sessionsDir, slug), { withFileTypes: true }).map((e) => ({
+					name: e.name,
+					isDir: e.isDirectory(),
+					isFile: e.isFile(),
+				}));
 			} catch {
 				continue;
 			}
-			for (const name of entries) {
-				if (name.startsWith("session-")) {
-					ids.add(name);
-					if (!slugOf.has(name)) slugOf.set(name, slug);
+			for (const entry of entries) {
+				const full = join(sessionsDir, slug, entry.name);
+				if (entry.isDir) {
+					// 新布局：目录名 = encodeSegment(sessionId)，里面的 canonical 日志才是真身。
+					let updatedAt = 0;
+					let logPath = "";
+					try {
+						for (const file of readdirSync(full)) {
+							if (!SESSION_LOG_RE.test(file)) continue;
+							const candidate = join(full, file);
+							const mtime = statSync(candidate).mtimeMs;
+							// 多代际时取最新那一代（vN 越大越新；mtime 兜底）。
+							if (logPath === "" || mtime >= updatedAt) {
+								logPath = candidate;
+								updatedAt = mtime;
+							}
+						}
+					} catch {
+						// 目录读不到 → 活跃时间按 0，但仍算「存在」。
+					}
+					const id = decodeSessionDirName(entry.name);
+					if (!disk.has(id)) disk.set(id, { slug, logPath, updatedAt });
+					continue;
+				}
+				if (!entry.isFile) continue;
+				// 旧扁平布局：文件名是 `<id>.jsonl[.zstd]`；夹具/更早布局则是裸 `<id>`。
+				const legacy = LEGACY_FLAT_LOG_RE.exec(entry.name);
+				const id = legacy !== null ? legacy[1]! : entry.name;
+				if (id === "" || id.startsWith(".")) continue;
+				if (!disk.has(id)) {
+					disk.set(id, { slug, logPath: full, updatedAt: statSync(full).mtimeMs });
 				}
 			}
 		}
 	} catch {
-		// 没有 sessions 目录：只靠投影缓存。
+		// 没有 sessions 目录：磁盘侧为空（下面的 projcache 只作标题/工作区补充，不再新增会话）。
 	}
+
+	/** 归档集合：归档不删日志，必须显式排除（否则 `/列表` 里全是已归档会话）。 */
+	const archived = readArchivedSessionIds(home);
+
+	/**
+	 * 标题 / cwd / 子代理标记优先取 projcache —— 但**只读磁盘上真的存在的会话**，
+	 * 顺便省掉对幽灵条目的几百次死读。projcache 缺条目时才回落到会话头（解压首行）。
+	 */
+	const titles = new Map<string, string>();
 	const workspaces = new Map<string, string>();
-	try {
-		const projDir = join(home, "storages", "session_projcache", "sessions");
-		for (const name of readdirSync(projDir)) {
-			if (!name.endsWith(".json")) continue;
-			const id = name.slice(0, -".json".length);
-			ids.add(id);
-			try {
-				const record = JSON.parse(readFileSync(join(projDir, name), "utf8"));
-				const raw = record?.record?.rows?.title;
-				const title = typeof raw === "string" ? raw : typeof raw?.val === "string" ? raw.val : "";
-				if (title.trim() !== "") titles.set(id, title.trim());
-				const cwd = record?.record?.identity?.cwd;
-				if (typeof cwd === "string" && cwd.trim() !== "") workspaces.set(id, cwd.trim());
-			} catch {
-				// 单个投影文件坏掉跳过。
-			}
+	const subagentIds = new Set<string>();
+	const projDir = join(home, "storages", "session_projcache", "sessions");
+	for (const [id, info] of disk) {
+		let rec: unknown;
+		let hasRecord = false;
+		try {
+			rec = JSON.parse(readFileSync(join(projDir, `${id}.json`), "utf8"));
+			hasRecord = true;
+		} catch {
+			hasRecord = false;
 		}
-	} catch {
-		// 没有投影缓存。
+		if (hasRecord) {
+			const record = (rec as { record?: { rows?: Record<string, unknown>; identity?: { cwd?: unknown } } })?.record;
+			// title 两种形态都见过：`rows.title` 直接是字符串（早期/手写夹具），或 `{val}`。
+			const rawTitle = record?.rows?.title;
+			const title =
+				typeof rawTitle === "string" ? rawTitle : (rawTitle as { val?: unknown } | undefined)?.val;
+			if (typeof title === "string" && title.trim() !== "") titles.set(id, title.trim());
+			const cwd = record?.identity?.cwd;
+			if (typeof cwd === "string" && cwd.trim() !== "") workspaces.set(id, cwd.trim());
+			// 子代理判据（DSH `rows.subagent.val.identity` 只在子代理会话上才有）。
+			const subVal = (record?.rows?.subagent as { val?: { identity?: unknown } } | undefined)?.val;
+			if (subVal?.identity !== undefined) subagentIds.add(id);
+			continue;
+		}
+		// projcache 没有这一条（新会话/自建会话）：拿会话头兜底判子代理、补 cwd。
+		if (info.logPath === "") continue;
+		const header = readSessionHeaderFlags(info.logPath);
+		if (header === null) continue;
+		if (header.subagent) subagentIds.add(id);
+		if (header.cwd !== undefined && !workspaces.has(id)) workspaces.set(id, header.cwd);
 	}
-	// projcache 没记 cwd 的会话回退 slug 解码（目录 slug 是工作区的展示级名）。
-	for (const [id, slug] of slugOf) {
-		if (workspaces.has(id)) continue;
-		workspaces.set(id, decodeWorkspaceSlug(slug));
+
+	/**
+	 * 索引分两层（重要，别合并）：
+	 * - `ids` / `titles` / `workspaces` = **磁盘上全部真会话**（含子代理、已归档）。
+	 *   `searchSessions` / `resolveSessionRef` 用它 —— 子代理必须仍能被搜到，否则
+	 *   「只找到同名的子代理会话」这类提示会退化成「没有会话」；`/绑定 <完整 id>`
+	 *   也要能解析到。
+	 * - `visibleIds` = `/列表` 用的可见子集：排除子代理、已归档、as-one 自建 `qq-*`。
+	 */
+	const allIds: string[] = [];
+	const visibleIds: string[] = [];
+	const keptTitles = new Map<string, string>();
+	const keptWorkspaces = new Map<string, string>();
+	const updatedAt = new Map<string, number>();
+	const allWorkspaces = new Set<string>();
+	for (const [id, info] of disk) {
+		const workspace = workspaces.get(id) ?? decodeWorkspaceSlug(info.slug);
+		if (workspace !== "") {
+			allWorkspaces.add(workspace);
+			keptWorkspaces.set(id, workspace);
+		}
+		const title = titles.get(id);
+		if (title !== undefined) keptTitles.set(id, title);
+		updatedAt.set(id, info.updatedAt);
+		allIds.push(id);
+		// `qq-` 前缀是 as-one 自己建的桥接会话（bot-chat 自动建会话），不是主人的工作会话；
+		// 与 bot-notify「跳过 qq-* 的完成通知」同口径，不进 `/列表`（否则选择器里全是噪音）。
+		if (id.startsWith("qq-")) continue;
+		if (archived.has(id)) continue; // 已归档：不该出现在会话选择列表
+		if (subagentIds.has(id)) continue; // 子代理：不是主人的真会话
+		visibleIds.push(id);
 	}
-	resolveCache.ids = [...ids];
-	resolveCache.titles = titles;
-	resolveCache.workspaces = workspaces;
+	resolveCache.ids = allIds;
+	resolveCache.visibleIds = visibleIds;
+	resolveCache.titles = keptTitles;
+	resolveCache.workspaces = keptWorkspaces;
+	resolveCache.updatedAt = updatedAt;
+	resolveCache.subagentIds = subagentIds;
+	resolveCache.allWorkspaces = [...allWorkspaces].sort((a, b) => a.localeCompare(b));
 }
 
 /** 搜索结果里的一条会话。 */
@@ -588,35 +798,36 @@ export interface SessionSummary {
 	title: string;
 	/** 工作区（projcache cwd 或 slug 解码名）；找不到为空串。 */
 	workspace: string;
+	/** 最后活跃时间（会话日志 mtime，毫秒）；`/列表` 按它倒序。取不到时缺省。 */
+	updatedAt?: number;
 }
 
 /**
- * 工作区目录列表（一键创建「选位置」用）：session 索引里出现过的 cwd
- * 去重排序。索引 30 秒缓存，与 searchSessions 同源。
+ * 工作区目录列表（一键创建「选位置」用）：磁盘上出现过的会话 cwd 去重排序
+ * （**不受**「子代理 / 已归档 / qq-*」过滤影响 —— 工作区里有归档会话也要能选到）。
+ * 索引 30 秒缓存，与 searchSessions 同源。
  */
 export function listWorkspaces(env: NodeJS.ProcessEnv = process.env): string[] {
 	refreshSessionIndex(env);
-	const seen = new Set<string>();
-	const out: string[] = [];
-	for (const cwd of resolveCache.workspaces.values()) {
-		if (seen.has(cwd)) continue;
-		seen.add(cwd);
-		out.push(cwd);
-	}
-	return out.sort((a, b) => a.localeCompare(b));
+	return [...resolveCache.allWorkspaces];
 }
 
 /**
- * 会话是否为子代理（用户 m20800 实证：三个同标题会话里 hits[0] 落到子代理）。
- * 依据 = projcache 的 rows.subagent.val.identity —— 335 个真实会话里 334 个
- * 与会话头 `origin:"subagent"` / `delegationDepth>0` 一致；不解压每个会话文件，
- * 只查已有缓存的索引，给调用方（不改 searchSessions 语义）做精排过滤。
+ * 会话是否为子代理。
+ *
+ * 用户 m20800 实证：三个同标题会话里 hits[0] 落到子代理。判据两级：
+ * 1. 索引侧已判定的（`refreshSessionIndex` 用 projcache `rows.subagent.val.identity`
+ *    优先、缺条目时读会话头 `origin:"subagent"` / `delegationDepth>0` 兜底）；
+ * 2. 不在当前索引里的 id（如已归档/幽灵条目）再单独读一次 projcache —— 缺索引即
+ *    无从判定，按普通会话处理，不误伤。
  */
 export function isSubagentSession(id: string, env: NodeJS.ProcessEnv = process.env): boolean {
   const key = String(id ?? "").trim();
   if (key === "") return false;
+  refreshSessionIndex(env);
+  if (resolveCache.subagentIds.has(key)) return true;
   try {
-    const dir = join(String(env.DSH_HOME ?? "").trim() || join(homedir(), ".dsh"), "storages", "session_projcache", "sessions");
+    const dir = join(dshHomeOf(env), "storages", "session_projcache", "sessions");
     const raw = readFileSync(join(dir, `${key}.json`), "utf8");
     const rec = JSON.parse(raw) as { record?: { rows?: { subagent?: { val?: { identity?: unknown } } } } };
     return rec?.record?.rows?.subagent?.val?.identity !== undefined;
@@ -658,22 +869,32 @@ export function searchSessions(
  *
  * 与 {@link searchSessions} 的差别：那个按标题/ID **匹配**查询串，空串返回空表；
  * `/list` 要的是「全部」，所以这里直接投影索引（同一份 30 秒缓存，不发网络）。
- * 有标题的按标题排序（无标题的按 id 排到末尾），保证分页顺序稳定 ——
- * 否则同一批会话每次 /list 顺序不同，用户翻页会看到重复/遗漏。
+ *
+ * 数据源已按用户 m21113 实测修正：以**磁盘真实会话**为准；这里再用可见子集
+ * （`visibleIds`：排除子代理、已归档、as-one 自建 `qq-*`）。排序按**最近活跃倒序**
+ * （会话日志 mtime），同时间戳再按标题 → id，保证翻页顺序稳定 —— 否则同一批会话
+ * 每次 /list 顺序不同，用户翻页会看到重复/遗漏。
  */
 export function listAllSessions(env: NodeJS.ProcessEnv = process.env): SessionSummary[] {
 	refreshSessionIndex(env);
 	const out: SessionSummary[] = [];
-	for (const id of resolveCache.ids) {
+	for (const id of resolveCache.visibleIds) {
 		const title = resolveCache.titles.get(id) ?? "";
-		out.push({ id, title, workspace: resolveCache.workspaces.get(id) ?? "" });
+		out.push({
+			id,
+			title,
+			workspace: resolveCache.workspaces.get(id) ?? "",
+			updatedAt: resolveCache.updatedAt.get(id) ?? 0,
+		});
 	}
 	out.sort((a, b) => {
-		const at = a.title.trim();
-		const bt = b.title.trim();
-		if (at !== "" && bt === "") return -1;
-		if (at === "" && bt !== "") return 1;
-		return at !== bt ? at.localeCompare(bt) : a.id.localeCompare(b.id);
+		const at = a.updatedAt ?? 0;
+		const bt = b.updatedAt ?? 0;
+		if (bt !== at) return bt - at;
+		const atitle = a.title.trim();
+		const btitle = b.title.trim();
+		if (atitle !== btitle) return atitle.localeCompare(btitle);
+		return a.id.localeCompare(b.id);
 	});
 	return out;
 }

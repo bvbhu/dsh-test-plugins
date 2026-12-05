@@ -66,14 +66,16 @@ import type { BotBinding } from "./bot-bindings.js";
 // 面板元素派生是纯函数（bot-qqbot-protocol.ts）：状态接口给出「将会写入什么」，
 // 与真正同步走同一份派生逻辑，避免面板预览与实际写入不一致。
 import { buildGatewayMenu } from "./bot-qqbot-protocol.js";
-// task-102 H：会话完成时把总结图片直接推到绑定目标，走与 /总结 同一条 md 渲染管线。
-import { renderMarkdownPages } from "./md-image.js";
 import {
   frameRoute,
   NOTIFY_OPENIDS_SETTING_KEY,
   resolveNotifyOpenId,
   type NotifyRouteKey,
 } from "./bot-notify-binding.js";
+// 「最近一条完成通知 → 会话」的跨行记录（task-117 补充单，lead m06651）：
+// 完成通知由本行发出，`/总结` 第 3 级回落（不带 id、不引用通知）由通道行读，
+// 两行不能互相 import（arch.test R1）→ 落在共享纯模块里。
+import { rememberNoticeSession } from "./bot-notice-store.js";
 // buildUserMessage 是纯函数（bot-relay.ts），构造带 id/role 的宿主用户消息；
 // 通知行与 bot-chat/bot-assistant 的投递形状保持一致（见 deliverToSession 注释）。
 import { buildUserMessage } from "./bot-relay.js";
@@ -569,8 +571,10 @@ export function apply(ctx: Context): void {
 	};
 
 	/**
-	 * 通知目标里「有绑定」的路由（只用于「这条路由是否已有显式会话指向」的判断，
-	 * 不再作为发通知的前置门槛 —— 见下面的说明）。
+	 * 通知目标里「有绑定」的路由。
+	 * 用户 m21115 定案后不再有「完成自动推图」，本函数暂无调用方 —— 但它表达
+	 * 「这条路由是否已有显式会话指向」的独立语义（与 resolveNoticeSession 同源），
+	 * 保留作为查询出口；若后续确认彻底无用可整体删除。
 	 */
 	const boundNotifyRoutes = (): NotifyRoute[] => routesOf(notifyRoutes()).filter(hasActiveBinding);
 
@@ -630,105 +634,12 @@ export function apply(ctx: Context): void {
 	};
 
 	/**
-	 * 会话完成 → 直接把总结图片推到绑定目标（task-102 H 项，用户 m25000 定案）。
-	 *
-	 * 用户原话：「会话完成时**把总结直接推到绑定目标**（不再『先发通知等 /总结』）」。
-	 *
-	 * 实现口径：
-	 * - 「总结」= 现有的 md 图片管线（`renderMarkdownPages`），与 /总结 指令同一条路径；
-	 * - 只推给**有显式绑定**的路由（`boundNotifyRoutes`）—— 没绑定的目标收到了也没法
-	 *   对应到会话，只会制造噪音；「通知目标」本身仍由 sendOwner 决定（语义不变）；
-	 * - 渲染/发送失败**必须回明确文案**（用户要求「失败要回明确文案，不静默」）；
-	 * - 同一会话并发完成（理论上不会）用 busy 集合挡住，避免重复渲染打满 CPU。
-	 *
-	 * 用户 2026-12-04 追加定案（实测 40034105）：
-	 * - **群不参与推送** —— QQ 官方机器人未取得「群主动消息」权限前，往群里主动发
-	 *   消息/图片一律被平台拒（40034105 无权限）。群路由因此**直接跳过**（不是
-	 *   「试一把再失败」），跳过只记一次日志，不弹用户可见失败文案；
-	 * - **逐路由独立 try/catch** —— 一个路由失败不影响其它路由；
-	 * - **只有全部可推路由都失败**才回用户可见的失败文案，且带真实原因。
+	 * 用户 m21115 定案：会话完成**只发通知**（「✅ 会话完成：<标签>」一行），不再自动推
+	 * 总结图 —— 总结图改由用户主动获取（引用完成通知回「总结」/发 /总结，见下方
+	 * pendingNotice 消费链路；出图渲染在 bot-channel-row 的 /总结 指令里走
+	 * renderMarkdownPages）。旧实现（task-102 H：自动推图 + summaryPushBusy +
+	 * 逐路由 sendImage + 群路由跳过日志）整链删除。
 	 */
-	const summaryPushBusy = new Set<string>();
-	/** 已记过「群路由跳过」的路由（同 route 只记一次，别每次完成都刷日志）。 */
-	const skippedGroupRoutes = new Set<string>();
-	/**
-	 * 回失败文案：`bot.send` 既可能同步抛、也可能返回被拒的 promise，两种都要吞掉
-	 * （失败文案发不出去不该再冒泡成未捕获异常）。
-	 */
-	const sendFailureText = (route: NotifyRoute, reason: string): void => {
-		try {
-			void Promise.resolve(
-				bot?.send?.(route, `⚠️ 会话完成总结推送失败：${reason}（可发 /总结 重试）`, {
-					replyTo: "none",
-				}),
-			).catch((e: unknown) => ctx.logger?.warn?.("[as-one] 失败文案也发不出去:", e));
-		} catch (e: unknown) {
-			ctx.logger?.warn?.("[as-one] 失败文案也发不出去:", e);
-		}
-	};
-	const pushCompletionSummary = (sessionId: string, roundText: string): void => {
-		if (summaryPushBusy.has(sessionId)) return;
-		// 本轮没收集到助手正文 = 没有可总结的内容（不是失败）：完成通知已经发出去了，
-		// 这里静默跳过即可 —— 否则每轮空回合都会多一条「推送失败」噪音。
-		// 注意取的是**本轮**正文（由本行的回合缓冲给出，不是历史残留）。
-		const text = String(roundText ?? "").trim();
-		if (text === "") return;
-		const targets = boundNotifyRoutes();
-		if (targets.length === 0) return; // 没有绑定目标：无处可推，不是错误
-		// 群路由直接跳过（平台层面不可行，见上方注释）；正常路径已不含群，这里是防御性。
-		const pushable = targets.filter((route) => route.kind !== "group");
-		for (const route of targets) {
-			if (route.kind === "private") continue;
-			const key = chatKeyOf(route.kind, route.id);
-			if (skippedGroupRoutes.has(key)) continue;
-			skippedGroupRoutes.add(key);
-			ctx.logger?.info?.(
-				`[as-one] 完成总结跳过群路由 ${key}：QQ 群主动消息无权限（40034105），群不参与推送`,
-			);
-		}
-		if (pushable.length === 0) return; // 全是群路由：无处可推，不算失败
-		summaryPushBusy.add(sessionId);
-		void (async () => {
-			// finally 保证 busy 闸一定释放：否则中途一次异常就让这个会话再也推不了总结。
-			try {
-				let pngs: Uint8Array[];
-				try {
-					pngs = await renderMarkdownPages(text, {
-						width: 760,
-						maxHeight: 3600,
-						title: `会话总结：${labelOf(sessionId)}`,
-					});
-					if (pngs.length === 0) throw new Error("渲染结果为空");
-					if (!bot?.sendImage) throw new Error("QQ 通道未就绪（无法发送图片）");
-				} catch (err) {
-					// 渲染/通道级失败：所有路由都发不出去 → 回一次明确文案（带真实原因）。
-					const reason = err instanceof Error ? err.message : String(err);
-					ctx.logger?.warn?.(`[as-one] 完成推送总结失败（${sessionId}）:`, reason);
-					sendFailureText(pushable[0]!, reason.slice(0, 120));
-					return;
-				}
-				// 逐路由独立发送：一个路由失败不影响其它路由。
-				const failures: string[] = [];
-				let sent = 0;
-				for (const route of pushable) {
-					try {
-						for (const png of pngs) await bot!.sendImage!(route, png);
-						sent += 1;
-					} catch (err) {
-						const reason = err instanceof Error ? err.message : String(err);
-						failures.push(`${route.id}: ${reason}`);
-						ctx.logger?.warn?.(`[as-one] 完成总结推送失败（${sessionId} → ${route.id}）:`, reason);
-					}
-				}
-				// 至少一个路由成功 → 不回失败文案（用户已经收到总结了）。
-				if (sent === 0) {
-					sendFailureText(pushable[0]!, failures.join("；").slice(0, 200) || "未知原因");
-				}
-			} finally {
-				summaryPushBusy.delete(sessionId);
-			}
-		})();
-	};
 
 	/**
 	 * 提示音路由组（client 半每 250ms 取走队列；15s 新鲜窗口，超过即弃 ——
@@ -809,13 +720,14 @@ export function apply(ctx: Context): void {
 	}, "@bvbhu/as-one/bot-notify: chime routes");
 
 	/**
-	 * QQ 自定义菜单路由组（task-102 G 项，用户 m25000 定案：**取代指令面板**）。
+	 * QQ 自定义菜单路由组（task-102 G 项，用户 m25000 定案；task-117 用户 m21111/m21115 改版）。
 	 *
-	 * 平台侧真源：`PUT /v2/menu`（自定义菜单），**不再**注册 `/v2/panels` 指令面板。
-	 * 写接口 5 QPM，所以这里**只按需同步**（用户点「同步自定义菜单」才写），
-	 * 默认路径不发任何写请求；同步时顺带删除本插件托管过的旧指令面板。
-	 * - `GET  /as-one/bot/commands`：只读状态（开关、菜单项预览、绑定表指纹）；
-	 * - `POST /as-one/bot/commands/sync`：触发一次同步（通道行的 syncBotMenu）。
+	 * 用户 m21111 定案：as-one **移除菜单/面板的写能力** —— 菜单与指令面板改由用户在
+	 * QQ 开发后台网页手动维护；本组路由现在**只读展示**（照配的做），不发任何写请求。
+	 * - `GET  /as-one/bot/commands`：只读状态（开关值、菜单项预览、绑定表指纹）；
+	 * - `POST /as-one/bot/commands/sync`：保留路由形状（按钮/宿主在调），但通道行的
+	 *   syncBotMenu 现在是**空操作**（不再 PUT /v2/menu、也不再 DELETE /v2/panels），
+	 *   所以这个 POST 不会再产生任何写请求。
 	 * handler 抛错会被宿主 catch 成 400，所以全程 try 兜底成 200 + error 字段。
 	 */
 	ctx.effect(() => {
@@ -967,12 +879,17 @@ export function apply(ctx: Context): void {
 						text: finished,
 					};
 					rememberLabel(session, sessionId);
-					// task-102 H 项（用户 m25000 定案）：会话完成 → **直接把总结推到
-					// 绑定目标**，不再「先发文字通知、等用户回 /总结」两步走。
-					// 文字通知仍然发（它带着「回复即可追加输入」的反向控制入口），
-					// 但总结图片紧跟其后自动到 —— 用户不用再操作一次。
+					// 记「这条完成通知属于哪个会话」（task-117 补充单，lead m06651）：
+					// 通道行的 `/总结` 第 3 级回落（既没带 session id、也没引用通知）要读它 ——
+					// 之前只有入站帧里的 `noticeSessionId` 一个来源，而 QQ 官方机器人不会把
+					// 机器人自己发出的主动消息再回灌成入站帧，所以那条路走不通（死代码）。
+					// 按 route 记：两个通知目标各自最后看到的完成通知可能不同，不能串。
+					for (const route of routes) {
+						rememberNoticeSession(chatKeyOf(route.kind, route.id), sessionId);
+					}
+					// task-102 H → 用户 m21115 定案改版：会话完成**只发通知**（一行文字），
+					// 不再自动推总结图；总结改按需（引用完成通知回「总结」或 /总结）。
 					sendOwner(`✅ 会话完成：${labelOf(sessionId)}`, "done");
-					pushCompletionSummary(sessionId, finished);
 					return;
 				}
 

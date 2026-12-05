@@ -27,9 +27,12 @@ import {
   buildSendBody,
   resetReplyStateForTest,
   backdateInboundForTest,
+  rememberLastNoticeForTest,
   sessionTitleFromQuote,
 } from "./bot-channel-row.js";
 import { invalidateBindingsCache } from "./bot-bindings.js";
+// task-117 补充单（lead m06651）：完成通知 → `/总结` 第 3 级回落的跨行共享记录（写侧是通知行）。
+import { rememberNoticeSession } from "./bot-notice-store.js";
 import { IdentityStore } from "@as-one/core/src/bot-identity.js";
 import type { Context } from "./context-types.js";
 
@@ -170,6 +173,9 @@ afterEach(() => {
 	delete process.env.one_api_key;
 	delete process.env.ONE_API_KEY;
 	invalidateBindingsCache();
+	// task-115：`/总结` 的「最近一条完成通知」是模块级内存状态，用例之间必须清干净，
+	// 否则上一个用例注入的 sessionId 会让下一个用例的「都没有 → 提示」分支走不到。
+	resetReplyStateForTest();
 });
 
 describe("resolveQqbotCredential", () => {
@@ -959,6 +965,9 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 		}));
 		const f = await summaryReady({ sessionQuery: { readSession } });
 		f.channelFull.sendImage = imageSpy;
+		// task-115（m21119）：无参 /总结 只在「有最近完成通知」时回落 —— 这些用例测的是
+		// 渲染链路，所以先注入一条指向 session-1 的通知，让取值路径确定。
+		rememberLastNoticeForTest("private:" + OPEN_USER, "session-1");
 		// 本机未装 @napi-rs/canvas 时真实渲染会大声失败；此处用 spy 固定「渲染成功」分支。
 		const pagesSpy = vi
 			.spyOn(await import("./md-image.js"), "renderMarkdownPages")
@@ -993,6 +1002,8 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 			},
 		});
 		f.channelFull.sendImage = imageSpy;
+		// task-115（m21119）：无参 /总结 的取值前提（见上方同款用例）。
+		rememberLastNoticeForTest("private:" + OPEN_USER, "session-1");
 		// 分页分支用 spy 覆盖 renderMarkdownPages（避免依赖真实原生模块）。
 		const pagesSpy = vi
 			.spyOn(await import("./md-image.js"), "renderMarkdownPages")
@@ -1024,6 +1035,8 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 		const pagesSpy = vi
 			.spyOn(await import("./md-image.js"), "renderMarkdownPages")
 			.mockRejectedValue(new Error("缺少依赖 @napi-rs/canvas（请重装插件依赖后重启 DSH）"));
+		// task-115（m21119）：无参 /总结 的取值前提（见上方同款用例）。
+		rememberLastNoticeForTest("private:" + OPEN_USER, "session-1");
 		try {
 			f.sock.message({
 				op: 0,
@@ -1114,6 +1127,8 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 		const readSession = vi.fn(async () => ({ events: SUMMARY_EVENTS }));
 		const f = await summaryReady({ sessionQuery: { readSession } });
 		f.channelFull.sendImage = imageSpy;
+		// task-115（m21119）：无参 /总结 的取值前提（见上方同款用例）。
+		rememberLastNoticeForTest("private:" + OPEN_USER, "session-1");
 		const pagesSpy = vi
 			.spyOn(await import("./md-image.js"), "renderMarkdownPages")
 			.mockResolvedValue([png]);
@@ -1240,20 +1255,82 @@ describe("#总结 引用定位：四种情形行为对照（task-66）", () => {
 		}
 	});
 
-	it("情形③ 没有引用 → 仍走绑定会话（行为不变）", async () => {
-		const { f, restore } = await quoteReady([{ id: "session-asone9", title: "asone9" }]);
+	it("情形③ 没有引用 → 回落「最近一条完成通知」的会话（task-115 m21119）", async () => {
+		const { f, restore } = await quoteReady([
+			{ id: "session-asone9", title: "asone9" },
+			{ id: "session-1", title: "别的会话" },
+		]);
 		const pagesSpy = vi
 			.spyOn(await import("./md-image.js"), "renderMarkdownPages")
 			.mockResolvedValue([PNG]);
 		const imageSpy = vi.fn(async () => ({ messageId: "img" }));
 		f.channelFull.sendImage = imageSpy;
 		try {
+			// 前置状态：这个 route 刚收到过一条完成通知（生产侧由 bot-notify 行带
+			// noticeSessionId 入站，测试走测试专用入口注入）。
+			rememberLastNoticeForTest("private:" + OPEN_USER, "session-asone9");
 			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "#总结", author: { user_openid: OPEN_USER } } });
 			await vi.waitFor(() => expect(imageSpy).toHaveBeenCalledTimes(1));
-			expect(readSessionSpy).toHaveBeenCalledWith("session-1");
+			// 总结的是最近完成通知的会话，而不是绑定会话 session-1。
+			expect(readSessionSpy).toHaveBeenCalledWith("session-asone9");
 			f.dispose();
 		} finally {
 			pagesSpy.mockRestore();
+			restore();
+		}
+	});
+
+	it("情形④ 无 id、无引用、无最近通知 → 明确提示，不渲染不猜绑定会话（task-115 m21119）", async () => {
+		const { f, restore } = await quoteReady([{ id: "session-1", title: "别的会话" }]);
+		try {
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "#总结", author: { user_openid: OPEN_USER } } });
+			await vi.waitFor(() =>
+				expect(f.sent.some((s) => s.text.includes("请引用某条「会话完成」通知，或直接用 /总结"))).toBe(true),
+			);
+			// 不渲染：没有任何会话读取与总结图片。
+			await new Promise((r) => setTimeout(r, 50));
+			expect(readSessionSpy.mock.calls).toHaveLength(0);
+			f.dispose();
+		} finally {
+			restore();
+		}
+	});
+
+	it("情形③ 优先级对照：ref id > 最近通知（task-115 m21119）", async () => {
+		// ref 显式 id 优先于「最近一条通知」。
+		const { f, restore } = await quoteReady([
+			{ id: "session-asone9", title: "asone9" },
+			{ id: "session-2", title: "旧会话" },
+		]);
+		const pagesSpy = vi
+			.spyOn(await import("./md-image.js"), "renderMarkdownPages")
+			.mockResolvedValue([PNG]);
+		const imageSpy = vi.fn(async () => ({ messageId: "img" }));
+		f.channelFull.sendImage = imageSpy;
+		try {
+			rememberLastNoticeForTest("private:" + OPEN_USER, "session-2");
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "#总结 session-asone9", author: { user_openid: OPEN_USER } } });
+			await vi.waitFor(() => expect(imageSpy).toHaveBeenCalledTimes(1));
+			expect(readSessionSpy).toHaveBeenCalledWith("session-asone9");
+			f.dispose();
+		} finally {
+			pagesSpy.mockRestore();
+			restore();
+		}
+	});
+
+	it("情形③ 最近通知按 route 记：别的 route 的通知不会串味（task-115 m21119）", async () => {
+		const { f, restore } = await quoteReady([{ id: "session-1", title: "别的会话" }]);
+		try {
+			// 只有「另一个用户」的 route 收到过完成通知；当前主人 route 没有。
+			rememberLastNoticeForTest("private:" + OPEN_USER_B, "session-1");
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "#总结", author: { user_openid: OPEN_USER } } });
+			await vi.waitFor(() =>
+				expect(f.sent.some((s) => s.text.includes("请引用某条「会话完成」通知，或直接用 /总结"))).toBe(true),
+			);
+			expect(readSessionSpy.mock.calls).toHaveLength(0);
+			f.dispose();
+		} finally {
 			restore();
 		}
 	});
@@ -1334,6 +1411,60 @@ describe("#总结 引用定位：四种情形行为对照（task-66）", () => {
 			f.sock.message(quoteFrame("✅ 会话完成：as-one：asone9"));
 			await vi.waitFor(() =>
 				expect(f.sent.some((s) => s.text.includes("只找到同名的子代理会话，请用完整 session id 指定"))).toBe(true),
+			);
+			expect(readSessionSpy.mock.calls).toHaveLength(0);
+			f.dispose();
+		} finally {
+			restore();
+		}
+	});
+});
+
+// ---------------------------------------------------------------------------
+// task-117 补充单（lead m06651）：完成通知 → 通道行 `/总结` 第 3 级
+//
+// 生产链：bot-notify 行发出「✅ 会话完成」时**按 route** 写共享记录
+// （`src/bot-notice-store.ts`：写侧是通知行、读侧是本行），`/总结` 不带 id、
+// 不引用时回落到该记录。这条链路此前是死代码 —— 记录原本放在本行的行内 Map，
+// 通知行够不着，生产者从来没人写。
+// ---------------------------------------------------------------------------
+describe("task-117 补充单：完成通知 → /总结 第 3 级回落（跨行共享记录）", () => {
+	it("通知行按 route 记下会话 id → /总结（无 id、无引用）命中第 3 级并渲染", async () => {
+		const { f, restore } = await quoteReady([
+			{ id: "session-asone9", title: "asone9" },
+			{ id: "session-1", title: "别的会话" },
+		]);
+		const pagesSpy = vi
+			.spyOn(await import("./md-image.js"), "renderMarkdownPages")
+			.mockResolvedValue([PNG]);
+		const imageSpy = vi.fn(async () => ({ messageId: "img" }));
+		f.channelFull.sendImage = imageSpy;
+		try {
+			// 生产者视角：通知行按 route 写记录（这里直接调写入口模拟通知行发通知）。
+			rememberNoticeSession("private:" + OPEN_USER, "session-asone9");
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "#总结", author: { user_openid: OPEN_USER } } });
+			await vi.waitFor(() => expect(imageSpy).toHaveBeenCalledTimes(1));
+			// 总结的是通知里记的会话，而不是绑定会话 session-1。
+			expect(readSessionSpy).toHaveBeenCalledWith("session-asone9");
+			expect(readSessionSpy).not.toHaveBeenCalledWith("session-1");
+			// 第 3 级命中 → 不再越到第 4 级的「请引用…」提示。
+			await new Promise((r) => setTimeout(r, 50));
+			expect(f.sent.some((s) => s.text.includes("请引用某条「会话完成」通知"))).toBe(false);
+			f.dispose();
+		} finally {
+			pagesSpy.mockRestore();
+			restore();
+		}
+	});
+
+	it("别的 route 的记录不会被误用（跨 route 隔离）", async () => {
+		const { f, restore } = await quoteReady([{ id: "session-1", title: "别的会话" }]);
+		try {
+			// 只有「另一个用户」的 route 收到过完成通知。
+			rememberNoticeSession("private:" + OPEN_USER_B, "session-1");
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "#总结", author: { user_openid: OPEN_USER } } });
+			await vi.waitFor(() =>
+				expect(f.sent.some((s) => s.text.includes("请引用某条「会话完成」通知，或直接用 /总结"))).toBe(true),
 			);
 			expect(readSessionSpy.mock.calls).toHaveLength(0);
 			f.dispose();
@@ -1783,13 +1914,13 @@ describe("replyTo 被动回复", () => {
 });
 
 /**
- * task-102（用户 m25000 定案）：群聊指令收敛 / /list 按钮卡片 / /投递 / 菜单 switch / 「收到」回执。
+ * task-102（用户 m25000 定案）+ task-115（m21111/m21115）：群聊指令收敛 / /列表 按钮卡片 / /追问 / 菜单 switch / 「收到」回执。
  */
 
 describe("task-102 A：群聊只留 /绑定", () => {
-	it("群里 /总结、/list、/投递、/通知 一律回「仅限私聊使用」，不进 LLM", async () => {
+	it("群里 /总结、/列表、/追问、/通知 一律回「仅限私聊使用」，不进 LLM", async () => {
 		const f = await ready({ "bot.owner.openid": OPEN_USER });
-		for (const text of ["/总结", "/list", "/投递 session-1", "/通知"]) {
+		for (const text of ["/总结", "/列表", "/追问 session-1", "/通知"]) {
 			f.sock.message({
 				op: 0,
 				t: "GROUP_AT_MESSAGE_CREATE",
@@ -1808,11 +1939,11 @@ describe("task-102 A：群聊只留 /绑定", () => {
 	});
 });
 
-describe("task-102 B/C：/list 会话列表与 /投递", () => {
-	it("/list 非主人 → 仅主人可操作", async () => {
+describe("task-102 B/C：/列表 会话列表与 /追问", () => {
+	it("/列表 非主人 → 仅主人可操作", async () => {
 		const { f, restore } = await quoteReady([{ id: "session-a", title: "甲" }]);
 		try {
-			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/list", author: { user_openid: OPEN_USER_B } } });
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/列表", author: { user_openid: OPEN_USER_B } } });
 			await vi.waitFor(() => expect(f.sent.length).toBe(1));
 			expect(f.sent[0]!.text).toContain("仅主人可操作");
 		} finally {
@@ -1821,10 +1952,10 @@ describe("task-102 B/C：/list 会话列表与 /投递", () => {
 		}
 	});
 
-	it("/list 无会话 → 「当前没有可用会话」", async () => {
+	it("/列表 无会话 → 「当前没有可用会话」", async () => {
 		const { f, restore } = await quoteReady([]);
 		try {
-			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/list", author: { user_openid: OPEN_USER } } });
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/列表", author: { user_openid: OPEN_USER } } });
 			await vi.waitFor(() => expect(f.sent.length).toBe(1));
 			expect(f.sent[0]!.text).toContain("当前没有可用会话");
 		} finally {
@@ -1833,13 +1964,13 @@ describe("task-102 B/C：/list 会话列表与 /投递", () => {
 		}
 	});
 
-	it("/list 有会话 → 正文编号列表 + 每行两个固定短标签按钮（总结/投递）", async () => {
+	it("/列表 有会话 → 正文编号列表 + 每行两个固定短标签按钮（总结/追问）", async () => {
 		const { f, restore } = await quoteReady([
 			{ id: "session-a", title: "甲" },
 			{ id: "session-b", title: "乙" },
 		]);
 		try {
-			// 钉住最后活跃时间：session-a 更新 → 排第 1（/list 按最近活跃倒序，task-108）。
+			// 钉住最后活跃时间：session-a 更新 → 排第 1（/列表 按最近活跃倒序，task-108）。
 			const now = Date.now();
 			pinSessionActivity("session-b", new Date(now - 60_000));
 			pinSessionActivity("session-a", new Date(now));
@@ -1848,24 +1979,24 @@ describe("task-102 B/C：/list 会话列表与 /投递", () => {
 				cards.push({ text, buttons: buttons as Array<{ id: string; label: string; data: string; row?: number }> });
 				return { messageId: "card-1" };
 			}) as typeof f.channelFull.sendWithButtons;
-			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/list", author: { user_openid: OPEN_USER } } });
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/列表", author: { user_openid: OPEN_USER } } });
 			await vi.waitFor(() => expect(cards.length).toBe(1));
 			const { text, buttons } = cards[0]!;
-			expect(text).toContain("会话列表");
+			expect(text).toContain("最近活跃");
 			// 正文按序号列出（用户 m27000 定案：会话与按钮靠行序对应，标题放正文不放按钮）。
 			expect(text).toContain("1. 甲");
 			expect(text).toContain("2. 乙");
-			// 按钮 label 恒为「总结」「投递」——不含会话标题
+			// 按钮 label 恒为「总结」「追问」——不含会话标题
 			// （标题按显示宽度 18 ≈ 27 字节，QQ 端按字节截断会把中文劈成乱码碎片）。
-			expect(buttons.map((b) => b.label)).toEqual(["总结", "投递", "总结", "投递"]);
+			expect(buttons.map((b) => b.label)).toEqual(["总结", "追问", "总结", "追问"]);
 			expect(buttons.map((b) => b.data)).toEqual([
 				"/总结 session-a",
-				"/投递 session-a",
+				"/追问 session-a",
 				"/总结 session-b",
-				"/投递 session-b",
+				"/追问 session-b",
 			]);
-			// 按钮 id 唯一：`sum:`/`del:` + sessionId。
-			expect(buttons.map((b) => b.id)).toEqual(["sum:session-a", "del:session-a", "sum:session-b", "del:session-b"]);
+			// 按钮 id 唯一：`sum:`/`ask:` + sessionId。
+			expect(buttons.map((b) => b.id)).toEqual(["sum:session-a", "ask:session-a", "sum:session-b", "ask:session-b"]);
 			expect(new Set(buttons.map((b) => b.id)).size).toBe(buttons.length);
 			// 第 N 个会话占第 N 行（正文第 N 条 ↔ 第 N 行按钮）。
 			expect(buttons.map((b) => b.row)).toEqual([0, 0, 1, 1]);
@@ -1875,30 +2006,39 @@ describe("task-102 B/C：/list 会话列表与 /投递", () => {
 		}
 	});
 
-	it("/list 超过 4 个会话 → 分页，只有「下一页」（第一页）", async () => {
+	it("/列表 5 个一页且没有翻页按钮（用户 m21117 定案：手输页码翻页）", async () => {
 		const many = Array.from({ length: 6 }, (_, i) => ({ id: `session-${i}`, title: `会话${i}` }));
 		const { f, restore } = await quoteReady(many);
+		// 列表按「最近活跃倒序」排（task-116）：把 mtime 反着钉住，让会话5 最新、会话0 最旧，
+		// 这样第 2 页（每页 5 个）只剩最旧的会话0。
+		many.forEach((t, i) => pinSessionActivity(t.id, new Date(Date.UTC(2024, 0, 1 + (many.length - i)))));
 		try {
-			const cards: Array<{ buttons: Array<{ label: string; data: string }> }> = [];
-			f.channelFull.sendWithButtons = (async (_t: unknown, _text: string, buttons: unknown) => {
-				cards.push({ buttons: buttons as Array<{ label: string; data: string }> });
+			const cards: Array<{ text: string; buttons: Array<{ label: string; data: string }> }> = [];
+			f.channelFull.sendWithButtons = (async (_t: unknown, text: string, buttons: unknown) => {
+				cards.push({ text, buttons: buttons as Array<{ label: string; data: string }> });
 				return { messageId: "card-1" };
 			}) as typeof f.channelFull.sendWithButtons;
-			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/list", author: { user_openid: OPEN_USER } } });
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/列表", author: { user_openid: OPEN_USER } } });
 			await vi.waitFor(() => expect(cards.length).toBe(1));
 			const labels = cards[0]!.buttons.map((b) => b.label);
-			// 每页 4 个会话 = 8 个按钮 + 下一页 1 个。
-			expect(labels.filter((l) => l === "投递")).toHaveLength(4);
-			expect(labels).toContain("下一页");
+			// 每页 5 个会话 = 10 个按钮，占满键盘 5 行（官方上限），**没有**翻页按钮。
+			expect(labels.filter((l) => l === "追问")).toHaveLength(5);
+			expect(labels).not.toContain("下一页");
 			expect(labels).not.toContain("上一页");
+			// 第 2 页靠手输页码进入：正文是第 6 条（唯一的第 2 页条目），编号仍是 6。
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/列表 2", author: { user_openid: OPEN_USER } } });
+			await vi.waitFor(() => expect(cards.length).toBe(2));
+			const page2 = cards[1]!;
+			expect(page2.text).toContain("第 2/2 页");
+			expect(page2.text).toContain("6. 会话5");
 		} finally {
 			f.dispose();
 			restore();
 		}
 	});
 
-	it("/投递 <id> → 回执「下一条消息将投递到…」，下一条消息转进该会话（结果不自动回）", async () => {
-		// 投递需要宿主 agents 服务：注入一个记录 steer 的假 agent。
+	it("/追问 <id> → 回执「下一条消息将追问…」，下一条消息转进该会话（结果不自动回）", async () => {
+		// 追问需要宿主 agents 服务：注入一个记录 steer 的假 agent。
 		const steered: unknown[] = [];
 		const { f, restore } = await quoteReady([{ id: "session-a", title: "甲" }], {
 			extraServices: {
@@ -1909,15 +2049,15 @@ describe("task-102 B/C：/list 会话列表与 /投递", () => {
 			},
 		});
 		try {
-			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/投递 session-a", author: { user_openid: OPEN_USER } } });
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/追问 session-a", author: { user_openid: OPEN_USER } } });
 			await vi.waitFor(() => expect(f.sent.length).toBe(1));
-			expect(f.sent[0]!.text).toContain("下一条消息将投递到");
+			expect(f.sent[0]!.text).toContain("下一条消息将追问");
 			expect(f.sent[0]!.text).toContain("甲");
 			expect(f.sent[0]!.text).toContain("结果不自动回");
-			// 下一条普通消息被投递模式吃掉（不进当前聊天流）。
+			// 下一条普通消息被追问模式吃掉（不进当前聊天流）。
 			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "帮我看看", author: { user_openid: OPEN_USER } } });
 			await vi.waitFor(() => expect(f.sent.length).toBe(2));
-			expect(f.sent[1]!.text).toContain("已投递到");
+			expect(f.sent[1]!.text).toContain("已追问");
 			// 关键：消息真的进了目标会话，且不进当前聊天流（结果不自动回）。
 			expect(steered).toHaveLength(1);
 			expect(JSON.stringify(steered[0])).toContain("帮我看看");
@@ -1928,10 +2068,10 @@ describe("task-102 B/C：/list 会话列表与 /投递", () => {
 		}
 	});
 
-	it("/投递 目标会话没打开 → 明确报错（不静默丢弃）", async () => {
+	it("/追问 目标会话没打开 → 明确报错（不静默丢弃）", async () => {
 		const { f, restore } = await quoteReady([{ id: "session-a", title: "甲" }]);
 		try {
-			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/投递 session-a", author: { user_openid: OPEN_USER } } });
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/追问 session-a", author: { user_openid: OPEN_USER } } });
 			await vi.waitFor(() => expect(f.sent.length).toBe(1));
 			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "帮我看看", author: { user_openid: OPEN_USER } } });
 			await vi.waitFor(() => expect(f.sent.length).toBe(2));
@@ -1942,10 +2082,10 @@ describe("task-102 B/C：/list 会话列表与 /投递", () => {
 		}
 	});
 
-	it("/投递 未知 session id → 报错且不进入投递模式（下一条消息照常进 LLM）", async () => {
+	it("/追问 未知 session id → 报错且不进入追问模式（下一条消息照常进 LLM）", async () => {
 		const { f, restore } = await quoteReady([{ id: "session-a", title: "甲" }]);
 		try {
-			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/投递 nope", author: { user_openid: OPEN_USER } } });
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/追问 nope", author: { user_openid: OPEN_USER } } });
 			await vi.waitFor(() => expect(f.sent.length).toBe(1));
 			expect(f.sent[0]!.text).toContain("未找到该完整 session id");
 			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "普通聊天", author: { user_openid: OPEN_USER } } });
@@ -1960,16 +2100,18 @@ describe("task-102 B/C：/list 会话列表与 /投递", () => {
 });
 
 // ---------------------------------------------------------------------------
-// task-108（用户 m27000 定案）：/list 只列最近活跃的 20 个 + 按钮固定短标签。
+// task-108（用户 m27000 定案）：/列表 只列最近活跃的 20 个 + 按钮固定短标签。
+// task-115（用户 m21111/m21115/m21117）：指令改名 /列表、按钮改「总结/追问」、
+// 每页 5 个、**手输页码**翻页（无翻页按钮）。
 // ---------------------------------------------------------------------------
-describe("task-108：/list 只列最近活跃的 20 个", () => {
+describe("task-108/task-115：/列表 只列最近活跃的 20 个", () => {
 	interface CardButton {
 		id: string;
 		label: string;
 		data: string;
 		row?: number;
 	}
-	/** 跑一次 /list，收集卡片（text + buttons）。 */
+	/** 跑一次 /列表，收集卡片（text + buttons）。 */
 	async function listCard(f: Awaited<ReturnType<typeof quoteReady>>["f"], content: string): Promise<{ text: string; buttons: CardButton[] }> {
 		const cards: Array<{ text: string; buttons: CardButton[] }> = [];
 		f.channelFull.sendWithButtons = (async (_t: unknown, text: string, buttons: unknown) => {
@@ -1985,7 +2127,7 @@ describe("task-108：/list 只列最近活跃的 20 个", () => {
 		pinSessionActivity(id, at);
 	}
 
-	it("25 个会话 → 只列最近活跃的 20 个（共 25 个提示），5 页；第 1 页是最近活跃的 4 个", async () => {
+	it("25 个会话 → 只列最近活跃的 20 个（共 25 个提示），5 页；第 1 页是最近活跃的 5 个", async () => {
 		const many = Array.from({ length: 25 }, (_, i) => ({ id: `session-${i}`, title: `会话${i}` }));
 		const { f, restore } = await quoteReady(many);
 		try {
@@ -1993,50 +2135,93 @@ describe("task-108：/list 只列最近活跃的 20 个", () => {
 			const now = Date.now();
 			for (const [i, s] of many.entries()) pinActivity(s.id, new Date(now - i * 60_000));
 
-			const page1 = await listCard(f, "/list");
-			expect(page1.text).toContain("最近活跃 20 个");
+			const page1 = await listCard(f, "/列表");
+			// 每页 5 个（用户 m21117 定案）：20 / 5 = 4 页，全部可见。
+			expect(page1.text).toContain("最近活跃 5 个");
 			expect(page1.text).toContain("共 25 个");
-			expect(page1.text).toContain("第 1/5 页");
-			// 第 1 页 = 最近活跃的 4 个（正文序号 1~4）。
+			expect(page1.text).toContain("第 1/4 页");
+			// 第 1 页 = 最近活跃的 5 个（正文序号 1~5）。
 			expect(page1.text).toContain("1. 会话0");
-			expect(page1.text).toContain("4. 会话3");
+			expect(page1.text).toContain("5. 会话4");
 			// 正文每行都带 id 短标识（用户 m27000 定案：标题裁长后靠它认行）。
 			expect(page1.text).toMatch(/1\. 会话0（.+\）/);
-			expect(page1.text).not.toContain("会话4");
-			// 按钮：4 个会话 × 2 个固定短标签 + 翻页行 1 个。
+			expect(page1.text).not.toContain("会话5");
+			// 按钮：5 个会话 × 2 个固定短标签，占满键盘 5 行 —— **没有**翻页按钮。
 			expect(page1.buttons.map((b) => b.label)).toEqual([
 				"总结",
-				"投递",
+				"追问",
 				"总结",
-				"投递",
+				"追问",
 				"总结",
-				"投递",
+				"追问",
 				"总结",
-				"投递",
-				"下一页",
+				"追问",
+				"总结",
+				"追问",
 			]);
 			expect(page1.buttons.map((b) => b.data)).toEqual([
 				"/总结 session-0",
-				"/投递 session-0",
+				"/追问 session-0",
 				"/总结 session-1",
-				"/投递 session-1",
+				"/追问 session-1",
 				"/总结 session-2",
-				"/投递 session-2",
+				"/追问 session-2",
 				"/总结 session-3",
-				"/投递 session-3",
-				"/list 2",
+				"/追问 session-3",
+				"/总结 session-4",
+				"/追问 session-4",
 			]);
-			// 翻页按钮单独一行（第 4 行），不与最后一行会话混在一起。
-			expect(page1.buttons.filter((b) => b.data.startsWith("/list ")).map((b) => b.label)).toEqual(["下一页"]);
-			expect(page1.buttons.find((b) => b.label === "下一页")!.row).toBe(4);
+			expect(page1.buttons.map((b) => b.row)).toEqual([0, 0, 1, 1, 2, 2, 3, 3, 4, 4]);
+			expect(page1.buttons.some((b) => b.data.startsWith("/列表 "))).toBe(false);
 
-			// 第 5 页 = 最近活跃里的最后 4 个（session-16~19），最旧的 5 个（session-20~24）不可达。
-			const page5 = await listCard(f, "/list 5");
-			expect(page5.text).toContain("第 5/5 页");
-			expect(page5.text).toContain("17. 会话16");
-			expect(page5.text).toContain("20. 会话19");
-			expect(page5.text).not.toContain("会话20");
-			expect(page5.buttons.filter((b) => b.data.startsWith("/list ")).map((b) => b.label)).toEqual(["上一页"]);
+			// 第 4 页 = 最近活跃里的最后 5 个（session-15~19），最旧的 5 个（session-20~24）不可达。
+			const page4 = await listCard(f, "/列表 4");
+			expect(page4.text).toContain("第 4/4 页");
+			expect(page4.text).toContain("16. 会话15");
+			expect(page4.text).toContain("20. 会话19");
+			expect(page4.text).not.toContain("会话20");
+			expect(page4.buttons.some((b) => b.data.startsWith("/列表 "))).toBe(false);
+		} finally {
+			f.dispose();
+			restore();
+		}
+	});
+
+	it("页码越界 → 夹紧到 1 / 最大页（不报错、不空页）", async () => {
+		const many = Array.from({ length: 7 }, (_, i) => ({ id: `session-${i}`, title: `会话${i}` }));
+		const { f, restore } = await quoteReady(many);
+		// 钉活跃时间保证排序确定（session-0 最新 … session-6 最旧）。
+		const now = Date.now();
+		for (const [i, s] of many.entries()) pinActivity(s.id, new Date(now - i * 60_000));
+		try {
+			const lo = await listCard(f, "/列表 0");
+			expect(lo.text).toContain("第 1/2 页");
+			const neg = await listCard(f, "/列表 -3");
+			expect(neg.text).toContain("第 1/2 页");
+			const hi = await listCard(f, "/列表 99");
+			expect(hi.text).toContain("第 2/2 页");
+			expect(hi.text).toContain("7. 会话6");
+			// 非数字 → 第 1 页（沿用 parseBindingCommand 的既有容错）。
+			const junk = await listCard(f, "/列表 abc");
+			expect(junk.text).toContain("第 1/2 页");
+		} finally {
+			f.dispose();
+			restore();
+		}
+	});
+
+	it("无斜杠写法不识别（用户 m21123 定案）：`列表` 照常进 LLM，不当指令", async () => {
+		const { f, restore } = await quoteReady([{ id: "session-a", title: "甲" }]);
+		try {
+			// 客户端从指令面板点击后填入输入框的文本本身就带 `/`（用户实测确认），
+			// 所以无前缀的裸词一律是普通聊天 —— 不弹卡片、直接进 LLM。
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "列表", author: { user_openid: OPEN_USER } } });
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "列表里的第三个", author: { user_openid: OPEN_USER } } });
+			await vi.waitFor(() =>
+				expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(2),
+			);
+			// 没有任何回执/卡片发出。
+			expect(f.sent).toHaveLength(0);
 		} finally {
 			f.dispose();
 			restore();
@@ -2052,7 +2237,7 @@ describe("task-108：/list 只列最近活跃的 20 个", () => {
 			const now = Date.now();
 			pinActivity("session-old", new Date(now - 60_000));
 			pinActivity("session-new", new Date(now));
-			const card = await listCard(f, "/list");
+			const card = await listCard(f, "/列表");
 			// 标题顺序是 AAA、ZZZ，但按活跃时间 ZZZ（session-new）更新 → 排第 1。
 			expect(card.text).toContain("1. ZZZ");
 			expect(card.text).toContain("2. AAA");
@@ -2072,7 +2257,7 @@ describe("task-108：/list 只列最近活跃的 20 个", () => {
 			const at = new Date(Date.now() - 120_000);
 			pinActivity("session-a", at);
 			pinActivity("session-b", at);
-			const card = await listCard(f, "/list");
+			const card = await listCard(f, "/列表");
 			expect(card.text).toContain("1. 甲");
 			expect(card.text).toContain("2. 乙");
 		} finally {
@@ -2091,27 +2276,30 @@ describe("task-108：/list 只列最近活跃的 20 个", () => {
 			const now = Date.now();
 			pinActivity("session-3f2a91bc-4d5e-4f60-8a1b-2c3d4e5f6071", new Date(now));
 			pinActivity("a1b2c3d4-0000-4000-8000-000000000000", new Date(now - 60_000));
-			const card = await listCard(f, "/list");
+			const card = await listCard(f, "/列表");
 			// 标题被裁到 18 显示宽度（正文不再出现完整标题），但 id 短标识还在 → 能确定点哪一行。
 			expect(card.text).not.toContain(longTitle);
 			expect(card.text).toContain("（3f2a91bc）");
 			// 没有 `session-` 前缀的 id 直接取前 8 位。
 			expect(card.text).toContain("2. 短标题（a1b2c3d4）");
-			// 正文加 id 不影响按钮：按钮 id 仍是 sum:/del: 前缀，label 仍是固定短标签。
+			// 正文加 id 不影响按钮：按钮 id 仍是 sum:/ask: 前缀，label 仍是固定短标签。
 			expect(card.buttons[0]!.id.startsWith("sum:")).toBe(true);
-			expect(card.buttons.map((b) => b.label)).toEqual(["总结", "投递", "总结", "投递"]);
+			expect(card.buttons.map((b) => b.label)).toEqual(["总结", "追问", "总结", "追问"]);
 		} finally {
 			f.dispose();
 			restore();
 		}
 	});
 
-	it("会话少于 20 个 → 提示总数，不说「最近活跃 20 个」", async () => {
+	it("会话少于一页 → 仍标「最近活跃 N 个」，总数走「共 N 个」", async () => {
 		const { f, restore } = await quoteReady([{ id: "session-a", title: "甲" }]);
 		try {
-			const card = await listCard(f, "/list");
-			expect(card.text).toContain("会话列表（共 1 个）");
-			expect(card.text).not.toContain("最近活跃");
+			const card = await listCard(f, "/列表");
+			// 用户 m21117 定案：标题恒为「最近活跃 5 个 · 第 1/1 页（共 1 个）」
+			// （N = 每页条数，不随会话总数变化 —— 不再按会话多少切换两套标题）。
+			expect(card.text).toContain("最近活跃 5 个");
+			expect(card.text).toContain("共 1 个");
+			expect(card.text).toContain("第 1/1 页");
 		} finally {
 			f.dispose();
 			restore();
@@ -2122,7 +2310,7 @@ describe("task-108：/list 只列最近活跃的 20 个", () => {
 		const { f, restore } = await quoteReady([{ id: "session-a", title: "甲" }]);
 		try {
 			f.channelFull.sendWithButtons = undefined;
-			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/list", author: { user_openid: OPEN_USER } } });
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/列表", author: { user_openid: OPEN_USER } } });
 			await vi.waitFor(() => expect(f.sent.length).toBe(1));
 			expect(f.sent[0]!.text).toContain("1. 甲");
 			expect(f.sent[0]!.text).toContain("当前通道不支持按钮");

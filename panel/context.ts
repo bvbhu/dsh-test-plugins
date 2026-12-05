@@ -18,6 +18,7 @@ import type { Router } from "@as-one/core/src/router/router.js";
 import type { InflightLedger as RouterLedger } from "@as-one/core/src/router/inflight-ledger.js";
 import type { HealthRegistry as RouterHealthRegistry } from "@as-one/core/src/router/health.js";
 import type { KeyProvider } from "@as-one/core/src/gateway/types.js";
+import type { CommandPanelReadOk } from "./types.js";
 
 /**
  * 网关运行时状态(可变对象,装配层与面板共享同一个引用)。
@@ -157,30 +158,15 @@ export interface PanelContext {
    */
   botIdentityRefresh?: () => Promise<{ ok: boolean; refreshed: number; failed: number }>;
   /**
-   * QQ 自定义菜单（task-102 G 项，用户 m25000 定案：**取代指令面板**）：只读状态
-   * （开关/绑定表指纹/菜单项预览）+ 触发一次同步。平台写接口限 5 QPM，所以同步
-   * 只由用户点「同步自定义菜单」触发，默认路径不发任何写请求。宿主（bot-channel 行）
-   * 注入通道服务；未注入时面板如实返回 ok:false + 明确错误。
-   *
-   * 契约保持不变（面板 UI 按数组渲染 results），单条结果包一层；
-   * `scope` 字段在菜单场景没有意义，返回固定 "c2c"（菜单是全局的）。
+   * QQ 自定义菜单 / 指令面板**只读**投影（用户 m21111 / m21115 定案：as-one 移除
+   * 「写菜单/面板」的能力，改由用户在 QQ 开发后台网页手动配置；设置页只读展示）。
+   * **只发 GET**，绝不再 PUT /v2/menu 或 DELETE /v2/panels。宿主（通道行）注入；
+   * 未注入时面板如实返回 ok:false + 明确错误。
    */
   commandPanel?: {
-    /** 只读状态：开关、绑定表指纹、菜单项数、绑定条数。 */
-    state(): {
-      enabled: boolean;
-      fingerprint: string;
-      items: number;
-      bindings: number;
-    };
-    /** 触发一轮菜单同步；失败只落进结果，不抛。 */
-    sync(): Promise<
-      Array<{
-        scope: "c2c" | "group";
-        status: "updated" | "unchanged" | "failed";
-        items: number;
-        error?: string;
-      }>
-    >;
+    /** 只读状态：历史开关值 + 绑定条数（均仅展示，不影响任何请求）。 */
+    state(): { enabled: boolean; bindings: number };
+    /** 读取 QQ 当前菜单与各 scope 指令面板；失败抛错，由面板层转成 ok:false。 */
+    read(): Promise<CommandPanelReadOk>;
   };
 }

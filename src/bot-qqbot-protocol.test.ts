@@ -538,7 +538,7 @@ describe("自定义菜单（task-102）：URL / body / 固定三条", () => {
     expect(items.map((i) => i.type)).toEqual(["send_message", "send_message", "switch"]);
     expect(items.map((i) => i.name)).toEqual(["会话列表", "总结", "接收通知"]);
     // send_message 的 data 是点击后填进输入框的指令文本。
-    expect(items[0]!.data).toBe("/list");
+    expect(items[0]!.data).toBe("/列表");
     expect(items[1]!.data).toBe("/总结");
     expect(items[2]!.switch).toEqual({ switch_id: "notify", default: false });
   });
@@ -554,7 +554,7 @@ describe("自定义菜单（task-102）：URL / body / 固定三条", () => {
       menu: { items: Array<Record<string, unknown>> };
     };
     expect(body.menu.items).toHaveLength(3);
-    expect(body.menu.items[0]).toEqual({ type: "send_message", name: "会话列表", send_message: "/list" });
+    expect(body.menu.items[0]).toEqual({ type: "send_message", name: "会话列表", send_message: "/列表" });
     expect(body.menu.items[2]).toEqual({
       type: "switch",
       name: "接收通知",
@@ -574,7 +574,7 @@ describe("自定义菜单（task-102）：URL / body / 固定三条", () => {
       expect(typeof item.send_message).toBe("string");
       expect(item.send_message).not.toBeNull();
     }
-    expect(body.menu.items[0]!.send_message).toBe("/list");
+    expect(body.menu.items[0]!.send_message).toBe("/列表");
     expect(body.menu.items[1]!.send_message).toBe("/总结");
   });
 

@@ -436,7 +436,11 @@ export const SETTING_FIELDS: SettingFieldSpec[] = [
   {
     // 用户 2026-12-03 09:53 定案（m12301）：父会话模型命中映射表时优先于默认模型。
     // 值是 JSON 数组字符串：[{"from":"父会话逻辑模型名或 provider/model","to":"目标逻辑模型名"}]
-    // 「面板子页」与「as-one-subagent 行配置」共用这一个 bot_setting 键，不引入第二真源。
+    // 「面板子页」与「as-one-subagent 行配置」共用 `setting` 表里的这一个键，不引入第二真源。
+    // 2026-12-05 更正：实现早已改用 `setting` 表（panel/overview.ts 读/写、src/setup.ts 注册），
+    // 诊断实测 `subagent.*` 三个键在 `setting` 表、`bot_setting` 表里 0 行 —— 旧注释写的
+    // 「bot_setting 键」是过时说法。**只改注释**：键名 `subagent.model_map` 与语义都不动
+    // （改键名会丢已安装态配置）。
     key: "subagent.model_map",
     def: "",
     kind: "str",
@@ -640,16 +644,16 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
     kind: "bool",
     label: "Markdown 回复",
   },
-  // QQ 自定义菜单同步开关（task-102 G 项，用户 m25000 定案：**取代指令面板**）。
-  // 缺省开。关闭后通道行的 syncBotMenu 直接返回 unchanged（写接口 5 QPM，宁可不做
-  // 也不误写）；设置页「同步自定义菜单」按钮在关闭时后端返回 ok:false + 明确文案。
-  // 键名沿用 bot.commandpanel.enabled（改名会让既有安装态的值丢失），
-  // 语义已改为「自定义菜单同步」——见 label。
+  // QQ 菜单 / 指令面板 **只读**开关（用户 m21111 / m21115 定案）。
+  // as-one 已**移除写菜单/面板的能力**：菜单与指令面板改由用户在 QQ 开发后台网页手动
+  // 配置，设置页只读取展示（照配的做）。**键名沿用 bot.commandpanel.enabled**（改名会
+  // 让既有安装态的值丢失）；该值现在只作展示，不再触发任何 PUT /v2/menu 或
+  // DELETE /v2/panels，也不影响下方的读取。
   {
     key: "bot.commandpanel.enabled",
     def: "1",
     kind: "bool",
-    label: "自定义菜单同步",
+    label: "读取 QQ 菜单/面板",
   },
   {
     key: "bot.mhy.qqbot.appId",
