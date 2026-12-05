@@ -327,15 +327,18 @@ export function applySubagentLimit(
     };
     capacity.reserve(resolved.provider, resolved.model);
 
-    let failed = false;
     try {
       return await startContext.run(reservation, next);
-    } catch (error) {
-      failed = true;
-      throw error;
     } finally {
-      // 失败（没起子代理）→ 立即归还。成功则保留，等 subagent/start 认领。
-      if (failed && reservation.state === "open") release(reservation);
+      // 归还口径（2026-12-05 修泄漏）：**只要还没被 `subagent/start` 认领就归还**。
+      //
+      // 原实现只在抛错时归还，成功但未认领的名额会永久挂在 `CapacityView.pending`
+      // 里（`subagent/start` 没触发或 runId 对不上就永远没人释放）。实测后果是连续
+      // 几次「创建后立刻失败」把槽位吃满 3/3，之后连探针子代理都建不出来，只能重启
+      // DSH 才恢复。
+      //
+      // 已认领的（state 变 "bound"）不动：它由 `subagent/end` 负责释放。
+      if (reservation.state === "open") release(reservation);
     }
   };
 

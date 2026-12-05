@@ -220,10 +220,16 @@ describe("创建期只解析不回写（用户 m22777 定案）", () => {
     applySubagentLimit(ctx as never, capacity, capOf, routeOptions);
     return {
       capQueries,
+      usage,
       fire: (exec: unknown) => {
         const listener = listeners.get("tools/execute");
         if (listener === undefined) throw new Error("tools/execute 监听器未注册");
         return listener(exec, () => ({ ok: true }));
+      },
+      fireWithNext: (exec: unknown, next: () => unknown) => {
+        const listener = listeners.get("tools/execute");
+        if (listener === undefined) throw new Error("tools/execute 监听器未注册");
+        return listener(exec, next);
       },
     };
   }
@@ -272,5 +278,75 @@ describe("创建期只解析不回写（用户 m22777 定案）", () => {
     await limit.fire(exec);
     expect(exec.arguments).toEqual({ prompt: "z" });
     expect(limit.capQueries).toEqual(["as-one/some-other"]);
+  });
+});
+
+// ── 名额归还（2026-12-05 修泄漏）─────────────────────────────────────
+// 原实现只在抛错时归还；成功但 `subagent/start` 没认领的名额会永久挂在
+// `CapacityView.pending` 里。实测连续几次「创建后立刻失败」把槽位吃满 3/3，
+// 之后连探针子代理都建不出来，只能重启 DSH。
+describe("并发名额必须归还（防槽位泄漏）", () => {
+  const settings = (table: Record<string, string>) => (key: string) => table[key] ?? null;
+  const capOf = () => 3; // 给个有限上限，才可能被吃满
+
+  function mount(cap: number) {
+    const listeners = new Map<string, (payload: unknown, next: () => unknown) => unknown>();
+    const ctx = {
+      on(event: string, listener: (payload: unknown, next: () => unknown) => unknown) {
+        listeners.set(event, listener);
+      },
+      logger: { warn() {} },
+    };
+    const usage = new Map<string, number>();
+    const capacity = {
+      usage: (provider?: string, model?: string) => usage.get(`${provider}/${model}`) ?? 0,
+      reserve: (provider?: string, model?: string) => {
+        const k = `${provider}/${model}`;
+        usage.set(k, (usage.get(k) ?? 0) + 1);
+      },
+      unreserve: (provider?: string, model?: string) => {
+        const k = `${provider}/${model}`;
+        usage.set(k, Math.max(0, (usage.get(k) ?? 0) - 1));
+      },
+      reset: () => usage.clear(),
+    } as unknown as Parameters<typeof applySubagentLimit>[1];
+    applySubagentLimit(ctx as never, capacity, () => cap, {
+      getSetting: settings({ "subagent.model_map": "[]" }),
+    });
+    return {
+      usage,
+      fire: (exec: unknown, next: () => unknown) => {
+        const listener = listeners.get("tools/execute");
+        if (listener === undefined) throw new Error("tools/execute 监听器未注册");
+        return listener(exec, next);
+      },
+    };
+  }
+
+  const exec = { name: "subagent", arguments: { prompt: "x" }, agent: { model: { current: () => ({ provider: "as-one", model: "auto" }) } } };
+
+  it("next() 抛错 → 名额归还", async () => {
+    const h = mount(3);
+    await expect(
+      h.fire(exec, () => {
+        throw new Error("创建失败（模拟 no adapter registered）");
+      }),
+    ).rejects.toThrow();
+    expect(h.usage.get("as-one/auto") ?? 0).toBe(0);
+  });
+
+  it("next() 成功但没收到 subagent/start → 名额也要归还（这是原泄漏点）", async () => {
+    const h = mount(3);
+    await h.fire(exec, () => ({ ok: true }));
+    expect(h.usage.get("as-one/auto") ?? 0).toBe(0);
+  });
+
+  it("连续 4 次成功但未认领，第 5 次仍能通过（不会被吃满 3/3）", async () => {
+    const h = mount(3);
+    for (let i = 0; i < 4; i++) {
+      await h.fire(exec, () => ({ ok: true }));
+    }
+    // 若泄漏，第 4 次就会因 3/3 被 ABORTED 拦下。
+    await expect(h.fire(exec, () => ({ ok: true }))).resolves.toBeDefined();
   });
 });
