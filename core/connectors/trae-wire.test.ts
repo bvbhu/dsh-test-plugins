@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   buildUpstreamBody,
+  classifySoloError,
   convertContent,
   convertHistoryToolCalls,
   convertMessages,
@@ -400,6 +401,29 @@ describe("trae-wire: TraeChunkBuilder / decodedTraeEventsToChunks", () => {
     ).toThrowError(UpstreamError);
     try {
       builder.feed([{ kind: "error", code: 1005, message: "quota" }]);
+    } catch (e) {
+      const err = e as UpstreamError;
+      expect(err.kind).toBe("rate_limit");
+      expect(err.httpStatus).toBe(429);
+      expect(err.retryable).toBe(true);
+    }
+  });
+
+  it("classifySoloError(4017) → rate_limit 429 + 可切换(2026-12-05 用户定案)", () => {
+    // wire 层独立引用同一口径：4017 是账号临时限制，不能落进默认 bad_request，
+    // 否则调度器会把它当成「请求本身写错」而不换账号。
+    const err = classifySoloError(4017);
+    expect(err.kind).toBe("rate_limit");
+    expect(err.httpStatus).toBe(429);
+    expect(err.retryable).toBe(true);
+    expect(err.message).toContain("临时限制");
+  });
+
+  it("error 事件(code 4017) → rate_limit 429", () => {
+    const builder = new TraeChunkBuilder("c", 1, "m");
+    try {
+      builder.feed([{ kind: "error", code: 4017, message: "account restricted" }]);
+      throw new Error("应当抛出 UpstreamError");
     } catch (e) {
       const err = e as UpstreamError;
       expect(err.kind).toBe("rate_limit");

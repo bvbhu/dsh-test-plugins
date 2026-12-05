@@ -954,7 +954,11 @@ export function createChannelsDomain(
         // 目录没给(或解析失败)才是 null,不硬编码丢弃。
         rate: up.rate ?? null,
         registered: mv !== undefined,
-        callable: true,
+        // 2026-12-05 用户定案：采集层（CatalogEntry.callable）才是「chat 端点认不认
+        // 这个模型」的真值；面板原先硬编码 true，把上游目录里标成不可调用的
+        // 模型（如 trae 的 Kuka-T）显示成可点，点下去打不通。
+        // 只有采集层没给这个字段时才回落 true（老调用点/手工造的行没有 callable）。
+        callable: up.callable ?? true,
         origin: up.origin ?? "remote",
         endpoints: mv ? accountsCount : 0,
         usable_endpoints: mv ? usableCount : 0,
@@ -989,7 +993,10 @@ export function createChannelsDomain(
         max_output: mv.maxOutputTokens,
         rate: null,
         registered: true,
-        callable: true,
+        // 2026-12-05 用户定案：两处都要读采集层真值。ModelView 接口暂未声明
+        // callable（本次边界不改 modelview.ts），这里用结构收窄读可选字段；
+        // 采集层/装配层没给时才回落 true，不能硬编码盖掉 false。
+        callable: (mv as unknown as { callable?: boolean }).callable ?? true,
         origin: "router",
         endpoints: accountsCount,
         usable_endpoints: usableCount,

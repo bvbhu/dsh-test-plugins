@@ -638,6 +638,17 @@ export class TraeChunkBuilder {
 /** 错误码分类(与 trae.ts classify_solo_error 同一口径,这里供 wire 层独立引用)。 */
 export function classifySoloError(code: number): UpstreamError {
   if (code === 1005) return new UpstreamError("rate_limit", "套餐额度耗尽", true, 429);
+  // 2026-12-05 用户定案：4017 是账号临时限制，与 trae.ts 的 classify_solo_error
+  // 同一语义：map 成 429/soft_rate 交由号池切换（docs/ban-watch.md 2026-11-11 PR #84）。
+  // 缺这个分支会落进默认 bad_request，调度器以为「请求写错了」而不换账号。
+  if (code === 4017) {
+    return new UpstreamError(
+      "rate_limit",
+      "账号临时限制(上游 4017),已切换到其它账号",
+      true,
+      429,
+    );
+  }
   if (code === 4001 || code === 4002) return new UpstreamError("bad_request", "模型配置错误", false, 400);
   if (code === 401 || code === 403) return new UpstreamError("auth", "账号已失效", false, 401);
   if (code === 4008 || code === 4011 || code === 429) return new UpstreamError("rate_limit", "请求过于频繁", true, 429);

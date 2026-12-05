@@ -46,8 +46,12 @@ export type BindingCommand =
 	/**
 	 * task-102（用户 m25000 定案）：/投递 <sessionId> —— 进入一次性投递模式，
 	 * 下一条消息转进该会话（结果不自动回）。
+	 *
+	 * 用户 2026-12-05 定案：`/追问 <id> 后面的话` 也合法 —— 那句话要立即作为
+	 * 追问内容转发，不再等下一条。因此 `rest` 承载 id 之后的原文（已剥掉紧邻
+	 * id 的空白/冒号），空串才走原「等下一条」模式。
 	 */
-	| { kind: "deliver"; sessionRef: string };
+	| { kind: "deliver"; sessionRef: string; rest?: string };
 
 /** 老配置里的 QQ 号 → openid 映射（由主人手工写入 bot_setting，不猜）。 */
 export type NotifyOpenIdMap = Readonly<Record<string, string>>;
@@ -141,6 +145,29 @@ function normalizeArg(raw: string): string {
 }
 
 /**
+ * 从参数文本里切出完整 session id 与其后的正文。
+ *
+ * 用户 2026-12-05 定案：id 只认 `session-<uuid>` / 裸 `<uuid>` 两种形态；
+ * `/追问 <id> 后面的话` 这种调用方式也合法，id 之后必须原样留给用户当追问正文，
+ * 不能再把整串当 id 做全等比对（那是这次缺陷的根因：切分过宽导致永远失配）。
+ * 返回 `{ id: "", rest: 原文 }` = 没识别出合法 id，让调用方按既有文案报错。
+ *
+ * `rest` 只去掉紧邻 id 的空白/冒号，之后一字不改（不 trim、不改写用户的话）。
+ */
+export function splitSessionRef(text: string): { id: string; rest: string } {
+	const raw = String(text ?? "").trim();
+	const m = raw.match(
+		/^(session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})([\s:：]*)([\s\S]*)$/i,
+	);
+	if (!m) return { id: "", rest: raw };
+	// id 之后若紧跟 ASCII 字母/数字/下划线/连字符，说明这是一个更长的 id 类 token，
+	// `uuidxyz` 不能拆成合法 uuid + 正文（防前缀相近的 id 冒充）。
+	// 中文标点（如 `uuid。`）不是 id 字符，仍按「id + 正文」切分。
+	if (/^[0-9a-z_-]/i.test(raw.slice(m[1]!.length))) return { id: "", rest: raw };
+	return { id: m[1]!, rest: m[3]! };
+}
+
+/**
  * 解析指令：**必须**带 `/` 前缀（兼容全角 `／`，以及旧写法 `#` / `＃`）才返回非 none，
  * 大小写不敏感；群聊由调用方要求 atBot。`/绑定 [会话标识]` 不带标识也合法（只登记通知目标）。
  *
@@ -161,39 +188,49 @@ function normalizeArg(raw: string): string {
  *   `/` 后带空格（`/ 总结`）是容错：QQ 客户端插入指令时会自动补一个空格。
  */
 export function parseBindingCommand(text: string): BindingCommand {
-	const raw = normalizeArg(text);
-	if (!(raw.startsWith("/") || raw.startsWith("／") || raw.startsWith("#") || raw.startsWith("＃"))) {
+	// 用「原文」判定前缀与切参：normalizeArg 会把全角逗号变成半角、把「」当引号剥掉，
+	// 用户 2026-12-05 定案要求追问正文一字不改，绝不能被归一化改写。
+	const original = String(text ?? "").trim();
+	const normalized = normalizeArg(original);
+	if (!(normalized.startsWith("/") || normalized.startsWith("／") || normalized.startsWith("#") || normalized.startsWith("＃"))) {
 		return { kind: "none" };
 	}
-	const body = raw.slice(1).trim();
+	// 全角 ／ 与 # 前缀兼容：取归一化后首字符对应的原文字符位置。
+	const body = original.slice(1).trim();
+	const normalizedBody = normalized.slice(1).trim();
 	if (body === "") return { kind: "none" };
-	const lower = body.toLowerCase();
+	const lower = normalizedBody.toLowerCase();
 	// 用户 m18681 定案（2026-12-03）：解绑 / 状态 指令移除——面板已覆盖
 	// （绑定表可解绑、绑定表展示登记态），指令不再识别，普通聊天照常进 LLM。
 	if (lower === "总结" || lower === "summary") return { kind: "summary", ref: "" };
-	const summaryMatch = body.match(/^(?:总结|summary)[\s:：]+(.+)$/i);
+	const summaryMatch = normalizedBody.match(/^(?:总结|summary)[\s:：]+(.+)$/i);
 	if (summaryMatch?.[1]) return { kind: "summary", ref: normalizeArg(summaryMatch[1]) };
 	if (lower === "绑定" || lower === "bind") return { kind: "bind", sessionRef: "" };
-	const m = body.match(/^(?:绑定|bind)[\s:：]+(.+)$/i);
+	const m = normalizedBody.match(/^(?:绑定|bind)[\s:：]+(.+)$/i);
 	if (m?.[1]) return { kind: "bind", sessionRef: normalizeArg(m[1]) };
 	// task-102（用户 m25000 定案）：/列表 [页码] —— 私聊按钮卡片列举会话。
 	// task-115（用户 m21111 定案）：指令名 `/list` → `/列表`，**`/list` 不再接受**。
 	// 页码容错：非数字/<=0 一律当第 1 页（用户手打 `/列表 abc` 不该报错）。
 	if (lower === "列表") return { kind: "list", page: 1 };
-	const listMatch = body.match(/^(?:列表)[\s:：]+(.+)$/i);
+	const listMatch = normalizedBody.match(/^(?:列表)[\s:：]+(.+)$/i);
 	if (listMatch?.[1]) {
 		const n = Number.parseInt(normalizeArg(listMatch[1]), 10);
 		return { kind: "list", page: Number.isFinite(n) && n > 0 ? n : 1 };
 	}
 	// task-115（用户 m21115 定案）：/追问 <sessionId> —— 一次性追问模式（原「投递」）。
 	// **`/投递` 不再接受**：用户已确认改名，留着旧词会让两套文案长期并存。
-	if (lower === "追问") return { kind: "deliver", sessionRef: "" };
-	const deliverMatch = body.match(/^(?:追问)[\s:：]+(.+)$/i);
-	if (deliverMatch?.[1]) return { kind: "deliver", sessionRef: normalizeArg(deliverMatch[1]) };
+	if (lower === "追问") return { kind: "deliver", sessionRef: "", rest: "" };
+	const deliverMatch = body.match(/^(?:追问)[\s:：]+([\s\S]+)$/i);
+	if (deliverMatch?.[1]) {
+		// 用户 2026-12-05 定案：id 后面的话是即时追问正文，不再整串当 id 做全等校验。
+		// 用原文（非 normalizeArg）切分：全角标点/引号必须一字不改地保留给用户。
+		const split = splitSessionRef(deliverMatch[1]);
+		return { kind: "deliver", sessionRef: split.id, rest: split.rest };
+	}
 	// /通知 [开|关]：task-102 起**只保留 list**（开关写入改菜单 switch）；
 	// on/off 仍解析出来，由调用方回「请用菜单开关」并拒绝写入（不静默当聊天）。
 	if (lower === "通知" || lower === "notify") return { kind: "notify", action: "list" };
-	const notifyAction = body.match(/^(?:通知|notify)[\s:：]*(开|关|on|off)$/i);
+	const notifyAction = normalizedBody.match(/^(?:通知|notify)[\s:：]*(开|关|on|off)$/i);
 	if (notifyAction?.[1]) {
 		const action = notifyAction[1].toLowerCase();
 		return { kind: "notify", action: action === "开" || action === "on" ? "on" : "off" };

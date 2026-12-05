@@ -503,9 +503,18 @@ export function classify_solo_error(code: number): UpstreamError {
       429,
     );
   }
-  // 4001/4002 = 模型配置 → BAD_REQUEST
+  // 2026-12-05 用户定案：4001/4002 是账号/成员不可用类错误，不是「请求本身有问题」。
+  // 原先映射成 bad_request 会被调度器判为不可 failover（src/gateway-upstream-errors.ts
+  // canFailover 第一层直接排除 bad_request），白白浪费一次调用。这里沿用 4017/4008
+  // 的「临时限制 → rate_limit + retryable=true」语义，让调度器切换到下一个候选账号；
+  // 与 4017 一样只影响选路，不物理删凭据、不熔断渠道（见 docs/ban-watch.md 2026-11-11）。
   if (code === 4001 || code === 4002) {
-    return new UpstreamError("bad_request", "模型配置错误", false, 400);
+    return new UpstreamError(
+      "rate_limit",
+      "账号/成员不可用(code=4001/4002),已切换到其它候选",
+      true,
+      429,
+    );
   }
   // 401/403 = 账号失效 → AUTH
   if (code === 401 || code === 403) {

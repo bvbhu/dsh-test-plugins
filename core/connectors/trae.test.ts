@@ -233,10 +233,20 @@ describe("classify_solo_error", () => {
     expect(err.retryable).toBe(true);
   });
 
-  it("4001 → bad_request", () => {
+  it("4001 → rate_limit + 可切换(2026-12-05 用户定案)", () => {
+    // 4001/4002 是账号/成员不可用类错误，不是请求本身写错；沿用 4017/4008 的
+    // 「临时限制 → rate_limit + retryable」语义，让调度器切换到下一个候选账号。
     const err = classify_solo_error(4001);
-    expect(err.kind).toBe("bad_request");
-    expect(err.retryable).toBe(false);
+    expect(err.kind).toBe("rate_limit");
+    expect(err.retryable).toBe(true);
+    expect(err.httpStatus).toBe(429);
+  });
+
+  it("4002 → rate_limit + 可切换(2026-12-05 用户定案)", () => {
+    const err = classify_solo_error(4002);
+    expect(err.kind).toBe("rate_limit");
+    expect(err.retryable).toBe(true);
+    expect(err.httpStatus).toBe(429);
   });
 
   it("401 → auth", () => {
@@ -276,8 +286,9 @@ describe("classify_solo_error", () => {
   });
 
   it("4017 不会盖住既有的确定性错误码", () => {
-    // 回归保护:加上 4017 分支后,原有的 4001/401/429/5xx 语义不受影响。
-    expect(classify_solo_error(4001).kind).toBe("bad_request");
+    // 回归保护:加上 4017 分支后,其余确定性错误码语义不受影响。
+    // 4001 按 2026-12-05 用户定案已改为可切换的 rate_limit。
+    expect(classify_solo_error(4001).kind).toBe("rate_limit");
     expect(classify_solo_error(401).kind).toBe("auth");
     expect(classify_solo_error(429).kind).toBe("rate_limit");
     expect(classify_solo_error(503).kind).toBe("upstream");

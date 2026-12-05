@@ -110,6 +110,7 @@ import {
   parseBindingCommand,
   parseStoredNotifyTargets,
   renderNotifyTargets,
+  splitSessionRef,
 } from "./bot-notify-binding.js";
 import { renderMarkdownPages } from "./md-image.js";
 import {
@@ -1562,7 +1563,9 @@ export function apply(ctx: Context): void {
         }
 
         // /追问（task-102 C 项，用户 m25000 定案；task-115 用户 m21115 改名「投递」→「追问」）：
-        // 进入一次性追问模式。
+        // 用户 2026-12-05 定案：id 后跟正文也合法 —— 那句话立即作为追问内容转发，
+        // 本条消息自身即完成一次追问，**不进入「等下一条」模式**；只有 id 后什么都没有
+        // 才保留原一次性模式。两种回执分开，用户一眼能看出是哪一种。
         if (cmd.kind === "deliver") {
           if (ownerOpenId() === "" || !isOwner(actorId)) {
             commandReply(route, "⛔ 仅主人可操作");
@@ -1573,8 +1576,14 @@ export function apply(ctx: Context): void {
             commandReply(route, "⚠️ 未找到该完整 session id");
             return true;
           }
-          enterDeliverMode(routeKey, target);
-          commandReply(route, `📮 下一条消息将追问「${sessionLabelOf(target)}」（只转发，结果不自动回）`);
+          const rest = cmd.rest ?? "";
+          if (rest !== "") {
+            // 立即追问：复用宿主投递函数，不调用 enterDeliverMode（id 后内容即本条消息正文）。
+            deliverToSession(target, rest, frame);
+          } else {
+            enterDeliverMode(routeKey, target);
+            commandReply(route, `📮 下一条消息将追问「${sessionLabelOf(target)}」（只转发，结果不自动回）`);
+          }
           return true;
         }
 
@@ -1600,7 +1609,11 @@ export function apply(ctx: Context): void {
             commandReply(route, "⏳ 上一条总结还在生成，请稍后再试");
             return true;
           }
+          // 用户 2026-12-05 定案：/总结 id 前后任意空白 OK，但 id 后还有非空白文字仍报错。
+          // splitSessionRef 只剥紧邻 id 的空白/冒号：`rest === ""` 才继续（防误总结）；
+          // 绝不自行放宽到「id 后带话也总结」，想放宽必须先问 lead。
           const ref = cmd.ref.trim();
+          const summarySplit = splitSessionRef(ref);
           // 会话定位（task-66，用户 2026-12-03 21:59 定案 B 方案；lead 2026-12-03
           // 22:40 补充口径：**按「这条消息有没有引用」分流**）：
           // ① ref 是完整 id → 用它（行为不变）；
@@ -1616,7 +1629,11 @@ export function apply(ctx: Context): void {
           //    （旧「无引用回落绑定会话」的行为按 m21119 取消：猜错会话的代价远高于多问一句。）
           let sessionId = "";
           if (ref !== "") {
-            sessionId = exactSessionId(ref) ? ref : "";
+            // id 必须逐字完整存在；rest 非空 = id 后还有多余文字（非空白），严格报错。
+            sessionId =
+              summarySplit.id !== "" && summarySplit.rest === "" && exactSessionId(summarySplit.id)
+                ? summarySplit.id
+                : "";
             if (sessionId === "") {
               commandReply(route, "⚠️ 未找到该完整 session id");
               return true;

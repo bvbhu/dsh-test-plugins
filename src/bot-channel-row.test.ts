@@ -1297,9 +1297,11 @@ describe("#总结 引用定位：四种情形行为对照（task-66）", () => {
 	});
 
 	it("情形③ 优先级对照：ref id > 最近通知（task-115 m21119）", async () => {
-		// ref 显式 id 优先于「最近一条通知」。
+		// 用户 2026-12-05 定案后：#总结 的显式 id 也只认完整 uuid（短标识 `session-asone9`
+		// 不再是合法 id，避免前缀冒充），故此处改用真实 uuid 保持原「ref 优先」断言。
+		const uuid = "8cdfd4d8-9ca1-43a7-9be7-f1fa1cf24e0f";
 		const { f, restore } = await quoteReady([
-			{ id: "session-asone9", title: "asone9" },
+			{ id: uuid, title: "asone9" },
 			{ id: "session-2", title: "旧会话" },
 		]);
 		const pagesSpy = vi
@@ -1309,9 +1311,9 @@ describe("#总结 引用定位：四种情形行为对照（task-66）", () => {
 		f.channelFull.sendImage = imageSpy;
 		try {
 			rememberLastNoticeForTest("private:" + OPEN_USER, "session-2");
-			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "#总结 session-asone9", author: { user_openid: OPEN_USER } } });
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: `#总结 ${uuid}`, author: { user_openid: OPEN_USER } } });
 			await vi.waitFor(() => expect(imageSpy).toHaveBeenCalledTimes(1));
-			expect(readSessionSpy).toHaveBeenCalledWith("session-asone9");
+			expect(readSessionSpy).toHaveBeenCalledWith(uuid);
 			f.dispose();
 		} finally {
 			pagesSpy.mockRestore();
@@ -1336,7 +1338,9 @@ describe("#总结 引用定位：四种情形行为对照（task-66）", () => {
 	});
 
 	it("情形① ref 显式完整 id → 优先于引用（行为不变）", async () => {
-		const { f, restore } = await quoteReady([{ id: "session-asone9", title: "asone9" }]);
+		// 用户 2026-12-05 定案后短标识不再是合法 id，这里改用真实 uuid（原断言不变）。
+		const uuid = "8cdfd4d8-9ca1-43a7-9be7-f1fa1cf24e0f";
+		const { f, restore } = await quoteReady([{ id: uuid, title: "asone9" }]);
 		const pagesSpy = vi
 			.spyOn(await import("./md-image.js"), "renderMarkdownPages")
 			.mockResolvedValue([PNG]);
@@ -1348,13 +1352,13 @@ describe("#总结 引用定位：四种情形行为对照（task-66）", () => {
 				t: "C2C_MESSAGE_CREATE",
 				s: 2,
 				d: {
-					content: "#总结 session-asone9",
+					content: `#总结 ${uuid}`,
 					author: { user_openid: OPEN_USER },
 					msg_elements: [{ message_type: 103, msg_elements: [{ message_type: 0, content: "✅ 会话完成：as-one：别的标题" }] }],
 				},
 			});
 			await vi.waitFor(() => expect(imageSpy).toHaveBeenCalledTimes(1));
-			expect(readSessionSpy).toHaveBeenCalledWith("session-asone9");
+			expect(readSessionSpy).toHaveBeenCalledWith(uuid);
 			f.dispose();
 		} finally {
 			pagesSpy.mockRestore();
@@ -2038,18 +2042,20 @@ describe("task-102 B/C：/列表 会话列表与 /追问", () => {
 	});
 
 	it("/追问 <id> → 回执「下一条消息将追问…」，下一条消息转进该会话（结果不自动回）", async () => {
-		// 追问需要宿主 agents 服务：注入一个记录 steer 的假 agent。
+		// 用户 2026-12-05 定案后：只有完整 uuid 是合法 id（短标识 `session-a` 会被拒）；
+		// 此处改用真实 uuid，原「进模式 + 下一条消息转进」断言完全保留。
+		const uuid = "8cdfd4d8-9ca1-43a7-9be7-f1fa1cf24e0f";
 		const steered: unknown[] = [];
-		const { f, restore } = await quoteReady([{ id: "session-a", title: "甲" }], {
+		const { f, restore } = await quoteReady([{ id: uuid, title: "甲" }], {
 			extraServices: {
 				agents: {
 					get: (id: string) =>
-						id === "session-a" ? { steer: (m: unknown) => steered.push(m) } : undefined,
+						id === uuid ? { steer: (m: unknown) => steered.push(m) } : undefined,
 				},
 			},
 		});
 		try {
-			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/追问 session-a", author: { user_openid: OPEN_USER } } });
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: `/追问 ${uuid}`, author: { user_openid: OPEN_USER } } });
 			await vi.waitFor(() => expect(f.sent.length).toBe(1));
 			expect(f.sent[0]!.text).toContain("下一条消息将追问");
 			expect(f.sent[0]!.text).toContain("甲");
@@ -2069,9 +2075,11 @@ describe("task-102 B/C：/列表 会话列表与 /追问", () => {
 	});
 
 	it("/追问 目标会话没打开 → 明确报错（不静默丢弃）", async () => {
-		const { f, restore } = await quoteReady([{ id: "session-a", title: "甲" }]);
+		// 同上：合法 id 必须是完整 uuid。
+		const uuid = "8cdfd4d8-9ca1-43a7-9be7-f1fa1cf24e0f";
+		const { f, restore } = await quoteReady([{ id: uuid, title: "甲" }]);
 		try {
-			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/追问 session-a", author: { user_openid: OPEN_USER } } });
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: `/追问 ${uuid}`, author: { user_openid: OPEN_USER } } });
 			await vi.waitFor(() => expect(f.sent.length).toBe(1));
 			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "帮我看看", author: { user_openid: OPEN_USER } } });
 			await vi.waitFor(() => expect(f.sent.length).toBe(2));
@@ -2095,6 +2103,203 @@ describe("task-102 B/C：/列表 会话列表与 /追问", () => {
 		} finally {
 			f.dispose();
 			restore();
+		}
+	});
+
+	// -------------------------------------------------------------------------
+	// 用户 2026-12-05 定案：`/追问 <id> 后面的话` 也合法 —— 那句话立即作为追问内容
+	// 转发进目标会话，本条消息自身即完成一次追问，**不进入「等下一条」模式**。
+	// -------------------------------------------------------------------------
+	it("/追问 <id> 正文 → 立即追问（不进「等下一条」模式，回执区分两种）", async () => {
+		resetReplyStateForTest();
+		// 完整复现用户 2026-12-05 报的调用方式：`/追问 session-<uuid> 后面的话`。
+		// 合法 id 只认 session-<uuid> / 裸 <uuid>；exactSessionId 仍逐字全等校验。
+		const uuid = "8cdfd4d8-9ca1-43a7-9be7-f1fa1cf24e0f";
+		const sessionId = `session-${uuid}`;
+		const steered: unknown[] = [];
+		const { f, restore } = await quoteReady([{ id: sessionId, title: "甲" }], {
+			extraServices: {
+				agents: {
+					get: (id: string) =>
+						id === sessionId ? { steer: (m: unknown) => steered.push(m) } : undefined,
+				},
+			},
+		});
+		try {
+			f.sock.message({
+				op: 0,
+				t: "C2C_MESSAGE_CREATE",
+				s: 2,
+				d: {
+					content: `/追问 ${sessionId} 我已重启，测试子代理，然后处理trae`,
+					author: { user_openid: OPEN_USER },
+				},
+			});
+			await vi.waitFor(() => expect(f.sent.length).toBe(1));
+			expect(f.sent[0]!.text).toContain("已追问");
+			expect(f.sent[0]!.text).toContain("甲");
+			expect(f.sent[0]!.text).not.toContain("下一条消息将追问");
+			// 本条消息里的正文直接进了目标会话，不改写用户的话。
+			expect(steered).toHaveLength(1);
+			expect(JSON.stringify(steered[0])).toContain("我已重启，测试子代理，然后处理trae");
+			// 关键：没有进入等下一条模式 —— 下一条普通消息照常进 LLM。
+			f.sock.message({
+				op: 0,
+				t: "C2C_MESSAGE_CREATE",
+				s: 2,
+				d: { content: "下一条普通消息", author: { user_openid: OPEN_USER } },
+			});
+			await vi.waitFor(() =>
+				expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(1),
+			);
+			expect(steered).toHaveLength(1);
+		} finally {
+			f.dispose();
+			restore();
+			resetReplyStateForTest();
+		}
+	});
+
+	it("/追问 <裸 uuid> 正文 也立即追问（裸 uuid 同样识别）", async () => {
+		resetReplyStateForTest();
+		const uuid = "8cdfd4d8-9ca1-43a7-9be7-f1fa1cf24e0f";
+		const steered: unknown[] = [];
+		const { f, restore } = await quoteReady([{ id: uuid, title: "裸UUID会话" }], {
+			extraServices: {
+				agents: {
+					get: (id: string) =>
+						id === uuid ? { steer: (m: unknown) => steered.push(m) } : undefined,
+				},
+			},
+		});
+		try {
+			f.sock.message({
+				op: 0,
+				t: "C2C_MESSAGE_CREATE",
+				s: 2,
+				d: { content: `/追问 ${uuid} 继续`, author: { user_openid: OPEN_USER } },
+			});
+			await vi.waitFor(() => expect(f.sent.length).toBe(1));
+			expect(f.sent[0]!.text).toContain("已追问");
+			expect(steered).toHaveLength(1);
+			expect(JSON.stringify(steered[0])).toContain("继续");
+		} finally {
+			f.dispose();
+			restore();
+			resetReplyStateForTest();
+		}
+	});
+
+	it("/追问 <id>。 → 标点是正文，立即追问（不进模式、不吞下一条）", async () => {
+		resetReplyStateForTest();
+		const uuid = "8cdfd4d8-9ca1-43a7-9be7-f1fa1cf24e0f";
+		const steered: unknown[] = [];
+		const { f, restore } = await quoteReady([{ id: uuid, title: "甲" }], {
+			extraServices: {
+				agents: {
+					get: (id: string) =>
+						id === uuid ? { steer: (m: unknown) => steered.push(m) } : undefined,
+				},
+			},
+		});
+		try {
+			f.sock.message({
+				op: 0,
+				t: "C2C_MESSAGE_CREATE",
+				s: 2,
+				d: { content: `/追问 ${uuid}。`, author: { user_openid: OPEN_USER } },
+			});
+			await vi.waitFor(() => expect(f.sent.length).toBe(1));
+			expect(f.sent[0]!.text).toContain("已追问");
+			expect(steered).toHaveLength(1);
+			expect(JSON.stringify(steered[0])).toContain("。");
+			f.sock.message({
+				op: 0,
+				t: "C2C_MESSAGE_CREATE",
+				s: 2,
+				d: { content: "下一条普通消息", author: { user_openid: OPEN_USER } },
+			});
+			await vi.waitFor(() =>
+				expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(1),
+			);
+		} finally {
+			f.dispose();
+			restore();
+			resetReplyStateForTest();
+		}
+	});
+
+	it("/追问 <不存在但相近的 id> 正文 → 仍报原文案（exactSessionId 全等校验）", async () => {
+		resetReplyStateForTest();
+		const uuid = "8cdfd4d8-9ca1-43a7-9be7-f1fa1cf24e0f";
+		const { f, restore } = await quoteReady([{ id: uuid, title: "甲" }]);
+		try {
+			// 只差最后一位：前缀相近也绝不能冒充存在的会话。
+			const near = "8cdfd4d8-9ca1-43a7-9be7-f1fa1cf24e0e";
+			f.sock.message({
+				op: 0,
+				t: "C2C_MESSAGE_CREATE",
+				s: 2,
+				d: { content: `/追问 ${near} 正文`, author: { user_openid: OPEN_USER } },
+			});
+			await vi.waitFor(() => expect(f.sent.length).toBe(1));
+			expect(f.sent[0]!.text).toContain("未找到该完整 session id");
+			expect(readSessionSpy.mock.calls).toHaveLength(0);
+		} finally {
+			f.dispose();
+			restore();
+			resetReplyStateForTest();
+		}
+	});
+
+	// 用户 2026-12-05 定案：/总结 id 前后任意空白 OK；id 后还有非空白文字仍报错
+	// （严格防误总结，想放宽必须先问 lead —— 这里不自行放宽）。
+	it("/总结 <id>   前后空白 → 通过（id 逐字完整存在）", async () => {
+		resetReplyStateForTest();
+		const uuid = "8cdfd4d8-9ca1-43a7-9be7-f1fa1cf24e0f";
+		const { f, restore } = await quoteReady([{ id: uuid, title: "甲" }]);
+		const imageSpy = vi.fn(async () => ({ messageId: "img-1" }));
+		f.channelFull.sendImage = imageSpy;
+		const pagesSpy = vi
+			.spyOn(await import("./md-image.js"), "renderMarkdownPages")
+			.mockResolvedValue([new Uint8Array([0x89, 0x50, 0x4e, 0x47])]);
+		try {
+			f.sock.message({
+				op: 0,
+				t: "C2C_MESSAGE_CREATE",
+				s: 2,
+				// 裸 uuid 前后都带空白；parseBindingCommand 内部已 trim 前导，尾部空白由 splitSessionRef 吞掉。
+				d: { content: `/总结　${uuid}   `, author: { user_openid: OPEN_USER } },
+			});
+			await vi.waitFor(() => expect(imageSpy).toHaveBeenCalledTimes(1));
+			expect(readSessionSpy.mock.calls).toHaveLength(1);
+			expect(readSessionSpy.mock.calls[0]![0]).toBe(uuid);
+		} finally {
+			pagesSpy.mockRestore();
+			f.dispose();
+			restore();
+			resetReplyStateForTest();
+		}
+	});
+
+	it("/总结 <id> 多余文字 → 报错（严格防误总结，不放宽）", async () => {
+		resetReplyStateForTest();
+		const uuid = "8cdfd4d8-9ca1-43a7-9be7-f1fa1cf24e0f";
+		const { f, restore } = await quoteReady([{ id: uuid, title: "甲" }]);
+		try {
+			f.sock.message({
+				op: 0,
+				t: "C2C_MESSAGE_CREATE",
+				s: 2,
+				d: { content: `/总结 ${uuid} 顺便看看别的`, author: { user_openid: OPEN_USER } },
+			});
+			await vi.waitFor(() => expect(f.sent.length).toBe(1));
+			expect(f.sent[0]!.text).toContain("未找到该完整 session id");
+			expect(readSessionSpy.mock.calls).toHaveLength(0);
+		} finally {
+			f.dispose();
+			restore();
+			resetReplyStateForTest();
 		}
 	});
 });

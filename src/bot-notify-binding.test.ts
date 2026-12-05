@@ -7,6 +7,7 @@ import {
   renderNotifyTargets,
   resolveNotifyOpenId,
   resolveNotifyRoutes,
+  splitSessionRef,
 } from "./bot-notify-binding.js";
 
 describe("/通知 指令解析（用户 m20822 定案：通知目标彻底解耦）", () => {
@@ -61,17 +62,42 @@ describe("task-115：/列表 与 /追问 指令解析（只认带 `/` 的写法�
   });
 
   it("/追问 <sessionId> 解析出 sessionRef（`/投递` / `/deliver` / `/send` 均不再接受）", () => {
-    expect(parseBindingCommand("/追问 session-1")).toEqual({ kind: "deliver", sessionRef: "session-1" });
-    expect(parseBindingCommand("/追问：session-1")).toEqual({ kind: "deliver", sessionRef: "session-1" });
-    expect(parseBindingCommand("／追问　session-1")).toEqual({ kind: "deliver", sessionRef: "session-1" });
-    expect(parseBindingCommand("#追问 session-1")).toEqual({ kind: "deliver", sessionRef: "session-1" });
+    // 用户 2026-12-05 定案后：只有完整 uuid（可带 session- 前缀）才算合法 id，
+    // `session-1` 这种短标识会被 splitSessionRef 判为非法 → id 空串，由调用方报「未找到」。
+    const uuid = "8cdfd4d8-9ca1-43a7-9be7-f1fa1cf24e0f";
+    expect(parseBindingCommand(`/追问 ${uuid}`)).toEqual({ kind: "deliver", sessionRef: uuid, rest: "" });
+    expect(parseBindingCommand(`/追问：session-${uuid}`)).toEqual({ kind: "deliver", sessionRef: `session-${uuid}`, rest: "" });
+    expect(parseBindingCommand(`／追问　${uuid}`)).toEqual({ kind: "deliver", sessionRef: uuid, rest: "" });
+    expect(parseBindingCommand(`#追问 session-${uuid}`)).toEqual({ kind: "deliver", sessionRef: `session-${uuid}`, rest: "" });
+    expect(parseBindingCommand("/追问 session-1")).toEqual({ kind: "deliver", sessionRef: "", rest: "session-1" });
     // 不带参 → 回用法提示（由调用方回「未找到该完整 session id」）。
-    expect(parseBindingCommand("/追问")).toEqual({ kind: "deliver", sessionRef: "" });
+    expect(parseBindingCommand("/追问")).toEqual({ kind: "deliver", sessionRef: "", rest: "" });
     // 旧词全部下线（用户 m21115 定案：两套文案并存只会让人以为坏了）。
     expect(parseBindingCommand("/投递 session-1")).toEqual({ kind: "none" });
     expect(parseBindingCommand("/deliver session-1")).toEqual({ kind: "none" });
     expect(parseBindingCommand("/send session-1")).toEqual({ kind: "none" });
     expect(parseBindingCommand("/投递")).toEqual({ kind: "none" });
+  });
+
+  it("用户 2026-12-05 定案：id 后跟内容也合法，切出 rest 原样保留（不改写用户的话）", () => {
+    const id = "session-8cdfd4d8-9ca1-43a7-9be7-f1fa1cf24e0f";
+    expect(parseBindingCommand(`/追问 ${id} 我已重启，测试子代理，然后处理trae`)).toEqual({
+      kind: "deliver",
+      sessionRef: id,
+      rest: "我已重启，测试子代理，然后处理trae",
+    });
+    // 紧邻 id 的空白/冒号全部剥掉，之后原文保留（含末尾标点与全角空格）。
+    expect(parseBindingCommand(`/追问 ${id}：  继续　看看`)).toEqual({
+      kind: "deliver",
+      sessionRef: id,
+      rest: "继续　看看",
+    });
+    // 裸 uuid 同样识别。
+    expect(parseBindingCommand(`/追问 8cdfd4d8-9ca1-43a7-9be7-f1fa1cf24e0f 后续`)).toEqual({
+      kind: "deliver",
+      sessionRef: "8cdfd4d8-9ca1-43a7-9be7-f1fa1cf24e0f",
+      rest: "后续",
+    });
   });
 
   it("无斜杠写法一律不识别（m21123）：普通聊天不能被当成指令吞掉", () => {
@@ -281,5 +307,34 @@ describe("群不作为通知目标（2026-12-04 定案）", () => {
         { kind: "private", id: "owner-openid" },
       ]),
     ).toBe(JSON.stringify([{ kind: "private", id: "owner-openid" }]));
+  });
+});
+
+/**
+ * 用户 2026-12-05 定案：id 后跟内容也合法 —— 切分必须把 id 和「剩余正文」分开，
+ * 不能再把整串当 id 做全等比对（那是 `/追问 <id> 后面的话` 失配的根因）。
+ */
+describe("splitSessionRef（用户 2026-12-05 定案：id 后跟内容也合法）", () => {
+  const UUID = "8cdfd4d8-9ca1-43a7-9be7-f1fa1cf24e0f";
+
+  it("识别 session-<uuid> 与裸 <uuid>，id 后紧邻的空白/冒号剥掉，其余原样保留", () => {
+    expect(splitSessionRef(`session-${UUID}`)).toEqual({ id: `session-${UUID}`, rest: "" });
+    expect(splitSessionRef(UUID)).toEqual({ id: UUID, rest: "" });
+    expect(splitSessionRef(`  session-${UUID}  `)).toEqual({ id: `session-${UUID}`, rest: "" });
+    expect(splitSessionRef(`session-${UUID}：  `)).toEqual({ id: `session-${UUID}`, rest: "" });
+    expect(splitSessionRef(`session-${UUID} 我已重启，测试子代理，然后处理trae`)).toEqual({
+      id: `session-${UUID}`,
+      rest: "我已重启，测试子代理，然后处理trae",
+    });
+    // 用户的话里末尾标点保留，不改写。
+    expect(splitSessionRef(`${UUID}。`)).toEqual({ id: UUID, rest: "。" });
+  });
+
+  it("非法/前缀相近 id 一律不识别（rest 返回原文，交给调用方报错）", () => {
+    expect(splitSessionRef("session-1")).toEqual({ id: "", rest: "session-1" });
+    expect(splitSessionRef("session-8cdfd4d8")).toEqual({ id: "", rest: "session-8cdfd4d8" });
+    expect(splitSessionRef(`${UUID}x`)).toEqual({ id: "", rest: `${UUID}x` });
+    expect(splitSessionRef(`session-${UUID}_suffix`)).toEqual({ id: "", rest: `session-${UUID}_suffix` });
+    expect(splitSessionRef("")).toEqual({ id: "", rest: "" });
   });
 });
