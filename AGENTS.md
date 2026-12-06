@@ -56,7 +56,7 @@
 - **复用**：先 `list_agents` 查角色 → 在则 `send_message` → 不在才建；同一角色反复建 fresh 实例是正常的，同职责开新名字不是。
 - **六项交接包**（prompt 只带这些，不转全文）：①任务文件路径（自己读）②仓库路径 `D:\projects\as-one` ③当前分支/HEAD ④硬约束 ⑤回执要求 ⑥writeScopes（本任务允许写的路径）。
 - **任务板**：`team_task_list` → `team_task_get` 取 revision → `team_task_update` 用 CAS（claim/complete 都带 `expected_revision`）；写作用域重叠时按任务依赖串行。
-- **清理归档**：DSH 是否提供删除/归档 agent 的能力**尚未验证，需在新会话用 `dsh-doc` 核对**；在确认前，一次性代理的处置写在 `docs/handoff.md` 的台账里（标 stale + 不再复用），不要臆造删除操作。
+- **清理归档**：用户 m25637 定案，**DSH 没有 agent 删除/归档 API**；一次性代理只做台账登记（标 stale + 不再复用），**不要找删除操作**，也不要声称某个代理已删。
 - **落盘分层**：规则进 `AGENTS.md`；细节、任务卡与台账进 `docs/`（不入库）；只改文档的轮次不需要 `build`。
 
 ## 测试纪律
