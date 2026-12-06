@@ -55,6 +55,7 @@ import {
   minimaxSigninStatus,
 } from "@as-one/core/src/connectors/minimax-signin.js";
 import { minimaxAccountFor } from "./minimax-renew.js";
+import { expiresAtSecOfMs } from "./adopt-fields.js";
 import {
   CODEARTS_IDE_CONFLICT_CODE,
   codeartsIdeCheckin,
@@ -478,11 +479,22 @@ export function createChannelsDomain(
           acc.extra && typeof acc.extra === "object" && typeof acc.extra.refresh_token === "string"
             ? acc.extra.refresh_token
             : undefined;
+        // ⚠️ 到期时间也必须显式写回（2026-12-06 修）：
+        // `CredentialInput` 的语义是「给了就覆盖、没给就保留原值」，所以旧实现不传
+        // `expiresAt` 时，陈旧列值会**一直留着**。而 `expiresAtOf()` 是**列优先**
+        // （`core/config/credentials.ts:181`），列值一旦比真实到期晚，就盖住了真相：
+        // `needsRefresh()` 恒 false → 自动续期永不触发 → 账号被上游提前吊销后只能
+        // 等用户撞 401（本次 bvbhu 实例：列写 12-15、真实 token 12-06 已过期）。
+        // 口径与 `adopt-fields.ts` 一致：discover 给毫秒，vault 要**秒**。
+        // （共用 `expiresAtSecOfMs`，避免两条采纳路径各写一份折算逻辑。）
+        const expiresAtSec = expiresAtSecOfMs(acc.token_expires_at_ms);
         await ctx.vault.put({
           provider: "trae",
           username: match.username,
           secret: acc.token,
           ...(refreshToken !== undefined ? { refreshSecret: refreshToken } : {}),
+          // 拿不到到期时间时**不传**（保留库里原值），而不是写 null 清空。
+          ...(expiresAtSec !== undefined ? { expiresAt: expiresAtSec } : {}),
           raw,
         });
         adopted += 1;

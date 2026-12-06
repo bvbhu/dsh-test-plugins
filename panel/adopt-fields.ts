@@ -60,11 +60,25 @@ export function adoptVaultFields(opts: {
     raw[k] = v;
   }
   // 到期时间：discover 给的是毫秒（`token_expires_at_ms`），vault 要秒。
-  const ms = extra["token_expires_at_ms"];
-  const expiresAt =
-    typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? ms / 1000 : undefined;
+  const expiresAt = expiresAtSecOfMs(extra["token_expires_at_ms"]);
   // refresh token 走 `refresh_secret` 列：`vault.shouldRefresh` 与面板的
   // `refreshOne` 都只认这一列，raw 里留一份不够（它们不会去读 raw）。
   const refreshSecret = nonEmptyString(extra["refresh_token"]);
   return { raw, expiresAt, refreshSecret };
+}
+
+/**
+ * discover 的 `token_expires_at_ms`（毫秒）→ vault 需要的 epoch **秒**。
+ *
+ * 抽成公共函数是为了「只保留一份实现」：自动采纳（`channels.ts` 的
+ * `autoAdoptTrae`）与手动采纳（{@link adoptVaultFields}）都必须按同一口径折算，
+ * 否则一条路径写了 `expires_at` 列、另一条不写，列里就会留下陈旧值。
+ *
+ * @returns 秒；`<= 0` / 非数字 / 缺失 → `undefined`（调用方据此「不覆盖」而不是清空）
+ */
+export function expiresAtSecOfMs(ms: unknown): number | undefined {
+  // 只认 number：discover 读的是 JSON，`token_expires_at_ms` 天然是数字；
+  // 字符串形态按既有口径算「非法」（见 adopt-fields.test.ts 的断言），
+  // 不做隐式转换 —— 免得把「没解析出来的脏值」当成了有效到期时间。
+  return typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? ms / 1000 : undefined;
 }

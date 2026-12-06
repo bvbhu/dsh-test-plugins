@@ -10,7 +10,7 @@
  */
 import { describe, expect, it } from "vitest";
 
-import { adoptVaultFields } from "./adopt-fields.js";
+import { adoptVaultFields, expiresAtSecOfMs } from "./adopt-fields.js";
 
 /** 2026-11-09T21:00:00+08:00 的 epoch 秒。 */
 const NOW_SEC = 1794248400;
@@ -88,5 +88,35 @@ describe("adoptVaultFields", () => {
     // 空白/缺失 → undefined（保留库里原值）
     expect(adoptVaultFields({ nowSec: NOW_SEC, extra: { refresh_token: "   " } }).refreshSecret).toBeUndefined();
     expect(adoptVaultFields({ nowSec: NOW_SEC }).refreshSecret).toBeUndefined();
+  });
+});
+
+describe("expiresAtSecOfMs（自动采纳与手动采纳共用同一折算）", () => {
+  it("毫秒 → 秒", () => {
+    expect(expiresAtSecOfMs(1796522700249)).toBe(1796522700.249);
+  });
+
+  it("数字字符串不认（与 adoptVaultFields 既有口径一致：只有 number 才有效）", () => {
+    expect(expiresAtSecOfMs("1796522700249")).toBeUndefined();
+  });
+
+  it("缺失 / 0 / 负数 / 非数字 → undefined（调用方据此「不覆盖」而不是清空）", () => {
+    expect(expiresAtSecOfMs(undefined)).toBeUndefined();
+    expect(expiresAtSecOfMs(null)).toBeUndefined();
+    expect(expiresAtSecOfMs(0)).toBeUndefined();
+    expect(expiresAtSecOfMs(-1)).toBeUndefined();
+    expect(expiresAtSecOfMs("abc")).toBeUndefined();
+  });
+
+  it("回归：自动采纳必须写 expires_at 列（否则列优先会把真相盖住）", async () => {
+    // 这条锁的是 2026-12-06 的实测事故：autoAdoptTrae 不传 expiresAt →
+    // 陈旧列值（12-15）保留，而真实 token 12-06 已过期 → needsRefresh 恒 false →
+    // 账号被上游提前吊销后无法自愈，只能等用户撞 401。
+    // 用源码断言的方式钉住「自动采纳路径确实调用了这个折算并传了 expiresAt」。
+    const { readFileSync } = await import("node:fs");
+    const src = readFileSync(new URL("./channels.ts", import.meta.url), "utf8");
+    const block = src.slice(src.indexOf("const autoAdoptTrae"));
+    expect(block).toContain("expiresAtSecOfMs(acc.token_expires_at_ms)");
+    expect(block).toContain("expiresAt: expiresAtSec");
   });
 });
