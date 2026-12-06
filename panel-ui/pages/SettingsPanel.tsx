@@ -3162,8 +3162,9 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
             {activeTab === "yunzai" ? (
               botData ? (
                 <div className="settings-body bot-settings">
+                  {/* 2026-12-06 用户定案：不再加卡片级 <h2>「yunzai 机器人」。
+                      子卡自带同名标题 + 「已配置」胶囊，两层同名会重复显示。 */}
                   <section id="bot-yunzai-account" className="card setting-card">
-                    <div className="card-head"><h2>yunzai 机器人</h2></div>
                     <div className="robot-accounts">
                       <div className="robot-account-card">
                         <div className="robot-account-head">
