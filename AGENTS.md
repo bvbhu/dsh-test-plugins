@@ -49,11 +49,10 @@
 
 ## 测试纪律
 
-- 测试文件与被测文件**就近放置**：`src/**/*.test.ts`、`core/**/*.test.ts`、`panel/**/*.test.ts`，跨模块装配测试放 `test/**/*.test.ts`。
-- 单元测试一律 `environment: "node"`，**不发真实网络**。用临时目录建库（`mkdtempSync`），凭据表里放 dummy secret；base_url 用 `http://127.0.0.1:9`（不可达端口），保证不真正连接上游。
+- 测试位置由 `pnpm check:hygiene` 强制（就近放置、不许散落）；行隔离由 `test/arch.test.ts` 强制；安装源由 `check:install-source` 强制。
+- 单元测试一律 `environment: "node"`，**不发真实网络**。用临时目录建库（`mkdtempSync`），凭据表里放 dummy secret；base_url 用 `http://127.0.0.1:9`（不可达端口）。
 - 改逻辑必须补或更新测试；**不要为了让测试通过而削弱断言或删失败用例**。
-- `test/arch.test.ts` 是行隔离的静态扫描，改 `src/` 行结构时必须保持它绿。
-- 提交前跑 `pnpm verify`。构建/加载类改动，额外确认 `lib/` 产物与独立加载验证。
+- 提交前跑 `pnpm verify`（现在包含卫生检查）。
 
 ## 代码风格
 
@@ -70,18 +69,12 @@
 
 ### 构建失败护栏（用户 m26000 定案）
 
-为什么要单列：`scripts/bundle-host.mjs` 是**先清 `lib/`、再跑 esbuild**（`scripts/bundle-host.mjs:54-59`，
-只保留 `client.js` / `client.js.map` / `index.d.ts` / `client.d.ts`）。所以**build 中途失败 = `lib/` 当场只剩这几件**，
-而 `lib/` 已纳入版本控制、正是安装端真正加载的产物 —— 此时提交或安装，安装态直接崩。
-2026-12-04 实测发生过：首次 build 因两个已删源文件的 entry 没清理而失败，`lib/` 只剩 4 个文件，
-靠 `git checkout -- lib` 还原了 78 个。
+`scripts/bundle-host.mjs` 是**先清 `lib/`、再跑 esbuild**，所以 build 中途失败 = `lib/` 当场只剩 4 件，此时提交/安装安装态直接崩（2026-12-04 真实事故，靠 `git checkout -- lib` 从 4 个还原回 78 个）。
 
-- **build 前**先记基线：`git status --porcelain -- lib` 应为空；不为空说明动手前就有未提交产物，先弄清楚来源。
-- **build 失败后立即** `git checkout -- lib` 还原，**不要**带着残缺 `lib/` 继续任何后续操作（包括 install、打包、再 build）。
-- **提交/安装前核对 `lib/` 变更**：`git diff --cached --name-only` 里 `lib/` 的每一项都应是本次的预期产物；
-  **绝不允许出现「`lib/` 只剩少数文件」的形态**（那是 build 失败的残留）；被删除的产物只能对应本次真正删掉的源文件。
-- **不改 `bundle-host.mjs` 去做「先构建到临时目录再替换」**：用户不要求，且 `lib/` 在版本控制下，
-  一次核对（`git status` 一眼可见）的成本远低于改构建脚本引入的风险。
+**`pnpm check:hygiene` 已强制这条**：`lib/` 少于 70 个文件或缺少 `client.js` / `client.js.map` 就报错。所以只剩两条判断留给文字：
+
+- **build 失败后立即** `git checkout -- lib` 还原，不要带着残缺 `lib/` 继续 install / 打包 / 再 build。
+- **不改 `bundle-host.mjs` 去做「先构建到临时目录再替换」**：用户不要求，且 `lib/` 在版本控制下，`git status` 一眼可见的成本远低于改构建脚本引入的风险。
 
 ## 边界
 
