@@ -431,6 +431,9 @@ export function createPanelHost(rt: AsOneRuntime, options: PanelHostOptions = {}
     },
     accountOverlay: rt.accountOverlay,
     setAccountEnabled: rt.setAccountEnabled,
+    // 渠道开关只认 DSH 子组件的 live 值（2026-12-06 用户定案：不做 setting 镜像）。
+    // 行没装载 = 渠道关闭 → 渠道页据此不渲染该卡（修 qoder 关了还显示）。
+    isChannelEnabled: rt.isChannelEnabled,
     dataDir: rt.dataDir,
     dbPath: rt.dbPath,
     secretPresence: rt.secretPresence,

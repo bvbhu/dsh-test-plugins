@@ -5,12 +5,14 @@
  * 见 docs/plugin-bundle-plan.md),而网关核心行与六个渠道行都要按类型取用
  * 这个服务。类型模块不是行,`import type` 在构建期即被擦除。
  *
- * 语义(2026-11-27 用户 m11109 定案:每个渠道注册成子组件,可单独关闭):
+ * 语义(2026-11-27 用户 m11109 定案:每个渠道注册成子组件,可单独关闭;
+ * 2026-12-06 用户定案:开关**就是**子组件本身,不做 setting 镜像):
  * - 一行 = 一个渠道 = 一个 patch 行 = DSH 设置页一个 `enabled` 开关;
  * - 行 provide `asOneChannel<Provider>` 服务,live 值由 schemastery Volatile
  *   引用承载,设置页写入后**无需重启**即变;
- * - 网关核心的 `LiveChannelOverlay` 优先读 live 服务,行缺席(被禁用/未装载)
- *   时回退 `setting` 表的 `channel.enabled.<provider>` 镜像,再回退缺省启用。
+ * - 网关核心经 `runtime.setChannelLive` 记下这个服务的 `enabled`,选路/清单/容量
+ *   只认它。**行未装载(被关掉 / 未装上)= 该渠道关闭** —— 不存在「回退 setting
+ *   表镜像」这层(旧的 `channel.enabled.<provider>` 镜像已废弃,不读不写)。
  */
 
 /** 单个渠道的总开关服务(六个渠道各一个,名见 {@link channelServiceName})。 */

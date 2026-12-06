@@ -37,6 +37,7 @@ import {
   formatCheckinCredit,
 } from "@as-one/panel/src/checkin-chip-format.js";
 import ChannelPage from "./ChannelPage";
+import { isChannelCardVisible } from "./channel-card-visibility";
 /* Qoder 独立页已移除(2026-11-15):五个渠道统一走 ChannelPage。 */
 import SenseNovaPage from "./SenseNovaPage";
 
@@ -323,12 +324,9 @@ export default function ChannelsPage(): React.JSX.Element {
   );
 
   /**
-   * **只显示「配了凭据」的渠道**(2026-11-13 用户定案)。
-   *
-   * 凭据一律由 Agent 直接写 `credential` 表(面板不提供任何可见入口),
-   * 所以「一个凭据都没有的渠道」对用户**不存在** —— 摆一张空卡只会让人
-   * 以为是故障。判据用 `card.accounts.length > 0`(那是凭据列表,不是额度缓存),
-   * 与签到 chip 的 `accounts > 0` 同一口径。
+   * **只显示「开着且配了凭据」的渠道**(判据见 `channel-card-visibility.ts`,
+   * 那里有「为什么必须是这两个条件」的历史依据:开关 = DSH 子组件行,
+   * qoder 关掉还显示就是只看账号数没看开关)。
    *
    * ⚠️ 首帧 `ov` 还没到时 `cardById` 是空的 —— 此时**先不渲染任何卡**
    * (宁可短暂空白,也不要闪出 5 张空卡再消失)。
@@ -338,10 +336,7 @@ export default function ChannelsPage(): React.JSX.Element {
     () =>
       ov === null
         ? []
-        : CARDS.filter((spec) => {
-            const card = cardById.get(spec.provider);
-            return card !== undefined && card.accounts.length > 0;
-          }),
+        : CARDS.filter((spec) => isChannelCardVisible(cardById.get(spec.provider))),
     [ov, cardById],
   );
 
@@ -383,9 +378,10 @@ export default function ChannelsPage(): React.JSX.Element {
 
       {ov !== null && visibleCards.length === 0 ? (
         // 全部渠道都没凭据:如实说明「没有渠道」而不是摆一堆空卡。
-        // 凭据由 Agent 写入数据库,所以这句话对用户是可执行的指引。
+        // 凭据由 Agent 写入数据库、渠道开关由 DSH 子组件行承载,两句话都是可执行的指引。
         <p className="chx-empty hint na">
-          还没有任何渠道 —— 凭据配置由 Agent 直接写入数据库,配置后这里会自动出现对应渠道。
+          还没有任何开启的渠道 —— 凭据由 Agent 直接写入数据库;渠道本身由对应的
+          DSH 子组件(插件列表里的「渠道」行)开着才会显示。配置/开启后这里会自动出现。
         </p>
       ) : null}
 

@@ -6,9 +6,13 @@
  * 为什么要工厂而不是六份复制:六个行的**生命周期完全同构** ——
  * ① provide `asOneChannel<Provider>` live 服务(设置页写 schemastery
  *    Volatile,`.get()` 即当前值,**免重启**);
- * ② 向 `asOneCore.runtime` 登记 live 源(行 → core 单向,R1 规则允许);
- * ③ 把 live 值镜像进 `setting` 表(`channel.enabled.<provider>`),
- *    供同 bundle 的其他实例/行回退读取,并跨进程一致。
+ * ② 向 `asOneCore.runtime` 登记 live 源(行 → core 单向,R1 规则允许)。
+ *
+ * ⚠️ 2026-12-06 用户定案（原话：「明确设计，子组件开关不是设置项，就是 DSH 的
+ * 子组件」「所以就别做镜像」）：**开关的唯一真源就是这个子组件本身** ——
+ * 行未装载（用户在插件列表里关掉 / 没装上）= 该渠道关闭。所以这里**不再**把
+ * live 值镜像进 `setting` 表的 `channel.enabled.<provider>`（那是旧的第二真源，
+ * 会与 DSH 行状态打架：行已关、镜像还是 `1`，渠道页就把已关渠道又显示出来）。
  *
  * 工厂模块不是行,不参与 arch.test.ts 的 R1(行间零互 import)约束 ——
  * 六个行文件各自 `import { defineChannelRow } from "./channel-row-factory.js"`。
@@ -45,9 +49,6 @@ export interface ChannelRowDefinition {
   apply(ctx: Context, config: ChannelRowConfig): void;
 }
 
-/** 镜像写入节流间隔:live 值漂移后最长 1s 落库(免重启语义下 db 只是镜像)。 */
-const CHANNEL_MIRROR_INTERVAL_MS = 1_000;
-
 /**
  * 构造一个渠道行定义。
  *
@@ -56,7 +57,6 @@ const CHANNEL_MIRROR_INTERVAL_MS = 1_000;
  */
 export function defineChannelRow(provider: string, label: string): ChannelRowDefinition {
   const serviceName = `asOneChannel${provider[0]!.toUpperCase()}${provider.slice(1)}`;
-  const settingKey = `channel.enabled.${provider}`;
 
   /** 读 live 开关(任何异常回退启用 —— 配置 bug 不许拖垮行)。 */
   const readEnabled = (config: ChannelRowConfig): boolean => {
@@ -79,39 +79,17 @@ export function defineChannelRow(provider: string, label: string): ChannelRowDef
     };
     ctx.provide(serviceName, service);
 
-    // ② 登记 live 源给 core runtime(网关选路过滤的第一优先源)。
+    // ② 登记 live 源给 core runtime(网关选路过滤的**唯一**依据)。
     const core = (ctx as unknown as { get(name: string): unknown }).get("asOneCore") as
       | { runtime?: { setChannelLive?: (provider: string, live: unknown) => void } }
       | undefined;
     core?.runtime?.setChannelLive?.(provider, service);
 
-    // ③ setting 表镜像:跨实例/跨进程一致(其他实例的 LiveChannelOverlay 靠
-    //    PRAGMA data_version 感知),也让行缺席时回退读取。写失败静默 ——
-    //    live 值才是真源,db 只是镜像。
-    const writeMirror = (value: boolean): void => {
-      const runtime = (ctx as unknown as { get(name: string): unknown }).get("asOneCore") as
-        | { runtime?: { db?: { setting?: { set(key: string, value: string): void } } } }
-        | undefined;
-      try {
-        runtime?.runtime?.db?.setting?.set(settingKey, value ? "1" : "0");
-      } catch {
-        /* 镜像写失败不影响 live 语义 */
-      }
-    };
-
-    let last = readEnabled(config);
-    writeMirror(last);
-    const timer = setInterval(() => {
-      const cur = readEnabled(config);
-      if (cur === last) return;
-      last = cur;
-      writeMirror(cur);
-    }, CHANNEL_MIRROR_INTERVAL_MS);
-    timer.unref?.();
-
+    // ③ 行卸载 = 该渠道关闭(2026-12-06 定案):注销 live 源,而不是留下一个
+    //    悬空 getter 继续读已销毁行的 config(那样「关掉子组件」不会真关)。
     ctx.effect(
-      () => () => clearInterval(timer),
-      `@bvbhu/as-one/channel-${provider}: live 镜像`,
+      () => () => core?.runtime?.setChannelLive?.(provider, undefined),
+      `@bvbhu/as-one/channel-${provider}: live 注销`,
     );
   };
 

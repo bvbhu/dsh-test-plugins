@@ -76,7 +76,10 @@ declare module "cordis" {
      * 六个渠道子组件行各自 provide 的 live 渠道开关（用户 m11109 定案：
      * Trae / WorkBuddy / SenseNova / MiniMax / Qoder / CodeArts 每渠道一个
      * 子组件，DSH 设置页一个 `enabled` 开关，免重启生效）。
-     * 行缺席（未装载/被禁用）时取用方按「渠道启用」缺省处理。
+     *
+     * ⚠️ 2026-12-06 用户定案：开关就是子组件本身，**行缺席（未装载/被禁用）
+     * = 该渠道关闭**（旧注释说「按启用缺省处理」已作废 —— 那正是已关渠道会
+     * 复活的原因）。网关核心经 `runtime.setChannelLive` 记 live 值。
      */
     asOneChannelTrae: import("./channel-service.js").AsOneChannelService;
     asOneChannelWorkbuddy: import("./channel-service.js").AsOneChannelService;

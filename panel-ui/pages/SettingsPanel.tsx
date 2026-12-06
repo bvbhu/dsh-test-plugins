@@ -2385,8 +2385,9 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                 {/* 左列：父会话模型两级选择（用户 2026-12-03 19:10 定案）。
                     Provider=任意 → from=逻辑名；具体 → from=provider/model（后端 parentModelKeysOf 双键查）。
                     回填只读渲染（splitMapFrom），用户操作才走 changeMap*——老值不会被清。 */}
+                {/* 2026-12-06 用户定案：对齐 P4 规则行的固定列宽制，列宽 class 只负责宽度。 */}
                 <SettingsSelect
-                  className="ruleField"
+                  className="ruleField model-map-provider"
                   label="父会话 Provider"
                   value={splitMapFrom(row.from).provider}
                   busy={busy}
@@ -2399,7 +2400,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                   onChange={(next) => patch(i, "from", changeMapProvider(row.from, next))}
                 />
                 <SettingsSelect
-                  className="ruleField"
+                  className="ruleField model-map-model"
                   label="父会话模型"
                   value={splitMapFrom(row.from).model}
                   busy={busy}
@@ -2414,7 +2415,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                 />
                 <span className="model-map-arrow">→</span>
                 <SettingsSelect
-                  className="ruleField"
+                  className="ruleField model-map-target"
                   label="子代理模型"
                   value={row.to}
                   busy={busy}

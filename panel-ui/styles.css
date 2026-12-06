@@ -2294,14 +2294,24 @@ body {
   gap: 8px;
   min-width: 0;
 }
-/* 2026-12-05 对齐 P4 规则行：select 直接复用 .ruleField 的 30px/12px 度量，
- * 这里只补列宽弹性；suggestion 仍保留原有 flex 行为。 */
-.model-map-line .settings-select {
-  flex: 1 1 auto;
-}
+/* 2026-12-06 用户定案：列宽交给 .model-map-provider/.model-map-model/.model-map-target。
+ * 这里必须去掉 .model-map-line .settings-select 的 flex（旧后代选择器 0,2,0 会压过单类列宽），
+ * 否则三列又退回平分；suggestion 没有列宽 class，保留原来的弹性。 */
 .model-map-line .settings-suggestion {
   flex: 1 1 auto;
   min-width: 0;
+}
+/* 2026-12-06 用户定案：与 P4 .ruleRowLine 同款固定列宽制 ——
+ * Provider 定宽、父模型吃掉剩余、目标模型定宽，保证整行对齐且删除贴右。 */
+.model-map-provider {
+  flex: 0 0 128px;
+}
+.model-map-model {
+  flex: 1 1 auto;
+  min-width: 140px;
+}
+.model-map-target {
+  flex: 0 0 200px;
 }
 .model-map-arrow {
   flex: none;
@@ -2330,9 +2340,9 @@ body {
   min-height: 30px;
   white-space: nowrap;
 }
+/* 2026-12-06 用户定案：固定 420px，避免不同内容长度让两行下拉右端不齐。 */
 .subagent-model-field {
-  flex: 0 1 420px;
-  width: min(100%, 420px);
+  flex: 0 0 420px;
 }
 .subagent-hint {
   flex: 1 1 auto;

@@ -116,7 +116,7 @@
 | 迁移 SnowLuma / Yunzai 运行目录 | 已完成（2026-11-30 → `~/.as-one/runtimes/`），一次性事件记录在 `docs/runtimes-migration.md`（内部文档） |
 | 新增/调整逻辑模型与调度 | `core/scheduler/`、`core/config/providers.ts`、`core/router/` |
 | 新增上游连接器 | `core/connectors/`（沿用 `openai-compat.ts` 或对应协议实现）+ 行/面板接线 |
-| 新增渠道子组件 | `src/channel-*-row.ts` + `cordis.patch.yml` + 面板开关（`channel.enabled.<provider>`） |
+| 新增渠道子组件 | `src/channel-*-row.ts` + `cordis.patch.yml`（开关就是该子组件行的 `enabled`，**不再**写 `setting` 表 `channel.enabled.*` 镜像；行未装载 = 该渠道关闭） |
 | 新增/修改 bot 配置项 | 对应 bot 行各自的 Config schema（schemastery volatile，dsh-settings 自动投影），配置随子组件走 |
 | 改面板页面 | `panel-ui/pages/`、`panel-ui/components/`、`panel-ui/api.ts` |
 | 改对外网关（路由/协议形状） | `src/routes.ts`、`src/components/api-interface/` |

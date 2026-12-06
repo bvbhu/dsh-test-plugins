@@ -54,6 +54,7 @@ import { RequestLogWriter } from "@as-one/core/src/request-log/writer.js";
 // 面板探针写它、调度器读它，不再经 panel 包的模块级投影函数（依赖方向不再倒挂）。
 import { quotaHub } from "@as-one/core/src/datahub/index.js";
 import { AppSchedulerRepo } from "./repo.js";
+import { CHANNEL_ROWS } from "./channel-service.js";
 import { buildResolveUpstream } from "./upstream.js";
 import { rerouteSettingsFrom } from "./reroute.js";
 import { listModelEntries, providersWithCredentials, resolveModelEntry } from "./models.js";
@@ -115,14 +116,18 @@ export interface AsOneRuntime {
   /** 账号启停的唯一写口(更新缓存 + 落库)。 */
   setAccountEnabled(ref: string, enabled: boolean): void;
   /**
-   * 渠道启停覆盖(用户 m11109 定案:每渠道一个子组件,设置页一个开关)。
-   * - 内存这份是读缓存,唯一真源是 `setting` 表逐键行 `channel.enabled.<provider>`;
-   * - 渠道行 apply 时经 `setChannelLive` 登记 live 源(`() => boolean` getter,
-   *   读 schemastery Volatile,免重启),优先于镜像。
+   * 渠道是否启用(用户 m11109 + 2026-12-06 定案):**只认 DSH 子组件的 live 值**。
+   *
+   * 开关就是子组件本身 —— 子组件行装载着且其 `enabled` 为真 = 渠道开;行未装载
+   * (用户在插件列表里关掉该子组件 / 没装上)= 该渠道关闭。**不再**有 `setting`
+   * 表 `channel.enabled.<provider>` 这份镜像(旧的第二真源会让已关闭的渠道
+   * 因为镜像里还是 `1` 而「复活」,例如 qoder 关了渠道页还在)。
+   *
+   * 没有对应子组件的 provider(openrouter / maas / tokenrhythm 等,见
+   * `channel-service.ts` 的 CHANNEL_ROWS)不受开关管辖,恒为启用 —— 它们从来
+   * 没有「可关的行」,若也按「行缺席即关闭」处理就再无开启途径。
    */
-  channelOverlay: Map<string, boolean>;
-  /** 渠道启停的唯一写口(更新缓存 + 作废 live 源 + 落库)。 */
-  setChannelEnabled(provider: string, enabled: boolean): void;
+  isChannelEnabled(provider: string): boolean;
   /** live 源登记口:渠道行 apply 时注册 getter(行 → core 单向,R1 合规)。 */
   setChannelLive(provider: string, live: unknown): void;
   /** `setting` 表只读口(面板设置页 / 重路由共用;每次现读)。 */
@@ -394,74 +399,19 @@ class LiveAccountOverlay extends Map<string, boolean> {
   }
 }
 
-/** 渠道覆盖的 setting 键前缀(`channel.enabled.<provider>`)。 */
-const CHANNEL_OVERLAY_PREFIX = "channel.enabled.";
-
 /**
- * 渠道启停覆盖(用户 m11109 定案:每渠道一个子组件,设置页一个开关)。
+ * 已废弃的键族:`setting.channel.enabled.<provider>`。
  *
- * 与 {@link LiveAccountOverlay} 同构:内存 Map 只是同步读缓存,真源是
- * `setting` 表的逐键行;跨实例一致靠 `PRAGMA data_version` 失效判断。
+ * 2026-12-06 用户定案(「子组件开关不是设置项,就是 DSH 的子组件」「所以就别做
+ * 镜像」):渠道开关的唯一真源是 DSH 子组件行自己的 `enabled`,这里曾有一份
+ * `LiveChannelOverlay` 读镜像 + `setChannelEnabled` 写镜像 —— **两者都已删除**。
  *
- * 额外一层:**渠道行(子组件)装载后经 `setChannelLive` 登记的 live 源优先**
- * —— schemastery Volatile 引用免重启,db 镜像是它的持久化影子。
+ * 库里的旧行**保留但不读**(不做迁移删除:删数据是单向操作,而它们现在已经
+ * 无任何读取方,留着只是历史痕迹;哪天要清理可以直接 `delete from setting
+ * where k like 'channel.enabled.%'`)。旧实现的坑记在这里,免得日后有人又把它
+ * 「救回来」:行被用户关掉(qoder 就是这样)后镜像仍写着 `1`,回退分支就把已关
+ * 渠道「复活」成启用 —— 渠道页于是照旧显示 Qoder 一行。
  */
-class LiveChannelOverlay extends Map<string, boolean> {
-  private version: number;
-
-  constructor(private readonly db: AsOneDatabase) {
-    super();
-    this.version = db.dataVersion();
-    this.reload();
-  }
-
-  /** 无条件重读逐键家族(构造期与「检测到别的实例提交」时调用)。 */
-  private reload(): void {
-    super.clear();
-    for (const row of this.db.setting.entries(CHANNEL_OVERLAY_PREFIX)) {
-      const provider = row.k.slice(CHANNEL_OVERLAY_PREFIX.length);
-      if (provider === "") continue;
-      super.set(provider, row.v === "1" || row.v === "true");
-    }
-    this.version = this.db.dataVersion();
-  }
-
-  /** 别的实例提交过就重读;自己实例的写入不改变 data_version,靠直接改内存。 */
-  private sync(): void {
-    let now: number;
-    try {
-      now = this.db.dataVersion();
-    } catch {
-      return; // 库已关闭(dispose 之后):保持最后一版快照
-    }
-    if (now !== this.version) this.reload();
-  }
-
-  override get(provider: string): boolean | undefined {
-    this.sync();
-    return super.get(provider);
-  }
-
-  override has(provider: string): boolean {
-    this.sync();
-    return super.has(provider);
-  }
-
-  override entries(): MapIterator<[string, boolean]> {
-    this.sync();
-    return super.entries();
-  }
-
-  override keys(): MapIterator<string> {
-    this.sync();
-    return super.keys();
-  }
-
-  override values(): MapIterator<boolean> {
-    this.sync();
-    return super.values();
-  }
-}
 
 function settingOf(db: AsOneDatabase, key: string): string | null {
   const row = db.setting.get(key);
@@ -537,46 +487,65 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
   // 1. DB 先开 —— 它是唯一真源(WAL + foreign_keys + SCHEMA_V7,缺失自动建)。
   const db = openDatabase(dbPath);
 
-  // 1.5 渠道启停覆盖(用户 m11109 定案:每渠道一个子组件,设置页一个开关)。
-  //     必须在 sensenova 池播种与 repo 装配**之前**建好 —— 两处都要按渠道过滤。
-  //     真源在 setting 表 `channel.enabled.<provider>` 逐键行;内存 Map 只是
-  //     同步读缓存(跨实例靠 PRAGMA data_version 失效判断)。
-  const channelOverlay = new LiveChannelOverlay(db);
+  // 1.5 渠道开关的 live 源登记表(用户 m11109 + 2026-12-06 定案)。
+  //     **唯一真源 = DSH 子组件行自己的 `enabled`** —— 渠道行 apply 时经
+  //     `setChannelLive` 把它的 getter 登记进来(行 → core 单向,R1 规则允许);
+  //     行没装载(用户关掉该子组件 / 没装上)= 该渠道关闭。**没有 db 镜像**:
+  //     旧实现每秒把 live 值写进 `setting.channel.enabled.*`,行关了镜像仍在,
+  //     回退分支就把已关渠道「复活」(qoder 就是这样一直在渠道页显示)。
   /**
-   * live 源登记口:渠道行(子组件)apply 时注册 `() => boolean` getter。
-   * 行 → core 单向登记(R1 规则允许的方向),优先于 db 镜像 —— 免重启语义。
+   * live 源登记口:渠道行(子组件)apply 时注册。两种形状都收 ——
+   * - `() => boolean` 函数(测试/其它调用方);
+   * - `{ enabled: boolean }` 的 **getter 属性**(`AsOneChannelService` 的真身:
+   *   schemastery Volatile,每次访问即当前值)。⚠️ 2026-12-06 实测旧代码只认
+   *   函数形状,而行传的是 getter 属性 → `typeof fn === "function"` 为假 →
+   *   **live 源从来没登记成功过**,一直在靠 db 镜像兜底。删镜像后必须包一层
+   *   getter 重新读,否则六个渠道会全被判成关闭。
+   *
+   * 传 `undefined` = 注销(行卸载时用,见 channel-row-factory 的 ctx.effect)。
    */
   const channelLive = new Map<string, () => boolean>();
   const setChannelLive = (provider: string, live: unknown): void => {
-    const fn = (live as { enabled?: unknown } | null)?.enabled;
-    if (typeof fn === "function") {
-      channelLive.set(provider, fn as () => boolean);
-    } else {
+    if (live === null || live === undefined) {
       channelLive.delete(provider);
+      return;
     }
-  };
-  /** 渠道开关的唯一写口(更新缓存 + 作废 live 源 + 落库;面板拨动走这里)。 */
-  const setChannelEnabled = (provider: string, enabled: boolean): void => {
-    channelOverlay.set(provider, enabled);
-    channelLive.delete(provider); // 直写 db 时 live 源可能已过期,作废以 db 为准
-    try {
-      db.setting.set(`${CHANNEL_OVERLAY_PREFIX}${provider}`, enabled ? "1" : "0");
-    } catch (err) {
-      // 落库失败不影响本进程:这次拨动仍然生效,只是重启后回退。
-      console.error("[as-one] 渠道启停落库失败:", err);
+    // 形状一:直接给 getter 函数 `() => boolean`。
+    if (typeof live === "function") {
+      channelLive.set(provider, live as () => boolean);
+      return;
     }
+    const source = live as { enabled?: unknown };
+    // 形状二:`{ enabled: () => boolean }`(最老的调用形状,保留兼容)。
+    if (typeof source.enabled === "function") {
+      channelLive.set(provider, source.enabled as () => boolean);
+      return;
+    }
+    // 形状三(生产真身):`{ get enabled(): boolean }` —— 每次访问即当前 Volatile 值。
+    // 必须注册一个**每次现读**的包装:取一次快照会让设置页拨动后永远读到装配时
+    // 那一刻的值(免重启语义直接失效)。
+    channelLive.set(provider, () => Boolean(source.enabled));
   };
-  /** 渠道是否启用:live 源(行装载) > setting 镜像 > 缺省启用。 */
+  /** 受子组件开关管辖的渠道(其余 provider 没有行,不归开关管)。 */
+  const channelGoverned = new Set(CHANNEL_ROWS.map((row) => row.provider));
+  /**
+   * 渠道是否启用:**只认 DSH 子组件的 live 值**。
+   * 2026-12-06 用户定案:开关就是子组件本身,不做 setting 表镜像;
+   * 行未装载(被用户关闭 / 未装上)= 该渠道关闭。
+   */
   const channelEnabledOf = (provider: string): boolean => {
+    // 不是六个渠道之一(openrouter / maas / tokenrhythm …):没有对应的可关行,
+    // 「行缺席即关闭」会把它们永久判死且无开启途径 → 不受开关管辖,恒启用。
+    if (!channelGoverned.has(provider)) return true;
     const live = channelLive.get(provider);
-    if (live) {
-      try {
-        return live();
-      } catch {
-        /* live 读取失败回退镜像 */
-      }
+    if (!live) return false;
+    try {
+      return live();
+    } catch {
+      // 行装载着但 getter 抛错(配置坏了):按关闭处理 —— 宁可少用一个渠道,
+      // 也不要把「读不出来」当成「开着」继续打上游。
+      return false;
     }
-    return channelOverlay.get(provider) ?? true;
   };
 
   // 2. 注册表 = 数据库在内存里的索引(provider / real_model / logical_model /
@@ -596,11 +565,14 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
   // 3. 凭据库(表后端;credential 表是唯一真源)。
   const vault = new CredentialVault(new DbCredentialBackend(db));
 
-  // 4. sensenova 账号池启动播种(凭据以库为唯一真源)。渠道关闭时跳过 ——
-  //    池空转只会占内存,关闭的渠道一个请求都不该路由给它。
-  if (channelEnabledOf("sensenova")) {
-    await syncSensenovaPool(vault);
-  }
+  // 4. sensenova 账号池启动播种(凭据以库为唯一真源)。
+  //    ⚠️ 这里**无条件播种**,因为此刻渠道子组件行还没 apply —— live 源尚未登记,
+  //    新语义(行未装载 = 关闭)下 `channelEnabledOf("sensenova")` 会判成关闭,池就
+  //    播不上了。而 `syncSensenovaPool` 只读 vault(本地 SQLite)+ 重建内存池,
+  //    **不发任何网络请求**(见本文件顶部该函数),所以代价仅是「渠道被关时也占一点
+  //    内存」;选路仍由 `repo.isChannelEnabled` 按 live 开关过滤,关闭渠道的账号一个
+  //    请求都不会被选到,不播种才是真错误(渠道一开就得等下一次面板刷新才可用)。
+  await syncSensenovaPool(vault);
 
   // 5. 密钥存在性探测:repo 只关心「有没有」,不碰明文。
   const secretPresence = new Map<string, boolean>();
@@ -888,14 +860,8 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
     keyProvider,
     accountOverlay,
     setAccountEnabled,
-    /**
-     * 渠道启停覆盖(用户 m11109 定案:每渠道一个子组件,设置页一个开关)。
-     * - 内存这份是读缓存,唯一真源是 `setting` 表逐键行 `channel.enabled.<provider>`;
-     * - 渠道行(子组件)apply 时经 `setChannelLive` 登记 live 源 —— 优先于镜像,
-     *   schemastery Volatile 免重启;db 镜像是它的持久化影子(跨实例一致)。
-     */
-    channelOverlay,
-    setChannelEnabled,
+    /** 渠道开关判定(只认 DSH 子组件 live 值;见 `channelEnabledOf`)。 */
+    isChannelEnabled: channelEnabledOf,
     setChannelLive,
     getSetting: (key: string) => settingOf(db, key),
     secretPresence,

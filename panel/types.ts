@@ -721,6 +721,14 @@ export interface ChannelOverviewAccount {
 export interface ChannelOverviewCard {
   provider: string;
   label: string;
+  /**
+   * 渠道是否启用 —— 来自 **DSH 子组件行的 live 值**(`PanelContext.isChannelEnabled`)。
+   *
+   * 2026-12-06 用户定案:开关就是子组件本身,不做 `setting` 表镜像。行未装载
+   * (用户关掉该子组件)= `false` —— 此时渠道页**不渲染这张卡**(否则就是用户
+   * 报的那个 bug:qoder 子组件已关,渠道页还挂着一行 Qoder)。
+   */
+  enabled: boolean;
   /** 渠道有凭据(卡头状态点)。 */
   signedIn: boolean;
   accounts: ChannelOverviewAccount[];

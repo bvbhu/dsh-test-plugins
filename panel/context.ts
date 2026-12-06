@@ -75,6 +75,15 @@ export interface PanelContext {
    * 会被重新启用(凭据还在库里),属于安全问题。
    */
   setAccountEnabled: (ref: string, enabled: boolean) => void;
+  /**
+   * 渠道是否启用 —— **只认 DSH 子组件行的 live 值**(2026-12-06 用户定案:
+   * 「子组件开关不是设置项,就是 DSH 的子组件」「所以就别做镜像」)。
+   *
+   * 语义:`false` = 该渠道的渠道行没装载(用户关掉该子组件)或其 `enabled` 为假;
+   * 渠道页/签到卡据此不渲染那个渠道。没有对应子组件的 provider(openrouter 等)
+   * 不受开关管辖,恒 `true`。装配层注入(runtime.isChannelEnabled)。
+   */
+  isChannelEnabled: (provider: string) => boolean;
   /** 数据目录(库、日志都在里面);面板只读展示。 */
   dataDir: string;
   dbPath: string;

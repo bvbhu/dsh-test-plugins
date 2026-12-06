@@ -692,6 +692,10 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
   // (chQuotaCache / qoderCreditsCached / sensenovaQuotaCached)。缓存没命中
   // 就显示「未采集」,展开卡片后由页面自己的刷新走真取数。
   // 五个渠道固定顺序:Trae → MiniMax → Qoder → SenseNova → WorkBuddy(隐藏)。
+  //
+  // 每张卡带 `enabled`:来自 DSH 子组件的 live 开关(2026-12-06 用户定案:开关就是
+  // 子组件,不做 `setting` 表镜像)。**已关闭的渠道照样出卡但 `enabled:false`**,由
+  // 前端过滤掉 —— 数据层仍然「有凭据就出卡」,过滤职责只在渲染层一处,方便复用。
   const channelOverviewImpl = async (): Promise<ChannelOverview> => {
     const cards: ChannelOverviewCard[] = [];
 
@@ -719,6 +723,9 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
       cards.push({
         provider: pid,
         label: checkinLabelOf(pid),
+        // 渠道开关真源 = DSH 子组件的 live 值(2026-12-06 定案,无 setting 镜像):
+        // false 时前端不渲染这张卡(子组件关了,渠道页就不该再挂一行)。
+        enabled: ctx.isChannelEnabled(pid),
         signedIn: accounts.length > 0,
         accounts,
         note: null,
@@ -731,6 +738,7 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
       cards.push({
         provider: "minimax",
         label: checkinLabelOf("minimax"),
+        enabled: ctx.isChannelEnabled("minimax"),
         signedIn: accounts.length > 0,
         accounts,
         note: null,
@@ -745,6 +753,7 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
       cards.push({
         provider: "codearts",
         label: checkinLabelOf("codearts"),
+        enabled: ctx.isChannelEnabled("codearts"),
         signedIn: accounts.length > 0,
         accounts,
         note: null,
@@ -775,6 +784,7 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
       cards.push({
         provider: "qoder",
         label: checkinLabelOf("qoder"),
+        enabled: ctx.isChannelEnabled("qoder"),
         signedIn: accounts.length > 0,
         accounts,
         note: null,
@@ -813,6 +823,7 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
       cards.push({
         provider: "sensenova",
         label: checkinLabelOf("sensenova"),
+        enabled: ctx.isChannelEnabled("sensenova"),
         signedIn: accounts.length > 0,
         accounts,
         note: null,
