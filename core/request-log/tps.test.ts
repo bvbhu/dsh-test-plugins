@@ -10,7 +10,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import { TPS_MIN_GEN_MS, TPS_MIN_GEN_RATIO, computeTps, tpsOf } from "./tps.js";
+import { TPS_MIN_GEN_MS, TPS_MIN_GEN_RATIO, TPS_NORMAL_MAX, computeTps, tpsOf } from "./tps.js";
 
 describe("tpsOf:真流式仍用生成窗口", () => {
   it("首字节 500ms、总 2500ms、输出 1000 tok → 500 tok/s", () => {
@@ -103,5 +103,39 @@ describe("阈值常量本身", () => {
     // 5% 避免长请求里几百毫秒的抖动被误判成生成窗口。
     expect(TPS_MIN_GEN_MS).toBe(50);
     expect(TPS_MIN_GEN_RATIO).toBe(0.05);
+  });
+
+  it("正常值上限 512 tok/s（用户 2026-12-06 定案 <=512 为正常）", () => {
+    expect(TPS_NORMAL_MAX).toBe(512);
+  });
+});
+
+describe("tpsOf:标准口径结果异常（>512）才退回端到端（2026-12-06 用户定案）", () => {
+  it("生成窗口够长但算出 901.6 tok/s（>512）→ 退回端到端 144.6", () => {
+    // lat=5955 ttft=5000 → genMs=955，minGen=max(50, 297.75)=297.75 通过；
+    // 但 861/0.955 = 901.6 明显是伪流式残留，必须退让。
+    const d = tpsOf({ completionTokens: 861, latencyMs: 5955, ttftMs: 5000 });
+    expect(d.endToEnd).toBe(true);
+    expect(d.tps).toBe(144.6);
+  });
+
+  it("标准值正好 512 → 视为正常，仍用生成口径（边界含等号）", () => {
+    // genMs = 1000ms、ct = 512 → 正好 512 tok/s。
+    const d = tpsOf({ completionTokens: 512, latencyMs: 2000, ttftMs: 1000 });
+    expect(d.endToEnd).toBe(false);
+    expect(d.tps).toBe(512);
+  });
+
+  it("标准值 513 → 超限，退回端到端", () => {
+    const d = tpsOf({ completionTokens: 513, latencyMs: 2000, ttftMs: 1000 });
+    expect(d.endToEnd).toBe(true);
+    expect(d.tps).toBe(256.5); // 513 / 2s
+  });
+
+  it("端到端也超 512 → 不可算，返回 null（不再抛荒谬值）", () => {
+    // ct=1000 / 10ms = 100000 tok/s，两种分母都不可信。
+    const d = tpsOf({ completionTokens: 1000, latencyMs: 10, ttftMs: null });
+    expect(d.tps).toBeNull();
+    expect(d.endToEnd).toBe(false); // 契约：null 时 endToEnd 必为 false
   });
 });

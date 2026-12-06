@@ -29,6 +29,18 @@ export const TPS_MIN_GEN_MS = 50;
 /** 生成窗口占整段耗时的相对下限。 */
 export const TPS_MIN_GEN_RATIO = 0.05;
 
+/**
+ * 「正常」tok/s 的上限(用户 2026-12-06 定案:`<= 512` 视为正常)。
+ *
+ * 依据:主流模型实测 20–40 tok/s,中位约 87,高端也就几百;上千 tok/s 在物理上
+ * 不可能(相当于每秒上千字)。所以**标准口径算出来超过 512 就一定是分母近零**
+ * (伪流式首块≈末块、或上游时钟抖动),这时才允许退回端到端吞吐。
+ *
+ * 只设上限、不设下限:兜底方向是「端到端」,它恒 <= 生成口径;给慢请求再压一道
+ * 下限只会把本来就慢的真实值压得更低,那是错的。
+ */
+export const TPS_NORMAL_MAX = 512;
+
 export interface TpsInput {
   /** 输出 token 数。<= 0 视为不可算。 */
   completionTokens: number;
@@ -74,10 +86,24 @@ export function tpsOf(input: TpsInput): TpsDetail {
   const minGenMs = Math.max(TPS_MIN_GEN_MS, latencyMs * TPS_MIN_GEN_RATIO);
 
   if (genMs >= minGenMs) {
-    return { tps: round1(ct / (genMs / 1000)), endToEnd: false };
+    // 2026-12-06 用户定案：**标准口径算出来的值正常（<= 512）才用它**。
+    // 以前只看「分母够不够长」，于是分母刚好过线但结果仍然荒谬的情况（长请求里
+    // 抖动出的几百毫秒窗口）会漏过去。现在以**结果可不可信**为准：
+    // 超过 512 说明分母近零，退回端到端。
+    const genTps = ct / (genMs / 1000);
+    if (genTps <= TPS_NORMAL_MAX) {
+      return { tps: round1(genTps), endToEnd: false };
+    }
   }
-  // 非流式(无 ttft)或伪流式(ttft≈latency):退回端到端吞吐。
-  return { tps: round1(ct / (latencyMs / 1000)), endToEnd: true };
+  // 兜底：退回端到端吞吐（非流式 / 伪流式 / 标准值异常）。
+  const endToEndTps = ct / (latencyMs / 1000);
+  // 端到端也超 512：说明 token 数与整段耗时根本不成比例（真·测量伪影），
+  // 这时**宁可给 null（不可算）也不要再抛一个荒谬数字**。
+  // 注意 endToEnd 保持 false，与类型注释「tps 为 null 时无意义(置 false)」一致。
+  if (endToEndTps > TPS_NORMAL_MAX) {
+    return { tps: null, endToEnd: false };
+  }
+  return { tps: round1(endToEndTps), endToEnd: true };
 }
 
 /** 只要数值时的便捷封装(绝大多数调用点用这个)。 */
