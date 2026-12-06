@@ -259,7 +259,9 @@ describe("设置页长标签卡片布局类", () => {
     // 机器人账号卡：dsh / yunzai 各一组 appId+secret；secret 恒为 password（无「显示」按钮）。
     expect(panelTs).toContain('id="bot-accounts"');
     expect(panelTs).toContain("<h3>dsh 机器人</h3>");
-    expect(panelTs).toContain("<h3>yunzai 机器人</h3>");
+    // 2026-12-06 用户截图反馈（去重复标题）：Yunzai 页卡内不再写一遍「yunzai 机器人」
+    // （本页本身就是 Yunzai 页，H3 与页面标题重复）；该页标题只有 <h2>机器人账号</h2>。
+    expect(panelTs).not.toContain("<h3>yunzai 机器人</h3>");
     // 2026-12-06 EditHere：两处机器人账号凭据都提到外层，去掉灰色内层卡。
     // 注释可以记录「为什么」，JSX 不得再渲染这层。
     expect(panelTs).not.toContain('className="robot-account-card"');
@@ -292,7 +294,8 @@ describe("设置页长标签卡片布局类", () => {
     expect(constants).not.toContain('key: "bot.mode');
     // 保存按钮文案保持「保存本页设置」。
     expect(panelTs).toContain("保存本页设置");
-    // 标签去重（2026-12-01 EditHere 标注 2/3/5）：机器人账号卡 H3 已写明 dsh / yunzai，
+    // 标签去重（2026-12-01 EditHere 标注 2/3/5）：Bot 页机器人账号卡 H3 已写明 dsh
+    // （Yunzai 页同名卡只留 h2，2026-12-06 用户截图反馈去重复标题），
     // 行标签不再带通道前缀；令牌标签缩为「令牌」，回环语义留在页面 hint 里。
     expect(constants.match(/label: "AppID"/g)).toHaveLength(2);
     expect(constants.match(/label: "ClientSecret"/g)).toHaveLength(2);
@@ -317,6 +320,43 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).toContain("bot.channel.qqbot.markdown");
     expect(panelTs).not.toContain("会自动降级为纯文本");
     expect(constants).toContain('key: "bot.channel.qqbot.markdown"');
+  });
+
+  it("2026-12-06 用户截图反馈：Yunzai 页分卡（去重复标题 + 补无标题卡）", () => {
+    // 三张卡各有唯一标题：账号 / 运行 / 签到。
+    expect(panelTs).toContain('id="bot-yunzai-account"');
+    expect(panelTs).toContain('id="bot-yunzai"');
+    expect(panelTs).toContain('id="bot-yunzai-signin"');
+    expect(panelTs).toContain("<h2>Yunzai 运行</h2>");
+    expect(panelTs).toContain("<h2>自动签到</h2>");
+    // 重复标题已删：Yunzai 页不再有「yunzai 机器人」H3。
+    expect(panelTs).not.toContain("<h3>yunzai 机器人</h3>");
+    // 只看 Yunzai 页分支（JSX 分支起点，不含 Bot 页同名卡）：卡 1 标题只有一个
+    // 「机器人账号」，内层 H3（robot-account-head）也已一并移除。
+    const yunzaiBranch = panelTs.slice(panelTs.indexOf('{activeTab === "yunzai" ?'));
+    expect(yunzaiBranch).toContain("<h2>机器人账号</h2>");
+    expect(yunzaiBranch.match(/<h2>机器人账号<\/h2>/g)).toHaveLength(1);
+    expect(yunzaiBranch).not.toContain("robot-account-head");
+    // 卡 2（Yunzai 运行）：补了卡头标题，只放目录/端口/自启动/心跳间隔，不含签到字段。
+    const runtimeStart = yunzaiBranch.indexOf('id="bot-yunzai"');
+    const runtimeCard = yunzaiBranch.slice(runtimeStart, yunzaiBranch.indexOf("</section>", runtimeStart));
+    expect(runtimeCard).toContain("card-head");
+    expect(runtimeCard).toContain("<h2>Yunzai 运行</h2>");
+    expect(runtimeCard).not.toContain("自动签到时间");
+    // ck 列表整块不在运行卡里（注释里提到「ck列表」不算，故钉结构类名）。
+    expect(runtimeCard).not.toContain("bot-signin-list");
+    expect(runtimeCard).not.toContain("card-subhead");
+    // 卡 3（自动签到）：签到时间 + ck 列表小节；「ck列表」文案必须精确（无空格）。
+    const signinCard = yunzaiBranch.slice(yunzaiBranch.indexOf('id="bot-yunzai-signin"'));
+    expect(signinCard).toContain("<h2>自动签到</h2>");
+    expect(signinCard).toContain("自动签到时间");
+    expect(signinCard).toContain("ck列表");
+    // 签到时间仍写回同一对键（enabled 由前端推导），键名与后端不动。
+    expect(panelTs).toContain('key: "bot.mhy.signin.time"');
+    expect(panelTs).toContain('key: "bot.mhy.signin.enabled"');
+    // 状态胶囊进了 .card-head（该规则是 baseline 对齐，需单独居中）。
+    expect(css).toContain(".card-head .pill");
+    expect(css).toContain("align-self: center;");
   });
 
   it("第三批：Yunzai 标签去前缀、签到两项合并为一项、模式说明改弹出面板（round-004）", () => {
@@ -752,6 +792,22 @@ describe("设置页长标签卡片布局类", () => {
     expect(selectTs).toContain("URL.revokeObjectURL");
     expect(selectTs).toContain("无法试听: 音频解码失败");
     expect(selectTs).toContain("canPreviewSound");
+  });
+
+  it("字体路径候选不再冒「▶ 试听」按钮（用户 2026-12-06 报「每个字体文件都有试听」）", () => {
+    // 根因：SuggestionInput 用 canPreviewSound 靠「值像路径」猜音源，字体绝对路径
+    // （C:\Windows\Fonts\…）同样命中，于是每个字体候选都长出试听按钮。
+    // 修法：显式 prop soundPreview + 纯函数 shouldShowPreviewButton（真音源才打开）。
+    expect(selectTs).toContain("export function shouldShowPreviewButton");
+    expect(selectTs).toContain("soundPreview?: boolean");
+    expect(selectTs).toContain("shouldShowPreviewButton(props.soundPreview === true, option.value)");
+    expect(selectTs).not.toContain("{canPreviewSound(option.value) ? (");
+    // 提示音字段显式打开开关；字体两处不传（值像路径但不是音源）。
+    expect(panelTs).toContain('soundPreview={section === "bot.chime"}');
+    const fontSection = panelTs.slice(panelTs.indexOf('id="bot-md-font"'));
+    expect(fontSection).toContain('label="常规字体路径"');
+    expect(fontSection).toContain('label="粗体字体路径"');
+    expect(fontSection).not.toContain("soundPreview");
   });
 
   it("上传音频后列表重拉与渲染不过滤（用户 2026-12-02 报「上传 mp3 看不到」）", () => {

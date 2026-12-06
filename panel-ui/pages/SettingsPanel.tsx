@@ -1691,6 +1691,8 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
           busy={busy}
           popoverClassName="bot-popover"
           suggestions={suggestions.map((option) => ({ value: option.value, label: option.label, group: option.group }))}
+          // 试听按钮显式打开：只有提示音是真音源，字体路径那两处不传（用户 2026-12-06 反馈）。
+          soundPreview={section === "bot.chime"}
           onChange={(next) => setBotValue(section, spec, next)}
         />
       );
@@ -3246,11 +3248,13 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                       Markdown 回复开关此前已摘掉（用户 2026-12-01 定案「先摘掉，以后再做」）：
                       yunzai 通道当前没有 markdown 发送能力（唯一出站路径是
                       bot-signin-push.ts 的 { msg_type: 0, content } 纯文本），
-                      留着开关点了没反应比没有更误导；键 bot.mhy.qqbot.markdown 保留作预留。 */}
+                      留着开关点了没反应比没有更误导；键 bot.mhy.qqbot.markdown 保留作预留。
+                      2026-12-06 用户截图反馈（去重复标题 + 补无标题卡）：本页本身就是
+                      Yunzai 页，卡内再写一遍「yunzai 机器人」H3 属重复标题，已删除；
+                      「已配置/未配置」胶囊上移到 card-head，与卡片标题「机器人账号」同排。 */}
                   <section id="bot-yunzai-account" className="card setting-card">
-                    <div className="card-head"><h2>机器人账号</h2></div>
-                    <div className="robot-account-head">
-                      <h3>yunzai 机器人</h3>
+                    <div className="card-head">
+                      <h2>机器人账号</h2>
                       <span className={`pill${(botDraft["bot.mhy"]?.["bot.mhy.qqbot.appId"] ?? "").trim() !== "" ? " ok" : ""}`}>
                         {(botDraft["bot.mhy"]?.["bot.mhy.qqbot.appId"] ?? "").trim() !== "" ? "已配置" : "未配置"}
                       </span>
@@ -3260,12 +3264,16 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                       {botSecretField("bot.mhy", "bot.mhy.qqbot.secret", "粘贴 yunzai 机器人 ClientSecret")}
                     </div>
                   </section>
-                  {/* Yunzai：托管 + 签到（用户 2026-12-01 定案，docs/bot-settings-page-impl.md「二」）。
+                  {/* Yunzai 运行（用户 2026-12-06 截图反馈补标题）：本页原先只有一张无标题
+                      的裸卡（2026-12-06 EditHere 删掉卡片级 <h2>Yunzai</h2> 之后），
+                      目录 / 端口 / 自启动 / 心跳间隔四个字段视觉上像是属于上面那张
+                      「机器人账号」卡，这里补回卡片级 <h2>Yunzai 运行</h2>。
                       主人 QQ 行与「通知接收目标（人+群）」子块已按标注 1/3 移除；
                       appId/secret 已在「机器人账号」卡出现，这里排除避免重复（标注 2）。
-                      2026-12-06 EditHere：移除卡片级 <h2>Yunzai</h2>；进程状态从卡片顶部
-                      挪到「自启动」行右侧（自启动是 kv-grid 第一项，状态放其后同行的 .v）。 */}
+                      2026-12-06 EditHere：进程状态从卡片顶部挪到「自启动」行右侧
+                      （自启动是 kv-grid 第一项，状态放其后同行的 .v）。 */}
                   <section id="bot-yunzai" className="card setting-card">
+                    <div className="card-head"><h2>Yunzai 运行</h2></div>
                     <div className="kv-grid">
                       {botSpecsOf("bot.mhy")
                         .filter(
@@ -3295,9 +3303,17 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                             ) : undefined,
                           ),
                         )}
-                      {/* 自动签到时间（批 3，round-004 标注 2）：原签到开关与时刻两项
-                          在页面上合并为一项文本；enabled 由前端推导写回（有值=启用，
-                          清空=关闭，time 保留）。键与后端不动。 */}
+                    </div>
+                  </section>
+                  {/* 自动签到（用户 2026-12-06 截图反馈补无标题卡）：签到时间与 ck 列表
+                      原先挂在上面那张无标题的裸卡尾部，视觉上被当成「机器人账号」卡的一部分，
+                      现在独立成第三张卡，标题唯一、不与其它卡重复。
+                      「自动签到时间」（批 3，round-004 标注 2）：原签到开关与时刻两项
+                      在页面上合并为一项文本；enabled 由前端推导写回（有值=启用，
+                      清空=关闭，time 保留）。键与后端不动。 */}
+                  <section id="bot-yunzai-signin" className="card setting-card">
+                    <div className="card-head"><h2>自动签到</h2></div>
+                    <div className="kv-grid">
                       <span className="k">自动签到时间</span>
                       <span className="v">
                         <input

@@ -199,6 +199,15 @@ export function canPreviewSound(value: string): boolean {
   return raw.startsWith("/") || raw.startsWith("~") || /^[a-zA-Z]:[\\/]/.test(raw);
 }
 
+/** 是否在候选项右侧显示「▶ 试听」按钮（用户 2026-12-06 报「字体候选每个文件都冒出试听」修复）：
+ *  canPreviewSound 是「值长得像音源路径」的启发式判断，而同一个 SuggestionInput
+ *  也服务字体路径选择——字体文件绝对路径同样是 C:\…，会被误判成音源。
+ *  这里改成显式开关：只有真正是提示音的字段才传 soundPreview，
+ *  字体路径等其它用途一律不传，试听按钮就不出现。 */
+export function shouldShowPreviewButton(soundPreview: boolean, value: string): boolean {
+  return soundPreview === true && canPreviewSound(value);
+}
+
 type PreviewSource =
   | { ok: true; url: string; revoke: boolean }
   | { ok: false; message: string };
@@ -249,6 +258,9 @@ export function SuggestionInput(props: {
   placeholder?: string;
   /** portal 弹层根节点附加类名（弹层挂在 body，祖先作用域够不到它）。 */
   popoverClassName?: string;
+  /** 是否给候选项加「▶ 试听」按钮。默认 false：只有提示音字段传 true，
+   *  字体路径等非音源用途不传（值像路径不等于是音源，用户 2026-12-06 反馈）。 */
+  soundPreview?: boolean;
 }): React.JSX.Element {
   const [open, setOpen] = React.useState(false);
   const [editing, setEditing] = React.useState(false);
@@ -496,7 +508,7 @@ export function SuggestionInput(props: {
                     {option.label !== option.value ? <span className="settings-select-option-desc">{option.value}</span> : null}
                   </span>
                   {option.value === props.value ? <span className="settings-suggestion-current">当前</span> : null}
-                  {canPreviewSound(option.value) ? (
+                  {shouldShowPreviewButton(props.soundPreview === true, option.value) ? (
                     <button
                       type="button"
                       className={`settings-suggestion-preview${playingValue === option.value ? " is-playing" : ""}`}

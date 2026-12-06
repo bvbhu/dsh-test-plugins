@@ -73,9 +73,18 @@ export type StatsExternalDelta = Pick<StatsExternalRow, "day" | "provider" | "mo
 
 /** openDatabase 返回的数据库封装。 */
 export interface AsOneDatabase {
-	/** 底层 DatabaseSync 句柄(需要原生能力时使用)。 */
-	raw: DatabaseSync;
-	/** 关闭连接。 */
+	/**
+	 * 底层 DatabaseSync 句柄(需要原生能力时使用)。
+	 *
+	 * **getter**:每次读取都先探活,已 close 时用同一 target 自愈重开,所以拿到的永远是
+	 * 可用句柄。注意它**不保证是同一个对象** —— 重开后是新的连接,跨关闭缓存
+	 * `const raw = db.raw` 的写法会失效(见 docs/db-handle-lifecycle-task.md)。
+	 */
+	readonly raw: DatabaseSync;
+	/**
+	 * 关闭当前底层连接。幂等;关闭后任何访问(raw / 各表方法)都会自动重开。
+	 * `:memory:` 重开 = 新的空库(数据不恢复),磁盘库重开 = 同一份已落盘数据。
+	 */
 	close(): void;
 	/**
 	 * `PRAGMA data_version` —— **别的连接**提交后才会变的版本号(本连接自己的提交不变)。
@@ -256,22 +265,23 @@ function toBind(v: unknown): BindValue {
 }
 
 /**
- * 打开数据库:磁盘文件走 WAL,:memory: 跳过 WAL;随后执行 SCHEMA_V7 建立 v7 表结构并种子版本行。
+ * 初始化一个**新开的** DatabaseSync 句柄:WAL / 外键 / 忙等待 + SCHEMA_V7 + 幂等补列。
  *
- * @param target ':memory:' 或磁盘路径
+ * 抽成独立函数是为了「关后自愈重开」复用**同一套**初始化(用户 2026-12-06 定案,
+ * 见 docs/db-handle-lifecycle-task.md):首次打开与重开走同一个入口,不允许两份拷贝
+ * 漂移 —— 否则重开出来的句柄可能缺 WAL / 缺补列,比不重开更糟。
  */
-export function openDatabase(target: string | ":memory:"): AsOneDatabase {
-	const raw = new DatabaseSync(target);
+function initializeDatabase(conn: DatabaseSync, target: string): void {
 	// 磁盘文件开启 WAL;:memory: 无日志模式概念,跳过。
 	if (target !== ":memory:") {
-		raw.exec("PRAGMA journal_mode = WAL;");
+		conn.exec("PRAGMA journal_mode = WAL;");
 	}
 	// 外键约束:表间声明了 REFERENCES ... ON DELETE CASCADE,SQLite 默认关闭,须显式开启。
-	raw.exec("PRAGMA foreign_keys = ON;");
+	conn.exec("PRAGMA foreign_keys = ON;");
 	// 忙等待:SQLite 默认 busy_timeout=0,并发写(WAL checkpoint / 插件与 Electron 双进程)会
 	// 立刻抛 SQLITE_BUSY。5s 足够覆盖本项目的写冲突窗口,且不掩盖真正的死锁。
-	raw.exec("PRAGMA busy_timeout = 5000;");
-	raw.exec(SCHEMA_V7);
+	conn.exec("PRAGMA busy_timeout = 5000;");
+	conn.exec(SCHEMA_V7);
 
 	// ---------- 幂等 DDL 补丁 ----------
 	/**
@@ -284,9 +294,9 @@ export function openDatabase(target: string | ":memory:"): AsOneDatabase {
 	 */
 	const ensureColumn = (table: string, column: string, ddl: string): void => {
 		const cols = (
-			raw.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name?: unknown }>
+			conn.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name?: unknown }>
 		).map((r) => r.name);
-		if (!cols.includes(column)) raw.exec(`ALTER TABLE "${table}" ADD COLUMN ${ddl}`);
+		if (!cols.includes(column)) conn.exec(`ALTER TABLE "${table}" ADD COLUMN ${ddl}`);
 	};
 	ensureColumn(
 		"real_model",
@@ -304,6 +314,65 @@ export function openDatabase(target: string | ":memory:"): AsOneDatabase {
 		"display_name",
 		"display_name TEXT",
 	);
+}
+
+/**
+ * 打开数据库:磁盘文件走 WAL,:memory: 跳过 WAL;随后执行 SCHEMA_V7 建立 v7 表结构并种子版本行。
+ *
+ * ## 句柄自愈(用户 2026-12-06 定案,方案 C)
+ *
+ * 现象:`node:sqlite` 的 `DatabaseSync` 一旦 `close()`,再 `prepare/exec` 就抛
+ * `ERR_INVALID_STATE: database is not open`。宿主 volatile 配置同步 → as-one 行 fiber
+ * 重载 → `runtime.dispose()` → `db.close()`,而**在飞的 LLM 请求**还握着旧句柄,
+ * 它的请求日志/`stats_daily` 热路径一写就抛,归类不到 → 宿主日志里变成
+ * `request-error ... code=UNKNOWN` → 整轮失败(证据链见
+ * docs/db-handle-lifecycle-task.md)。
+ *
+ * 所以句柄改成「自愈」:内部记 `closed` 与 `target`,`raw` 是 getter,任何一次访问都先
+ * `ensureOpen()`;发现已关闭就用**同一 target** 重开并重跑同一套初始化。这样即使某个
+ * 调用方在关闭后仍然继续用旧对象,也只是多开一次连接,不会再把整轮请求打挂。
+ *
+ * `:memory:` 的语义(重要):重开等于**一个全新空库**,内存库的数据不可恢复 —— 这是
+ * 内建 sqlite 的固有行为,不是本实现的妥协。生产侧用的是磁盘库,重开读到的是同一份
+ * 已落盘数据;测试里对 `:memory:` 用「关后重开」只能验证「不抛」,不能验证数据仍在。
+ *
+ * 重开失败(磁盘只读 / 目录被删等)时错误**原样上抛** —— 不吞、不降级:这时库真的
+ * 用不了了,调用方应该看到真实错误,而不是拿到一个假装可用的空壳。
+ *
+ * @param target ':memory:' 或磁盘路径
+ */
+export function openDatabase(target: string | ":memory:"): AsOneDatabase {
+	let conn!: DatabaseSync;
+	let closed = false;
+
+	/** 用同一 target 重建连接;初始化失败时先关掉半成品句柄再原样上抛。 */
+	const reopen = (): void => {
+		const fresh = new DatabaseSync(target);
+		try {
+			initializeDatabase(fresh, target);
+		} catch (err) {
+			try {
+				fresh.close();
+			} catch {
+				/* 初始化都失败了,关不掉也不影响把原始错误抛出去 */
+			}
+			throw err;
+		}
+		conn = fresh;
+		closed = false;
+	};
+	reopen();
+
+	/**
+	 * 访问底层句柄的**唯一入口**:自动重开。
+	 *
+	 * 内部所有 `prepare/exec` 都走这里(而不是直接摸 `conn`),否则关闭后仍会拿到死句柄 ——
+	 * 而这正是要修的那条路径。
+	 */
+	const handle = (): DatabaseSync => {
+		if (closed) reopen();
+		return conn;
+	};
 
 	// ---------- 内部助手 ----------
 	/** 通用 insert:"INSERT INTO <t> (<cols>) VALUES (?,...)";undefined 值跳过,走列默认值。 */
@@ -315,7 +384,7 @@ export function openDatabase(target: string | ":memory:"): AsOneDatabase {
 		const names = cols.map(([k]) => `"${k}"`).join(", ");
 		const marks = cols.map(() => "?").join(", ");
 		const values = cols.map(([, v]) => toBind(v));
-		raw.prepare(`INSERT INTO ${table} (${names}) VALUES (${marks})`).run(...values);
+		handle().prepare(`INSERT INTO ${table} (${names}) VALUES (${marks})`).run(...values);
 	}
 
 	/** 通用 update:"UPDATE <t> SET a=?,b=? WHERE <keySql>";undefined 字段不更新。 */
@@ -326,24 +395,39 @@ export function openDatabase(target: string | ":memory:"): AsOneDatabase {
 			throw new Error(`as-one-db: update ${table} with no settable columns`);
 		}
 		const values = [...cols.map(([, v]) => toBind(v)), ...keyParams];
-		raw.prepare(`UPDATE ${table} SET ${setClause} WHERE ${keySql}`).run(...values);
+		handle().prepare(`UPDATE ${table} SET ${setClause} WHERE ${keySql}`).run(...values);
 	}
 
 	function deleteRow(table: string, keySql: string, keyParams: BindValue[]): void {
-		raw.prepare(`DELETE FROM ${table} WHERE ${keySql}`).run(...keyParams);
+		handle().prepare(`DELETE FROM ${table} WHERE ${keySql}`).run(...keyParams);
 	}
 
 	// ---------- 表级 API ----------
 	const db: AsOneDatabase = {
-		raw,
+		// raw 从「可读属性」改成 getter:调用方直读 `db.raw.prepare(...)`(panel/repo 等
+		// 多处如此)时先自愈重开,不会摸到已 close 的死句柄。
+		get raw() {
+			return handle();
+		},
+		/**
+		 * 关闭连接 —— **幂等**,且关闭后对象仍可用(下次访问自动重开)。
+		 *
+		 * 语义变化依据(用户 2026-12-06 定案 + host.log 证据):旧实现 close 后对象即死,
+		 * 而 volatile 配置同步触发的行重载会关库、在飞请求仍写库 → `database is not open`
+		 * → 整轮 `code=UNKNOWN`。现在 close 只关当前底层句柄,`closed` 标记交给访问层
+		 * 自愈重开;`schema.test` 等既有用例「close 后不再用」的行为不受影响。
+		 */
 		close() {
-			raw.close();
+			// 已关闭时再 close 不抛(旧实现会抛 ERR_INVALID_STATE)。
+			if (closed) return;
+			closed = true;
+			conn.close();
 		},
 
 		dataVersion() {
 			// PRAGMA 返回单行 `{ data_version: n }`;取不到(极旧 SQLite)按 0 处理,
 			// 调用方会退化成「每次重读」,不影响正确性。
-			const row = raw.prepare("PRAGMA data_version").get() as
+			const row = handle().prepare("PRAGMA data_version").get() as
 				| { data_version?: unknown }
 				| undefined;
 			return Number(row?.data_version ?? 0);
@@ -351,12 +435,12 @@ export function openDatabase(target: string | ":memory:"): AsOneDatabase {
 
 		provider: {
 			get(id) {
-				return raw.prepare("SELECT * FROM provider WHERE id = ?").get(id) as
+				return handle().prepare("SELECT * FROM provider WHERE id = ?").get(id) as
 					| ProviderRow
 					| undefined;
 			},
 			list() {
-				return raw.prepare("SELECT * FROM provider").all() as unknown as ProviderRow[];
+				return handle().prepare("SELECT * FROM provider").all() as unknown as ProviderRow[];
 			},
 			insert(row) {
 				insertRow("provider", row as unknown as RowLike);
@@ -373,17 +457,17 @@ export function openDatabase(target: string | ":memory:"): AsOneDatabase {
 
 		credential: {
 			get(provider, username) {
-				return raw
+				return handle()
 					.prepare("SELECT * FROM credential WHERE provider = ? AND username = ?")
 					.get(provider, username) as CredentialRow | undefined;
 			},
 			listByProvider(provider) {
-				return raw
+				return handle()
 					.prepare("SELECT * FROM credential WHERE provider = ? ORDER BY username")
 					.all(provider) as unknown as CredentialRow[];
 			},
 			list() {
-				return raw.prepare("SELECT * FROM credential").all() as unknown as CredentialRow[];
+				return handle().prepare("SELECT * FROM credential").all() as unknown as CredentialRow[];
 			},
 			insert(row) {
 				insertRow("credential", row as unknown as RowLike);
@@ -396,7 +480,7 @@ export function openDatabase(target: string | ":memory:"): AsOneDatabase {
 					.map(([k]) => `"${k}" = excluded."${k}"`)
 					.join(", ");
 				const values = cols.map(([, v]) => toBind(v));
-				raw.prepare(
+				handle().prepare(
 					`INSERT INTO credential (${names}) VALUES (${marks})
 					 ON CONFLICT (provider, username) DO UPDATE SET ${updates}`,
 				).run(...values);
@@ -416,7 +500,7 @@ export function openDatabase(target: string | ":memory:"): AsOneDatabase {
 				deleteRow("credential", "provider = ? AND username = ?", [provider, username]);
 			},
 			secretsFor(provider) {
-				const rows = raw
+				const rows = handle()
 					.prepare("SELECT username, secret FROM credential WHERE provider = ?")
 					.all(provider) as Array<Pick<CredentialRow, "username" | "secret">>;
 				const out: Record<string, string | null> = {};
@@ -427,15 +511,15 @@ export function openDatabase(target: string | ":memory:"): AsOneDatabase {
 
 		realModel: {
 			get(provider, model) {
-				return raw
+				return handle()
 					.prepare("SELECT * FROM real_model WHERE provider = ? AND model = ?")
 					.get(provider, model) as RealModelRow | undefined;
 			},
 			list() {
-				return raw.prepare("SELECT * FROM real_model").all() as unknown as RealModelRow[];
+				return handle().prepare("SELECT * FROM real_model").all() as unknown as RealModelRow[];
 			},
 			listByProvider(provider) {
-				return raw
+				return handle()
 					.prepare("SELECT * FROM real_model WHERE provider = ? ORDER BY model")
 					.all(provider) as unknown as RealModelRow[];
 			},
@@ -447,7 +531,7 @@ export function openDatabase(target: string | ":memory:"): AsOneDatabase {
 					.map(([k]) => `"${k}" = excluded."${k}"`)
 					.join(", ");
 				const values = cols.map(([, v]) => toBind(v));
-				raw.prepare(
+				handle().prepare(
 					`INSERT INTO real_model (${names}) VALUES (${marks})
 					 ON CONFLICT (provider, model) DO UPDATE SET ${updates}`,
 				).run(...values);
@@ -468,12 +552,12 @@ export function openDatabase(target: string | ":memory:"): AsOneDatabase {
 
 		logicalModel: {
 			get(name) {
-				return raw.prepare("SELECT * FROM logical_model WHERE name = ?").get(name) as
+				return handle().prepare("SELECT * FROM logical_model WHERE name = ?").get(name) as
 					| LogicalModelRow
 					| undefined;
 			},
 			list() {
-				return raw.prepare("SELECT * FROM logical_model").all() as unknown as LogicalModelRow[];
+				return handle().prepare("SELECT * FROM logical_model").all() as unknown as LogicalModelRow[];
 			},
 			insert(row) {
 				insertRow("logical_model", row as unknown as RowLike);
@@ -497,7 +581,7 @@ export function openDatabase(target: string | ":memory:"): AsOneDatabase {
 					params.push(logicalModel);
 				}
 				sql += " ORDER BY day, logical_model, provider, model";
-				return raw.prepare(sql).all(...params) as unknown as StatsDailyRow[];
+				return handle().prepare(sql).all(...params) as unknown as StatsDailyRow[];
 			},
 			record(delta) {
 				const {
@@ -526,9 +610,9 @@ export function openDatabase(target: string | ":memory:"): AsOneDatabase {
 				// 就永久存在,面板会把它们加两遍(见 docs/multi-instance.md §2.3)。
 				// BEGIN IMMEDIATE 先拿写锁,另一个实例的写会阻塞到本事务结束。
 				if (logical_model === undefined || logical_model === null) {
-					raw.exec("BEGIN IMMEDIATE");
+					handle().exec("BEGIN IMMEDIATE");
 					try {
-						const upd = raw.prepare(
+						const upd = handle().prepare(
 							`UPDATE stats_daily SET
 								requests = requests + ?,
 								fails = fails + ?,
@@ -553,7 +637,7 @@ export function openDatabase(target: string | ":memory:"): AsOneDatabase {
 							model,
 						);
 						if (Number(upd.changes) === 0) {
-							raw.prepare(
+							handle().prepare(
 								`INSERT INTO stats_daily
 									(day, logical_model, provider, model, requests, fails, prompt_tokens,
 									 cached_tokens, completion_tokens, latency_sum_ms, ttft_sum_ms, ttft_requests)
@@ -572,10 +656,10 @@ export function openDatabase(target: string | ":memory:"): AsOneDatabase {
 								ttft_requests,
 							);
 						}
-						raw.exec("COMMIT");
+						handle().exec("COMMIT");
 					} catch (err) {
 						try {
-							raw.exec("ROLLBACK");
+							handle().exec("ROLLBACK");
 						} catch {
 							/* 事务可能已因错误自动回滚 */
 						}
@@ -583,7 +667,7 @@ export function openDatabase(target: string | ":memory:"): AsOneDatabase {
 					}
 					return;
 				}
-				raw.prepare(
+				handle().prepare(
 					`INSERT INTO stats_daily
 						(day, logical_model, provider, model, requests, fails, prompt_tokens,
 						 cached_tokens, completion_tokens, latency_sum_ms, ttft_sum_ms, ttft_requests)
@@ -622,13 +706,13 @@ export function openDatabase(target: string | ":memory:"): AsOneDatabase {
 			 * - errors:累计失败数(SUM(fails))。
 			 */
 			counters(dayFrom24h) {
-				const statsRows = raw
+				const statsRows = handle()
 					.prepare("SELECT COUNT(*) AS n FROM stats_daily")
 					.get() as { n?: unknown } | undefined;
-				const last24h = raw
+				const last24h = handle()
 					.prepare("SELECT COALESCE(SUM(requests), 0) AS n FROM stats_daily WHERE day >= ?")
 					.get(dayFrom24h) as { n?: unknown } | undefined;
-				const errors = raw
+				const errors = handle()
 					.prepare("SELECT COALESCE(SUM(fails), 0) AS n FROM stats_daily")
 					.get() as { n?: unknown } | undefined;
 				return {
@@ -641,7 +725,7 @@ export function openDatabase(target: string | ":memory:"): AsOneDatabase {
 
 		statsExternalDaily: {
 			range(dayFrom, dayTo) {
-				return raw
+				return handle()
 					.prepare(
 						"SELECT * FROM stats_external_daily WHERE day >= ? AND day <= ? ORDER BY day, provider, model",
 					)
@@ -663,7 +747,7 @@ export function openDatabase(target: string | ":memory:"): AsOneDatabase {
 				assertNonNullable(model, "stats_external_daily.model");
 				// 全列 NOT NULL ⇒ 主键真正生效,一条 UPSERT 足够;不需要 stats_daily 那套
 				// 「先 UPDATE ... IS NULL,没命中再 INSERT」的兜底(也就没有那个 TOCTOU 窗口)。
-				raw
+				handle()
 					.prepare(
 						`INSERT INTO stats_external_daily
 							(day, provider, model, calls, prompt_tokens, cached_tokens, completion_tokens, last_seen)
@@ -690,19 +774,19 @@ export function openDatabase(target: string | ":memory:"): AsOneDatabase {
 
 		setting: {
 			get(key) {
-				return raw.prepare("SELECT * FROM setting WHERE k = ?").get(key) as
+				return handle().prepare("SELECT * FROM setting WHERE k = ?").get(key) as
 					| SettingRow
 					| undefined;
 			},
 			entries(prefix) {
 				// 用 substr 而不是 LIKE:键盘上的 `%`/`_` 在供应商名里都可能出现
 				// (`_` 尤其常见),LIKE 会把它们当通配符 → 读到不该读的键。
-				return raw
+				return handle()
 					.prepare("SELECT * FROM setting WHERE substr(k, 1, ?) = ? ORDER BY k")
 					.all(prefix.length, prefix) as unknown as SettingRow[];
 			},
 			set(key, value) {
-				raw.prepare(
+				handle().prepare(
 					"INSERT INTO setting (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v",
 				).run(key, value);
 			},
@@ -713,18 +797,18 @@ export function openDatabase(target: string | ":memory:"): AsOneDatabase {
 
 		botSetting: {
 			get(key) {
-				return raw.prepare("SELECT * FROM bot_setting WHERE k = ?").get(key) as
+				return handle().prepare("SELECT * FROM bot_setting WHERE k = ?").get(key) as
 					| BotSettingRow
 					| undefined;
 			},
 			entries(prefix) {
 				// 同 setting:substr 不用 LIKE(键里可能有通配符字符)。
-				return raw
+				return handle()
 					.prepare("SELECT * FROM bot_setting WHERE substr(k, 1, ?) = ? ORDER BY k")
 					.all(prefix.length, prefix) as unknown as BotSettingRow[];
 			},
 			set(key, value) {
-				raw.prepare(
+				handle().prepare(
 					"INSERT INTO bot_setting (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v",
 				).run(key, value);
 			},
@@ -735,12 +819,12 @@ export function openDatabase(target: string | ":memory:"): AsOneDatabase {
 
 		subagentModelPending: {
 			get(sessionId) {
-				return raw
+				return handle()
 					.prepare("SELECT * FROM subagent_model_pending WHERE session_id = ?")
 					.get(sessionId) as SubagentModelPendingRow | undefined;
 			},
 			set(row) {
-				raw.prepare(
+				handle().prepare(
 					`INSERT INTO subagent_model_pending
 						(session_id, provider, model, reasoning_effort, changed_at)
 					 VALUES (?, ?, ?, ?, ?)
@@ -764,12 +848,12 @@ export function openDatabase(target: string | ":memory:"): AsOneDatabase {
 
 		botIdentity: {
 			get(kind, openid) {
-				return raw
+				return handle()
 					.prepare("SELECT * FROM bot_identity WHERE kind = ? AND openid = ?")
 					.get(kind, openid) as BotIdentityRow | undefined;
 			},
 			set(row) {
-				raw.prepare(
+				handle().prepare(
 					`INSERT INTO bot_identity
 						(kind, openid, nickname, avatar, allow_proactive_msg, state, source, updated_at)
 					 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -792,7 +876,7 @@ export function openDatabase(target: string | ":memory:"): AsOneDatabase {
 				);
 			},
 			list() {
-				return raw
+				return handle()
 					.prepare("SELECT * FROM bot_identity")
 					.all() as unknown as BotIdentityRow[];
 			},

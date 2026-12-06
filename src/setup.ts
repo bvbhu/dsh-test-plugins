@@ -17,7 +17,10 @@ import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { BotTargetsResult } from "./bot-channel-service.js";
 
-import { openDatabase, type AsOneDatabase } from "@as-one/core/src/db/database.js";
+import type { AsOneDatabase } from "@as-one/core/src/db/database.js";
+// 生产打开点改走「共享句柄 + 引用计数」(用户 2026-12-06 定案,方案 B):
+// 行重载时 dispose 只是 release 一次引用,不会把还有在飞请求在用的库关掉。
+import { acquireDatabase } from "@as-one/core/src/db/shared.js";
 import { ProviderRegistry } from "@as-one/core/src/config/providers.js";
 import { defaultConcurrencyOf } from "@as-one/core/src/config/concurrency-defaults.js";
 import { CredentialVault } from "@as-one/core/src/config/credentials.js";
@@ -485,7 +488,9 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
   mkdirSync(dataDir, { recursive: true });
 
   // 1. DB 先开 —— 它是唯一真源(WAL + foreign_keys + SCHEMA_V7,缺失自动建)。
-  const db = openDatabase(dbPath);
+  //    走 acquireDatabase(共享句柄):同路径复用同一连接、引用计数,dispose 里的
+  //    db.close() 是 release 而不是「把库关死」(用户 2026-12-06 定案)。
+  const db = acquireDatabase(dbPath);
 
   // 1.5 渠道开关的 live 源登记表(用户 m11109 + 2026-12-06 定案)。
   //     **唯一真源 = DSH 子组件行自己的 `enabled`** —— 渠道行 apply 时经

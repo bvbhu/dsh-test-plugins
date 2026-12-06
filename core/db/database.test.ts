@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase, type AsOneDatabase } from "./database.js";
@@ -541,5 +541,85 @@ describe("subagent_model_pending", () => {
 		});
 		db.subagentModelPending.delete("child-1");
 		expect(db.subagentModelPending.get("child-1")).toBeUndefined();
+	});
+});
+
+/**
+ * 句柄生命周期的回归护栏(用户 2026-12-06 定案,方案 C)。
+ *
+ * 线上事故形态:行 fiber 重载 → `db.close()`,在飞请求继续写库 → node:sqlite 抛
+ * `ERR_INVALID_STATE: database is not open` → 整轮 `code=UNKNOWN`。下面这些用例锁住
+ * 「关闭后仍可用」这件事,任何人把 raw 改回普通属性都会让它们变红。
+ */
+describe("句柄生命周期:close 后自愈重开", () => {
+	/** 建临时磁盘库,返回 { dir, file }。 */
+	function tempDb(): { dir: string; file: string } {
+		const dir = mkdtempSync(join(tmpdir(), "as-one-db-lifecycle-"));
+		return { dir, file: join(dir, "as-one.db") };
+	}
+
+	it("close() 之后 botSetting.get 不抛,能读到已落盘的值(磁盘库)", () => {
+		const { dir, file } = tempDb();
+		const db = openDatabase(file);
+		try {
+			db.botSetting.set("bot.mhy.yunzai.dir", "D:\\yunzai");
+			db.close();
+			// 不抛 + 读到的还是关闭前落盘的值(磁盘库重开 = 同一份数据)
+			expect(db.botSetting.get("bot.mhy.yunzai.dir")?.v).toBe("D:\\yunzai");
+		} finally {
+			db.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("close() 之后 db.raw.prepare(...) 不抛(覆盖直读 raw 的调用方)", () => {
+		const { dir, file } = tempDb();
+		const db = openDatabase(file);
+		try {
+			db.setting.set("k", "v");
+			db.close();
+			const one = db.raw.prepare("SELECT 1 AS one").get() as { one: number };
+			expect(one.one).toBe(1);
+			// 直读 raw 也能量到关闭前落盘的值
+			const row = db.raw.prepare("SELECT v FROM setting WHERE k = ?").get("k") as
+				| { v: string }
+				| undefined;
+			expect(row?.v).toBe("v");
+		} finally {
+			db.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("close() 幂等:重复 close 不抛;:memory: 重开是新空库(数据不可恢复是预期)", () => {
+		const mem = openDatabase(":memory:");
+		mem.setting.set("k", "v");
+		mem.close();
+		expect(() => mem.close()).not.toThrow();
+		// :memory: 重开 = 全新空库 —— 内存库本来就没有可恢复的落盘数据。
+		expect(mem.setting.get("k")).toBeUndefined();
+		mem.close();
+	});
+
+	it("回归:旧句柄 close 后仍有请求继续记账,不抛 ERR_INVALID_STATE 且数据落到库里", () => {
+		const { dir, file } = tempDb();
+		const db = openDatabase(file);
+		const day = "2026-12-06";
+		const delta = { day, logical_model: null, provider: "p1", model: "m1", requests: 1 };
+		try {
+			db.statsDaily.record(delta);
+			db.close(); // 模拟行重载把库关了,而在飞请求还握着这个对象
+			expect(() => db.statsDaily.record({ ...delta, requests: 2 })).not.toThrow();
+			// 用**另一个**连接核对真的写进了文件(不是只写在自愈出来的新连接内存里)
+			const check = openDatabase(file);
+			try {
+				expect(check.statsDaily.range(day, day, null)[0]?.requests).toBe(3);
+			} finally {
+				check.close();
+			}
+		} finally {
+			db.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });
