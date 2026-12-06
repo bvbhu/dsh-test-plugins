@@ -6,7 +6,7 @@
  * 2. 方法与报文校验：GET → 405；坏 JSON → 400；非法字段 → 400。
  * 3. 会话解析：未绑定且无 workspace → 404（m25000 删档位后不再有 409 分支）。
  * 4. 正常路径：投递成功 → 200 + 回复文本（本回合 assistant/message）。
- * 5. 双机器人会话隔离：dsh 与 yunzai 同目标 → 各自独立自动会话（键含 bot）。
+ * 5. 自动会话来源（2026-12-06 定案）：dsh 同目标自动建根目录会话；yunzai 无自动会话功能。
  *
  * 不发真实网络：webServer 用假注册器拿 handler，req/res 用手写 EventEmitter 替身。
  */
@@ -276,20 +276,24 @@ describe("聊天 HTTP 接口：会话解析", () => {
   });
 });
 
-describe("双机器人会话隔离", () => {
-  it("同目标不同 bot → 各自独立自动会话（键含 bot，不串）", async () => {
+describe("自动会话来源（2026-12-06 用户定案）", () => {
+  it("同目标：仅 dsh 建根目录自动会话；yunzai 不建不复用", async () => {
     fixture([{ route: "private:10001", session: "" }]);
     const { route, created } = run({ "bot.mhy.workspace": "D:\\ws" });
-    // 两次请求都用同一目标，但来源 bot 不同 → 应建两个会话。
-    void callApi(route, { bot: "yunzai", target: { kind: "private", id: "10001" }, text: "a" });
+    // yunzai 无自动建会话功能：旧版曾在此建 <workspace>/yunzai 子目录会话。
+    const yunzai = await callApi(route, { bot: "yunzai", target: { kind: "private", id: "10001" }, text: "a" });
     await FLUSH(10);
+    expect(yunzai.status).toBe(404);
+    expect(created).toHaveLength(0);
+    // dsh 用兼容读到的 workspace 根路径建一个会话（不再拼 <workspace>/dsh）。
     void callApi(route, { bot: "dsh", target: { kind: "private", id: "10001" }, text: "b" });
     await FLUSH(10);
-    expect(created).toHaveLength(2);
-    expect(new Set(created).size).toBe(2);
-    // 再各来一次 → 复用缓存，不再新建（仍是 2 个）。
-    void callApi(route, { bot: "yunzai", target: { kind: "private", id: "10001" }, text: "c" });
+    expect(created).toHaveLength(1);
+    // 再请求一次 dsh 复用缓存；yunzai 仍不参与。
+    void callApi(route, { bot: "dsh", target: { kind: "private", id: "10001" }, text: "c" });
     await FLUSH(10);
-    expect(created).toHaveLength(2);
+    void callApi(route, { bot: "yunzai", target: { kind: "private", id: "10001" }, text: "d" });
+    await FLUSH(10);
+    expect(created).toHaveLength(1);
   });
 });

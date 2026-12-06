@@ -14,8 +14,8 @@
  * 2026-12-03 m18599：条目扩 `retitled` 幂等标记——标题先用降级值（缓存无昵称），
  * 后台拿到昵称再 rename 一次；rename 成功调 markRetitled，避免每次消息都重试。
  *
- * batch5 §D1：工作区按**消息来源机器人**分 `<workspace>/dsh/`、`<workspace>/yunzai/`；
- * `workspace(bot)` 由调用方按 bot 返回子目录。
+ * 2026-12-06 用户定案：dshbot 直接在 `bot.chat.workspace` 根目录建会话，
+ * yunzai 不参与自动建会话（此前 batch5 §D1 按 bot 分子目录的旧行为已废弃）。
  */
 
 import type { AutoSessionEntry } from "./bot-chat-workspace.js";
@@ -32,8 +32,8 @@ export interface AutoSessionCreateArgs {
 /** 宿主能力注入（行里由 sessionController/workspaceRegistry 包装）。 */
 export interface AutoSessionDeps {
 	/**
-	 * 目标工作区路径（bot.chat.workspace + 按 bot 的子目录；空串 = 不启用自动会话）。
-	 * 入参是消息来源机器人（batch5 §D1：dsh / yunzai 各一个子目录）。
+	 * 目标工作区路径（2026-12-06 定案：`bot.chat.workspace` 根目录；空串 = 不启用）。
+	 * 入参保留 bot 以兼容既有调用点，yunzai 由调用方在自动建会话前排除。
 	 */
 	workspace: (bot?: AutoSessionBot) => string;
 	/** 创建工作区会话；失败返回 ok:false + error。 */
@@ -171,6 +171,8 @@ export function createAutoSessions(deps: AutoSessionDeps): AutoSessions {
 
 	const sessionFor = async (key: string, bot?: AutoSessionBot): Promise<string> => {
 		ensureLoaded();
+		// 2026-12-06 用户定案：yunzai 无自动建会话功能；即便缓存里有旧 key 也不复用。
+		if (bot === "yunzai") return "";
 		if (!enabled(bot)) return "";
 		const cached = cache.get(key);
 		if (cached !== undefined) {

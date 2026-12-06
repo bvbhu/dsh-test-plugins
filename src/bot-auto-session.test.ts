@@ -28,6 +28,17 @@ describe("createAutoSessions", () => {
     expect(d.create).not.toHaveBeenCalled();
   });
 
+  it("2026-12-06 定案：yunzai 无自动建会话（即使有缓存也不复用）", async () => {
+    const d = deps();
+    const auto = createAutoSessions(d);
+    await auto.sessionFor("private:1", "dsh");
+    expect(d.create).toHaveBeenCalledTimes(1);
+    expect(await auto.sessionFor("private:1", "yunzai")).toBe("");
+    expect(d.create).toHaveBeenCalledTimes(1);
+    expect(await auto.sessionFor("private:2", "yunzai")).toBe("");
+    expect(d.create).toHaveBeenCalledTimes(1);
+  });
+
   it("首次按聊天对象建会话并缓存；重复取用不重建", async () => {
     const d = deps();
     const auto = createAutoSessions(d);

@@ -2,7 +2,8 @@
  * 聊天档工作区与会话命名（用户 2026-12-01 晚间定案 batch5 §D）—— 纯函数。
  *
  * - 键：新键 `bot.chat.workspace`；旧键 `bot.mhy.workspace` 仅兼容读（新键非空优先）。
- * - 目录：`<workspace>/dsh/`、`<workspace>/yunzai/`（按消息来源机器人 `frame.bot` 分）。
+ * - 目录（2026-12-06 用户定案）：dshbot 直接在 `bot.chat.workspace` 根目录建会话，
+ *   yunzai 不参与自动建会话（原按 bot 分子目录 `<workspace>/dsh|yunzai/` 已废弃）。
  * - 标题（§D2）：
  *   - 群聊：`群(<群号>)`；群号拿不到 → `群<group_openid 前 8 位>`；
  *   - 私聊：`<昵称>(<QQ号>)`；昵称拿不到 → `<openid>(<QQ号>)`；
@@ -38,11 +39,13 @@ export function resolveChatWorkspace(
 	return String(read(LEGACY_CHAT_WORKSPACE_KEY) ?? "").trim();
 }
 
-/** 按 bot 取子目录：`<root>/dsh`、`<root>/yunzai`（batch5 §D1）。 */
+/**
+ * 自动建会话工作区（2026-12-06 用户定案）：dsh 直接用配置的根目录，不再按 bot 分子目录；
+ * yunzai 无自动建会话功能，返回空串以阻止任何自动建会话路径误用。
+ */
 export function workspaceDirFor(root: string, bot: ChatSessionBot = "dsh"): string {
-	const base = String(root ?? "").trim().replace(/[\\/]+$/u, "");
-	if (base === "") return "";
-	return join(base, bot === "yunzai" ? "yunzai" : "dsh");
+	if (bot === "yunzai") return "";
+	return String(root ?? "").trim().replace(/[\\/]+$/u, "");
 }
 
 /** 自动会话表路径：`~/.as-one/bot-auto-sessions.json`（可被 AS_ONE_HOME 覆盖）。 */

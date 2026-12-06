@@ -260,6 +260,9 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).toContain('id="bot-accounts"');
     expect(panelTs).toContain("<h3>dsh 机器人</h3>");
     expect(panelTs).toContain("<h3>yunzai 机器人</h3>");
+    // 2026-12-06 EditHere：两处机器人账号凭据都提到外层，去掉灰色内层卡。
+    // 注释可以记录「为什么」，JSX 不得再渲染这层。
+    expect(panelTs).not.toContain('className="robot-account-card"');
     expect(panelTs).not.toContain("dsh 机器人（助理）");
     expect(panelTs).not.toContain("yunzai 机器人（聊天）");
     expect(panelTs).toContain('type="password"');
@@ -297,10 +300,12 @@ describe("设置页长标签卡片布局类", () => {
     expect(constants).not.toContain("机器人 · ClientSecret");
     expect(constants).toContain('label: "令牌"');
     expect(constants).not.toContain('label: "本地聊天接口令牌');
-    // 本地聊天接口令牌（用户 2026-12-01）：password 型、可空、标注 header 与回环默认。
-    expect(panelTs).toContain("bot.api.token");
-    expect(panelTs).toContain("x-as-one-bot-token");
-    expect(panelTs).toContain("只允许 127.0.0.1");
+    // 2026-12-06 EditHere：移除「本地聊天接口」UI 入口；键与后端鉴权保留，
+    // 删键会让已安装态丢值。注释可以说明原因，JSX 不得再投影这个键。
+    expect(panelTs).not.toContain('botSecretField("bot.api", "bot.api.token"');
+    expect(panelTs).not.toContain("x-as-one-bot-token");
+    expect(panelTs).not.toContain("只允许 127.0.0.1");
+    expect(panelTs).not.toContain("<h3>本地聊天接口</h3>");
     expect(constants).toContain('key: "bot.api.token"');
     // 群号 → group_openid 映射已改为通道行自动维护（用户 2026-12-01 第三批定案）：
     // 设置页不再渲染人工填写入口，constants 也不再投影该键。
@@ -477,9 +482,10 @@ describe("设置页长标签卡片布局类", () => {
   });
 
   it("yunzai 卡摘掉 Markdown 回复开关、dsh 卡保留；键留作预留（批 4 收尾）", () => {
-    // yunzai 卡只复制人设下拉；Markdown 回复开关已摘掉（用户 2026-12-01 定案：
-    // yunzai 通道当前无 markdown 发送能力，留开关点了没反应比没有更误导）。
-    expect(panelTs).toContain('botSelectRow("bot.mhy", "bot.mhy.persona", "聊天人设", "（不注入）", personaOptions())');
+    // 2026-12-06 EditHere：yunzai 卡连人设下拉也移除（键 bot.mhy.persona 保留给后端读）；
+    // Markdown 回复开关此前已摘掉（用户 2026-12-01 定案：yunzai 通道当前无 markdown
+    // 发送能力，留开关点了没反应比没有更误导）。
+    expect(panelTs).not.toContain('botSelectRow("bot.mhy", "bot.mhy.persona", "聊天人设", "（不注入）", personaOptions())');
     expect(panelTs).not.toContain('botSpec("bot.mhy.qqbot.markdown")');
     expect(panelTs).not.toContain('botField("bot.mhy", botSpec("bot.mhy.qqbot.markdown")!)');
     // dsh 卡「Markdown 回复」开关原样保留。
@@ -491,6 +497,7 @@ describe("设置页长标签卡片布局类", () => {
     const constants = readFileSync(join(here, "..", "panel", "constants.ts"), "utf8");
     expect(constants).toContain('key: "bot.mhy.qqbot.markdown"');
     expect(constants).toContain('UI 暂不投影，键留作预留');
+    expect(constants).toContain('key: "bot.mhy.persona"');
     // 工具裁剪不再有档位来源：bot-mode-policy 行已按 m25000 删除，文件不得回归。
     const existsModePolicy = existsSync(join(here, "..", "src", "bot-mode-policy-row.ts"));
     expect(existsModePolicy).toBe(false);
@@ -515,12 +522,22 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).toContain('id="bot-owner"');
     expect(panelTs).toContain("bot.owner.openid");
     expect(panelTs).toContain("解除主人绑定");
+    // 2026-12-06 EditHere：解除按钮挪到「当前主人」行尾，独立行与长说明已删除，
+    // 后端写空串的解绑能力保留。
+    expect(panelTs).toContain('className="rowBtn danger bot-owner-unbind"');
+    expect(panelTs).not.toContain('className="k">解除主人绑定');
+    // 页面不再展示独立解绑说明；confirm 文案属于运行时警告，保留。
+    expect(panelTs).not.toContain("<p>解绑后，下一位在私聊发");
     expect(panelTs).toContain("function unbindOwner");
     expect(panelTs).toContain('rendererApi.saveBotSettings({ "bot.owner.openid": "" })');
     expect(panelTs).toContain("parseNotifyTargetsDisplay");
     // 通知目标只支持私聊（用户 2026-12-04 定案）：卡片小标题改为「通知目标（仅私聊）」。
     expect(panelTs).toContain("通知目标（仅私聊）");
     expect(panelTs).not.toContain("<h3>通知接收目标</h3>");
+    // 2026-12-06 EditHere：通知目标长说明移除。注释里的权限说明保留，
+    // 卡片里不得再渲染这段带 40034105 的 <p>。
+    expect(panelTs).not.toContain("<p>通知目标只发私聊");
+    expect(panelTs).not.toContain("<p>通知目标只发私聊：QQ 官方机器人没有");
     // 昵称投影（用户 2026-12-02 23:24 定案）：主人/通知目标/绑定行都显示后端 label，
     // 完整 openid 只进 title 与复制按钮；前端不再自算短标识。
     expect(panelTs).toContain("ownerLabelRaw");
@@ -549,7 +566,7 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).toContain('ownerLabelRaw !== ""');
     // §C2：自动签到名单展示（候选全量列表 + 每行开关；task-57 起读候选接口）。
     expect(panelTs).toContain("getBotSigninCandidateAccounts");
-    expect(panelTs).toContain("自动签到名单");
+    expect(panelTs).toContain("ck列表");
     expect(panelTs).toContain("bot-signin-account");
     expect(panelTs).toContain("自动签到");
     expect(constants).toContain('key: "bot.mhy.signin.ltuids"');
@@ -572,12 +589,14 @@ describe("设置页长标签卡片布局类", () => {
     expect(css).toContain(".bot-yunzai-status");
   });
 
-  it("task-57：签到名单重设计（平铺全部账号 + 每行签到开关 + 删除账号 + 手输折叠区）", () => {
-    // 打开即自动加载全部账号；顶部「刷新列表」+「保存名单」保留。
+  it("task-57 + 2026-12-06 EditHere：ck列表平铺账号 + 每行签到开关/删除；刷新/保存/手输 UI 移除但函数保留", () => {
+    // 打开即自动加载全部账号；「刷新列表」/「保存名单」按钮 UI 移除，
+    // loadSigninCandidates / saveSigninLtuids 函数与后端调用链保留。
     expect(panelTs).toContain("function loadSigninCandidates");
     expect(panelTs).toContain("void loadSigninCandidates()");
-    expect(panelTs).toContain("刷新列表");
-    expect(panelTs).toContain("保存名单");
+    // 注释可以说明 UI 已移除，DOM 里不得再有这两个按钮文案。
+    expect(panelTs).not.toContain('>刷新列表</button>');
+    expect(panelTs).not.toContain('>保存名单</button>');
     expect(panelTs).toContain("function saveSigninLtuids");
     expect(panelTs).toContain("rendererApi.saveSigninLtuids(ltuids)");
     // 每行：账号标题（米游社 ltuid + 昵称）+「自动签到」开关（初值=enabled，
@@ -594,8 +613,9 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).toContain("function deleteSigninAccountRow");
     expect(panelTs).toContain("将从 Yunzai 数据库彻底删除该账号及其登录 CK，不可恢复");
     expect(apiTs).toContain('call<ApiResult>("deleteSigninAccount", ltuid)');
-    // 手输入口收进「高级 / 手动添加」折叠区；无账号空态提示。
-    expect(panelTs).toContain("高级 / 手动添加");
+    // 2026-12-06 EditHere：「高级 / 手动添加」折叠区 UI 移除（函数 signinDraft 仍保留）；
+    // 无账号空态提示保留。
+    expect(panelTs).not.toContain("高级 / 手动添加");
     expect(panelTs).toContain("未发现账号");
     // 选择面板（task-38）被平铺列表取代，不再引用。
     expect(panelTs).not.toContain("function SigninAccountPicker");
@@ -604,7 +624,8 @@ describe("设置页长标签卡片布局类", () => {
     // 新样式类齐备。
     expect(css).toContain(".signin-account-title");
     expect(css).toContain(".signin-toggle");
-    expect(css).toContain(".signin-advanced");
+    expect(css).not.toContain(".signin-advanced {");
+    expect(css).not.toContain(".signin-advanced summary");
   });
 
   it("任务 B（lead m09058）：绑定表标题 / 短 id / 复制按钮（任务 A 的模式说明弹层已随档位删除）", () => {
@@ -677,7 +698,7 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelIndexTs).toContain("./pages/SettingsPanel");
   });
 
-  it("图片留存（用户 2026-12-02 定案）：bot.media.keep.* 登记 + 页面卡片 + 有界整数校验", () => {
+  it("图片缓存（用户 2026-12-02 定案 + 2026-12-06 EditHere 改名）：bot.media.keep.* 登记 + 页面卡片 + 有界整数校验", () => {
     const constants = readFileSync(join(here, "..", "panel", "constants.ts"), "utf8");
     // constants 登记表：两键、默认值、范围。
     expect(constants).toContain('key: "bot.media.keep.count"');
@@ -689,15 +710,17 @@ describe("设置页长标签卡片布局类", () => {
     expect(constants).toContain('max: 3650');
     // 校验纯函数在 constants（行为另见 panel/media-keep.test.ts）。
     expect(constants).toContain("export function sanitizeBoundedInt");
-    // 页面卡片：两个 number 输入 + 单位 + 说明文案，保存走 setBotValue 草稿通道。
+    // 页面卡片：两个 number 输入 + 单位；标题改「图片缓存」，说明文案按 2026-12-06 标注移除。
     expect(panelTs).toContain('id="bot-media"');
-    expect(panelTs).toContain("图片留存");
+    expect(panelTs).toContain("<h2>图片缓存</h2>");
+    // 注释保留历史定案，JSX 标题不得再用旧文案。
+    expect(panelTs).not.toContain("<h2>图片留存</h2>");
     expect(panelTs).toContain('type="number"');
     expect(panelTs).toContain("min={0}");
     expect(panelTs).toContain("step={1}");
     expect(panelTs).toContain('botSpec("bot.media.keep.count")!');
     expect(panelTs).toContain('botSpec("bot.media.keep.days")!');
-    expect(panelTs).toContain("图片保存在 ~/.as-one/media；超过「最大张数」时先删最早的；填 0 表示该维度不限。");
+    expect(panelTs).not.toContain("图片保存在 ~/.as-one/media；超过「最大张数」时先删最早的；填 0 表示该维度不限。");
     expect(panelTs).toContain("sanitizeBoundedInt(");
     // CSS：两个输入并列，窄视口自动堆叠。
     expect(css).toContain(".media-keep-cols {");
@@ -900,14 +923,13 @@ describe("设置页长标签卡片布局类", () => {
     // 回落短标识只有私聊一种（原来按 kind 分「群 / 好友」两套文案）。
     expect(panelTs).not.toContain("群 ${t.id.slice(-6)}");
     expect(panelTs).toContain("好友 ${t.id.slice(-6)}");
-    // 卡片小标题与说明段：只描述私聊，并写清 40034105 与「群里照常能 /绑定」。
+    // 卡片小标题只描述私聊；2026-12-06 EditHere 已移除 40034105 长说明段。
     expect(panelTs).toContain("通知目标（仅私聊）");
     expect(panelTs).not.toContain("<h3>通知接收目标</h3>");
-    expect(panelTs).toContain("40034105");
+    expect(panelTs).not.toContain("<p>通知目标只发私聊");
+    // 群聊绑定 / 群会话 / `/绑定` 能力保留，但不在通知目标卡里解释 QQ 权限。
     expect(panelTs).toContain("/绑定");
-    // 用户可见文案不再出现「群聊」字样（那属于群聊绑定，不属于通知目标）。
-    expect(panelTs).not.toContain("群聊本身不受影响");
-    expect(panelTs).toContain("群里照常可以");
+    expect(panelTs).toContain('placeholder="手工填写 openid（好友/群）"');
     // 数据层 enrichBotIdentities 同口径：只收私聊，群条目不投影成昵称行。
     expect(panelOverviewTs).toContain('t.kind === "private" && typeof t.id === "string"');
     expect(panelOverviewTs).not.toContain('t.kind === "private" || t.kind === "group"');

@@ -248,7 +248,8 @@ export function apply(ctx: Context): void {
 		/**
 		 * batch5 §D/E3（用户 2026-12-01 晚间定案）+ 2026-12-03 m18599（昵称标题）：
 		 * - 工作区键改 `bot.chat.workspace`（旧 `bot.mhy.workspace` 兼容读）；
-		 * - 目录按消息来源机器人分 `<workspace>/dsh`、`<workspace>/yunzai`；
+		 * - 2026-12-06 用户定案：dshbot 直接在 `bot.chat.workspace` 根目录建会话，
+		 *   yunzai 不参与自动建会话；
 		 * - 自动会话写 `~/.as-one/bot-auto-sessions.json`（不污染人工绑定表）；
 		 * - 标题先用 bot_identity 缓存昵称（零阻塞）；缓存空 → 降级标题，
 		 *   创建后后台补昵称 rename 一次（afterCreate + markRetitled 幂等）。
@@ -390,8 +391,8 @@ export function apply(ctx: Context): void {
 
 		/**
 		 * 解析投递目标会话（用户 2026-12-01 定案）：
-		 * - 配置了 bot.mhy.workspace → 按「bot + 聊天对象」自动建/维护会话
-		 *   （两个机器人会话缓存互相隔离，不串）；
+		 * - 配置了 bot.chat.workspace（含旧键兼容读）→ dsh 按「聊天对象」在根目录
+		 *   自动建/维护会话；yunzai 无自动建会话功能，始终走绑定会话；
 		 * - 未配置/自动建失败 → 退回绑定会话。
 		 * 返回 { sessionId, autoKey }（autoKey 非空表示走了自动会话）。
 		 */
@@ -423,7 +424,8 @@ export function apply(ctx: Context): void {
 		const unboundCreateFailed = new Set<string>();
 		const autoBindAndDeliver = async (f: AsOneBotFrame, route: string, bot: BotSource): Promise<void> => {
 			const target: RelayRoute = { kind: f.messageType, id: f.targetId };
-			// 工作区：配了 bot.chat.workspace 就用它的子目录；没配 → 退回进程 cwd
+			// 工作区（2026-12-06 定案）：dsh 配了 bot.chat.workspace 就直接用根目录；
+			// yunzai 无自动建会话功能，workspaceDirFor 返回空串 → 退回进程 cwd
 			// （DSH createSession 的 cwd 分支，不冒充工作区）。绝不空跑到 resolve("")。
 			const configured = workspaceDirFor(resolveChatWorkspace(settings), bot);
 			const cwd = configured !== "" ? configured : process.cwd();

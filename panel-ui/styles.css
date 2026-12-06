@@ -4971,19 +4971,9 @@ body {
   background: var(--surface-warn);
   color: var(--warn);
 }
-/* 机器人账号卡（2026-12-01 定案）：dsh / yunzai 两张子卡并排，窄屏自动一列。 */
-.robot-accounts {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-  gap: 12px;
-}
-.robot-account-card {
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 10px 12px;
-  background: var(--surface-layer);
-  min-width: 0;
-}
+/* 机器人账号标题行（2026-12-06 EditHere：去掉 .robot-accounts/.robot-account-card
+   灰色内层嵌套后，dsh / yunzai 凭据直接放在各自 setting-card 内；此处只保留
+   「小标题 + 已配置胶囊」的横向排版）。 */
 .robot-account-head {
   display: flex;
   align-items: center;
@@ -5576,6 +5566,10 @@ body {
   gap: 10px;
   margin-top: 10px;
 }
+/* 解除主人绑定按钮挪到「当前主人」行尾（2026-12-06 EditHere）。 */
+.bot-owner-unbind {
+  margin-left: 8px;
+}
 
 /* QQ 菜单 / 指令面板**只读**展示区（用户 m21111 / m21115 定案）：说明 +
    「读取当前菜单」按钮 + 菜单/面板清单。失败行仍走 ui-err 红色。 */
@@ -5661,20 +5655,13 @@ body {
 .signin-toggle input[type="checkbox"] {
   margin: 0;
 }
-.signin-advanced {
-  margin: 4px 0 8px;
-}
-.signin-advanced summary {
-  cursor: pointer;
-  font-size: 12px;
-  color: var(--text-soft, #5b6472);
-}
-.signin-advanced .fieldRow {
-  margin-top: 6px;
-}
+/* 2026-12-06 EditHere：「高级 / 手动添加」折叠区 UI 移除，
+   .signin-advanced 相关样式一并删除（后端函数/状态保留）。 */
 
-/* yunzai 进程状态行（§G）：失败原因来自 supervisor，只读灰字。 */
+/* yunzai 进程状态（§G；2026-12-06 EditHere：从卡片顶部挪到「自启动」行尾）：
+   失败原因来自 supervisor，只读灰字。 */
 .bot-yunzai-status {
+  margin-left: 10px;
   color: var(--text-soft, #5b6472);
 }
 /* 任务 B（lead m09058）：绑定行 value 行（文本 + 复制按钮）与次要 id。 */

@@ -35,11 +35,14 @@ describe("resolveChatWorkspace（§D1 键改名 + 兼容读）", () => {
 	});
 });
 
-describe("workspaceDirFor（§D1 按 bot 分目录）", () => {
-	it("dsh / yunzai 各一个子目录；尾部斜杠归一", () => {
-		expect(workspaceDirFor("D:\\ws", "dsh")).toBe(join("D:\\ws", "dsh"));
-		expect(workspaceDirFor("D:\\ws", "yunzai")).toBe(join("D:\\ws", "yunzai"));
-		expect(workspaceDirFor("D:\\ws\\", "dsh")).toBe(join("D:\\ws", "dsh"));
+describe("workspaceDirFor（2026-12-06 用户定案：dsh 根目录 / yunzai 不自动建会话）", () => {
+	it("dsh 直接使用根目录；尾部斜杠归一", () => {
+		expect(workspaceDirFor("D:\\ws", "dsh")).toBe("D:\\ws");
+		expect(workspaceDirFor("D:\\ws\\", "dsh")).toBe("D:\\ws");
+	});
+
+	it("yunzai 无自动建会话功能 → 空串", () => {
+		expect(workspaceDirFor("D:\\ws", "yunzai")).toBe("");
 	});
 
 	it("空工作区 → 空串", () => {

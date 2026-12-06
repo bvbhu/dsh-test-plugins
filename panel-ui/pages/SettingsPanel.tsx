@@ -1631,8 +1631,9 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     return botData.specs.filter((s) => !s.hidden && s.key.startsWith(prefix + "."));
   }
 
-  /** Bot 字段行:与 field() 同款渲染,但读写 botDraft / setBotValue。 */
-  function botField(section: string, spec: SettingSpec): React.JSX.Element {
+  /** Bot 字段行:与 field() 同款渲染,但读写 botDraft / setBotValue。
+   *  extra（2026-12-06 EditHere）：附加在 .v 行尾的只读提示（如进程状态挪到「自启动」行）。 */
+  function botField(section: string, spec: SettingSpec, extra?: React.ReactNode): React.JSX.Element {
     const value = botDraft[section]?.[spec.key] ?? "";
     const on = value === "true" || value === "1";
     let control: React.JSX.Element;
@@ -1709,7 +1710,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     return (
       <React.Fragment key={spec.key}>
         <span className="k">{spec.label}</span>
-        <span className="v">{control}</span>
+        <span className="v">{control}{extra ?? null}</span>
       </React.Fragment>
     );
   }
@@ -2781,56 +2782,48 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
               botData ? (
                 <div className="settings-body bot-settings">
                   {/* 机器人账号（用户 2026-12-01 定案）：dsh / yunzai 双机器人凭据并存，
-                      各一组 appId+secret；secret 走 password + 显示切换 + 已配置状态。 */}
+                      各一组 appId+secret；secret 走 password + 显示切换 + 已配置状态。
+                      2026-12-06 EditHere：dsh 凭据直接在 #bot-accounts 卡内展示，
+                      去掉灰色内层 .robot-account-card（不再有嵌套子卡）。 */}
                   <section id="bot-accounts" className="card setting-card">
                     <div className="card-head"><h2>机器人账号</h2></div>
-                    <div className="robot-accounts">
-                      <div className="robot-account-card">
-                        <div className="robot-account-head">
-                          <h3>dsh 机器人</h3>
-                          <span className={`pill${(botDraft["bot.channel"]?.["bot.channel.qqbot.appId"] ?? "").trim() !== "" ? " ok" : ""}`}>
-                            {(botDraft["bot.channel"]?.["bot.channel.qqbot.appId"] ?? "").trim() !== "" ? "已配置" : "未配置"}
-                          </span>
-                        </div>
-                        <div className="kv-grid">
-                          {botSpec("bot.channel.qqbot.appId") ? botField("bot.channel", botSpec("bot.channel.qqbot.appId")!) : null}
-                          {botSecretField("bot.channel", "bot.channel.qqbot.secret", "粘贴 dsh 机器人 ClientSecret")}
-                          {botSelectRow("bot.channel", "bot.channel.qqbot.persona", "聊天人设", "（不注入）", personaOptions())}
-                        </div>
-                        {/* Markdown 回复开关（用户 2026-12-01 定案）：关闭=一律纯文本；
-                            开启时上游拒绝 Markdown 会自动降级，页面不再另做提示（标注 4 删掉
-                            了原两条灰字说明）。
-                            群号 → group_openid 映射已改为通道行自动维护（收到群帧即登记
-                            并持久化到 bot.channel.qqbot.groups），页面不再提供人工填写。 */}
-                        <div className="kv-grid">
-                          {botSpec("bot.channel.qqbot.markdown") ? botField("bot.channel", botSpec("bot.channel.qqbot.markdown")!) : null}
-                        </div>
-                      </div>
+                    <div className="robot-account-head">
+                      <h3>dsh 机器人</h3>
+                      <span className={`pill${(botDraft["bot.channel"]?.["bot.channel.qqbot.appId"] ?? "").trim() !== "" ? " ok" : ""}`}>
+                        {(botDraft["bot.channel"]?.["bot.channel.qqbot.appId"] ?? "").trim() !== "" ? "已配置" : "未配置"}
+                      </span>
                     </div>
-                    {/* 本地聊天接口令牌（用户 2026-12-01 定案）：yunzai 侧调
-                        POST /as-one/api/bot/chat 时带 x-as-one-bot-token；留空只放行 127.0.0.1。
-                        该行不显示「已配置/未配置」小字（标注 5）。 */}
-                    <div className="card-subhead"><h3>本地聊天接口</h3></div>
                     <div className="kv-grid">
-                      {botSecretField("bot.api", "bot.api.token", "留空 = 只允许 127.0.0.1 调用", false)}
+                      {botSpec("bot.channel.qqbot.appId") ? botField("bot.channel", botSpec("bot.channel.qqbot.appId")!) : null}
+                      {botSecretField("bot.channel", "bot.channel.qqbot.secret", "粘贴 dsh 机器人 ClientSecret")}
+                      {botSelectRow("bot.channel", "bot.channel.qqbot.persona", "聊天人设", "（不注入）", personaOptions())}
                     </div>
-                    {/* 聊天会话工作区（batch5 §D1）：新键 bot.chat.workspace 是所有机器人的
-                        聊天会话根目录（自动建会话按 <根>/dsh、<根>/yunzai 分子目录）；旧键
-                        bot.mhy.workspace 只在后端兼容读（新键非空优先），设置页不再投影。 */}
+                    {/* Markdown 回复开关（用户 2026-12-01 定案）：关闭=一律纯文本；
+                        开启时上游拒绝 Markdown 会自动降级，页面不再另做提示（标注 4 删掉
+                        了原两条灰字说明）。
+                        群号 → group_openid 映射已改为通道行自动维护（收到群帧即登记
+                        并持久化到 bot.channel.qqbot.groups），页面不再提供人工填写。 */}
+                    <div className="kv-grid">
+                      {botSpec("bot.channel.qqbot.markdown") ? botField("bot.channel", botSpec("bot.channel.qqbot.markdown")!) : null}
+                    </div>
+                    {/* 2026-12-06 EditHere：移除「本地聊天接口」UI 入口；
+                        bot.api.token 键与后端鉴权仍保留（删键会让已安装态丢值）。 */}
+                    {/* 聊天会话工作区（batch5 §D1）：键 bot.chat.workspace 是所有机器人的
+                        聊天会话根目录；2026-12-06 用户定案 dshbot 直接在根目录建会话，
+                        yunzai 无自动建会话功能，故不再分子目录。旧键 bot.mhy.workspace
+                        只在后端兼容读（新键非空优先），设置页不再投影。 */}
                     <div className="card-subhead"><h3>聊天会话</h3></div>
                     <div className="kv-grid">
                       {botSpec("bot.chat.workspace") ? botField("bot.chat", botSpec("bot.chat.workspace")!) : null}
                     </div>
-                    <p className="setting-card-intro">
-                      空 = 不自动建会话；填了根目录后，未绑定的聊天会按 <code>&lt;根&gt;/dsh</code>、<code>&lt;根&gt;/yunzai</code> 自动建会话。
-                    </p>
                   </section>
-                  {/* 图片留存（用户 2026-12-02 定案）：bot.media.keep.count / bot.media.keep.days，
+                  {/* 图片缓存（用户 2026-12-02 定案）：bot.media.keep.count / bot.media.keep.days，
                       src/bot-channel-row.ts 的 pruneMediaDir 读取（compact-fix 落地）。
                       bot tab 此前没有媒体/文件分组，就近挂在「机器人账号」卡之后；
-                      保存走既有 setBotValue 草稿 + saveBot 通道，非法值回落默认。 */}
+                      保存走既有 setBotValue 草稿 + saveBot 通道，非法值回落默认。
+                      2026-12-06 EditHere：标题改「图片缓存」，移除底部说明文字。 */}
                   <section id="bot-media" className="card setting-card">
-                    <div className="card-head"><h2>图片留存</h2></div>
+                    <div className="card-head"><h2>图片缓存</h2></div>
                     <div className="media-keep-cols">
                       <label className="media-keep-item">
                         <span className="k">图片最大张数</span>
@@ -2877,13 +2870,12 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                         </span>
                       </label>
                     </div>
-                    <p className="setting-card-intro">
-                      图片保存在 ~/.as-one/media；超过「最大张数」时先删最早的；填 0 表示该维度不限。
-                    </p>
                   </section>
-                  {/* 主人绑定（batch5 §F）：bot.owner.openid 读写都在 bot_setting；页面只显示
-                      当前主人 + 「解除主人绑定」一个写口（confirm → 写空串 → 刷新），
-                      同时只读列出 bot.notify.targets，方便判断「谁是主人、通知发到哪」。 */}
+                  {/* 主人绑定（batch5 §F）：bot.owner.openid 读写都在 bot_setting；页面显示
+                      当前主人 + 行尾「解除主人绑定」写口（confirm → 写空串 → 刷新），
+                      同时只读列出 bot.notify.targets，方便判断「谁是主人、通知发到哪」。
+                      2026-12-06 EditHere：解除按钮挪到「当前主人」行尾，删除独立解除行、
+                      解绑说明与通知目标长说明；后端解绑能力保留。 */}
                   <section id="bot-owner" className="card setting-card">
                     <div className="card-head"><h2>主人绑定</h2></div>
                     <div className="kv-grid">
@@ -2900,12 +2892,10 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                             {ownerOpenId !== "" ? "已绑定" : "未绑定"}
                           </span>
                         </span>
-                      </span>
-                      <span className="k">解除主人绑定</span>
-                      <span className="v">
+                        {/* 2026-12-06 EditHere：解除按钮从独立行挪到「当前主人」行尾。 */}
                         <button
                           type="button"
-                          className="rowBtn danger"
+                          className="rowBtn danger bot-owner-unbind"
                           disabled={busy || ownerOpenId === ""}
                           onClick={() => void unbindOwner()}
                         >
@@ -2913,9 +2903,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                         </button>
                       </span>
                     </div>
-                    <p className="setting-card-intro">
-                      解绑后，下一位在私聊发 <code>/绑定 &lt;one_api_key&gt;</code> 的人即成为新主人（安全校验沿用既有认主流程）。
-                    </p>
                     <div className="card-subhead"><h3>通知目标（仅私聊）</h3></div>
                     {notifyTargetRows.length > 0 ? (
                       <ul className="bot-owner-targets">
@@ -2929,11 +2916,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                     ) : (
                       <div className="hint">暂无通知目标（bot.notify.targets 为空）。</div>
                     )}
-                    <p className="setting-card-intro">
-                      通知只发私聊：QQ 官方机器人没有「群主动消息」权限，往群里主动推消息会被平台拒
-                      （2026-12-04 实测 40034105），所以群不作为通知目标；历史配置里的群条目已不再展示。
-                      群里照常可以 <code>/绑定</code>、也可以 @ 机器人提问，这些功能不受影响。
-                    </p>
                     <div className="bot-owner-refresh">
                       <button
                         type="button"
@@ -3162,42 +3144,32 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
             {activeTab === "yunzai" ? (
               botData ? (
                 <div className="settings-body bot-settings">
-                  {/* 2026-12-06 用户定案：不再加卡片级 <h2>「yunzai 机器人」。
-                      子卡自带同名标题 + 「已配置」胶囊，两层同名会重复显示。 */}
+                  {/* 2026-12-06 EditHere：标题改「机器人账号」（与 Bot 页同名），
+                      字段直接放在 #bot-yunzai-account 卡内，去掉灰色内层子卡；
+                      「聊天人设」行 UI 移除（键 bot.mhy.persona 保留给后端读）。
+                      Markdown 回复开关此前已摘掉（用户 2026-12-01 定案「先摘掉，以后再做」）：
+                      yunzai 通道当前没有 markdown 发送能力（唯一出站路径是
+                      bot-signin-push.ts 的 { msg_type: 0, content } 纯文本），
+                      留着开关点了没反应比没有更误导；键 bot.mhy.qqbot.markdown 保留作预留。 */}
                   <section id="bot-yunzai-account" className="card setting-card">
-                    <div className="robot-accounts">
-                      <div className="robot-account-card">
-                        <div className="robot-account-head">
-                          <h3>yunzai 机器人</h3>
-                          <span className={`pill${(botDraft["bot.mhy"]?.["bot.mhy.qqbot.appId"] ?? "").trim() !== "" ? " ok" : ""}`}>
-                            {(botDraft["bot.mhy"]?.["bot.mhy.qqbot.appId"] ?? "").trim() !== "" ? "已配置" : "未配置"}
-                          </span>
-                        </div>
-                        <div className="kv-grid">
-                          {botSpec("bot.mhy.qqbot.appId") ? botField("bot.mhy", botSpec("bot.mhy.qqbot.appId")!) : null}
-                          {botSecretField("bot.mhy", "bot.mhy.qqbot.secret", "粘贴 yunzai 机器人 ClientSecret")}
-                          {/* 批 4（round-004 标注「复制」）：dsh 卡那两行原样保留，
-                              这里复制人设下拉但键指向 yunzai 自己的键。
-                              Markdown 回复开关已摘掉（用户 2026-12-01 定案「先摘掉，以后再做」）：
-                              yunzai 通道当前没有 markdown 发送能力（唯一出站路径是
-                              bot-signin-push.ts 的 { msg_type: 0, content } 纯文本），
-                              留着开关点了没反应比没有更误导；键 bot.mhy.qqbot.markdown 保留作预留。 */}
-                          {botSelectRow("bot.mhy", "bot.mhy.persona", "聊天人设", "（不注入）", personaOptions())}
-                        </div>
-                      </div>
+                    <div className="card-head"><h2>机器人账号</h2></div>
+                    <div className="robot-account-head">
+                      <h3>yunzai 机器人</h3>
+                      <span className={`pill${(botDraft["bot.mhy"]?.["bot.mhy.qqbot.appId"] ?? "").trim() !== "" ? " ok" : ""}`}>
+                        {(botDraft["bot.mhy"]?.["bot.mhy.qqbot.appId"] ?? "").trim() !== "" ? "已配置" : "未配置"}
+                      </span>
+                    </div>
+                    <div className="kv-grid">
+                      {botSpec("bot.mhy.qqbot.appId") ? botField("bot.mhy", botSpec("bot.mhy.qqbot.appId")!) : null}
+                      {botSecretField("bot.mhy", "bot.mhy.qqbot.secret", "粘贴 yunzai 机器人 ClientSecret")}
                     </div>
                   </section>
-                  {/* Yunzai：托管 + 签到 + 聊天人设/工作区（用户 2026-12-01 定案，
-                      docs/bot-settings-page-impl.md「二」）。
+                  {/* Yunzai：托管 + 签到（用户 2026-12-01 定案，docs/bot-settings-page-impl.md「二」）。
                       主人 QQ 行与「通知接收目标（人+群）」子块已按标注 1/3 移除；
-                      appId/secret 已在「机器人账号」卡出现，这里排除避免重复（标注 2）。 */}
+                      appId/secret 已在「机器人账号」卡出现，这里排除避免重复（标注 2）。
+                      2026-12-06 EditHere：移除卡片级 <h2>Yunzai</h2>；进程状态从卡片顶部
+                      挪到「自启动」行右侧（自启动是 kv-grid 第一项，状态放其后同行的 .v）。 */}
                   <section id="bot-yunzai" className="card setting-card">
-                    <div className="card-head"><h2>Yunzai</h2></div>
-                    {/* 进程状态（batch5 §G）：compact-fix 在 supervisor 连续失败后写入
-                        bot.mhy.yunzai.status；页面只读展示，不提供编辑入口。 */}
-                    {yunzaiStatus !== "" ? (
-                      <p className="setting-card-intro bot-yunzai-status">进程：{yunzaiStatus}</p>
-                    ) : null}
                     <div className="kv-grid">
                       {botSpecsOf("bot.mhy")
                         .filter(
@@ -3214,11 +3186,19 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                               "bot.mhy.signin.enabled",
                               "bot.mhy.signin.time",
                               "bot.mhy.qqbot.markdown", // yunzai 通道无 markdown 发送能力，UI 不投影（批 4 摘除）
-                              "bot.mhy.signin.ltuids", // 只在下面的「自动签到名单」块里展示（batch5 §C2）
-                              "bot.mhy.yunzai.status", // 只在卡片顶部显示状态行（batch5 §G）
+                              "bot.mhy.signin.ltuids", // 只在下面的「ck列表」块里展示（batch5 §C2）
+                              "bot.mhy.yunzai.status", // 2026-12-06 EditHere：作为「自启动」行的附加提示（见下）
                             ].includes(s.key),
                         )
-                        .map((s) => botField("bot.mhy", s))}
+                        .map((s) =>
+                          botField(
+                            "bot.mhy",
+                            s,
+                            s.key === "bot.mhy.yunzai.autoStart" && yunzaiStatus !== "" ? (
+                              <span className="bot-yunzai-status">进程：{yunzaiStatus}</span>
+                            ) : undefined,
+                          ),
+                        )}
                       {/* 自动签到时间（批 3，round-004 标注 2）：原签到开关与时刻两项
                           在页面上合并为一项文本；enabled 由前端推导写回（有值=启用，
                           清空=关闭，time 保留）。键与后端不动。 */}
@@ -3239,52 +3219,18 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                         />
                       </span>
                     </div>
-                    {/* 自动签到名单（用户 m17546 / task-57 重设计）：平铺全部账号，
+                    {/* ck列表（用户 m17546 / task-57 重设计）：平铺全部账号，
                         每行一个「自动签到」开关（初值 = 后端 enabled）+「删除账号」
-                        危险按钮；开关只改本地草稿，仍需「保存名单」落盘。手输入口
-                        收进「高级/手动添加」折叠区。 */}
-                    <div className="card-subhead"><h3>自动签到名单</h3></div>
+                        危险按钮。2026-12-06 EditHere：标题改「ck列表」，移除「刷新列表」/
+                        「保存名单」按钮与「高级/手动添加」折叠区（只删 UI 入口，
+                        loadSigninCandidates / saveSigninLtuids / addSigninLtuids 等后端调用链保留）。 */}
+                    <div className="card-subhead"><h3>ck列表</h3></div>
                     <div className="bot-signin-list">
-                      <div className="fieldRow">
-                        <button
-                          type="button"
-                          className="btn"
-                          onClick={() => void loadSigninCandidates()}
-                        >
-                          刷新列表
-                        </button>
-                        <button
-                          type="button"
-                          className="btn primary"
-                          onClick={saveSigninLtuids}
-                        >
-                          保存名单
-                        </button>
-                      </div>
-                      <details className="signin-advanced">
-                        <summary>高级 / 手动添加</summary>
-                        <div className="fieldRow">
-                          <input
-                            className="field"
-                            type="text"
-                            placeholder="输入 ltuid（可逗号分隔多个）"
-                            value={signinDraft}
-                            onChange={(e) => setSigninDraft(e.target.value)}
-                          />
-                          <button
-                            type="button"
-                            className="btn"
-                            onClick={addSigninLtuids}
-                          >
-                            添加
-                          </button>
-                        </div>
-                      </details>
                       {signinCandidates === null ? (
                         <div className="hint">签到账号列表读取中…</div>
                       ) : null}
                       {signinCandidates !== null && signinCandidates.accounts.length === 0 ? (
-                        <div className="hint">未发现账号（可展开「高级 / 手动添加」手输）。</div>
+                        <div className="hint">未发现账号。</div>
                       ) : null}
                       {signinCandidates !== null ? (
                         signinCandidates.accounts.map((acc) => (
