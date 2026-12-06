@@ -19,7 +19,9 @@ import { join } from "node:path";
 
 import {
   apply,
+  ackTextOf,
   enrichFrameImages,
+  longTaskSessionOf,
   pruneMediaDir,
   resolveQqbotCredential,
   recordInboundMessageId,
@@ -28,6 +30,7 @@ import {
   resetReplyStateForTest,
   backdateInboundForTest,
   rememberLastNoticeForTest,
+  sessionAgentPreset,
   sessionTitleFromQuote,
 } from "./bot-channel-row.js";
 import { invalidateBindingsCache } from "./bot-bindings.js";
@@ -1552,6 +1555,17 @@ describe("apply：send 与本地缓存上限", () => {
 	});
 
 	it("被动回复：入站消息后 send 自动带 msg_id/msg_seq（auto），再发 seq 递增", async () => {
+		// 2026-12-07 改造：「收到」回执只对**绑定会话**发 → 这条用例要绑定 private:U1。
+		const bindHome = mkdtempSync(join(tmpdir(), "as-one-bind-"));
+		temps.push(bindHome);
+		const bindFile = join(bindHome, "bot-bindings.json");
+		writeFileSync(
+			bindFile,
+			JSON.stringify({ bindings: [{ route: "private:U1", session: "session-1", wakeWords: [], schedule: null }] }),
+			"utf8",
+		);
+		process.env.AS_ONE_BOT_BINDINGS = bindFile;
+		invalidateBindingsCache();
 		const { ctx, provided, dispose } = fakeCtx(CREDS);
 		apply(ctx);
 		const channel = provided["asOneBotChannel"] as {
@@ -1572,11 +1586,17 @@ describe("apply：send 与本地缓存上限", () => {
 		fetchMock.mockResolvedValue({ ok: true, status: 200, text: async () => JSON.stringify({ id: "m1" }) });
 
 		// 入站一条带 id 的私聊消息（recordInbound 在 emit 前执行）。
+		// 带 message_scene.ext.msg_idx → 回执能引用触发消息（正文仍是「收到」）。
 		sock.message({
 			op: 0,
 			t: "C2C_MESSAGE_CREATE",
 			s: 2,
-			d: { id: "INBOUND-1", content: "在吗", author: { user_openid: "U1" } },
+			d: {
+				id: "INBOUND-1",
+				content: "在吗",
+				author: { user_openid: "U1" },
+				message_scene: { ext: ["msg_idx=REFIDX_seq1=="] },
+			},
 		});
 		// task-102 H：非指令消息会先发一条「收到」（fire-and-forget），让它落地再断言，
 		// 否则它和下面两条 send 抢 msg_seq，断言会抖。
@@ -2633,38 +2653,69 @@ describe("task-112 延续：群里 notify 开关同样不写库", () => {
 	});
 });
 
-describe("task-102 H：「收到」回执 + 60 秒撤回", () => {
-	/** 在 fetch mock 里找「收到」那条 POST 的 body。 */
-	function ackBodies(fetchMock: ReturnType<typeof vi.fn>): Array<{ content?: string; msg_id?: string; msg_seq?: number }> {
+describe("task-102 H：「收到」回执 + 60 秒撤回（2026-12-07 改造：只回绑定会话 + 引用触发消息）", () => {
+	interface AckBody {
+		content?: string;
+		msg_id?: string;
+		msg_seq?: number;
+		message_reference?: { message_id?: string };
+	}
+	/** 全部 POST body（token 请求体不是 JSON，解析失败返回 {}）。 */
+	function postBodies(fetchMock: ReturnType<typeof vi.fn>): AckBody[] {
 		return fetchMock.mock.calls
 			.map((c) => (c[1] as { body?: string } | undefined)?.body)
 			.filter((b): b is string => typeof b === "string")
 			.map((b) => {
 				try {
-					return JSON.parse(b) as { content?: string };
+					return JSON.parse(b) as AckBody;
 				} catch {
 					return {};
 				}
-			})
-			.filter((b) => b.content === "收到") as Array<{ content?: string; msg_id?: string; msg_seq?: number }>;
+			});
+	}
+	/** 在 fetch mock 里找「收到」那条 POST 的 body。 */
+	function ackBodies(fetchMock: ReturnType<typeof vi.fn>): AckBody[] {
+		return postBodies(fetchMock).filter((b) => b.content === "收到");
+	}
+	/** 给路由写一条绑定（回执判据用）：绑定了就是「长任务会话」。 */
+	function bindRoute(f: { bindingsFile: string }, route: string, session: string): void {
+		writeFileSync(
+			f.bindingsFile,
+			JSON.stringify({ bindings: [{ route, session, wakeWords: [], schedule: null }] }),
+			"utf8",
+		);
+		invalidateBindingsCache();
 	}
 
-	it("非指令私聊消息 → 发「收到」走被动回复（挂 inbound msg_id）", async () => {
+	it("绑定了长任务会话 → 非指令私聊消息发「收到」走被动回复（挂 inbound msg_id）", async () => {
 		const f = await ready({ "bot.owner.openid": OPEN_USER });
+		bindRoute(f, "private:" + OPEN_USER, "session-1");
 		const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
 		fetchMock.mockClear();
 		fetchMock.mockResolvedValue({ ok: true, status: 200, text: async () => JSON.stringify({ id: "ack-1" }) });
-		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { id: "IN-1", content: "随便聊聊", author: { user_openid: OPEN_USER } } });
+		f.sock.message({
+			op: 0,
+			t: "C2C_MESSAGE_CREATE",
+			s: 2,
+			d: {
+				id: "IN-1",
+				content: "随便聊聊",
+				author: { user_openid: OPEN_USER },
+				message_scene: { ext: ["msg_idx=REFIDX_in1=="] },
+			},
+		});
 		await vi.waitFor(() => {
 			const acks = ackBodies(fetchMock);
 			expect(acks).toHaveLength(1);
 			expect(acks[0]!.msg_id).toBe("IN-1");
+			expect(acks[0]!.message_reference).toEqual({ message_id: "REFIDX_in1==" });
 		});
 		f.dispose();
 	});
 
 	it("群里 @ 的非指令消息同样发「收到」（同样是被动回复）", async () => {
 		const f = await ready({ "bot.owner.openid": OPEN_USER });
+		bindRoute(f, "group:" + OPEN_GROUP, "session-1");
 		const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
 		fetchMock.mockClear();
 		fetchMock.mockResolvedValue({ ok: true, status: 200, text: async () => JSON.stringify({ id: "ack-2" }) });
@@ -2672,18 +2723,26 @@ describe("task-102 H：「收到」回执 + 60 秒撤回", () => {
 			op: 0,
 			t: "GROUP_AT_MESSAGE_CREATE",
 			s: 2,
-			d: { id: "IN-2", content: "大家好", group_openid: OPEN_GROUP, author: { member_openid: OPEN_USER_B } },
+			d: {
+				id: "IN-2",
+				content: "大家好",
+				group_openid: OPEN_GROUP,
+				author: { member_openid: OPEN_USER_B },
+				message_scene: { ext: ["msg_idx=REFIDX_in2=="] },
+			},
 		});
 		await vi.waitFor(() => {
 			const acks = ackBodies(fetchMock);
 			expect(acks).toHaveLength(1);
 			expect(acks[0]!.msg_id).toBe("IN-2");
+			expect(acks[0]!.message_reference).toEqual({ message_id: "REFIDX_in2==" });
 		});
 		f.dispose();
 	});
 
 	it("指令消息不发「收到」（只回指令回执）", async () => {
 		const f = await ready({ "bot.owner.openid": OPEN_USER });
+		bindRoute(f, "private:" + OPEN_USER, "session-1");
 		const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
 		fetchMock.mockClear();
 		fetchMock.mockResolvedValue({ ok: true, status: 200, text: async () => JSON.stringify({ id: "x" }) });
@@ -2696,6 +2755,7 @@ describe("task-102 H：「收到」回执 + 60 秒撤回", () => {
 
 	it("「收到」发送失败只 warn，消息本身照常投递（不静默、不阻断）", async () => {
 		const f = await ready({ "bot.owner.openid": OPEN_USER });
+		bindRoute(f, "private:" + OPEN_USER, "session-1");
 		const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
 		fetchMock.mockClear();
 		fetchMock.mockResolvedValue({ ok: false, status: 500, text: async () => JSON.stringify({ err_code: 500, err_message: "boom" }) });
@@ -2705,6 +2765,159 @@ describe("task-102 H：「收到」回执 + 60 秒撤回", () => {
 		);
 		await vi.waitFor(() => expect(f.warns.join("\n")).toContain("「收到」回执发送失败"));
 		f.dispose();
+	});
+
+	it("未绑定的路由 → 不发「收到」（聊天模式不回执），消息照常投递", async () => {
+		// 用户 2026-12-07 定案：只有绑定会话（长任务）才回执。
+		const f = await ready({ "bot.owner.openid": OPEN_USER });
+		const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
+		fetchMock.mockClear();
+		fetchMock.mockResolvedValue({ ok: true, status: 200, text: async () => JSON.stringify({ id: "x" }) });
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { id: "IN-5", content: "随便聊聊", author: { user_openid: OPEN_USER } } });
+		await vi.waitFor(() =>
+			expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(1),
+		);
+		await new Promise((r) => setTimeout(r, 30));
+		// 一条消息都不发（连降级的「> 原文」回执也不发）。
+		expect(postBodies(fetchMock)).toHaveLength(0);
+		f.dispose();
+	});
+
+	it("绑的是 bot-chat 自动建的聊天会话（agentPreset=bot）→ 不发「收到」", async () => {
+		// 自动聊天会话也写绑定表（bot-chat 的 autoBindAndDeliver），只有 agentPreset 能区分。
+		const f = await ready({ "bot.owner.openid": OPEN_USER });
+		const prevHome = process.env.DSH_HOME;
+		const chatHome = mkdtempSync(join(tmpdir(), "as-one-chat-"));
+		temps.push(chatHome);
+		process.env.DSH_HOME = chatHome;
+		const projDir = join(chatHome, "storages", "session_projcache", "sessions");
+		mkdirSync(projDir, { recursive: true });
+		writeFileSync(
+			join(projDir, "session-chat.json"),
+			JSON.stringify({ record: { rows: { agentPreset: { val: "bot" } } } }),
+			"utf8",
+		);
+		bindRoute(f, "private:" + OPEN_USER, "session-chat");
+		const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
+		fetchMock.mockClear();
+		fetchMock.mockResolvedValue({ ok: true, status: 200, text: async () => JSON.stringify({ id: "x" }) });
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { id: "IN-6", content: "随便聊聊", author: { user_openid: OPEN_USER } } });
+		await vi.waitFor(() =>
+			expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(1),
+		);
+		await new Promise((r) => setTimeout(r, 30));
+		// 一条消息都不发（连降级的「> 原文」回执也不发）。
+		expect(postBodies(fetchMock)).toHaveLength(0);
+		if (prevHome === undefined) delete process.env.DSH_HOME;
+		else process.env.DSH_HOME = prevHome;
+		f.dispose();
+	});
+
+	it("回执引用触发消息：body 带官方引用块 message_reference（id = 入站 ext 的 msg_idx）", async () => {
+		const f = await ready({ "bot.owner.openid": OPEN_USER });
+		bindRoute(f, "private:" + OPEN_USER, "session-1");
+		const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
+		fetchMock.mockClear();
+		fetchMock.mockResolvedValue({ ok: true, status: 200, text: async () => JSON.stringify({ id: "ack-7" }) });
+		f.sock.message({
+			op: 0,
+			t: "C2C_MESSAGE_CREATE",
+			s: 2,
+			d: {
+				id: "IN-7",
+				content: "帮我查一下今天的日程",
+				author: { user_openid: OPEN_USER },
+				message_scene: { ext: ["msg_idx=REFIDX_abc123==", "auth_token=x"] },
+			},
+		});
+		await vi.waitFor(() => {
+			const acks = ackBodies(fetchMock);
+			expect(acks).toHaveLength(1);
+			// 引用块与被动回复可以同时出现（官方 v2 支持）。
+			expect(acks[0]!.message_reference).toEqual({ message_id: "REFIDX_abc123==" });
+			expect(acks[0]!.msg_id).toBe("IN-7");
+		});
+		f.dispose();
+	});
+
+	it("取不到 msg_idx → 降级成「> 原文前缀」+「收到」，且不带引用块", async () => {
+		const f = await ready({ "bot.owner.openid": OPEN_USER });
+		bindRoute(f, "private:" + OPEN_USER, "session-1");
+		const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
+		fetchMock.mockClear();
+		fetchMock.mockResolvedValue({ ok: true, status: 200, text: async () => JSON.stringify({ id: "ack-8" }) });
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { id: "IN-8", content: "帮我查一下今天的日程", author: { user_openid: OPEN_USER } } });
+		await vi.waitFor(() => {
+			const quoted = postBodies(fetchMock).filter((b) => (b.content ?? "").startsWith("> "));
+			expect(quoted).toHaveLength(1);
+			expect(quoted[0]!.content).toBe("> 帮我查一下今天的日程\n收到");
+			expect(quoted[0]!.message_reference).toBeUndefined();
+		});
+		f.dispose();
+	});
+});
+
+describe("回执判据与引用形态（纯函数）", () => {
+	it("longTaskSessionOf：没绑定文件 / 没绑定行 → 空串；绑定人工会话 → 返回 session id", () => {
+		const home = mkdtempSync(join(tmpdir(), "as-one-bind-"));
+		temps.push(home);
+		const bindingsFile = join(home, "bot-bindings.json");
+		const env = { AS_ONE_BOT_BINDINGS: bindingsFile, DSH_HOME: home } as NodeJS.ProcessEnv;
+		// 没有绑定文件：直接返回空串（顺带保证不会现建一个文件）。
+		expect(longTaskSessionOf("private:U1", env)).toBe("");
+		writeFileSync(
+			bindingsFile,
+			JSON.stringify({ bindings: [{ route: "private:U1", session: "session-1", wakeWords: [], schedule: null }] }),
+			"utf8",
+		);
+		invalidateBindingsCache();
+		expect(longTaskSessionOf("private:U1", env)).toBe("session-1");
+		expect(longTaskSessionOf("private:U2", env)).toBe("");
+	});
+
+	it("sessionAgentPreset：读会话投影缓存的 agentPreset；读不到 → 空串", () => {
+		const home = mkdtempSync(join(tmpdir(), "as-one-proj-"));
+		temps.push(home);
+		const env = { DSH_HOME: home } as NodeJS.ProcessEnv;
+		expect(sessionAgentPreset("session-x", env)).toBe("");
+		const projDir = join(home, "storages", "session_projcache", "sessions");
+		mkdirSync(projDir, { recursive: true });
+		writeFileSync(
+			join(projDir, "session-x.json"),
+			JSON.stringify({ record: { rows: { agentPreset: { val: "bot" } } } }),
+			"utf8",
+		);
+		expect(sessionAgentPreset("session-x", env)).toBe("bot");
+	});
+
+	it("ackTextOf：有引用块 → 纯「收到」；没有 → 「> 原文」前缀 + 「收到」", () => {
+		expect(ackTextOf("随便聊聊", "REFIDX_1")).toBe("收到");
+		expect(ackTextOf("随便聊聊", undefined)).toBe("> 随便聊聊\n收到");
+		// 原文超长时截断到 30 字。
+		expect(ackTextOf("x".repeat(50), undefined)).toBe(`> ${"x".repeat(30)}\n收到`);
+		expect(ackTextOf("   ", undefined)).toBe("收到");
+	});
+
+	it("buildSendBody：带 referenceId → 额外带 message_reference（可与被动回复共存）", () => {
+		expect(buildSendBody("收到", { msgId: "IN-1", seq: 1 }, "REFIDX_1")).toEqual({
+			msg_type: 0,
+			content: "收到",
+			msg_id: "IN-1",
+			msg_seq: 1,
+			message_reference: { message_id: "REFIDX_1" },
+		});
+		// 没有引用目标时 body 与改造前完全一致。
+		expect(buildSendBody("收到", { msgId: "IN-1", seq: 1 })).toEqual({
+			msg_type: 0,
+			content: "收到",
+			msg_id: "IN-1",
+			msg_seq: 1,
+		});
+		expect(buildSendBody("收到", {}, "REFIDX_1")).toEqual({
+			msg_type: 0,
+			content: "收到",
+			message_reference: { message_id: "REFIDX_1" },
+		});
 	});
 });
 

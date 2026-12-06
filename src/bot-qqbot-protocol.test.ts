@@ -16,6 +16,7 @@ import {
   menuUrl,
   parseAccessTokenResponse,
   parseGatewayEvent,
+  parseMessageIdx,
   parseQuoted,
   parseQuotedText,
   parseQuotedUserId,
@@ -558,6 +559,40 @@ describe("parseSceneExt：message_scene.ext → 开关投影（task-102）", () 
       d: { content: "", author: { member_openid: "M1" }, group_openid: "G1" },
     })!;
     expect("switches" in grp).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// parseMessageIdx：出站引用块 `message_reference.message_id` 的取值来源。
+//
+// 官方 MessageReference 说明原文：「被引用消息 ID，例如 REFIDX_xxxxxx；
+// 非机器人发的消息，从消息事件的 MessageScene 的 ext 数组，msg_idx 字段中获取；
+// 机器人自己发的消息，从发消息请求响应 ext_info.ref_idx 获取」。
+// 出处：https://bot.qq.com/wiki/develop/api-v2/server-inter/message/send-receive/rich-media.html
+// ---------------------------------------------------------------------------
+describe("parseMessageIdx：引用块目标 msg_idx（官方 message_reference）", () => {
+  it("官方数组形态：ext 数组里的 msg_idx 项", () => {
+    expect(parseMessageIdx({ ext: ["msg_idx=REFIDX_abc123==", "auth_token=x"] })).toBe("REFIDX_abc123==");
+  });
+
+  it("字符串形态也认（本插件早期只见过这种）", () => {
+    expect(parseMessageIdx({ ext: "msg_idx=REFIDX_abc123==&auth_token=x" })).toBe("REFIDX_abc123==");
+  });
+
+  it("URL 编码的值会被解码（%3D%3D → ==）", () => {
+    expect(parseMessageIdx({ ext: "msg_idx=REFIDX_abc%3D%3D" })).toBe("REFIDX_abc==");
+  });
+
+  it("没有 msg_idx / ext 缺失 / 形态不认识 → undefined（调用方降级，不带引用块）", () => {
+    expect(parseMessageIdx({ ext: ["auth_token=x"] })).toBeUndefined();
+    expect(parseMessageIdx({ ext: "ref_msg_idx=2" })).toBeUndefined();
+    expect(parseMessageIdx({})).toBeUndefined();
+    expect(parseMessageIdx(undefined)).toBeUndefined();
+    expect(parseMessageIdx("bad")).toBeUndefined();
+  });
+
+  it("msg_idx 值为空串时不当成有效引用目标", () => {
+    expect(parseMessageIdx({ ext: "msg_idx=" })).toBeUndefined();
   });
 });
 

@@ -297,16 +297,37 @@ export interface ParsedSceneExt {
   isSwitchEvent: boolean;
 }
 
+/** URL 解码一次；编码坏掉就按原串（绝不抛）。 */
+function safeDecode(text: string): string {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
+}
+
 /** 解码 message_scene.ext（URL 编码坏掉时按原串解析，绝不抛）。 */
 function decodeSceneExt(scene: unknown): string {
   if (!scene || typeof scene !== "object") return "";
   const ext = (scene as Record<string, unknown>).ext;
   if (typeof ext !== "string" || ext === "") return "";
-  try {
-    return decodeURIComponent(ext);
-  } catch {
-    return ext;
-  }
+  return safeDecode(ext);
+}
+
+/**
+ * `message_scene.ext` 的键值对片段（两种形态都认）。
+ *
+ * 官方 MessageReference 的说明写的是「从消息事件的 MessageScene 的 ext **数组**，
+ * msg_idx 字段中获取」，即 ext 官方形态是**数组**（`["msg_idx=REFIDX_xxx==", ...]`）；
+ * 本插件早期只见过 URL 编码的 `k=v&k=v` **字符串**形态（`parseSceneExt` 只认字符串，
+ * 见其上方注释），所以两种都解析，取值时按需 URL 解码。
+ */
+function sceneExtPairs(scene: unknown): string[] {
+  if (!scene || typeof scene !== "object") return [];
+  const ext = (scene as Record<string, unknown>).ext;
+  if (Array.isArray(ext)) return ext.filter((it): it is string => typeof it === "string");
+  if (typeof ext !== "string" || ext === "") return [];
+  return safeDecode(ext).split("&");
 }
 
 /** 解析 `message_scene.ext` 成开关投影（纯函数，无 I/O，不抛）。 */
@@ -331,6 +352,28 @@ export function parseSceneExt(scene: unknown): ParsedSceneExt {
     // （将来加别的 switch_id 时在 QQBOT_MENU_SWITCH_IDS 里登记即可）。
     isSwitchEvent: switches.length > 0,
   };
+}
+
+/**
+ * 取入站消息的 `msg_idx`（官方出站引用块 `message_reference.message_id` 的取值）。
+ *
+ * 官方 MessageReference 的说明原文：「被引用消息 ID，例如 REFIDX_xxxxxx；
+ * 非机器人发的消息，从消息事件的 MessageScene 的 ext **数组**，msg_idx 字段中获取；
+ * 机器人自己发的消息，从发消息请求响应 ext_info.ref_idx 获取」。
+ *
+ * 本插件只消费**用户发来**的消息，所以取入站 ext 的 msg_idx；
+ * 取不到（ext 缺失/形态不认识）→ 返回 undefined，调用方降级（不带引用块）。
+ */
+export function parseMessageIdx(scene: unknown): string | undefined {
+  for (const pair of sceneExtPairs(scene)) {
+    const text = safeDecode(pair).trim();
+    const eq = text.indexOf("=");
+    if (eq <= 0) continue;
+    if (text.slice(0, eq).trim() !== "msg_idx") continue;
+    const value = text.slice(eq + 1).trim();
+    if (value !== "") return value;
+  }
+  return undefined;
 }
 
 /** 引用消息解析结果：quoted=false 表示这条消息没引用别人。 */

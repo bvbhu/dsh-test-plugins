@@ -43,6 +43,7 @@ import {
   parseGatewayEvent,
   parseGroupMembersResponse,
   parseInteractionEvent,
+  parseMessageIdx,
   parseSentMessageId,
   parseSendResponse,
   parseUploadResponse,
@@ -118,6 +119,7 @@ import { renderMarkdownPages, setMdFontPathsProvider } from "./md-image.js";
 import {
   asOneHome,
   BINDINGS_ENV,
+  bindingFor,
   bindingsFilePath,
   chatKeyOf,
   isSubagentSession,
@@ -666,11 +668,107 @@ export function resolveReply(
 /**
  * 发送 body：有 msg_id 时带 msg_id + msg_seq（msg_seq 从 1 起严格递增），
  * 否则退回纯文本主动消息。
+ *
+ * `referenceId` 非空时额外带官方引用块 `message_reference`：
+ * QQ 官方 v2 支持出站引用（MessageReference.message_id = 被引用消息 id；
+ * 用户消息取入站事件 `message_scene.ext` 的 `msg_idx`），且与被动回复
+ * （msg_id + msg_seq）可以同时出现 → 「被动回复 + 引用块」是官方支持的组合。
  */
-export function buildSendBody(text: string, reply: { msgId?: string; seq?: number }): unknown {
+export function buildSendBody(
+	text: string,
+	reply: { msgId?: string; seq?: number },
+	referenceId?: string,
+): unknown {
+	const ref = String(referenceId ?? "").trim();
+	const reference = ref === "" ? undefined : { message_reference: { message_id: ref } };
 	return reply.msgId !== undefined
-		? { msg_type: 0, content: text, msg_id: reply.msgId, msg_seq: reply.seq }
-		: sendBody(text);
+		? { msg_type: 0, content: text, msg_id: reply.msgId, msg_seq: reply.seq, ...reference }
+		: { ...sendBody(text), ...reference };
+}
+
+/**
+ * QQ 聊天自动建会话用的 agentPreset（src/bot-chat-row.ts 的 BOT_AGENT_PRESET）。
+ *
+ * 为什么用它当判据：绑定表里**分不出**「bot-chat 自动建的聊天会话」和
+ * 「用户人工绑的长任务会话」——两者都是 `{route, session, wakeWords, schedule}`。
+ * 唯一现成的区分信号是会话自己的 agentPreset：自动聊天会话 = "bot"，
+ * 人工/面板建的会话 = "standard"。
+ */
+const CHAT_AUTO_AGENT_PRESET = "bot";
+
+/** 回执降级（取不到引用块）时引用的原文截断长度（用户 2026-12-07 定案：20~30 字）。 */
+const ACK_QUOTE_MAX = 30;
+
+/**
+ * 读 DSH 会话投影缓存里的 `agentPreset`（判「这个会话是不是 QQ 聊天自动建的」）。
+ *
+ * 读不到（文件缺失/还没写/损坏）→ 返回空串，调用方按「非自动会话」处理：
+ * 宁可多回一条回执，也不要把用户人工绑的长任务回执吞掉。
+ */
+export function sessionAgentPreset(sessionId: string, env: NodeJS.ProcessEnv = process.env): string {
+	try {
+		const home = String(env.DSH_HOME ?? "").trim() || join(homedir(), ".dsh");
+		const file = join(home, "storages", "session_projcache", "sessions", `${sessionId}.json`);
+		const raw = JSON.parse(readFileSync(file, "utf8")) as {
+			record?: { rows?: { agentPreset?: { val?: unknown } } };
+		};
+		const val = raw.record?.rows?.agentPreset?.val;
+		return typeof val === "string" ? val : "";
+	} catch {
+		return "";
+	}
+}
+
+/**
+ * 这个路由绑定的会话是不是「长任务会话」（人工绑的）——决定要不要回「收到」。
+ *
+ * 用户 2026-12-07 定案：聊天模式**不回**「收到」，只有绑定会话（长任务）才回。
+ * 判据：
+ * - 路由没有绑定行 → 聊天模式（bot-chat 会自动建会话）→ 不回；
+ * - 绑定的会话是 bot-chat 自动建的聊天会话（agentPreset = "bot"）→ 不回；
+ * - 其余（人工绑定的会话）→ 回。
+ *
+ * 返回绑定的 session id（空串 = 不回）。
+ */
+export function longTaskSessionOf(
+	routeKey: string,
+	env: NodeJS.ProcessEnv = process.env,
+): string {
+	let session = "";
+	try {
+		// 没有绑定文件 = 没有任何绑定：先判存在性，免得 loadBindings 现建一个文件。
+		if (!existsSync(bindingsFilePath(env))) return "";
+		session = String(bindingFor(loadBindings(env).bindings, routeKey)?.session ?? "").trim();
+	} catch {
+		return "";
+	}
+	if (session === "") return "";
+	if (sessionAgentPreset(session, env) === CHAT_AUTO_AGENT_PRESET) return "";
+	return session;
+}
+
+/**
+ * 「收到」回执正文。
+ *
+ * 有引用块时正文就是「收到」，引用内容由 QQ 客户端渲染（官方引用块）；
+ * 取不到引用目标时降级成「> 原文前缀 + 收到」，至少让用户知道回的是哪一条。
+ */
+export function ackTextOf(text: string, referenceId: string | undefined): string {
+	if (String(referenceId ?? "").trim() !== "") return "收到";
+	const raw = String(text ?? "").replace(/\s+/g, " ").trim();
+	if (raw === "") return "收到";
+	return `> ${raw.slice(0, ACK_QUOTE_MAX)}\n收到`;
+}
+
+/**
+ * 取入站帧里的 `message_scene`（引用块目标 msg_idx 就在它的 ext 里）。
+ *
+ * QQ 网关事件形状是 `{op, t, s, d}`，`d.message_scene.ext` 带 `msg_idx`；
+ * `frame.raw` 就是整个 payload（见 bot-qqbot-protocol.ts 的 parseGatewayEvent）。
+ */
+export function messageSceneOf(frame: AsOneBotFrame): unknown {
+	const raw = frame.raw as { d?: { message_scene?: unknown } } | undefined;
+	return raw?.d?.message_scene;
 }
 
 /** 清理被动回复状态（测试用）。 */
@@ -1410,32 +1508,22 @@ export function apply(ctx: Context): void {
         replyOwnerReceipt(`✅ 群绑定成功：${sessionLabelOf(picked.sessionId)}（群 ${groupTail}）`);
         return true;
       };
-      /**
-       * 「收到」回执 + 60 秒撤回（task-102 H 项，用户 m25000 定案）。
-       *
-       * 用户原话：收到任意（群里 @ / 私聊）**非指令**消息 → 先回一条「收到」，
-       * 用**被动回复**（`replyTo: "auto"`，群聊也一样，不占主动额度），
-       * 记录回执消息 id，60 秒后 `channel.recall` 撤回；撤回失败只 warn。
-       *
-       * 为什么不 `"none"`：群主动消息会被 QQ 40034105 拒（lead 明确提醒过），
-       * 被动回复挂 inbound msg_id 才走得通。
-       *
-       * 为什么不用 `channel.send`：它返回 void，拿不到回执的消息 id 就没法撤回。
-       * 这里直发一次并解析 id（与 channel.send 同一条路径，只是把 id 带回来），
-       * 完全不改跨行服务契约（别的行正在并行改）。
-       */
+      /** 回执 60 秒后撤回（task-102 H 项）。 */
       const ACK_RECALL_DELAY_MS = 60_000;
-      const ACK_TEXT = "收到";
-      /** 直发一条文本并返回 messageId（被动回复优先）；未就绪/失败返回 undefined。 */
-      const sendTextWithReceipt = async (target: BotTarget, text: string): Promise<string | undefined> => {
+      /**
+       * 直发一条文本并返回 messageId（被动回复优先）；未就绪/失败返回 undefined。
+       *
+       * `referenceId` 非空时带官方引用块 `message_reference`（引用触发消息）。
+       */
+      const sendTextWithReceipt = async (
+        target: BotTarget,
+        text: string,
+        referenceId?: string,
+      ): Promise<string | undefined> => {
         if (!ready || !socket || socket.readyState !== SOCKET_OPEN) return undefined;
         const reply = resolveReply({ replyTo: "auto" }, inboundKeyOf(target.kind, target.id), ctx.logger);
         const token = await ensureAccessToken();
-        const body = JSON.stringify(
-          reply.msgId !== undefined
-            ? { msg_type: 0, content: text, msg_id: reply.msgId, msg_seq: reply.seq }
-            : sendBody(text),
-        );
+        const body = JSON.stringify(buildSendBody(text, reply, referenceId));
         const resp = await fetchJson(sendUrl(target), {
           method: "POST",
           headers: {
@@ -1450,12 +1538,36 @@ export function apply(ctx: Context): void {
         if (id !== undefined) rememberSent(id);
         return id;
       };
+      /**
+       * 「收到」回执 + 60 秒撤回（task-102 H 项，用户 m25000 定案）。
+       *
+       * 用户原话：收到任意（群里 @ / 私聊）**非指令**消息 → 先回一条「收到」，
+       * 用**被动回复**（`replyTo: "auto"`，群聊也一样，不占主动额度），
+       * 记录回执消息 id，60 秒后 `channel.recall` 撤回；撤回失败只 warn。
+       *
+       * 为什么不 `"none"`：群主动消息会被 QQ 40034105 拒（lead 明确提醒过），
+       * 被动回复挂 inbound msg_id 才走得通。
+       *
+       * 为什么不用 `channel.send`：它返回 void，拿不到回执的消息 id 就没法撤回。
+       * 这里直发一次并解析 id（与 channel.send 同一条路径，只是把 id 带回来），
+       * 完全不改跨行服务契约（别的行正在并行改）。
+       *
+       * 2026-12-07 改造（用户定案）：
+       * - **只对绑定了长任务会话的路由回**：聊天模式（没绑定，或绑的是 bot-chat
+       *   自动建的聊天会话）不回，否则每条消息后面都跟一条「收到」，刷屏；
+       * - 回执**引用触发消息**：官方 v2 的出站引用块 `message_reference`
+       *   （被引用消息 id = 入站事件 `message_scene.ext` 的 `msg_idx`）。
+       */
       const ackReceived = async (frame: AsOneBotFrame): Promise<void> => {
         const route = { kind: frame.messageType, id: String(frame.targetId ?? "") } as const;
         if (route.id === "") return;
+        // 只有绑定会话（长任务）才回执（用户 2026-12-07 定案）。
+        if (longTaskSessionOf(inboundKeyOf(frame.messageType, route.id)) === "") return;
+        // 引用块目标：官方 MessageReference.message_id 取入站 ext 的 msg_idx。
+        const referenceId = parseMessageIdx(messageSceneOf(frame));
         let messageId: string | undefined;
         try {
-          messageId = await sendTextWithReceipt(route, ACK_TEXT);
+          messageId = await sendTextWithReceipt(route, ackTextOf(frame.text, referenceId), referenceId);
         } catch (err) {
           // 回执失败不静默：warn 一次，消息本身照常投递。
           ctx.logger?.warn?.("[as-one] 「收到」回执发送失败:", err);

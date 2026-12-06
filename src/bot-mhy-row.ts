@@ -12,6 +12,11 @@
  *    `plugins/xiaoyao-cvs-plugin/sign-all.mjs`（cwd = app 目录，脚本按
  *    process.cwd() 拼 import 路径），跑完 emit `as-one:bot:mhy-signin`
  *    事件（payload {ok, summary}）给 bot-notify 行消费。
+ *    **启动补签**（用户 2026-12-07 定案）：签到成功才把当天日期写进
+ *    `bot.mhy.signin.lastDate`（Asia/Shanghai 本地日）；行挂载时若
+ *    `lastDate != 今天` 且**已过今天的签到时刻** → 立刻补签一次（与定时签到
+ *    共用同一个执行函数，通知标题标「⚠️ 补签」）。异步 fire-and-forget，
+ *    不阻塞行挂载；失败只 warn、不重试（等下次启动再试）。
  *    通知口径（用户 2026-12-01 晚间定案 batch5 §B1/B2/B3）：
  *    - **只发主人**：`bot.owner.openid` 的私聊，走 **asOneBotChannel.send()**
  *      （dsh 机器人通道）；不再用 `bot-signin-push.ts` 的 yunzai 凭据推送
@@ -34,6 +39,8 @@
  *   bot.mhy.yunzai.status       只读状态（本行写，设置页展示；batch5 §G）
  *   bot.mhy.signin.enabled      签到开关（缺省 true）
  *   bot.mhy.signin.time         每天签到时刻 HH:MM（缺省 "00:02"）
+ *   bot.mhy.signin.lastDate     **本行写**：最近一次成功签到日（Asia/Shanghai 本地日
+ *                                YYYY-MM-DD）。用户 2026-12-07 定案：启动补签的判据。
  *   bot.mhy.signin.ownerQQ      历史键（签到通知已改发主人 openid，不再使用）
  *   bot.mhy.master              主人 QQ（用户 2026-12-01；空回退 bot.owner.qq）
  *   bot.mhy.notify.targets      本行通知目标 JSON（空数组=尊重删空；缺键回退全局）
@@ -105,6 +112,17 @@ const DEFAULT_OWNER_QQ = "3187192488";
 const SIGN_ALL_REL = join("plugins", "xiaoyao-cvs-plugin", "sign-all.mjs");
 /** sign-all.mjs 写出的结果文件（相对 app 目录），用于摘要里的签到数。 */
 const SIGN_RESULT_REL = join("plugins", "xiaoyao-cvs-plugin", "data", "sign-all-last.json");
+
+/**
+ * 「最近一次成功签到日」的 bot_setting 键（用户 2026-12-07 定案）。
+ *
+ * 值 = Asia/Shanghai 本地日 `YYYY-MM-DD`。**只有签到成功才写**（口径与通知一致：
+ * 一个游戏成功 = 该账号成功）；失败不写、也不清空旧值 —— 旧值本身就是
+ * 「上次成功是哪天」的事实，启动补签靠它判断今天漏没漏。
+ *
+ * 只用 bot_setting 现有 K/V，**不改 schema、不加迁移**。
+ */
+export const SIGNIN_LAST_DATE_KEY = "bot.mhy.signin.lastDate";
 
 /** 签到结果事件 payload（bot-notify 行消费）。 */
 export interface BotMhySigninPayload {
@@ -498,6 +516,130 @@ function scheduleDaily(run: () => Promise<void>, hhmm: string, ctx: Context): vo
   timer.unref();
 }
 
+// ---------------------------------------------------------------------------
+// 当日签到记录 + 启动补签（用户 2026-12-07 定案）
+//
+// 事故背景：2026-12-07 00:03 那次自动签到因进程不在（DSH 重启 / 行重载 /
+// 机器休眠 / yunzai 没起）永久漏掉，用户在群里追问才发现 —— 当时**没有任何
+// 「今天签没签」的记录**，也没有补救手段。本节把「今天签没签」落到
+// bot_setting 的一个 K/V 键上，并在行挂载时补上漏掉的那一次。
+// ---------------------------------------------------------------------------
+
+/**
+ * 中国大陆固定 UTC+8（1991 年后无夏令时）→ 直接偏移算墙钟。
+ *
+ * 为什么不走 `Intl.DateTimeFormat({timeZone})`：打包/裁剪环境下 ICU 数据可能不
+ * 完整，而这里要的只是「本地日 + 当日分钟数」，固定偏移足够且没有边界坑。
+ */
+const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+/** 墙钟快照（Asia/Shanghai）。 */
+export interface WallClock {
+  /** 本地日 `YYYY-MM-DD`。 */
+  day: string;
+  /** 当日 00:00 起的分钟数（hh * 60 + mm）。 */
+  minutes: number;
+}
+
+/** 两位补零。 */
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : String(n);
+}
+
+/** 取 Asia/Shanghai 墙钟（本地日 + 当日分钟数）。 */
+export function shanghaiClock(now: Date): WallClock {
+  const shifted = new Date(now.getTime() + SHANGHAI_OFFSET_MS);
+  const day = `${shifted.getUTCFullYear()}-${pad2(shifted.getUTCMonth() + 1)}-${pad2(shifted.getUTCDate())}`;
+  return { day, minutes: shifted.getUTCHours() * 60 + shifted.getUTCMinutes() };
+}
+
+/** 解析 "HH:MM" → 当日分钟数；格式非法返回 null。 */
+function parseHhmm(hhmm: string): number | null {
+  const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(String(hhmm ?? "").trim());
+  if (!m) return null;
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+
+/** 启动补签的判定结果。 */
+export interface CatchupPlan {
+  /** 是否需要补签。 */
+  catchup: boolean;
+  /** 判定理由（写日志 + 测试断言）。 */
+  reason: string;
+}
+
+/**
+ * 启动补签判定（用户 2026-12-07 定案）：
+ * - 开关关 → 不补（尊重 `bot.mhy.signin.enabled`）；
+ * - `lastDate == 今天` → 不补（今天签过了，幂等）；
+ * - **还没到**今天的签到时刻 → 不补（交给正常定时，例如 00:01 重启而签到时刻
+ *   是 00:03 —— 这时候补签是多余的，而且会把通知口径搞乱）；
+ * - 其余（lastDate 是昨天/更早，或压根没有记录）→ 补一次。
+ */
+export function planSigninCatchup(params: {
+  enabled: boolean;
+  lastDate: string | undefined;
+  signinTime: string;
+  now: Date;
+}): CatchupPlan {
+  if (!params.enabled) return { catchup: false, reason: "签到开关关闭" };
+  const clock = shanghaiClock(params.now);
+  const last = String(params.lastDate ?? "").trim();
+  if (last === clock.day) return { catchup: false, reason: "今日已签到" };
+  const target = parseHhmm(params.signinTime);
+  if (target === null) return { catchup: false, reason: `签到时刻格式非法（${params.signinTime}）` };
+  if (clock.minutes < target) return { catchup: false, reason: "尚未到今天的签到时刻" };
+  return {
+    catchup: true,
+    reason: last === "" ? "今日未签到（无签到记录）" : `今日未签到（上次成功 ${last}）`,
+  };
+}
+
+/** 签到种类：定时（scheduled）/ 启动补签（catchup）。 */
+export type SigninKind = "scheduled" | "catchup";
+
+/** 启动补签的触发结果。 */
+export interface CatchupStart {
+  /** 是否真的触发了补签。 */
+  triggered: boolean;
+  /** 判定理由。 */
+  reason: string;
+}
+
+/**
+ * 行挂载后的「补签检查」：需要补 → 异步 fire-and-forget 跑一次补签。
+ *
+ * 不 await（不阻塞行挂载）；失败只 warn、**不重试**（同一次启动里不再试，
+ * 等下次启动 —— 否则脚本失败会把 DSH 启动拖进循环）。
+ */
+export function startCatchupSignin(params: {
+  enabled: boolean;
+  lastDate: string | undefined;
+  signinTime: string;
+  now: Date;
+  run: (kind: SigninKind) => Promise<void>;
+  logger: { info: (message: string) => void; warn: (message: string) => void };
+}): CatchupStart {
+  const plan = planSigninCatchup(params);
+  if (!plan.catchup) {
+    params.logger.info(`[as-one] bot-mhy: 无需补签（${plan.reason}）`);
+    return { triggered: false, reason: plan.reason };
+  }
+  params.logger.info(`[as-one] bot-mhy: 启动补签（${plan.reason}）`);
+  try {
+    void Promise.resolve(params.run("catchup")).catch((err) => {
+      params.logger.warn(
+        `[as-one] bot-mhy: 补签失败：${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
+  } catch (err) {
+    params.logger.warn(
+      `[as-one] bot-mhy: 补签发起失败：${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  return { triggered: true, reason: plan.reason };
+}
+
 interface SignResultEntry {
   qq?: string;
   ltuid?: string;
@@ -514,7 +656,7 @@ interface SignFailureEntry {
   reason?: string;
 }
 
-interface SignResultFile {
+export interface SignResultFile {
   time?: string;
   ok?: boolean;
   okCount?: number;
@@ -659,6 +801,88 @@ function runSignScript(
 }
 
 /**
+ * 跑一次签到所需的依赖（单测注入假实现，不起真实进程、不发真实网络）。
+ *
+ * 抽出来不是为了「好测」这一条：定时签到与启动补签必须**共用同一个执行函数**，
+ * 否则两处的成功判定 / 通知口径 / lastDate 写入迟早漂移（用户 2026-12-07 定案）。
+ */
+export interface SigninDeps {
+  /** 跑 sign-all.mjs，返回 {ok, summary}。 */
+  runScript: () => Promise<{ ok: boolean; summary: string }>;
+  /** 读签到结果文件（通知内容 + 新鲜度判定）。 */
+  readResult: () => SignResultFile | null;
+  /** 发主人私聊通知（内部解决 openid 未绑定 / 通道不可用）。 */
+  notify: (text: string) => Promise<void>;
+  /** emit `as-one:bot:mhy-signin`（payload 形状不变，下游依赖）。 */
+  emit: (payload: BotMhySigninPayload) => void;
+  /** 写 lastDate（**只有成功才调用**）。 */
+  writeLastDate: (day: string) => void;
+  /** 日志。 */
+  logger: { info: (message: string) => void; warn: (message: string) => void };
+}
+
+/**
+ * 结果文件是不是「今天这次」的产物。
+ *
+ * 脚本每次运行都会把 `time`（ISO UTC）写进结果文件；文件没更新 = 读到的是上一次
+ * 跑的旧数据，不能算今天签到过 —— 否则会误写 lastDate，今天的补签被永久跳过。
+ * 没有时间戳（老文件/损坏）→ 无法证伪，放行给上层判定；
+ * **文件整个缺失 → 判否**（没有任何证据证明今天签到过，宁可多补一次）。
+ */
+function isResultFresh(file: SignResultFile | null, today: string): boolean {
+  if (file === null) return false;
+  const t = String(file.time ?? "").trim();
+  if (t === "") return true;
+  const ts = Date.parse(t);
+  if (Number.isNaN(ts)) return true;
+  return shanghaiClock(new Date(ts)).day === today;
+}
+
+/**
+ * 跑一次签到（定时与补签共用）。
+ *
+ * 成功口径：`ok === true`（与现有通知一致 —— 一个游戏成功 = 该账号成功，
+ * 顶层 ok = 至少一个账号成功）。**只有成功才写 lastDate**；失败不写、也不清空
+ * 旧值（保留「上次成功是哪天」的事实），下次启动还会再补一次。
+ */
+export async function executeSignin(
+  deps: SigninDeps,
+  kind: SigninKind,
+  now: Date,
+): Promise<{ ok: boolean; summary: string }> {
+  const res = await deps.runScript();
+  // 自定义事件给 bot-notify 行消费（不参与认领）；payload 形状保持不变。
+  deps.emit({ ok: res.ok, summary: res.summary });
+
+  const file = deps.readResult();
+  const accounts = buildSigninAccounts(Array.isArray(file?.results) ? file.results : []);
+  const body = formatSigninNotice(accounts);
+  // 补签必须一眼可辨（用户 2026-12-07 定案）：标题标「补签」，不伪装成正常签到。
+  const text = kind === "catchup" ? `⚠️ 补签\n${body}` : body;
+
+  if (!signinOverallOk(accounts)) deps.logger.warn(`[as-one] bot-mhy: ${res.summary}`);
+
+  if (res.ok) {
+    const day = shanghaiClock(now).day;
+    if (isResultFresh(file, day)) {
+      deps.writeLastDate(day);
+    } else {
+      deps.logger.warn(
+        `[as-one] bot-mhy: 签到结果不是今天的（${
+          file === null ? "文件缺失" : String(file.time ?? "无时间戳")
+        }），不写 lastDate`,
+      );
+    }
+  }
+
+  await deps.notify(text);
+  deps.logger.info(
+    `[as-one] bot-mhy: signin ${kind === "catchup" ? "补签 " : ""}${res.ok ? "ok" : "failed"}；${res.summary}`,
+  );
+  return res;
+}
+
+/**
  * 插件 apply：不再接收 volatile Config（用户 m02265/m02331 定案：bot 配置
  * 统一真源为 bot_setting 表），也不再 provide asOneMhySettings（无消费者）。
  */
@@ -693,72 +917,131 @@ export function apply(ctx: Context): void {
         const ownerOpenId = (): string =>
           String(readBotSetting(core.runtime.db.botSetting, OWNER_OPENID_SETTING_KEY) ?? "").trim();
         let ownerWarned = false;
-        const signin = async (): Promise<void> => {
-          // 签到名单真源是数据文件（用户 2026-12-02 定案）：设置面板写
-          // `<yunzaiDir>/plugins/xiaoyao-cvs-plugin/data/signin-ltuids.json`，
-          // sign-all.mjs 直接读该文件（不再经环境变量注入）。
-          // 插件更新会覆盖 sign-all.mjs → 每次签到前自检，丢了自动重打补丁（幂等）。
-          try {
-            spawnSync(
-              process.execPath,
-              [
-                join(
-                  dirname(fileURLToPath(import.meta.url)),
-                  "..",
-                  "scripts",
-                  "ensure-sign-all-patch.mjs",
-                ),
-                cfg.yunzaiDir,
-              ],
-              { cwd: join(dirname(fileURLToPath(import.meta.url)), ".."), windowsHide: true, timeout: 15_000 },
-            );
-          } catch {
-            /* 自检失败不阻断签到（退化为 config.yaml signQQList 口径） */
-          }
-          const res = await runSignScript(cfg.signinScript, cfg.yunzaiDir);
-          // 自定义事件给 bot-notify 行消费（不参与认领）。
-          ctx.emit("as-one:bot:mhy-signin", { ok: res.ok, summary: res.summary } satisfies BotMhySigninPayload);
 
-          const file = readSignResult(cfg.yunzaiDir);
-          const accounts = buildSigninAccounts(Array.isArray(file?.results) ? file.results : []);
-          const text = formatSigninNotice(accounts);
-          if (!signinOverallOk(accounts)) ctx.logger?.warn?.(`[as-one] bot-mhy: ${res.summary}`);
-
-          const owner = ownerOpenId();
-          if (owner === "") {
-            if (!ownerWarned) {
-              ownerWarned = true;
-              ctx.logger?.warn?.("[as-one] bot-mhy: 主人未绑定（bot.owner.openid 为空），签到通知不推送");
+        /**
+         * 执行签到所需的依赖（定时与补签共用）。
+         *
+         * 通知口径保持不变：只发主人私聊、replyTo "none"（用户 2026-12-02 定案）。
+         */
+        const deps: SigninDeps = {
+          runScript: async () => {
+            // 签到名单真源是数据文件（用户 2026-12-02 定案）：设置面板写
+            // `<yunzaiDir>/plugins/xiaoyao-cvs-plugin/data/signin-ltuids.json`，
+            // sign-all.mjs 直接读该文件（不再经环境变量注入）。
+            // 插件更新会覆盖 sign-all.mjs → 每次签到前自检，丢了自动重打补丁（幂等）。
+            try {
+              spawnSync(
+                process.execPath,
+                [
+                  join(
+                    dirname(fileURLToPath(import.meta.url)),
+                    "..",
+                    "scripts",
+                    "ensure-sign-all-patch.mjs",
+                  ),
+                  cfg.yunzaiDir,
+                ],
+                { cwd: join(dirname(fileURLToPath(import.meta.url)), ".."), windowsHide: true, timeout: 15_000 },
+              );
+            } catch {
+              /* 自检失败不阻断签到（退化为 config.yaml signQQList 口径） */
             }
-            return;
-          }
-          const channel = (ctx as unknown as { get(name: string): unknown }).get("asOneBotChannel") as
-            | {
-                send?: (
-                  target: { kind: "private" | "group"; id: string },
-                  text: string,
-                  opts?: { replyTo?: "auto" | "none" | { msgId: string } },
-                ) => Promise<void>;
+            // yunzai 目录不存在 / 脚本缺失 → spawn 走 'error' 分支返回 ok:false，
+            // 不抛（补签失败只 warn，等下次启动再试）。
+            return runSignScript(cfg.signinScript, cfg.yunzaiDir);
+          },
+          readResult: () => readSignResult(cfg.yunzaiDir),
+          notify: async (text: string): Promise<void> => {
+            const owner = ownerOpenId();
+            if (owner === "") {
+              if (!ownerWarned) {
+                ownerWarned = true;
+                ctx.logger?.warn?.("[as-one] bot-mhy: 主人未绑定（bot.owner.openid 为空），签到通知不推送");
               }
-            | undefined;
-          if (typeof channel?.send !== "function") {
-            ctx.logger?.warn?.("[as-one] bot-mhy: 机器人通道不可用，签到通知不推送");
+              return;
+            }
+            const channel = (ctx as unknown as { get(name: string): unknown }).get("asOneBotChannel") as
+              | {
+                  send?: (
+                    target: { kind: "private" | "group"; id: string },
+                    text: string,
+                    opts?: { replyTo?: "auto" | "none" | { msgId: string } },
+                  ) => Promise<void>;
+                }
+              | undefined;
+            if (typeof channel?.send !== "function") {
+              ctx.logger?.warn?.("[as-one] bot-mhy: 机器人通道不可用，签到通知不推送");
+              return;
+            }
+            try {
+              // replyTo "none"（用户 2026-12-02 批准 replyTo 机制）：签到结果是主动推送，
+              // 不挂 msg_id、不占被动回复额度。
+              await channel.send({ kind: "private", id: owner }, text, { replyTo: "none" });
+            } catch (err) {
+              ctx.logger?.warn?.(
+                `[as-one] bot-mhy: 签到通知发送失败：${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          },
+          emit: (payload) => {
+            // 自定义事件给 bot-notify 行消费（不参与认领）。
+            ctx.emit("as-one:bot:mhy-signin", payload satisfies BotMhySigninPayload);
+          },
+          writeLastDate: (day: string): void => {
+            try {
+              core.runtime.db.botSetting?.set?.(SIGNIN_LAST_DATE_KEY, day);
+            } catch (err) {
+              ctx.logger?.warn?.(
+                `[as-one] bot-mhy: 写 ${SIGNIN_LAST_DATE_KEY} 失败：${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          },
+          logger: {
+            info: (message: string): void => {
+              ctx.logger?.info?.(message);
+            },
+            warn: (message: string): void => {
+              ctx.logger?.warn?.(message);
+            },
+          },
+        };
+
+        /** 同一时刻只允许一次签到（补签与定时不并发，脚本本身要跑几十秒）。 */
+        let running = false;
+        const runSignin = async (kind: SigninKind): Promise<void> => {
+          if (running) {
+            ctx.logger?.warn?.("[as-one] bot-mhy: 上一次签到仍在进行，本次跳过");
             return;
           }
+          running = true;
           try {
-            // replyTo "none"（用户 2026-12-02 批准 replyTo 机制）：签到结果是主动推送，
-            // 不挂 msg_id、不占被动回复额度。
-            await channel.send({ kind: "private", id: owner }, text, { replyTo: "none" });
-            ctx.logger?.info?.(
-              `[as-one] bot-mhy: signin ${signinOverallOk(accounts) ? "ok" : "failed"} → 通知已发主人；${res.summary}`,
-            );
-          } catch (err) {
-            ctx.logger?.warn?.(
-              `[as-one] bot-mhy: 签到通知发送失败：${err instanceof Error ? err.message : String(err)}`,
-            );
+            await executeSignin(deps, kind, new Date());
+          } finally {
+            running = false;
           }
         };
-        scheduleDaily(signin, cfg.signinTime, ctx);
+
+        scheduleDaily(() => runSignin("scheduled"), cfg.signinTime, ctx);
+
+        // 启动补签（用户 2026-12-07 定案）：今天没签到（lastDate != 今天）且已经
+        // 过今天的签到时刻 → 立刻补一次。异步 fire-and-forget，不阻塞行挂载；
+        // 失败只 warn、不重试，等下次启动再试。
+        startCatchupSignin({
+          enabled: cfg.signinEnabled,
+          lastDate: readBotSetting(core.runtime.db.botSetting, SIGNIN_LAST_DATE_KEY),
+          signinTime: cfg.signinTime,
+          now: new Date(),
+          run: runSignin,
+          logger: {
+            info: (message: string): void => {
+              ctx.logger?.info?.(message);
+            },
+            warn: (message: string): void => {
+              ctx.logger?.warn?.(message);
+            },
+          },
+        });
+
         ctx.logger?.info?.(`[as-one] bot-mhy: yunzai=${cfg.yunzaiDir} port=${cfg.yunzaiPort} heartbeat=${cfg.heartbeatMs}ms signin=${cfg.signinTime}`);
       } else {
         ctx.logger?.info?.("[as-one] bot-mhy: signin disabled (bot.mhy.signin.enabled=0)");
