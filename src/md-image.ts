@@ -221,6 +221,49 @@ export const MD_DEFAULTS = {
 } as const;
 
 /**
+ * 间距常量（task-124，用户 m26163「C2 截图看着发挤，调一下」）。
+ *
+ * C2 把字号、画布、圆角都整体 ×1.5 了，但表格内边距、列表缩进、块间距这些
+ * **硬编码像素**还留在旧值 —— 于是图上「字大了、框和缩进没变」，看着挤。
+ * 这里按同一口径 ×1.5（四舍五入），让间距与放大后的字号重新成比例。
+ *
+ * 为什么单独成块而不并进 MD_DEFAULTS：MD_DEFAULTS 是 task-121 已定案的参数集，
+ * 本块只补它没覆盖到的间距，二者不互相覆盖、各改各的。
+ */
+export const MD_SPACING = {
+  /** 段落/块之间的间距（原 8px → 12px）。 */
+  blockGap: 12,
+  /** 分隔线占位高度（原 16px → 24px）。 */
+  ruleHeight: 24,
+  /** 代码块与前一段的间距（原 6px → 9px；与 codePadY 一起决定框外留白）。 */
+  codeGapTop: 9,
+  /** 代码块与后一段的间距（原 8px → 12px）。 */
+  codeGapBottom: 12,
+  /** 表格单元格左右内边距合计（原 12px → 18px，左右各一半）。 */
+  tableCellPadX: 18,
+  /** 表格单元格文字的基线偏移（原 4px → 6px，即行内顶部留白）。 */
+  tableCellBaseline: 6,
+  /** 列表每层缩进（原 18px → 27px，最多 3 层）。 */
+  listIndentPerLevel: 27,
+  /** 引用块缩进（原 14px → 21px）。 */
+  quoteIndent: 21,
+  /** 引用块竖条相对左边距的偏移（原 4px → 6px：竖条↔文字的间距同步等比）。 */
+  quoteBarOffsetX: 6,
+  /** 引用块竖条的上下内缩（原 2px → 3px）。 */
+  quoteBarInsetY: 3,
+  /** 装饰竖条粗细（原 3px → 4px，与放大后的正文成比例）。 */
+  barWidth: 4,
+  /** 代码块左侧强调竖条粗细（原 3px → 4px）。 */
+  codeBarWidth: 4,
+  /** 代码块强调竖条的圆角半径（原 1.5 → 2）。 */
+  codeBarRadius: 2,
+  /** 标题下方额外留白（原 12px → 18px）。 */
+  titleGap: 18,
+  /** 绘制侧标题带高度里，标题文字之外的额外留白（原 14px → 21px）。 */
+  titleHeaderGap: 21,
+} as const;
+
+/**
  * 配色（task-119）：原来只有白底 + `#222` + 两个灰底，标题与正文同色、链接与正文同色，
  * 视觉上完全没有层级。这里按「同一个色系的深浅」铺开，避免花花绿绿：
  * 正文近黑、标题更深更实、次要信息（引用/语言标签）中灰、边框极淡。
@@ -293,7 +336,7 @@ export interface LaidLine {
   height?: number;
   indent?: number;
   depth?: number;
-  /** 列表缩进层级（task-119）：子项每层缩进 18px，画的时候 marker 与正文都跟着走。 */
+  /** 列表缩进层级（task-119）：子项每层缩进（task-124 起为 MD_SPACING.listIndentPerLevel），画的时候 marker 与正文都跟着走。 */
   listDepth?: number;
   /** 代码块语言标签（task-119）：只有块内**第一行**带它，绘制侧据此画右上角小字。 */
   codeLang?: string;
@@ -713,7 +756,7 @@ export function tokensToOps(tokens: MdToken[]): DrawOp[] {
       }
     }
     if (tok.type !== "space" && tok.type !== "def" && tok.type !== "code") {
-      ops.push({ kind: "gap", height: 8 });
+      ops.push({ kind: "gap", height: MD_SPACING.blockGap });
     }
   }
   return ops;
@@ -751,7 +794,7 @@ export function layoutDocument(ops: DrawOp[], opts: LayoutOptions): LaidLine[] {
       continue;
     }
     if (op.kind === "rule") {
-      lines.push({ kind: "rule", fontSize: 0, lineHeight: 0, height: 16 });
+      lines.push({ kind: "rule", fontSize: 0, lineHeight: 0, height: MD_SPACING.ruleHeight });
       continue;
     }
     if (op.kind === "codeblock") {
@@ -763,7 +806,7 @@ export function layoutDocument(ops: DrawOp[], opts: LayoutOptions): LaidLine[] {
       const codeIndent = codePadX * 2;
       const codeInner = Math.max(1, inner - codeIndent);
       const codeLh = Math.ceil(opts.codeFontPx * codeLhRatio);
-      lines.push({ kind: "gap", fontSize: 0, lineHeight: 0, height: 6 });
+      lines.push({ kind: "gap", fontSize: 0, lineHeight: 0, height: MD_SPACING.codeGapTop });
       const codeLines: LaidLine[] = [];
       const rawLines = op.code.replace(/\r?\n+$/, "").split(/\r?\n/);
       for (const [li, codeLine] of rawLines.entries()) {
@@ -798,16 +841,17 @@ export function layoutDocument(ops: DrawOp[], opts: LayoutOptions): LaidLine[] {
       // 上下内边距：用两段 gap 撑出圆角框内的呼吸空间。注意 gap 不参与 blockGroup，
       // 所以绘制侧要按「块首行上沿 - codePadY」与「块末行下沿 + codePadY」画框。
       lines.push(...codeLines);
-      lines.push({ kind: "gap", fontSize: 0, lineHeight: 0, height: 8 });
+      lines.push({ kind: "gap", fontSize: 0, lineHeight: 0, height: MD_SPACING.codeGapBottom });
       continue;
     }
     if (op.kind === "tableRow") {
       // 用户 m23000：表格单元格原先只画单行，长文本溢出画布被裁 → 内容直接丢失。
-      // 列宽在布局期算（与 drawPage 同口径：inner/cells.length），每格留 6px 左右内边距；
+      // 列宽在布局期算（与 drawPage 同口径：inner/cells.length），每格留 MD_SPACING.tableCellPadX
+      // 左右内边距（task-124：C2 后按 1.5x 补齐，否则字大了框没变，看着挤）；
       // 单元格整体按列宽 wrapRuns（复用 token 化换行：数字串/路径不拆、中文按字断），
       // 行高取本行所有单元格最高者——宁可表格变高，不许裁字。
       const colW = op.cells.length > 0 ? inner / op.cells.length : inner;
-      const cellW = Math.max(1, colW - 12);
+      const cellW = Math.max(1, colW - MD_SPACING.tableCellPadX);
       const cellLines = op.cells.map((cell) => wrapRuns(cell, cellW, measure, opts.fontPx));
       const maxRows = Math.max(1, ...cellLines.map((cl) => cl.length));
       lines.push({
@@ -826,8 +870,10 @@ export function layoutDocument(ops: DrawOp[], opts: LayoutOptions): LaidLine[] {
     const fontPx = depth ? opts.headingSizes[depth - 1]! : opts.fontPx;
     // task-119：标题行高比正文紧（大字自带留白），代码块比正文松。
     const lh = Math.ceil(fontPx * (depth ? headingLhRatio : opts.lineHeightRatio));
-    // 列表按层缩进（每层 18px）；引用与正文不缩进。
-    const listIndent = op.kind === "listItem" ? Math.max(0, Math.min(3, op.listDepth ?? 0)) * 18 : 0;
+    // 列表按层缩进（每层 MD_SPACING.listIndentPerLevel，task-124 按 C2 的 1.5x 补齐）；
+    // 引用与正文不缩进（引用有自己的 quoteIndent）。
+    const listIndent =
+      op.kind === "listItem" ? Math.max(0, Math.min(3, op.listDepth ?? 0)) * MD_SPACING.listIndentPerLevel : 0;
     const availWidth = Math.max(1, inner - listIndent);
     // task-119：标题一律加粗（Markdown 语义如此）。h5/h6 与正文同号，
     // 靠粗体区分层级（用户 m21131 认可的做法）。粗体在**折行之前**打上，
@@ -844,7 +890,7 @@ export function layoutDocument(ops: DrawOp[], opts: LayoutOptions): LaidLine[] {
           runs: w,
           fontSize: fontPx,
           lineHeight: lh,
-          indent: op.kind === "quote" ? 14 : listIndent,
+          indent: op.kind === "quote" ? MD_SPACING.quoteIndent : listIndent,
           depth: depth || undefined,
           ...(op.kind === "listItem" ? { listDepth: op.listDepth ?? 0 } : {}),
           ...(quoteGroup ? { blockGroup: quoteGroup } : {}),
@@ -876,7 +922,7 @@ export function paginateLines(
   const maxPages = opts.maxPages ?? MD_DEFAULTS.maxPages;
   const suffix = opts.suffix ?? MD_DEFAULTS.truncatedSuffix;
   const fontPx = opts.fontPx ?? MD_DEFAULTS.headingSizes[0];
-  const titleHeight = opts.title ? Math.ceil(fontPx * MD_DEFAULTS.lineHeightRatio) + 12 : 0;
+  const titleHeight = opts.title ? Math.ceil(fontPx * MD_DEFAULTS.lineHeightRatio) + MD_SPACING.titleGap : 0;
   const pages: LaidLine[][] = [];
   let cur: LaidLine[] = [];
   let height = titleHeight;
@@ -1286,7 +1332,9 @@ function drawPage(
   measure: WidthMeasure = measureWidth,
 ): Uint8Array {
   const headingLhRatio = opts.headingLineHeightRatio ?? MD_DEFAULTS.headingLineHeightRatio;
-  const header = opts.title ? Math.ceil(opts.headingSizes[0] * headingLhRatio) + 14 : 0;
+  const header = opts.title
+    ? Math.ceil(opts.headingSizes[0] * headingLhRatio) + MD_SPACING.titleHeaderGap
+    : 0;
   // LaidLine.height 只用于 gap/rule；文本行没有 height 字段。
   const lineHeightOf = (l: LaidLine): number =>
     "height" in l && typeof l.height === "number" ? l.height : l.lineHeight;
@@ -1357,12 +1405,20 @@ function drawPage(
     const top = tops[range.first]!;
     const bottom = tops[range.last]! + lineHeightOf(lastLine);
     if (range.kind === "code") {
-      // 代码块：圆角底 + 1px 边框 + 左侧 3px 强调竖条。
+      // 代码块：圆角底 + 1px 边框 + 左侧强调竖条（task-124：竖条粗细/圆角按 1.5x 补齐）。
       const bh = bottom - top + MD_DEFAULTS.codePadY * 2;
       const by = top - MD_DEFAULTS.codePadY;
       fillRounded(ctx, left, by, inner, bh, MD_DEFAULTS.codeRadius, MD_THEME.codeBlockBg);
       strokeRounded(ctx, left, by, inner, bh, MD_DEFAULTS.codeRadius, MD_THEME.codeBorder);
-      fillRounded(ctx, left, by + 1, 3, Math.max(1, bh - 2), 1.5, MD_THEME.codeBar);
+      fillRounded(
+        ctx,
+        left,
+        by + 1,
+        MD_SPACING.codeBarWidth,
+        Math.max(1, bh - 2),
+        MD_SPACING.codeBarRadius,
+        MD_THEME.codeBar,
+      );
       // 语言标签：块内第一行右上角，小字灰色（不占布局高度，纯装饰）。
       if (firstLine.codeLang) {
         const lang = firstLine.codeLang.trim();
@@ -1377,7 +1433,14 @@ function drawPage(
     }
     if (range.kind === "quote") {
       // 引用块：一条贯穿整块的左侧竖条（原来一行一条，看起来像断线）。
-      vLine(ctx, left + 4, top + 2, bottom - 2, MD_THEME.quoteBar, 3);
+      vLine(
+        ctx,
+        left + MD_SPACING.quoteBarOffsetX,
+        top + MD_SPACING.quoteBarInsetY,
+        bottom - MD_SPACING.quoteBarInsetY,
+        MD_THEME.quoteBar,
+        MD_SPACING.barWidth,
+      );
     }
   }
 
@@ -1394,7 +1457,7 @@ function drawPage(
       const cells = line.cells ?? [];
       if (cells.length > 0) {
         // 列宽均分；表头底色更深，数据行斑马纹；外框比内线深一档（一眼看出表格边界）。
-        // 用户 m23000：每格逐行画 cellLines（layoutDocument 已按 cellW=colW-12 折行），
+        // 用户 m23000：每格逐行画 cellLines（layoutDocument 已按 cellW=colW-tableCellPadX 折行），
         // 行高 h=最多行数×lineHeight，因此内容不会溢出被裁。
         const colW = inner / cells.length;
         const rowIndex = line.headerRow ? -1 : tableRowSeq;
@@ -1407,7 +1470,9 @@ function drawPage(
         }
         if (!line.headerRow) tableRowSeq += 1;
         const rows = line.cellLines ?? cells.map((cell) => [cell]);
-        let cx = left + 6;
+        // 单元格文字左内边距取 tableCellPadX 的一半 —— 与布局期扣掉的 padding 保持对称，
+        // 否则右边多留一倍空白（task-124）。
+        let cx = left + MD_SPACING.tableCellPadX / 2;
         for (let ci = 0; ci < cells.length; ci++) {
           const cellRows = rows[ci] ?? [];
           for (let ri = 0; ri < cellRows.length; ri++) {
@@ -1417,7 +1482,7 @@ function drawPage(
               const bold = !!line.headerRow || !!run.bold;
               ctx.font = fontFor(line.fontSize, family, bold, !!run.italic);
               ctx.fillStyle = run.quote ? MD_THEME.quoteText : run.code ? MD_THEME.inlineCodeText : MD_THEME.text;
-              ctx.fillText(run.text, tx, top + ri * line.lineHeight + 4);
+              ctx.fillText(run.text, tx, top + ri * line.lineHeight + MD_SPACING.tableCellBaseline);
               tx += measure(run.text, line.fontSize, !!run.code, bold, !!run.italic);
             }
           }

@@ -10,6 +10,7 @@ import {
   makeCanvasMeasure,
   measureWidth,
   MD_DEFAULTS,
+  MD_SPACING,
   MD_THEME,
   MdImageUnavailableError,
   monoFamilyOf,
@@ -321,7 +322,7 @@ describe("md-image 纯函数", () => {
         },
       ],
       {
-        width: 160, // 内宽 112，两列各 56，cellW=44 → 中文每行约 2 字
+        width: 160, // 内宽 112，两列各 56，cellW=38（56-18）→ 中文每行约 2 字
         padding: 24,
         fontPx: 17,
         lineHeightRatio: 1.55,
@@ -341,7 +342,7 @@ describe("md-image 纯函数", () => {
     const lines = layoutDocument(
       [{ kind: "tableRow", headerRow: false, cells: [[{ text: token }]] }],
       {
-        width: 120, // 内宽 72，单列 cellW=60，超长 token 必硬切
+        width: 120, // 内宽 72，单列 cellW=54（72-18），超长 token 必硬切
         padding: 24,
         fontPx: 17,
         lineHeightRatio: 1.55,
@@ -425,7 +426,8 @@ describe("md-image 纯函数", () => {
   });
 
   it("layoutDocument：表格每行宽 ≤ cellW（偏宽 measure 也不越列），内容完整（lead m23200）", () => {
-    // 单列：inner=112，cellW=100；实测口径按 2× 估 → 每行最多 5 个 ASCII（5×9.35×2=93.5）。
+    // 单列：inner=112，cellW=94（112-18，task-124：内边距按 1.5x 补齐）；实测口径按 2× 估
+    // → 每行最多 5 个 ASCII（5×9.35×2=93.5）。
     const wide = (text: string, fontPx = 17) => measureWidth(text, fontPx) * 2;
     const token = "abcdefghij".repeat(3);
     const lines = layoutDocument([{ kind: "tableRow", headerRow: false, cells: [[{ text: token }]] }], {
@@ -443,7 +445,7 @@ describe("md-image 纯函数", () => {
     for (const row of cellLines) {
       let w = 0;
       for (const run of row) w += wide(run.text, 17);
-      expect(w).toBeLessThanOrEqual(100);
+      expect(w).toBeLessThanOrEqual(94);
       joined += row.map((r) => r.text).join("");
     }
     expect(joined).toBe(token);
@@ -748,8 +750,8 @@ describe("task-119：字体选择（Windows 优先雅黑/思源黑体，绝不�
 
 interface DrawLog {
   fills: Array<{ color: string; x: number; y: number; w: number; h: number; rounded: boolean }>;
-  strokes: Array<{ color: string; x1: number; y1: number; x2: number; y2: number }>;
-  texts: Array<{ text: string; color: string; font: string }>;
+  strokes: Array<{ color: string; x1: number; y1: number; x2: number; y2: number; width: number }>;
+  texts: Array<{ text: string; color: string; font: string; x: number; y: number }>;
 }
 
 /** 记录所有绘制调用的 canvas 替身（能看出底色、线条、字体串）。 */
@@ -762,8 +764,8 @@ function recordingCanvas(log: DrawLog): CanvasLike {
     textBaseline: "",
     _path: [] as Array<[number, number]>,
     _rect: null as null | { x: number; y: number; w: number; h: number; r: number },
-    fillText(text: string) {
-      log.texts.push({ text, color: ctx.fillStyle, font: ctx.font });
+    fillText(text: string, x: number, y: number) {
+      log.texts.push({ text, color: ctx.fillStyle, font: ctx.font, x, y });
     },
     fillRect(x: number, y: number, w: number, h: number) {
       log.fills.push({ color: ctx.fillStyle, x, y, w, h, rounded: false });
@@ -794,6 +796,7 @@ function recordingCanvas(log: DrawLog): CanvasLike {
           y1: ctx._path[i - 1]![1],
           x2: ctx._path[i]![0],
           y2: ctx._path[i]![1],
+          width: ctx.lineWidth,
         });
       }
     },
@@ -1146,5 +1149,119 @@ describe("task-121：字体路径设置项（bot.md.font.regular / bot.md.font.b
     } finally {
       setMdFontPathsProvider(undefined);
     }
+  });
+});
+
+describe("task-124：表格/缩进间距按 C2 的 1.5x 补齐（用户 m26163）", () => {
+  const layoutOpts = {
+    width: 1140,
+    padding: 36,
+    fontPx: 26,
+    lineHeightRatio: 1.55,
+    headingSizes: MD_DEFAULTS.headingSizes,
+    codeFontPx: 23,
+  };
+
+  it("MD_SPACING：间距常量都是旧值 ×1.5（四舍五入）", () => {
+    expect(MD_SPACING.blockGap).toBe(12); // 8 × 1.5
+    expect(MD_SPACING.ruleHeight).toBe(24); // 16 × 1.5
+    expect(MD_SPACING.codeGapTop).toBe(9); // 6 × 1.5
+    expect(MD_SPACING.codeGapBottom).toBe(12); // 8 × 1.5
+    expect(MD_SPACING.tableCellPadX).toBe(18); // 12 × 1.5
+    expect(MD_SPACING.tableCellBaseline).toBe(6); // 4 × 1.5
+    expect(MD_SPACING.listIndentPerLevel).toBe(27); // 18 × 1.5
+    expect(MD_SPACING.quoteIndent).toBe(21); // 14 × 1.5
+    expect(MD_SPACING.quoteBarOffsetX).toBe(6); // 4 × 1.5
+    expect(MD_SPACING.quoteBarInsetY).toBe(3); // 2 × 1.5
+    expect(MD_SPACING.barWidth).toBe(4); // 3 × 1.5
+    expect(MD_SPACING.codeBarWidth).toBe(4); // 3 × 1.5
+    expect(MD_SPACING.codeBarRadius).toBe(2); // 1.5 × 1.5
+    expect(MD_SPACING.titleGap).toBe(18); // 12 × 1.5
+    expect(MD_SPACING.titleHeaderGap).toBe(21); // 14 × 1.5
+  });
+
+  it("列表每层缩进 27px（最多 3 层）、引用缩进 21px", () => {
+    const lines = layoutDocument(
+      [
+        { kind: "listItem", ordered: false, marker: "-", runs: [{ text: "一级" }], listDepth: 0 },
+        { kind: "listItem", ordered: false, marker: "-", runs: [{ text: "二级" }], listDepth: 1 },
+        { kind: "listItem", ordered: false, marker: "-", runs: [{ text: "三级" }], listDepth: 2 },
+        { kind: "listItem", ordered: false, marker: "-", runs: [{ text: "四级" }], listDepth: 3 },
+        { kind: "listItem", ordered: false, marker: "-", runs: [{ text: "五级" }], listDepth: 4 },
+        { kind: "quote", runs: [{ text: "引用" }] },
+      ],
+      layoutOpts,
+    );
+    const indents = lines.filter((l) => l.kind === "list").map((l) => l.indent);
+    // 每层 27px；超过 3 层不再加（与旧的 3 层上限同口径）。
+    expect(indents).toEqual([0, 27, 54, 81, 81]);
+    expect(lines.find((l) => l.kind === "quote")?.indent).toBe(21);
+  });
+
+  it("块间距 gap 12px、分隔线占位 24px", () => {
+    const ops = tokensToOps([
+      { type: "paragraph", text: "正文", tokens: [{ type: "text", text: "正文" }] },
+      { type: "hr" },
+    ]);
+    expect(ops.find((o) => o.kind === "gap")).toMatchObject({ kind: "gap", height: 12 });
+    const lines = layoutDocument(ops, layoutOpts);
+    expect(lines.find((l) => l.kind === "rule")?.height).toBe(24);
+  });
+
+  it("表格单元格可用宽 = 列宽 - 18px，折行后每行不越列", () => {
+    const lines = layoutDocument(
+      [
+        {
+          kind: "tableRow",
+          headerRow: false,
+          cells: [[{ text: "很长很长的一段中文单元格内容用来触发折行" }], [{ text: "短" }]],
+        },
+      ],
+      layoutOpts,
+    );
+    const row = lines[0]!;
+    const colW = (layoutOpts.width - layoutOpts.padding * 2) / 2;
+    const cellW = colW - MD_SPACING.tableCellPadX;
+    for (const cell of row.cellLines!) {
+      for (const line of cell) {
+        const w = line.reduce((sum, r) => sum + measureWidth(r.text, layoutOpts.fontPx), 0);
+        expect(w).toBeLessThanOrEqual(cellW);
+      }
+    }
+    // 折行确实发生了（否则这条断言没意义）。
+    expect(row.cellLines![0]!.length).toBeGreaterThan(1);
+  });
+
+  it("绘制侧：表格文字左内边距 9px、基线偏移 6px、引用竖条粗 4px、代码块竖条粗 4px", async () => {
+    const log: DrawLog = { fills: [], strokes: [], texts: [] };
+    await renderWithLog(log);
+    const left = MD_DEFAULTS.padding;
+    // 表格首列文字：x = 左边距 + tableCellPadX/2（左右各一半，对称）。
+    const headText = log.texts.find((t) => t.text === "列A");
+    expect(headText).toBeTruthy();
+    expect(headText!.x).toBe(left + MD_SPACING.tableCellPadX / 2);
+    // 基线偏移：表头文字 y - 表头底色 y = tableCellBaseline。
+    const headBg = log.fills.find((f) => f.color === MD_THEME.tableHeadBg);
+    expect(headBg).toBeTruthy();
+    expect(headText!.y - headBg!.y).toBe(MD_SPACING.tableCellBaseline);
+    // 引用块竖条：x = 左边距 + quoteBarOffsetX，粗细 barWidth。
+    const quoteBar = log.strokes.find((s) => s.color === MD_THEME.quoteBar);
+    expect(quoteBar).toBeTruthy();
+    expect(quoteBar!.x1).toBe(left + MD_SPACING.quoteBarOffsetX);
+    expect(quoteBar!.width).toBe(MD_SPACING.barWidth);
+    // 代码块左侧强调条：圆角填充，宽 codeBarWidth、圆角 codeBarRadius。
+    const codeBar = log.fills.find((f) => f.color === MD_THEME.codeBar);
+    expect(codeBar).toBeTruthy();
+    expect(codeBar!.w).toBe(MD_SPACING.codeBarWidth);
+    expect(codeBar!.rounded).toBe(true);
+  });
+
+  it("绘制侧：二级列表文字 x = 左边距 + 27px（缩进跟着 1.5x 走）", async () => {
+    const log: DrawLog = { fills: [], strokes: [], texts: [] };
+    await renderWithLog(log);
+    // 列表项绘制时 marker 与正文合成一次 fillText（"• 子项"），按包含关系找。
+    const child = log.texts.find((t) => t.text.includes("子项"));
+    expect(child).toBeTruthy();
+    expect(child!.x).toBe(MD_DEFAULTS.padding + MD_SPACING.listIndentPerLevel);
   });
 });
