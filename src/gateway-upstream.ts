@@ -175,6 +175,22 @@ export interface UpstreamRuntime {
    */
   onSensenovaKeyInvalid?: (username: string) => void;
   /**
+   * 「这个 trae 账号的 token 被上游**提前吊销**了」的通知(**不阻塞**,fire-and-forget)。
+   *
+   * 语义:网关在**首块之前**拿到 trae 的 401/403 时通知装配层,装配层在后台跑
+   * 一次 `renewTraeAccount`(ExchangeToken 换新 token + `vault.rotate` 原子写回);
+   * 网关自己**不等** —— 这一次照常落冷却、照常换档继续,续期成功时装配层再把
+   * 这个账号的冷却解掉 ⇒ 下一跳即用新 token。
+   *
+   * ⚠️ 为什么需要它:`core/config/credentials.ts` 的 `needsRefresh()` 只看**本地
+   * 到期时间**,抓不到「本地还有 9 天、上游已经吊销」这种提前失效(2026-12-06
+   * `bvbhu` 账号实测:一路 401)。这类失效只能靠真吃到 401 来发现。
+   *
+   * ⚠️ **风控码 4015 / 4019 不通知**(见 {@link isTraeRiskControl}):那两条刷新
+   * 凭据无效,只会把风控触发得更勤。
+   */
+  onTraeAuthExpired?: (username: string) => void;
+  /**
    * WorkBuddy **账号级出站节流**(2026-11-08 用户定案 A1)。
    *
    * 语义:「这个账号现在要发一次上限请求,**等它允许再发**」。实现是
@@ -355,6 +371,7 @@ import {
   failoverDecision,
   httpStatusOf,
   isReasoningEffortRejection,
+  isTraeRiskControl,
   isWorkbuddyChannelReject,
   toGatewayError,
 } from "./gateway-upstream-errors.js";
@@ -1177,6 +1194,23 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                 /* 通知失败不影响请求路径 */
               }
             }
+            // ⚠️ **trae 凭据提前吊销 → 后台一次性续期**(2026-12-06 用户定案)。
+            //    与 sensenova 同一姿态:**不阻塞**(这一次照常落冷却/换档,续期
+            //    在后台跑完再把账号冷却解掉),理由见 UpstreamRuntime 的字段注释。
+            //    风控码 4015/4019 排除在外:那两条续期无效、且会加重风控,
+            //    只走原有冷却。
+            if (
+              !firstChunkEmitted &&
+              gerr.kind === UpstreamErrorKind.Auth &&
+              item.endpoint.provider === "trae" &&
+              !isTraeRiskControl(gerr)
+            ) {
+              try {
+                runtime.onTraeAuthExpired?.(item.endpoint.credentialKey[1]);
+              } catch {
+                /* 通知失败不影响请求路径 */
+              }
+            }
             if (firstChunkEmitted) {
             // 首块后断流:客户端断开或上游中途错 —— 不再向外抛(网关流已开)。
             console.warn(`[as-one] stream cut after first chunk (${model}): ${gerr.detail}`);
@@ -1627,6 +1661,19 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             if (gerr.kind === UpstreamErrorKind.Auth && item.endpoint.provider === "sensenova") {
               try {
                 runtime.onSensenovaKeyInvalid?.(item.endpoint.credentialKey[1]);
+              } catch {
+                /* 通知失败不影响请求路径 */
+              }
+            }
+            // ⚠️ 与 stream() 同口径:trae 凭据提前吊销 → 后台一次性续期(不阻塞,
+            // 风控码 4015/4019 排除)。
+            if (
+              gerr.kind === UpstreamErrorKind.Auth &&
+              item.endpoint.provider === "trae" &&
+              !isTraeRiskControl(gerr)
+            ) {
+              try {
+                runtime.onTraeAuthExpired?.(item.endpoint.credentialKey[1]);
               } catch {
                 /* 通知失败不影响请求路径 */
               }

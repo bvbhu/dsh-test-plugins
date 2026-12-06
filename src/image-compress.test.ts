@@ -5,6 +5,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   IMAGE_COMPRESS_DEFAULTS,
+  IMAGE_COUNT_WARN_THRESHOLD,
   channelEnabled,
   compressDataUrl,
   compressRequestImages,
@@ -406,6 +407,30 @@ describe("compressRequestImages", () => {
     const { request: out } = await compressRequestImages(req, { codec: fakeCodec() });
     const url = (out.blocks[0]!.content[0] as { image_url: { url: string } }).image_url.url;
     expect(url.startsWith("data:image/jpeg;base64,")).toBe(true);
+  });
+
+  // 2026-12-06：张数偏高只 warn，绝不删图（用户定案：仅压缩体积，不删除）。
+  it("图片张数超阈值 → warn 一条，且一张不少", async () => {
+    const n = IMAGE_COUNT_WARN_THRESHOLD + 1;
+    // 用互不相同的 data URL，避免被「同一张图只压一次」的去重合并。
+    const urls = Array.from({ length: n }, (_, i) => pngDataUrl(1000 + i));
+    const req = request(urls);
+    const warn = vi.fn();
+    const { request: out, stats } = await compressRequestImages(req, {
+      codec: fakeCodec(),
+      logger: { warn },
+    });
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("出站图片张数偏高"));
+    expect(warn.mock.calls.some((c) => String(c[0]).includes(`本次 ${n} 张`))).toBe(true);
+    expect(imagesOf(out)).toHaveLength(n); // 不删图
+    expect(stats.count).toBe(n);
+  });
+
+  it("图片张数未超阈值 → 不提示", async () => {
+    const req = request([pngDataUrl(1000), pngDataUrl(2000)]);
+    const warn = vi.fn();
+    await compressRequestImages(req, { codec: fakeCodec(), logger: { warn } });
+    expect(warn).not.toHaveBeenCalledWith(expect.stringContaining("出站图片张数偏高"));
   });
 });
 

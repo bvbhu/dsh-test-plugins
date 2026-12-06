@@ -11,6 +11,8 @@ import { describe, expect, it } from "vitest";
 
 import {
   CODEARTS_ADAPTER,
+  CODEARTS_BODY_SNIPPET_MAX,
+  codeartsBodySnippet,
   codeartsErrorKind,
   codeartsErrorOf,
   codeartsIdentityHeaders,
@@ -233,5 +235,75 @@ describe("凭据", () => {
     expect(e.kind).toBe("auth");
     expect(e.message).toContain("AK/SK 鉴权失败");
     expect(e.message).toContain("中间代理");
+  });
+});
+
+// 2026-12-06 诊断缺口：record() 只落 failure.message，上游响应体原本查不到。
+// 这里钉住「兜底路径也要把响应体摘要写进 message」。
+describe("错误文案附带响应体片段（诊断缺口）", () => {
+  it("无业务码的 400 + 空 body → 文案注明「响应体为空」", () => {
+    const e = CODEARTS_ADAPTER.classifyError(400, "");
+    expect(e.kind).toBe("bad_request");
+    expect(e.message).toContain("CodeArts 请求被拒（HTTP 400）");
+    expect(e.message).toContain("响应体为空");
+  });
+
+  it("无业务码的 400 + 有 body → 文案含 body 片段", () => {
+    const e = CODEARTS_ADAPTER.classifyError(400, {
+      message: "image count exceeds limit",
+      request_id: "abc",
+    });
+    expect(e.kind).toBe("bad_request");
+    expect(e.message).toContain("image count exceeds limit");
+    expect(e.message).toContain("abc");
+  });
+
+  it("400 + 超长 body → 截断到约定长度（补省略号）", () => {
+    const e = CODEARTS_ADAPTER.classifyError(400, "x".repeat(2000));
+    expect(e.message).toContain("…");
+    // 片段截到 CODEARTS_BODY_SNIPPET_MAX，加上前缀与省略号仍在合理范围内
+    expect(e.message.length).toBeLessThan(CODEARTS_BODY_SNIPPET_MAX + 100);
+    expect(e.message).not.toContain("x".repeat(CODEARTS_BODY_SNIPPET_MAX + 10));
+  });
+
+  it("换行/制表/控制字符折叠成单行空格", () => {
+    const e = CODEARTS_ADAPTER.classifyError(400, "line1\n\tline2\u0000\u0007end");
+    expect(e.message).not.toMatch(/[\n\r\t\u0000\u0007]/);
+    expect(e.message).toContain("line1 line2 end");
+  });
+
+  it("有业务码的 400 仍走 codeartsErrorOf 分支（行为不变）", () => {
+    const e = CODEARTS_ADAPTER.classifyError(200, {
+      error_code: "InferHub.001001005.400",
+      error_msg: "温度越界",
+    });
+    expect(e.kind).toBe("bad_request");
+    expect(e.message).toBe("CodeArts 上游错误 InferHub.001001005.400: 温度越界");
+    expect(e.message).not.toContain("响应体为空");
+  });
+
+  it("401 无业务码也附带响应体片段（同类诊断缺口）", () => {
+    const e = CODEARTS_ADAPTER.classifyError(401, { error: { message: "invalid ak" } });
+    expect(e.kind).toBe("auth");
+    expect(e.message).toContain("invalid ak");
+  });
+
+  it("429 / 5xx 也附带响应体片段", () => {
+    expect(CODEARTS_ADAPTER.classifyError(429, "slow down").message).toContain("slow down");
+    expect(CODEARTS_ADAPTER.classifyError(502, "bad gateway").message).toContain("bad gateway");
+  });
+});
+
+describe("codeartsBodySnippet", () => {
+  it("对象 → JSON 单行、空值 → 响应体为空", () => {
+    expect(codeartsBodySnippet({ a: 1, b: "c" })).toBe('{"a":1,"b":"c"}');
+    expect(codeartsBodySnippet("")).toBe("（响应体为空）");
+    expect(codeartsBodySnippet("   \n\t")).toBe("（响应体为空）");
+    expect(codeartsBodySnippet(null)).toBe("（响应体为空）");
+  });
+
+  it("超长按 max 截断并补省略号", () => {
+    const got = codeartsBodySnippet("y".repeat(500), 10);
+    expect(got).toBe(`${"y".repeat(10)}…`);
   });
 });

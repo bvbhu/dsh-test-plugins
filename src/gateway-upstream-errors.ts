@@ -71,6 +71,28 @@ export function isWorkbuddyChannelReject(err: UpstreamError, protocol: string): 
 }
 
 /**
+ * trae 的**风控码 `4015` / `4019`** —— 命中它「不刷新凭据、不重放」(2026-12-06)。
+ *
+ * 依据 `shuishuipingan/trae2api-hub` 的口径:普通 401/403 才走「刷新凭据 → 重试/
+ * 换号」,而 `4015` / `4019` 是**风控**(请求行为被判异常),刷新凭据既无效、又会
+ * 把风控触发得更勤 —— 那边对它们只做冷却/换号。
+ *
+ * ⚠️ **为什么要连 `raw` 一起看**:trae 连接器的 `classifyError` 在 HTTP 401/403 时
+ * 只给一句「认证失败」(`core/connectors/trae.ts:586`),上游 body 留在 `raw` 里
+ * 而**不在 `detail` 里**(`detail` 优先取连接器 message,见
+ * `gateway-upstream-peers.ts` 的 `classifyResponse`)。只看 `detail` 会漏判,
+ * 于是「风控被当成凭据失效」→ 白续期一次 + 加重风控。
+ *
+ * 判据只对 **provider = trae** 的端点有意义(调用方自己闸门);别的渠道出现同样
+ * 字面量只当普通文本。边界匹配:`40151` / `140159` 不算。
+ */
+export function isTraeRiskControl(err: UpstreamError): boolean {
+  if (/(?<!\d)401[59](?!\d)/.test(err.detail)) return true;
+  const rawText = err.raw?.text;
+  return typeof rawText === "string" && /(?<!\d)401[59](?!\d)/.test(rawText);
+}
+
+/**
  * 上游给的 `Retry-After` **最多认多久**(秒)—— 对齐
  * `MAX_HONORED_RETRY_AFTER_S = 86400`(一天)。
  *

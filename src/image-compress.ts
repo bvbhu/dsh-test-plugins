@@ -66,6 +66,15 @@ export const IMAGE_COMPRESS_DEFAULTS = {
   tightQuality: 0.4,
 };
 
+/**
+ * 单请求出站图片张数的「提示」阈值（2026-12-06）。
+ *
+ * **仅用于日志提示，不影响出站内容** —— 不删图、不截断、不占位（用户定案：
+ * 「仅压缩体积，不删除」）。超过它只 warn 一行，方便排查「图片过多导致上游 400」；
+ * 这个数字不是上限，也没有任何配置键。
+ */
+export const IMAGE_COUNT_WARN_THRESHOLD = 20;
+
 /** 支持压缩的 data URL 前缀（其它一律不处理）。 */
 const DATA_URL_RE = /^data:image\/(png|jpeg|jpg|webp|bmp);base64,(.*)$/is;
 
@@ -376,6 +385,14 @@ export async function compressRequestImages<T>(
   const stats: CompressStats = { count: 0, before: 0, after: 0 };
   const slots = collectImageSlots(request);
   if (slots.length === 0) return { request, stats };
+
+  // 张数偏高只提示（用户定案：仅压缩体积、绝不删图），先于渠道开关判断，
+  // 因为「出站图片张数」与是否启用压缩无关，本身就是可能触发上游 400 的线索。
+  if (slots.length > IMAGE_COUNT_WARN_THRESHOLD) {
+    opts.logger?.warn?.(
+      `[as-one] 出站图片张数偏高：本次 ${slots.length} 张（无上限，仅提示）`,
+    );
+  }
 
   // 渠道开关：调用方没给 getSetting 时按「已决定要压」（由调用方判定）。
   if (opts.channel !== undefined && opts.getSetting !== undefined) {

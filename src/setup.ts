@@ -57,6 +57,10 @@ import { AppSchedulerRepo } from "./repo.js";
 import { buildResolveUpstream } from "./upstream.js";
 import { rerouteSettingsFrom } from "./reroute.js";
 import { listModelEntries, providersWithCredentials, resolveModelEntry } from "./models.js";
+// trae 凭据的一次性自动续期(2026-12-06 用户定案)—— 实现在共享逻辑层,
+// 装配层只负责「接到网关钩子 + 成功后解冻账号」。这里能直接调,是因为续期
+// 只需要 vault(装配层已持有),不像 sensenova 自愈要建 key + 换池。
+import { renewTraeAccount } from "@as-one/panel/src/trae-renew.js";
 
 /** sensenova key 自愈结果(与 `@as-one/panel` 的 `PanelBundle["snRepairKey"]` 同形)。 */
 export interface SensenovaKeyRepairResult {
@@ -838,6 +842,35 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
     },
     // A4:WorkBuddy 首用自检(新账号首个请求前先打只读探针)。
     workbuddySelfCheck,
+    // ⚠️ **trae 凭据提前吊销 → 后台一次性续期**(2026-12-06 用户定案)。
+    // 与 sensenova 同一姿态:**不阻塞**(`.catch` 吞掉,只记一条 warn):这一次
+    // 请求照常落冷却、照常换档,续期在后台跑完,成功时把这个账号的冷却解掉 ——
+    // 下一跳即用新 token。原地等会把 TTFT 硬拖一次 ExchangeToken 的时间,而
+    // 直连单账号 trae 的尝试预算常常只有 1 次(gateway-upstream.ts:703),
+    // 「等完再重发」根本用不上(详见 panel/trae-renew.ts 的文件头)。
+    onTraeAuthExpired: (username) => {
+      void renewTraeAccount({ vault, provider: "trae", username })
+        .then((r) => {
+          // `null` = 库里没有 refresh_token:没有的东西刷不出来,按原 401 报错即可
+          // (trae-renew 内部已记日志,这里不重复刷屏)。
+          if (r === null) return;
+          console.warn(`[as-one] [trae] 凭据续期完成(${username}),已解冻该账号`);
+          // 凭据已经换新 → 清掉这个账号名下的冷却,别让用户白等一轮。
+          // 下次若新 token 仍不灵,会重新落冷却。
+          try {
+            router.thawAccount("trae", username);
+          } catch {
+            /* 解冻失败不影响请求路径 */
+          }
+        })
+        .catch((err: unknown) => {
+          // 失败原因里已含「5 分钟内不再重试」或「需重新登录」的指引(见
+          // panel/trae-renew.ts 的 describeFailure),这里原样记一条就够。
+          console.warn(
+            `[as-one] [trae] 凭据续期未成功(${username}):${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
+    },
   });
 
   const runtime: AsOneRuntime = {

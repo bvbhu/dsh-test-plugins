@@ -229,6 +229,45 @@ export function codeartsProxyRefusalOf(
   return { code: code || type || "proxy_resign_refused", message };
 }
 
+/** 错误文案里附带的响应体片段上限（字符数）。 */
+export const CODEARTS_BODY_SNIPPET_MAX = 300;
+
+/**
+ * 把上游响应体压成单行片段，附进错误文案（2026-12-06 诊断缺口修复）。
+ *
+ * 为什么需要：`src/llm-adapter.ts` 的 `record()` 只把 `failure.message` 落库，
+ * `raw` 原件既不入库也不进面板。旧兜底文案「CodeArts 请求被拒（HTTP 400）」
+ * 不带响应体 —— 用户查库、查面板都看不到上游到底说了什么（例如怀疑「图片过多」
+ * 时无从验证）。所以把响应体摘要写进 message 本身。
+ *
+ * 做法只到「能读」为止，**不自己造复杂脱敏**：
+ * - 字符串原样、对象 `JSON.stringify`；
+ * - 控制字符（含换行/制表，`\u0000-\u001f` 与 DEL）一律换成空格，再折叠连续空白；
+ * - 超长截断到 `max`（缺省 {@link CODEARTS_BODY_SNIPPET_MAX}）并补省略号；
+ * - 空响应体明确写「（响应体为空）」，与「上游没答」区分开。
+ *
+ * 响应体里通常不回显密钥（Authorization 在请求头，不随响应体回来），故不做字段级脱敏。
+ */
+export function codeartsBodySnippet(body: unknown, max = CODEARTS_BODY_SNIPPET_MAX): string {
+  let text: string;
+  if (typeof body === "string") {
+    text = body;
+  } else if (body === undefined || body === null) {
+    text = "";
+  } else {
+    try {
+      const json = JSON.stringify(body);
+      text = typeof json === "string" ? json : String(body);
+    } catch {
+      text = String(body);
+    }
+  }
+  // 控制字符 → 空格；再折叠任意空白（含连续空格）成单空格。
+  const cleaned = text.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+  if (cleaned === "") return "（响应体为空）";
+  return cleaned.length > max ? `${cleaned.slice(0, max)}…` : cleaned;
+}
+
 /** 错误码 → 网关错误分类（决定「换号 / 退避 / 直接回客户端」）。 */
 export function codeartsErrorKind(code: string, status: number): UpstreamErrorKind {
   const c = String(code);
@@ -376,7 +415,7 @@ export class CodeartsAdapter {
       // 凭据过期。文案如实描述,不再误导用户去"重新登录"。
       return new UpstreamError(
         "auth",
-        `CodeArts AK/SK 鉴权失败（上游 HTTP ${httpStatus}）：请检查 accessKey/secretKey 是否正确、是否被禁用或轮换；若用的是 STS 临时凭据请重新导入（含 securityToken）。注意：若上游响应体不是华为云的错误格式，也可能是中间代理拒收了这条签名请求 —— 那种情况下凭据本身没问题，换凭据无用`,
+        `CodeArts AK/SK 鉴权失败（上游 HTTP ${httpStatus}）：请检查 accessKey/secretKey 是否正确、是否被禁用或轮换；若用的是 STS 临时凭据请重新导入（含 securityToken）。注意：若上游响应体不是华为云的错误格式，也可能是中间代理拒收了这条签名请求 —— 那种情况下凭据本身没问题，换凭据无用；上游响应：${codeartsBodySnippet(body)}`,
         false,
         httpStatus,
         undefined,
@@ -384,14 +423,28 @@ export class CodeartsAdapter {
       );
     }
     if (httpStatus === 429) {
-      return new UpstreamError("rate_limit", "CodeArts 上游限流", true, httpStatus, undefined, raw);
+      return new UpstreamError(
+        "rate_limit",
+        `CodeArts 上游限流（HTTP 429）：${codeartsBodySnippet(body)}`,
+        true,
+        httpStatus,
+        undefined,
+        raw,
+      );
     }
     if (httpStatus >= 500) {
-      return new UpstreamError("upstream", `CodeArts 上游 ${httpStatus}`, true, httpStatus, undefined, raw);
+      return new UpstreamError(
+        "upstream",
+        `CodeArts 上游 ${httpStatus}：${codeartsBodySnippet(body)}`,
+        true,
+        httpStatus,
+        undefined,
+        raw,
+      );
     }
     return new UpstreamError(
       "bad_request",
-      `CodeArts 请求被拒（HTTP ${httpStatus}）`,
+      `CodeArts 请求被拒（HTTP ${httpStatus}）：${codeartsBodySnippet(body)}`,
       false,
       httpStatus,
       undefined,
