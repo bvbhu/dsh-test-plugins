@@ -8,7 +8,7 @@
  * 导入 / 导出格式。所以这里的夹具直接往表里播种,不再写 JSON 文件。
  */
 
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,6 +21,29 @@ import { createPanelHost } from "../src/panel-host.js";
 function makeTmpDir(): string {
   return mkdtempSync(join(tmpdir(), "as-one-plugin-"));
 }
+
+/**
+ * 环境隔离（2026-12-06 修复）：
+ * 面板路由覆盖守卫会遍历调用所有面板方法，其中 saveBotBindings 会写绑定表文件。
+ * 绑定表真源是 ~/.as-one/bot-bindings.json，不隔离就会把**用户真实**绑定清空
+ * （2026-12-06 事故：跑一次全量测试就把用户路由映射抹成 bindings: []）。
+ * 这里把 AS_ONE_HOME / AS_ONE_BOT_BINDINGS 指到临时目录，测完还原。
+ */
+const REAL_AS_ONE_HOME = process.env.AS_ONE_HOME;
+const REAL_AS_ONE_BINDINGS = process.env.AS_ONE_BOT_BINDINGS;
+
+beforeAll(() => {
+  const home = mkdtempSync(join(tmpdir(), "as-one-home-"));
+  process.env.AS_ONE_HOME = home;
+  process.env.AS_ONE_BOT_BINDINGS = join(home, "bot-bindings.json");
+});
+
+afterAll(() => {
+  if (REAL_AS_ONE_HOME === undefined) delete process.env.AS_ONE_HOME;
+  else process.env.AS_ONE_HOME = REAL_AS_ONE_HOME;
+  if (REAL_AS_ONE_BINDINGS === undefined) delete process.env.AS_ONE_BOT_BINDINGS;
+  else process.env.AS_ONE_BOT_BINDINGS = REAL_AS_ONE_BINDINGS;
+});
 
 describe("setupAsOne", () => {
   it("在 tmp 目录建库、加载空配置、构造调度器与路由(不抛)", async () => {
