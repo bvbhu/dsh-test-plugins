@@ -15,6 +15,7 @@
 
 - 团队化：所有任务分配到子代理执行；主会话（lead）只负责任务分派与汇总，不直接执行巡检、签到、构建等具体任务。
 - 子代理**按角色创建，不按任务创建**：固定角色长期复用（见下表），不随单次任务销毁。
+- 默认用 **fresh `subagent`**（干净上下文），不要用 `subagent_fork` 继承整段对话——本仓库的对话都是超长会话，fork 出来的子代理等于再背一份历史，正是「创建过多自带历史子代理」的来源。
 - 结束会话前必须检查所有任务是否都已完成/派出：
   1. `team_task_list`：确认共享任务板无 `pending` / `in_progress` 且无未派发条目。
   2. `list_agents`：确认每个子代理都有回执；仍 `running` 但无回复、或超时未答复的，要么催办、要么接回。
@@ -30,22 +31,33 @@
 | `settings-page` | 读取 `docs/settings-page-task.md`，子组件配置入口（Config schema + DSH 设置页投影）与面板设置项维护；也读 `docs/external-usage-map-task.md` 做统计归并映射表设置项 | 配置入口/设置项新增或重构 |
 | `gateway-port` | 读取 `docs/gateway-port-task.md`，对外网关独立固定端口（OpenAI/Messages 兼容 API）的接线与维护 | 对外网关端口/挂载方式改动 |
 | `build-verify` | `pnpm verify` + `pnpm build` + `lib/` 产物自检 | 源码改动后需确认构建产物 |
-| `arch-scan` | `test/arch.test.ts` 行隔离静态扫描 | 改 `src/` 行结构后 |
+| `arch-scan` | `test/arch.test.ts` 行隔离静态扫描（现状：**只有角色定义、没有常驻实例**；需要时按名新建，用完保留） | 改 `src/` 行结构后 |
 | `doc-update` | 更新 README/DETAILS/AGENTS.md 对应章节 | 架构或约定变化后 |
 | `plugin-update` | 首选手工脚本 `node scripts/update-as-one.mjs`（构建 → 推送核对 → 备份 → 直接替换安装态 → 自检）；脚本不可用时按 `docs/plugin-update-task.md` 备选流程（remove → install → pnpm update → 产物校验），使用用户直连模型 | as-one 需更新安装态时 |
 
 ### 调用规则
 
-1. **先查后建**：`list_agents({})` 查找角色是否已存在；存在则 `send_message`，不存在则 `subagent({name:"<角色名>", ...})`。
-2. **按角色不按任务**：子代理名固定为角色名（如 `daily-banwatch`），不随任务变化（如 `巡检-20261129` 是错的）。
+1. **先查后建**：`list_agents({})` 查找角色是否已存在；存在则 `send_message` 继续该角色（不要新建同名或同职责代理），不存在才 `subagent({name:"<角色名>", ...})` 建 fresh 实例。
+2. **按角色不按任务**：子代理名固定为角色名（如 `daily-banwatch`），不随任务变化（如 `巡检-20261129` 是错的）。一次性代理只在没有任何固定角色覆盖时才建，命名用 `任务-对象` 短名，**禁止数字版本后缀**（`foo-2`、`foo-v3` 这类会掩盖「其实是同一个角色」）。
 3. **主会话不空等**：子代理 running 时不阻塞主会话，间隔 1 小时重试转发，至少 5 次后继续等待或交用户手动干预。
 4. **转发只传路径**：子代理自己读任务文件，主会话只转一个路径（如 `docs/daily-banwatch-task.md`），不转发全文。
-5. **结果回传**：子代理完成后 `send_message` 回 lead；主会话追加日志、处理需同步的缺陷。
+5. **结果回传**：子代理完成后 `send_message` 回 lead，只回结论 + 关键证据（文件与行号、验证命令与结果、剩余风险），不回整个执行过程；主会话追加日志、处理需同步的缺陷。
 6. **兜底**：转发失败或子代理不可用时，主会话读取任务文件自行兜底，日志注明。
 
 ### 新增角色
 
 新增固定角色时：先在 `docs/` 下写任务说明文件，在 AGENTS.md 本表加一行，再建子代理。角色一旦创建就长期复用，不因单次任务完成而销毁。
+
+### 跨会话交接与多 Agent 协同
+
+本仓库的对话常是超长会话，一次性代理与 fork 代理会让会话树和上下文一起膨胀。规则如下，细节与历史台账见 [`docs/handoff.md`](docs/handoff.md)（**本地文件，不随包分发**；新会话先读它）。
+
+- **上下文**：默认 fresh `subagent`，`subagent_fork` 仅在子任务必须继承本次完整讨论时才用。
+- **复用**：先 `list_agents` 查角色 → 在则 `send_message` → 不在才建；同一角色反复建 fresh 实例是正常的，同职责开新名字不是。
+- **六项交接包**（prompt 只带这些，不转全文）：①任务文件路径（自己读）②仓库路径 `D:\projects\as-one` ③当前分支/HEAD ④硬约束 ⑤回执要求 ⑥writeScopes（本任务允许写的路径）。
+- **任务板**：`team_task_list` → `team_task_get` 取 revision → `team_task_update` 用 CAS（claim/complete 都带 `expected_revision`）；写作用域重叠时按任务依赖串行。
+- **清理归档**：DSH 是否提供删除/归档 agent 的能力**尚未验证，需在新会话用 `dsh-doc` 核对**；在确认前，一次性代理的处置写在 `docs/handoff.md` 的台账里（标 stale + 不再复用），不要臆造删除操作。
+- **落盘分层**：规则进 `AGENTS.md`；细节、任务卡与台账进 `docs/`（不入库）；只改文档的轮次不需要 `build`。
 
 ## 测试纪律
 
