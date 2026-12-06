@@ -771,4 +771,26 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
   // Qoder 手动到期（用户 m05365 定案）：不再新增 Qoder 专用设置项 —— 直接复用
   // 现有「调度优先级」P2 档（`scheduler.rules_p2`）里 provider=qoder 规则的到期日。
   // 读取见 panel/qoder.ts 的 manualExpiryFromTierRules。
+  //
+  // ── Markdown 长图字体路径（用户 2026-12-06 m25767 定案：「字体放数据目录，
+  // 然后字体路径也做设置项，c2落地」）────────────────────────────────
+  // 键：bot.md.font.regular / bot.md.font.bold（bot_setting 表，段名 bot.md）。
+  // **默认空串 = 自动**：沿用 runtime 现有查找顺序（src/md-image.ts 的
+  // userFontPathOf → systemFontPathOf：用户字体目录第一个可用字体 → 系统字体），
+  // **不改既有语义**；只有用户显式填路径时才固定到该文件（粗体留空则跟随常规）。
+  // 值允许 `~` 开头（与提示音音源同一口径）：**面板写入前会展开成绝对路径**
+  // （panel/md-font.ts 的 normalizeFontSettingValue），入库即可直接用；
+  // 字体文件不随包分发（OFL），用户自行放进 ~/.as-one/fonts/。
+  {
+    key: "bot.md.font.regular",
+    def: "",
+    kind: "str",
+    label: "常规字体路径",
+  },
+  {
+    key: "bot.md.font.bold",
+    def: "",
+    kind: "str",
+    label: "粗体字体路径",
+  },
 ];

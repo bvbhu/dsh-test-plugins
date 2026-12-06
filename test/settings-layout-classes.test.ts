@@ -944,4 +944,33 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).toContain("addTargetKind");
     expect(panelTs).toContain('placeholder="手工填写 openid（好友/群）"');
   });
+
+  it("C2：Markdown 长图字体路径做设置项（用户 2026-12-06 m25767 定案 / 字体放数据目录）", () => {
+    // 设置项登记：两个键 + **默认空串 = 自动**（沿用 runtime 现有字体查找，
+    // 不改既有语义；既有设置语义一个字不动）。
+    expect(constantsTs).toContain('key: "bot.md.font.regular"');
+    expect(constantsTs).toContain('key: "bot.md.font.bold"');
+    expect(constantsTs).toContain("m25767");
+    // 契约类型：面板下发 mdFont 投影（前端只读回显）。
+    expect(panelTypesTs).toContain("mdFont?: MdFontStatus;");
+    expect(panelTypesTs).toContain("export interface MdFontStatus {");
+    // 数据层：getBotSettings 把两个设置项 + 用户字体目录合成状态。
+    expect(panelOverviewTs).toContain(
+      'import { mdFontStatus, normalizeFontSettingValue } from "./md-font.js"',
+    );
+    expect(panelOverviewTs).toContain('mdFontStatus(values["bot.md.font.regular"] ?? "", values["bot.md.font.bold"] ?? "")');
+    // 页面：一张「Markdown 长图字体」卡，两个路径都用可搜索候选输入
+    // （候选来自用户字体目录里的实际字体文件）。
+    expect(panelTs).toContain('<h2>Markdown 长图字体</h2>');
+    expect(panelTs).toContain('id="bot-md-font"');
+    expect(panelTs).toContain('botDraft["bot.md"]?.["bot.md.font.regular"]');
+    expect(panelTs).toContain('botDraft["bot.md"]?.["bot.md.font.bold"]');
+    expect(panelTs).toContain("mdFontSuggestions");
+    expect(panelTs).toContain("mdFontHint");
+    // 留空 = 自动：候选里有空值项，且文案写明「沿用默认查找」。
+    expect(panelTs).toContain("自动（留空 · 沿用默认查找）");
+    // 提示行要能折行（长路径）→ 专用 CSS 类。
+    expect(css).toContain(".md-font-hint {");
+    expect(css).toContain(".md-font-dir {");
+  });
 });

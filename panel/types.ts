@@ -1154,6 +1154,51 @@ export interface ImageEngineStatus {
 }
 
 /**
+ * 字体目录里的一个字体文件（用户 m25767 定案：字体放数据目录 `~/.as-one/fonts/`）。
+ */
+export interface MdFontFile {
+  /** 文件名（如 MapleMono-CN-Regular.ttf）。 */
+  name: string;
+  /** 绝对路径。 */
+  path: string;
+  /** 字节数。 */
+  size: number;
+}
+
+/**
+ * 单个字体路径设置项的状态（键 bot.md.font.regular / bot.md.font.bold）。
+ */
+export interface MdFontPathState {
+  /** 用户填的原值（未展开 `~`，未改写）。 */
+  raw: string;
+  /** 展开 `~` 后的绝对路径；没填时为空串。 */
+  path: string;
+  /** 是否填了路径；false = 自动（沿用 runtime 现有查找，既有语义不变）。 */
+  configured: boolean;
+  /** 路径指向的文件是否存在。 */
+  exists: boolean;
+  /** 文件字节数；不存在时 0。 */
+  size: number;
+}
+
+/**
+ * Markdown 长图字体状态（用户 2026-12-06 m25767 定案：「字体路径也做设置项」）。
+ *
+ * 数据来源：bot_setting 的 `bot.md.font.regular` / `bot.md.font.bold`，
+ * 默认都是空串 = 自动（runtime 现有查找：用户字体目录 → 系统字体）。
+ */
+export interface MdFontStatus {
+  /** 用户字体目录（`~/.as-one/fonts`）。 */
+  userFontDir: string;
+  /** 该目录是否存在。 */
+  dirExists: boolean;
+  /** 目录里的字体文件（ttf/otf/ttc），供页面做候选。 */
+  candidates: MdFontFile[];
+  regular: MdFontPathState;
+  bold: MdFontPathState;
+}
+
+/**
  * Bot 配置读取结果（用户 m02265/m02331 定案：bot.* 键独立存 bot_setting 表）。
  * 形状与 SettingsRead 对齐,前端可复用同一套 field() 渲染器。
  */
@@ -1174,6 +1219,13 @@ export interface BotSettingsRead {
    * 解析结果，nickname 为 null 时 UI 用 label 回落短标识）。
    */
   notifyTargets?: Array<{ openid: string; nickname: string | null; label: string }>;
+  /**
+   * Markdown 长图字体状态（用户 2026-12-06 m25767 定案：字体路径也做设置项）。
+   *
+   * 来自 bot_setting 的 `bot.md.font.regular` / `bot.md.font.bold`；
+   * 两个都空 = 自动（沿用 runtime 现有字体查找，既有语义不变）。
+   */
+  mdFont?: MdFontStatus;
 }
 
 /** 一条绑定（与 src/bot-bindings.ts 的 BotBinding 同形状，跨包不 import patch 行）。 */

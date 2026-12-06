@@ -115,13 +115,15 @@ function run(
 	const live = new Map<string, { steers: unknown[]; followups: unknown[] }>();
 	const agents = fakeAgents(live as never);
 	const created: Array<{ workspaceId?: string; cwd?: string; agentPreset?: string }> = [];
-	const settings = options.settings ?? {};
+	const settingMap = new Map(Object.entries(options.settings ?? {}));
 	const botSetting = {
 		get: (key: string): { v?: string } | undefined => {
-			const v = settings[key];
+			const v = settingMap.get(key);
 			return v === undefined ? undefined : { v };
 		},
-		set: (): void => {},
+		set: (key: string, value: string): void => {
+			settingMap.set(key, value);
+		},
 	};
 	const ctx = fakeCtx(
 		{
@@ -161,6 +163,38 @@ describe("bot-chat 行：配置文件绑定 + 唤醒 + 投递 + 回传", () => {
 		expect(doc.bindings).toEqual([
 			{ route: "private:3187192488", session: "auto-1", wakeWords: [], schedule: null },
 		]);
+		ctx.disposeAll();
+	});
+
+	it("已绑定会话不被 bot.chat.workspace 的自动会话覆盖；人设首帧注入一次", async () => {
+		const persona = "我是昔涟。";
+		const { home, file } = fixture(
+			[{ route: "group:664364260", session: "session-bound" }],
+			["session-bound"],
+		);
+		mkdirSync(join(home, "personas"), { recursive: true });
+		writeFileSync(join(home, "personas", "deepseek-qq.md"), persona, "utf8");
+		process.env.AS_ONE_HOME = home;
+		const { ctx, agents, created, live } = run({
+			settings: {
+				"bot.chat.workspace": join(home, "workspace"),
+				"bot.channel.qqbot.persona": "deepseek-qq.md",
+			},
+		});
+		const groupFrame = (extra: Record<string, unknown> = {}) =>
+			frame({ messageType: "group", targetId: "664364260", userId: "42", raw: { sender: { card: "群友" } }, atBot: true, ...extra });
+		ctx.emit("asOne:bot-message", groupFrame({ text: "第一条" }));
+		await FLUSH();
+		expect(created).toHaveLength(0); // 绑定优先，不再走 autoSessions
+		expect(agents.resumed).toEqual(["session-bound"]);
+		const first = live.get("session-bound")!.steers[0] as { content: { text: string }[] };
+		expect(first.content[0]!.text).toContain("【人设】\n我是昔涟。");
+		ctx.emit("asOne:bot-message", groupFrame({ text: "第二条" }));
+		await FLUSH();
+		const second = live.get("session-bound")!.steers[1] as { content: { text: string }[] };
+		expect(second.content[0]!.text).not.toContain("【人设】");
+		const bindingDoc = JSON.parse(readFileSync(file, "utf8")) as { bindings: Array<Record<string, unknown>> };
+		expect(bindingDoc.bindings[0]!.session).toBe("session-bound");
 		ctx.disposeAll();
 	});
 

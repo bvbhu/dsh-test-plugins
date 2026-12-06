@@ -9,6 +9,9 @@
  * 3. saveSettings / saveBotSettings 同时收嵌套 `{section:{key:v}}` 与扁平 `{"a.b":v}`
  *    两种提交形状 —— client 半的 savePanelSettings 直接发扁平 values。
  */
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { createOverviewDomain } from "./overview.js";
@@ -149,7 +152,7 @@ describe("bot_setting 读写", () => {
     expect([...setting.rows.keys()].some((k) => k.startsWith("bot."))).toBe(false);
   });
 
-  it("getBotSettings 按两段段名分组（bot.api / bot.channel / bot.mhy / bot.notify / bot.chime）", async () => {
+  it("getBotSettings 按两段段名分组（bot.api / bot.channel / bot.chat / bot.chime / bot.md 等）", async () => {
     // 回归：段名曾按第一个点截断，全部落进 "bot"，而设置页按 bot.mhy 读值
     // → 所有 Bot 字段显示为空（用户 m01738 截图的空表单）。
     const botSetting = makeRepo({ "bot.mhy.yunzai.port": "2537" });
@@ -163,6 +166,7 @@ describe("bot_setting 读写", () => {
       "bot.chat",
       "bot.chime",
       "bot.commandpanel",
+      "bot.md",
       "bot.media",
       "bot.mhy",
       "bot.notify",
@@ -194,6 +198,42 @@ describe("bot_setting 读写", () => {
     const doneSpec = read.specs.find((s) => s.key === "bot.chime.sound.done");
     expect(doneSpec?.kind).toBe("str");
     expect(doneSpec?.suggestions?.some((o) => o.value === "ringtone")).toBe(true);
+    // Markdown 长图字体（用户 2026-12-06 m25767 定案）：两键落在 bot.md 段，
+    // **默认空串 = 自动**（沿用 runtime 现有字体查找，既有语义不变）。
+    expect(read.sections["bot.md"]?.["bot.md.font.regular"]).toBe("");
+    expect(read.sections["bot.md"]?.["bot.md.font.bold"]).toBe("");
+    expect(read.mdFont?.regular.configured).toBe(false);
+    expect(read.mdFont?.bold.configured).toBe(false);
+  });
+
+  it("Markdown 长图字体：填了路径就如实回显文件在不在（用户 2026-12-06 m25767 定案）", async () => {
+    // 面板只回答「填的路径能不能用」；挑哪套字体归 runtime（src/md-image.ts），
+    // 面板不替它挑（抄一份规则就会漂移）。
+    const dir = mkdtempSync(join(tmpdir(), "as-one-md-font-"));
+    const file = join(dir, "alpha.ttf");
+    writeFileSync(file, "abcd");
+    try {
+      const botSetting = makeRepo({ "bot.md.font.regular": file });
+      const dom = createOverviewDomain(ctxWith(makeRepo(), botSetting), deps);
+
+      const read = await dom.methods.getBotSettings();
+
+      expect(read.sections["bot.md"]?.["bot.md.font.regular"]).toBe(file);
+      expect(read.mdFont?.regular.configured).toBe(true);
+      expect(read.mdFont?.regular.exists).toBe(true);
+      expect(read.mdFont?.regular.size).toBe(4);
+      // 没填的一路仍是「自动」。
+      expect(read.mdFont?.bold.configured).toBe(false);
+      // 不存在的路径要明说（面板说谎 = 用户以为配好了）。
+      const missing = await createOverviewDomain(
+        ctxWith(makeRepo(), makeRepo({ "bot.md.font.bold": join(dir, "missing.ttf") })),
+        deps,
+      ).methods.getBotSettings();
+      expect(missing.mdFont?.bold.configured).toBe(true);
+      expect(missing.mdFont?.bold.exists).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("通知目标只回私聊：群条目在展示层被丢弃（用户 2026-12-04 定案 / QQ 群主动消息 40034105）", async () => {
@@ -249,6 +289,27 @@ describe("bot_setting 读写", () => {
     // 未知键拒绝。
     const bad = await dom.methods.saveBotSettings({ "bot.made.up": "x" });
     expect(bad.ok).toBe(false);
+  });
+
+  it("字体路径写入前把 ~ 展开成绝对路径（其余键原样，m25767）", async () => {
+    // runtime 侧直接拿绝对路径用，不必再处理 `~`（跨模块记着展开规则容易漏）。
+    const setting = makeRepo();
+    const botSetting = makeRepo();
+    const dom = createOverviewDomain(ctxWith(setting, botSetting), deps);
+
+    const ok = await dom.methods.saveBotSettings({
+      "bot.md.font.regular": "~/fonts/alpha.ttf",
+      "bot.md.font.bold": "",
+      "bot.chime.sound.done": "~/audio/a.mp3",
+    });
+    expect(ok.ok).toBe(true);
+    expect(botSetting.rows.get("bot.md.font.regular")).toBe(
+      join(homedir(), "fonts", "alpha.ttf"),
+    );
+    // 留空仍是空 = 自动（不改既有语义）。
+    expect(botSetting.rows.get("bot.md.font.bold")).toBe("");
+    // 非字体键原样写入：提示音音源的 `~` 由它自己的消费侧展开，不改它的语义。
+    expect(botSetting.rows.get("bot.chime.sound.done")).toBe("~/audio/a.mp3");
   });
 
   it("bot 键不能经 saveSettings 写进 setting 表(未知键)", async () => {

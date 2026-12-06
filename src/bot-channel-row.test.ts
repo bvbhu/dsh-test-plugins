@@ -2707,3 +2707,127 @@ describe("task-102 H：「收到」回执 + 60 秒撤回", () => {
 		f.dispose();
 	});
 });
+
+// ---------------------------------------------------------------------------
+// task-121（用户 m26087 定案）：/列表 额外标出「运行中」的会话。
+//
+// 口径：DSH `Agent.status === "running"` —— 整段 turn 都算运行中（含等待审批/回答）。
+// 标记只加在正文行内（编号之后），**不动编号、不动按钮、不占行**。
+// ---------------------------------------------------------------------------
+describe("task-121：/列表 标出运行中的会话", () => {
+	interface CardButton {
+		id: string;
+		label: string;
+		data: string;
+		row?: number;
+	}
+	/** 跑一次 /列表，收集卡片（text + buttons）。 */
+	async function listCard(
+		f: Awaited<ReturnType<typeof quoteReady>>["f"],
+		content: string,
+	): Promise<{ text: string; buttons: CardButton[] }> {
+		const cards: Array<{ text: string; buttons: CardButton[] }> = [];
+		f.channelFull.sendWithButtons = (async (_t: unknown, text: string, buttons: unknown) => {
+			cards.push({ text, buttons: buttons as CardButton[] });
+			return { messageId: "card-1" };
+		}) as typeof f.channelFull.sendWithButtons;
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content, author: { user_openid: OPEN_USER } } });
+		await vi.waitFor(() => expect(cards.length).toBe(1));
+		return cards[0]!;
+	}
+	/** 两个会话：甲（最新、在跑）、乙（次新、空闲）。 */
+	const titled = [
+		{ id: "session-a", title: "甲" },
+		{ id: "session-b", title: "乙" },
+	];
+
+	it("运行中的会话行内带「▶」标记；编号与按钮行序完全不变", async () => {
+		const { f, restore } = await quoteReady(titled, {
+			extraServices: {
+				agents: {
+					get: (id: string): unknown =>
+						id === "session-a" ? { status: "running" } : { status: "idle" },
+				},
+			},
+		});
+		try {
+			const now = Date.now();
+			pinSessionActivity("session-a", new Date(now));
+			pinSessionActivity("session-b", new Date(now - 60_000));
+			const card = await listCard(f, "/列表");
+			// 甲在跑 → 行内带标记；乙空闲 → 不带。
+			expect(card.text).toContain("1. ▶ 甲");
+			expect(card.text).toContain("2. 乙");
+			expect(card.text).not.toContain("2. ▶ 乙");
+			// 标题栏补图例（追加在末尾，既有前缀文案不动）。
+			expect(card.text).toContain("▶ 运行中");
+			// 标记**不占行、不动编号**：按钮仍是 2 行内 2 个/行，正文第 N 条 ↔ 第 N 行按钮不变。
+			expect(card.buttons.map((b) => b.row)).toEqual([0, 0, 1, 1]);
+			expect(card.buttons.map((b) => b.data)).toEqual([
+				"/总结 session-a",
+				"/追问 session-a",
+				"/总结 session-b",
+				"/追问 session-b",
+			]);
+			expect(card.text.split("\n")).toHaveLength(3);
+		} finally {
+			f.dispose();
+			restore();
+		}
+	});
+
+	it("会话开着但不在跑（status=idle）→ 不加标记（开着 ≠ 运行中）", async () => {
+		const { f, restore } = await quoteReady(titled, {
+			extraServices: { agents: { get: (): unknown => ({ status: "idle" }) } },
+		});
+		try {
+			const now = Date.now();
+			pinSessionActivity("session-a", new Date(now));
+			pinSessionActivity("session-b", new Date(now - 60_000));
+			const card = await listCard(f, "/列表");
+			expect(card.text).toContain("1. 甲");
+			expect(card.text).not.toContain("▶");
+		} finally {
+			f.dispose();
+			restore();
+		}
+	});
+
+	it("探测失败（agents 服务抛错）→ 不加标记也不报错（fail-open）", async () => {
+		const { f, restore } = await quoteReady(titled, {
+			extraServices: {
+				agents: {
+					get: (): unknown => {
+						throw new Error("agents 挂了");
+					},
+				},
+			},
+		});
+		try {
+			const now = Date.now();
+			pinSessionActivity("session-a", new Date(now));
+			pinSessionActivity("session-b", new Date(now - 60_000));
+			const card = await listCard(f, "/列表");
+			expect(card.text).toContain("1. 甲");
+			expect(card.text).not.toContain("▶");
+		} finally {
+			f.dispose();
+			restore();
+		}
+	});
+
+	it("agents 服务不存在 → 不加标记（列表照常出）", async () => {
+		const { f, restore } = await quoteReady(titled);
+		try {
+			const now = Date.now();
+			pinSessionActivity("session-a", new Date(now));
+			pinSessionActivity("session-b", new Date(now - 60_000));
+			const card = await listCard(f, "/列表");
+			expect(card.text).toContain("1. 甲");
+			expect(card.text).not.toContain("▶");
+		} finally {
+			f.dispose();
+			restore();
+		}
+	});
+});

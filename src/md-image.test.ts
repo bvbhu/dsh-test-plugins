@@ -20,10 +20,12 @@ import {
   probeMdImage,
   renderMarkdownPages,
   resolveCjkFontPath,
+  setMdFontPathsProvider,
   tokensToOps,
   wrapRuns,
   type MdToken,
   type CanvasLike,
+  type FontFaceDescriptor,
 } from "./md-image.js";
 
 const fakePng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -664,15 +666,15 @@ describe("大声失败（用户 2026-12-03 08:34 定案）", () => {
 /** 只关心字体枚举的 canvas 替身。 */
 function fontCanvasStub(
   families: string[],
-  onRegister?: (path: string, family: string) => string | null,
+  onRegister?: (path: string, family: string, descriptors?: FontFaceDescriptor) => string | null,
 ): CanvasLike {
   return {
     createCanvas: () => {
       throw new Error("字体测试不该创建画布");
     },
     GlobalFonts: {
-      registerFromPath: (path: string, family: string) =>
-        onRegister ? onRegister(path, family) : family,
+      registerFromPath: (path: string, family: string, descriptors?: FontFaceDescriptor) =>
+        onRegister ? onRegister(path, family, descriptors) : family,
       families: families.map((family) => ({ family })),
     },
   };
@@ -949,5 +951,200 @@ describe("task-119：样式（行内代码底色 / 引用竖条 / 代码块圆�
     const depths = listOps.map((o) => (o.kind === "listItem" ? o.listDepth ?? 0 : -1));
     expect(depths).toContain(0);
     expect(depths).toContain(1);
+  });
+});
+
+/* ------------------------------------------------------------------ *
+ * task-121（用户 m25732 选 B2 = Maple Mono CN + C2 = 真 1.5x）
+ * ------------------------------------------------------------------ */
+
+describe("task-121：C2 = 真 1.5x（像素 ×1.5，行高比例不变）", () => {
+  it("像素参数整体 ×1.5，比例保持原值", () => {
+    expect(MD_DEFAULTS.fontPx).toBe(26);
+    expect(MD_DEFAULTS.padding).toBe(36);
+    expect(MD_DEFAULTS.codeFontPx).toBe(23);
+    expect(MD_DEFAULTS.codePadX).toBe(5);
+    expect(MD_DEFAULTS.codePadY).toBe(3);
+    expect(MD_DEFAULTS.codeRadius).toBe(9);
+    expect(MD_DEFAULTS.inlineCodeRadius).toBe(5);
+    expect([...MD_DEFAULTS.headingSizes]).toEqual([39, 35, 30, 27, 26, 24]);
+    expect(MD_DEFAULTS.width).toBe(1140);
+    expect(MD_DEFAULTS.maxHeight).toBe(5400);
+    // 行高**比例**不变 —— 改了比例就不是等比放大，是另一种排版。
+    expect(MD_DEFAULTS.lineHeightRatio).toBe(1.55);
+    expect(MD_DEFAULTS.headingLineHeightRatio).toBe(1.3);
+    expect(MD_DEFAULTS.codeLineHeightRatio).toBe(1.5);
+  });
+});
+
+describe("task-121：粗体 400/700 双 descriptor（同一 family 两个 face）", () => {
+  it("常规 400 与粗体 700 注册到**同一** family（canvas 不给 descriptor 时是最新 face 胜出）", () => {
+    const dir = mkdtempSync(join(tmpdir(), "as-one-fonts-"));
+    writeFileSync(join(dir, "MapleMono-CN-Regular.ttf"), "dummy");
+    writeFileSync(join(dir, "MapleMono-CN-Bold.ttf"), "dummy");
+    const seen: Array<{ path: string; family: string; weight?: number | string }> = [];
+    const family = registerCjkFont(
+      fontCanvasStub([], (path, fam, descriptors) => {
+        seen.push({ path, family: fam, weight: descriptors?.weight });
+        return "AsOneCjk";
+      }),
+      { userFontDir: dir },
+    );
+    expect(family).toBe("AsOneCjk");
+    expect(seen).toHaveLength(2);
+    expect(seen[0]!.path).toContain("MapleMono-CN-Regular.ttf");
+    expect(seen[0]!.weight).toBe(400);
+    expect(seen[1]!.path).toContain("MapleMono-CN-Bold.ttf");
+    expect(seen[1]!.weight).toBe(700);
+    // 两个 face 必须落在同一 family，否则 fontFor 串里的 bold 选不到粗体 face。
+    expect(seen[0]!.family).toBe(seen[1]!.family);
+  });
+
+  it("没有粗体兄弟文件 → 只注册常规 400（不报错）", () => {
+    const dir = mkdtempSync(join(tmpdir(), "as-one-fonts-"));
+    writeFileSync(join(dir, "NotoSansCJKsc-Regular.otf"), "dummy");
+    const seen: Array<{ path: string; weight?: number | string }> = [];
+    registerCjkFont(
+      fontCanvasStub([], (path, _fam, descriptors) => {
+        seen.push({ path, weight: descriptors?.weight });
+        return "AsOneCjk";
+      }),
+      { userFontDir: dir },
+    );
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.weight).toBe(400);
+  });
+
+  it("注入的 resolveFont 带 boldPath → 两个文件都注册（400/700）", () => {
+    const seen: Array<{ path: string; family: string; weight?: number | string }> = [];
+    registerCjkFont(
+      fontCanvasStub([], (path, fam, descriptors) => {
+        seen.push({ path, family: fam, weight: descriptors?.weight });
+        return "AsOneCjk";
+      }),
+      {
+        resolveFont: () => ({
+          path: "C:\\fake\\f-Regular.ttf",
+          family: "Injected",
+          boldPath: "C:\\fake\\f-Bold.ttf",
+        }),
+      },
+    );
+    expect(seen.map((s) => s.weight)).toEqual([400, 700]);
+    expect(seen[1]!.path).toContain("f-Bold.ttf");
+    expect(seen[0]!.family).toBe(seen[1]!.family);
+  });
+});
+
+describe("task-121：字体路径设置项（bot.md.font.regular / bot.md.font.bold）", () => {
+  it("指定常规路径 → 优先于用户字体目录里的其它字体", () => {
+    const dir = mkdtempSync(join(tmpdir(), "as-one-fonts-"));
+    writeFileSync(join(dir, "Other-Regular.ttf"), "dummy");
+    const picked = join(dir, "Picked-Regular.ttf");
+    writeFileSync(picked, "dummy");
+    const seen: string[] = [];
+    registerCjkFont(
+      fontCanvasStub([], (path) => {
+        seen.push(path);
+        return "AsOneCjk";
+      }),
+      { userFontDir: dir, fontPaths: { regular: picked } },
+    );
+    expect(seen[0]).toBe(picked);
+  });
+
+  it("指定粗体路径 → 常规 400 + 粗体 700 都注册", () => {
+    const dir = mkdtempSync(join(tmpdir(), "as-one-fonts-"));
+    const regular = join(dir, "Picked-Regular.ttf");
+    const bold = join(dir, "Picked-Bold.ttf");
+    writeFileSync(regular, "dummy");
+    writeFileSync(bold, "dummy");
+    const seen: Array<{ path: string; weight?: number | string }> = [];
+    registerCjkFont(
+      fontCanvasStub([], (path, _fam, descriptors) => {
+        seen.push({ path, weight: descriptors?.weight });
+        return "AsOneCjk";
+      }),
+      { userFontDir: dir, fontPaths: { regular, bold } },
+    );
+    expect(seen.map((s) => s.weight)).toEqual([400, 700]);
+    expect(seen[0]!.path).toBe(regular);
+    expect(seen[1]!.path).toBe(bold);
+  });
+
+  it("粗体留空 → 自动认同目录的 Regular→Bold 兄弟文件", () => {
+    const dir = mkdtempSync(join(tmpdir(), "as-one-fonts-"));
+    const regular = join(dir, "MapleMono-CN-Regular.ttf");
+    writeFileSync(regular, "dummy");
+    writeFileSync(join(dir, "MapleMono-CN-Bold.ttf"), "dummy");
+    const picked = resolveCjkFontPath({ userFontDir: dir, fontPaths: { regular } });
+    expect(picked.path).toBe(regular);
+    expect(picked.boldPath).toContain("MapleMono-CN-Bold.ttf");
+  });
+
+  it("路径不存在 → 大声报错，文案含设置项名与真实路径", () => {
+    const dir = mkdtempSync(join(tmpdir(), "as-one-fonts-"));
+    const missing = join(dir, "NotThere-Regular.ttf");
+    expect(() =>
+      resolveCjkFontPath({ userFontDir: dir, fontPaths: { regular: missing } }),
+    ).toThrow(/bot\.md\.font\.regular/);
+    expect(() =>
+      resolveCjkFontPath({ userFontDir: dir, fontPaths: { regular: missing } }),
+    ).toThrow(missing);
+  });
+
+  it("粗体路径不存在 → 大声报错，文案含 bot.md.font.bold", () => {
+    const dir = mkdtempSync(join(tmpdir(), "as-one-fonts-"));
+    const regular = join(dir, "Picked-Regular.ttf");
+    writeFileSync(regular, "dummy");
+    const missing = join(dir, "NotThere-Bold.ttf");
+    expect(() =>
+      resolveCjkFontPath({ userFontDir: dir, fontPaths: { regular, bold: missing } }),
+    ).toThrow(/bot\.md\.font\.bold/);
+  });
+
+  it("留空 = 自动（沿用用户字体目录查找顺序，不改既有语义）", () => {
+    const dir = mkdtempSync(join(tmpdir(), "as-one-fonts-"));
+    writeFileSync(join(dir, "NotoSansCJKsc-Regular.otf"), "dummy");
+    const picked = resolveCjkFontPath({ userFontDir: dir, fontPaths: { regular: "", bold: "" } });
+    expect(picked.path).toContain("NotoSansCJKsc-Regular.otf");
+    // 自动档也要认粗体兄弟文件（B2 = Regular400 + Bold700）。
+    writeFileSync(join(dir, "NotoSansCJKsc-Bold.otf"), "dummy");
+    const withBold = resolveCjkFontPath({ userFontDir: dir });
+    expect(withBold.boldPath).toContain("NotoSansCJKsc-Bold.otf");
+  });
+
+  it("setMdFontPathsProvider：注入的读取器对渲染侧生效（bot-reply 无 db 靠这条通道）", () => {
+    const dir = mkdtempSync(join(tmpdir(), "as-one-fonts-"));
+    const regular = join(dir, "Provided-Regular.ttf");
+    writeFileSync(regular, "dummy");
+    const seen: string[] = [];
+    setMdFontPathsProvider(() => ({ regular }));
+    try {
+      registerCjkFont(
+        fontCanvasStub([], (path) => {
+          seen.push(path);
+          return "AsOneCjk";
+        }),
+        { userFontDir: dir },
+      );
+      expect(seen[0]).toBe(regular);
+    } finally {
+      setMdFontPathsProvider(undefined);
+    }
+  });
+
+  it("读取器抛错 → 按「没配」处理（回落到自动查找，不影响渲染）", () => {
+    const dir = mkdtempSync(join(tmpdir(), "as-one-fonts-"));
+    writeFileSync(join(dir, "Fallback-Regular.ttf"), "dummy");
+    setMdFontPathsProvider(() => {
+      throw new Error("db 已 dispose");
+    });
+    try {
+      const picked = resolveCjkFontPath({ userFontDir: dir });
+      expect(picked.path).toContain("Fallback-Regular.ttf");
+    } finally {
+      setMdFontPathsProvider(undefined);
+    }
   });
 });

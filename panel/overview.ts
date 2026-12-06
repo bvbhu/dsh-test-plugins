@@ -26,6 +26,7 @@ import { fileURLToPath } from "node:url";
 import { buildSigninAccounts, parseSigninLtuids } from "./bot-signin-accounts.js";
 import { deleteSigninAccount, listSigninCandidates } from "./signin-candidates.js";
 import { readChimeAsset } from "./chime-asset.js";
+import { mdFontStatus, normalizeFontSettingValue } from "./md-font.js";
 
 import {
   cooldownDefaultsJson,
@@ -1574,7 +1575,11 @@ function validateSettingWrites(
       // bot_identity 昵称投影（用户 2026-12-02 23:24 定案）：主人 + 通知目标
       // 的 openid 一律显示昵称（本地缓存，零网络）；拿不到回落短标识。
       const identities = enrichBotIdentities(values);
-      return { sections, values, specs, ...identities };
+      // Markdown 长图字体状态（用户 2026-12-06 m25767 定案：「字体路径也做设置项」）：
+      // 两个设置项 + 用户字体目录合成一份状态给页面（填的路径能不能用、目录里有哪些
+      // 候选字体）。**空 = 自动**，沿用 runtime 现有查找，不改既有语义。
+      const mdFont = mdFontStatus(values["bot.md.font.regular"] ?? "", values["bot.md.font.bold"] ?? "");
+      return { sections, values, specs, ...identities, mdFont };
     },
 
     /** Bot 配置写入 —— 复用 saveSettings 的整段校验,只把入库 repo 换成 botSetting。 */
@@ -1582,7 +1587,11 @@ function validateSettingWrites(
       const result = validateSettingWrites(BOT_SETTING_FIELDS, payload);
       if ("error" in result) return { ok: false, message: result.error };
       const { writes } = result;
-      for (const w of writes) ctx.db.botSetting.set(w.key, w.value);
+      for (const w of writes) {
+        // 字体路径：入库前把 `~` 展开成绝对路径（用户 2026-12-06 m25767 定案：
+        // 字体路径也做设置项）。runtime 侧直接拿绝对路径用，不必再处理 `~`。
+        ctx.db.botSetting.set(w.key, normalizeFontSettingValue(w.key, w.value));
+      }
       const changed = writes.map((w) => w.key);
       return {
         ok: true,

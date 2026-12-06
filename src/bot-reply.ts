@@ -143,7 +143,8 @@ export async function tryDeliver(sessionId: string, text: string): Promise<Reply
 			};
 		}
 		try {
-			const pngs = await renderMarkdownPages(body, { width: 760, maxHeight: 3600 });
+			// task-121（用户 m25732 选 C2 = 真 1.5x）：画布 1140×1.5，字号同步 ×1.5。
+			const pngs = await renderMarkdownPages(body, { width: 1140, maxHeight: 5400 });
 			if (pngs.length === 0) throw new Error("渲染结果为空");
 			for (const png of pngs) await channel.sendImage(route, png);
 		} catch (err) {

@@ -19,7 +19,7 @@
 
 import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, extname, join } from "node:path";
 
 export interface MdRenderOptions {
   width: number;
@@ -56,6 +56,52 @@ export class MdImageUnavailableError extends Error {
 export interface FontResolution {
   path: string;
   family: string;
+  /**
+   * 粗体字体文件（可选）：注册为**同一 family** 的 700 face。
+   *
+   * 为什么必须成对：`@napi-rs/canvas` 的 face 「按 descriptor 选」，
+   * **不传 descriptor 时是「最新 face 胜出」**（见 @napi-rs/canvas 1.2 的
+   * `FontFaceDescriptors` 文档）。只挂 Regular 的话，粗体文本拿不到真粗字重。
+   */
+  boldPath?: string;
+}
+
+/**
+ * 面板配置的字体路径（设置项 `bot.md.font.regular` / `bot.md.font.bold`）。
+ *
+ * - 空串 = 自动（沿用 runtime 原有查找顺序，不改既有语义）；
+ * - 面板写入前已把 `~` 展开成绝对路径，入库即可直接用。
+ */
+export interface MdFontPaths {
+  regular?: string;
+  bold?: string;
+}
+
+/** 字体路径读取器（有 db 的行注入；每次渲染时读一次，改设置即时生效）。 */
+export type MdFontPathsProvider = () => MdFontPaths;
+
+let fontPathsProvider: MdFontPathsProvider | undefined;
+
+/**
+ * 注册字体路径读取器（设置项 `bot.md.font.regular` / `bot.md.font.bold`）。
+ *
+ * 为什么要这条单例通道：真源仍在 `bot_setting` 表，但 `src/bot-reply.ts` 没有 db 访问，
+ * 而 `/总结` 渲染在 `src/bot-channel-row.ts`（有 `core.runtime.db.botSetting`）。
+ * 这里只把「读设置」这件事交给有 db 的那一侧，两个渲染点共用同一个读取器。
+ */
+export function setMdFontPathsProvider(next: MdFontPathsProvider | undefined): void {
+  fontPathsProvider = next;
+}
+
+/** 取当前生效的字体路径配置（注入优先；读取失败按「没配」处理，不影响自动查找）。 */
+function fontPathsOf(deps: MdImageDeps): MdFontPaths {
+  if (deps.fontPaths) return deps.fontPaths;
+  if (!fontPathsProvider) return {};
+  try {
+    return fontPathsProvider() ?? {};
+  } catch {
+    return {};
+  }
 }
 
 export interface MdImageDeps {
@@ -70,6 +116,8 @@ export interface MdImageDeps {
   };
   /** 字体查找注入（测试「字体缺失」用）。 */
   resolveFont?: (deps?: MdImageDeps) => FontResolution;
+  /** 面板配置的字体路径（测试注入用；运行时走 {@link setMdFontPathsProvider}）。 */
+  fontPaths?: MdFontPaths;
   /** 用户字体目录（默认 ~/.as-one/fonts）。 */
   userFontDir?: string;
   /** 系统字体候选覆盖（按优先级）。 */
@@ -78,11 +126,20 @@ export interface MdImageDeps {
   timeoutMs?: number;
 }
 
+/**
+ * 字体 face 描述符（与 @napi-rs/canvas 的 `FontFaceDescriptors` 同形，只取用得到的字段）。
+ * 传了才能让同一 family 下的多个 face 按 weight 区分。
+ */
+export interface FontFaceDescriptor {
+  weight?: number | string;
+  style?: string;
+}
+
 /** canvas 模块窄投影（@napi-rs/canvas 的运行时形状，不静态 import 类型）。 */
 export interface CanvasLike {
   createCanvas(width: number, height: number): CanvasSurface;
   GlobalFonts: {
-    registerFromPath(path: string, family: string): string | null;
+    registerFromPath(path: string, family: string, descriptors?: FontFaceDescriptor): string | null;
     families: Array<{ family: string }>;
   };
 }
@@ -130,31 +187,37 @@ export interface MarkedLike {
  * - 新增 `headingLineHeightRatio` / `codeLineHeightRatio`：标题行高收紧（大字不留太多空白）、
  *   代码块略松（代码要透气，且折行后要看得清哪行属于同一行）；
  * - 新增 `theme`：所有颜色集中一处，绘制侧不再散落十六进制字面量。
+ *
+ * task-121（用户 m25732 选 C2 = **真 1.5x**）：所有**像素级**参数整体 ×1.5
+ * （旧值 ×1.5 后四舍五入），行高**比例**保持不变（1.55 / 1.3 / 1.5）——
+ * 比例不变才叫「等比放大」，改了比例是另一回事（会变成另一种排版）。
+ * 画布宽度同步放大到 1140（760×1.5），字号放大后一行的字数基本不变。
  */
 export const MD_DEFAULTS = {
-  width: 760,
-  fontPx: 17,
+  width: 1140,
+  fontPx: 26,
   lineHeightRatio: 1.55,
   /** 标题行高比例（比正文紧：大字号自带留白，再按 1.55 会散开）。 */
   headingLineHeightRatio: 1.3,
   /** 代码块行高比例（比正文松：等宽字折行后需要一眼分清行）。 */
   codeLineHeightRatio: 1.5,
-  padding: 24,
-  maxHeight: 3600,
+  padding: 36,
+  maxHeight: 5400,
   maxPages: 3,
   /** h1..h6 字号（task-119）：h4-h6 以前全按 19 画，图上分不出层级。
    *  现在六档**严格递减**（26/23/20/18/17/16，与 GitHub 的 h6 < 正文同思路），
-   *  h6 比正文小一号但仍加粗，靠「粗 + 略小」保住「这是标题」的语义。 */
-  headingSizes: [26, 23, 20, 18, 17, 16] as const,
-  codeFontPx: 15,
+   *  h6 比正文小一号但仍加粗，靠「粗 + 略小」保住「这是标题」的语义。
+   *  task-121 整体 ×1.5 → 39/35/30/27/26/24（正文 26、h6 24 仍小于正文）。 */
+  headingSizes: [39, 35, 30, 27, 26, 24] as const,
+  codeFontPx: 23,
   timeoutMs: 8000,
   truncatedSuffix: "…（已截断）",
   /** 行内代码底色内边距（左右/上下，px）。 */
-  codePadX: 3,
-  codePadY: 2,
+  codePadX: 5,
+  codePadY: 3,
   /** 圆角半径（px）：代码块外框、行内代码底色。 */
-  codeRadius: 6,
-  inlineCodeRadius: 3,
+  codeRadius: 9,
+  inlineCodeRadius: 5,
 } as const;
 
 /**
@@ -865,22 +928,98 @@ export function userFontDirOf(deps: MdImageDeps = {}): string {
 
 /**
  * 字体查找顺序（用户 2026-12-03 08:34 定案；task-119 补 Windows 优先项）：
- * 1. ~/.as-one/fonts/ 下第一个可用 .ttf/.otf/.ttc（按文件名排序；含 Regular 者优先）；
- * 2. 系统字体（Windows msyh.ttc → msyhbd.ttc → simhei.ttf）；
- * 3. 都没有 → 抛 MdImageUnavailableError（大声失败，文案含目录路径）。
+ * 1. 面板指定的字体路径（`bot.md.font.regular`，task-121；空 = 走下面几档）；
+ * 2. ~/.as-one/fonts/ 下第一个可用 .ttf/.otf/.ttc（按文件名排序；含 Regular 者优先）；
+ * 3. 系统字体（Windows msyh.ttc → msyhbd.ttc → simhei.ttf）；
+ * 4. 都没有 → 抛 MdImageUnavailableError（大声失败，文案含目录路径）。
  *
  * 注：这里只做**文件路径**层面的解析；按字体名直接用系统已装字体的那一档在
  * {@link registerCjkFont} 里（顺序上排在用户字体目录之后）。
  */
 export function resolveCjkFontPath(deps: MdImageDeps = {}): FontResolution {
   if (deps.resolveFont) return deps.resolveFont(deps);
+  return toFontResolution(resolveFontFiles(deps));
+}
+
+/** 解析出来的字体文件对（常规 + 可选粗体）。 */
+interface FontFiles {
+  regular: string;
+  bold?: string;
+}
+
+/** 常规文件 + 同目录粗体兄弟文件（没有兄弟文件就只有常规）。 */
+function fontFilesFromPath(path: string): FontFiles {
+  const bold = boldSiblingPathOf(path);
+  return bold ? { regular: path, bold } : { regular: path };
+}
+
+/** 字体文件对 → 查找结果（family 固定 AsOneCjk）。 */
+function toFontResolution(files: FontFiles): FontResolution {
+  return {
+    path: files.regular,
+    family: "AsOneCjk",
+    ...(files.bold ? { boldPath: files.bold } : {}),
+  };
+}
+
+/**
+ * 解析最终要用的字体文件（不含「按字体名直接用」那一档）。
+ *
+ * 优先级（task-121）：
+ * 1. 面板指定的常规字体路径（`bot.md.font.regular`）——**显式意图优先**；
+ * 2. 用户字体目录里的第一个可用字体（自动）；
+ * 3. 系统字体文件（自动）。
+ *
+ * 粗体文件：面板显式指定就用指定的（`bot.md.font.bold`）；
+ * 否则找同目录的「Regular → Bold」兄弟文件（MapleMono-CN-Regular.ttf ↔ MapleMono-CN-Bold.ttf），
+ * 找不到就没有粗体 face（粗体文本回落到常规字重，不报错）。
+ */
+function resolveFontFiles(deps: MdImageDeps = {}): FontFiles {
+  const configured = fontPathsOf(deps);
+  const regularRaw = (configured.regular ?? "").trim();
+  if (regularRaw !== "") {
+    if (!existsSync(regularRaw)) {
+      throw new MdImageUnavailableError(
+        `字体路径不存在（设置项 bot.md.font.regular）：${regularRaw}（请在面板改成有效文件，或清空该设置恢复自动查找）`,
+      );
+    }
+    const boldRaw = (configured.bold ?? "").trim();
+    if (boldRaw !== "") {
+      if (!existsSync(boldRaw)) {
+        throw new MdImageUnavailableError(
+          `字体路径不存在（设置项 bot.md.font.bold）：${boldRaw}（请在面板改成有效文件，或清空该设置恢复自动查找）`,
+        );
+      }
+      return { regular: regularRaw, bold: boldRaw };
+    }
+    return { regular: regularRaw, bold: boldSiblingPathOf(regularRaw) };
+  }
   const userPath = userFontPathOf(deps);
-  if (userPath) return { path: userPath, family: "AsOneCjk" };
+  if (userPath) return { regular: userPath, bold: boldSiblingPathOf(userPath) };
   const systemPath = systemFontPathOf(deps);
-  if (systemPath) return { path: systemPath, family: "AsOneCjk" };
+  if (systemPath) return { regular: systemPath, bold: boldSiblingPathOf(systemPath) };
   throw new MdImageUnavailableError(
     `未找到可用中文字体（请把 .ttf/.otf 放进 ${userFontDirOf(deps)} 或 ~/.as-one/fonts/）`,
   );
+}
+
+/**
+ * 粗体兄弟文件：同目录下把文件名里的「Regular」换成「Bold」
+ * （MapleMono-CN-Regular.ttf → MapleMono-CN-Bold.ttf）。
+ * 没有就返回 undefined（不报错）。
+ */
+function boldSiblingPathOf(regularPath: string): string | undefined {
+  const base = basename(regularPath);
+  const ext = extname(base);
+  const stem = base.slice(0, base.length - ext.length);
+  if (!/regular/i.test(stem)) return undefined;
+  const candidate = join(dirname(regularPath), `${stem.replace(/regular/i, "Bold")}${ext}`);
+  try {
+    if (existsSync(candidate)) return candidate;
+  } catch {
+    // 目录不可读 → 当作没有粗体文件。
+  }
+  return undefined;
 }
 
 /** 用户字体目录里第一个可用字体文件（没有则 null）。 */
@@ -948,17 +1087,42 @@ export function nativeCjkFamilyOf(canvas: CanvasLike): string {
   return "";
 }
 
-/** 把字体文件注册到 canvas；失败大声抛错（含路径）。 */
+/**
+ * 把字体文件注册到 canvas；失败大声抛错（含路径）。
+ *
+ * task-121：**常规 400 与粗体 700 必须显式带 descriptor 注册到同一 family**。
+ * @napi-rs/canvas 的规则是「同一 family 的 face 按 descriptor 选；
+ * 不给 descriptor 时是最新 face 胜出」—— 不写 descriptor 的话，
+ * 后注册的粗体文件会把常规 face 顶掉（或反过来），粗体文本拿不到真粗字重。
+ */
 function registerFontPath(canvas: CanvasLike, font: FontResolution): string {
+  registerFace(canvas, font.path, font.family, 400);
+  if (font.boldPath && font.boldPath !== font.path) {
+    registerFace(canvas, font.boldPath, font.family, 700);
+  }
+  return font.family;
+}
+
+/** 注册单个 face（带 weight descriptor）；失败大声抛错（含路径）。 */
+function registerFace(
+  canvas: CanvasLike,
+  path: string,
+  family: string,
+  weight: 400 | 700,
+): void {
+  const label = weight === 700 ? "粗体字体注册失败" : "字体注册失败";
   try {
-    const registered = canvas.GlobalFonts.registerFromPath(font.path, font.family);
-    if (registered) return font.family;
+    const registered = canvas.GlobalFonts.registerFromPath(path, family, {
+      weight,
+      style: "normal",
+    });
+    if (registered) return;
   } catch (error) {
     throw new MdImageUnavailableError(
-      `字体注册失败（${font.path}）：${error instanceof Error ? error.message : String(error)}`,
+      `${label}（${path}）：${error instanceof Error ? error.message : String(error)}`,
     );
   }
-  throw new MdImageUnavailableError(`字体注册失败（${font.path}）：canvas 未返回 family`);
+  throw new MdImageUnavailableError(`${label}（${path}）：canvas 未返回 family`);
 }
 
 /**
@@ -966,21 +1130,27 @@ function registerFontPath(canvas: CanvasLike, font: FontResolution): string {
  *
  * 顺序：
  * 1. **注入的** `deps.resolveFont`（测试用）；
- * 2. **用户字体目录**里的字体（用户自己放的 OFL 字体，意图明确，优先）；
- * 3. **系统里已可直接按名使用**的 CJK 黑体（Windows 雅黑 / 苹方 / 思源黑体）——
+ * 2. **面板指定的字体路径**（task-121，`bot.md.font.regular` / `bot.md.font.bold`）——
+ *    显式指定优先于一切自动查找；文件不存在 → 大声报错（写错路径不该被静默吞掉）；
+ * 3. **用户字体目录**里的字体（用户自己放的 OFL 字体，意图明确，优先）；
+ * 4. **系统里已可直接按名使用**的 CJK 黑体（Windows 雅黑 / 苹方 / 思源黑体）——
  *    这一档就是 lead 要求的「Windows 上确保用微软雅黑而不是宋体」；
- * 4. **系统字体文件**（msyh.ttc / simhei.ttf 等）注册。
+ * 5. **系统字体文件**（msyh.ttc / simhei.ttf 等）注册。
  *
  * 全都拿不到 → 抛 MdImageUnavailableError（大声失败，文案含目录路径）。
  */
 export function registerCjkFont(canvas: CanvasLike, deps: MdImageDeps = {}): string {
   if (deps.resolveFont) return registerFontPath(canvas, deps.resolveFont(deps));
+  const configured = fontPathsOf(deps);
+  if ((configured.regular ?? "").trim() !== "") {
+    return registerFontPath(canvas, toFontResolution(resolveFontFiles(deps)));
+  }
   const userPath = userFontPathOf(deps);
-  if (userPath) return registerFontPath(canvas, { path: userPath, family: "AsOneCjk" });
+  if (userPath) return registerFontPath(canvas, toFontResolution(fontFilesFromPath(userPath)));
   const native = nativeCjkFamilyOf(canvas);
   if (native) return native;
   const systemPath = systemFontPathOf(deps);
-  if (systemPath) return registerFontPath(canvas, { path: systemPath, family: "AsOneCjk" });
+  if (systemPath) return registerFontPath(canvas, toFontResolution(fontFilesFromPath(systemPath)));
   throw new MdImageUnavailableError(
     `未找到可用中文字体（请把 .ttf/.otf 放进 ${userFontDirOf(deps)} 或 ~/.as-one/fonts/）`,
   );

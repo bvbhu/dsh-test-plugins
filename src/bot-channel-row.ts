@@ -114,7 +114,7 @@ import {
   renderNotifyTargets,
   splitSessionRef,
 } from "./bot-notify-binding.js";
-import { renderMarkdownPages } from "./md-image.js";
+import { renderMarkdownPages, setMdFontPathsProvider } from "./md-image.js";
 import {
   asOneHome,
   BINDINGS_ENV,
@@ -481,6 +481,44 @@ export function sessionActivityIndex(env: NodeJS.ProcessEnv = process.env): Map<
 }
 
 /**
+ * 会话运行状态（`/列表` 标「运行中」用，task-121）。
+ *
+ * 口径（用户 m26087 定案）：DSH `Agent.status === "running"` —— **整段 turn 都算运行中**，
+ * 含等待审批 / 等待回答（dsh-agent-loop 的 `status` getter：phase 不是 idle/maintenance 即 running）。
+ * 注意：**会话开着（agents.get 有返回）≠ 运行中**，必须看 status。
+ *
+ * 探测不到（会话没开着、agents 服务不可用、结构不认识）→ `"unknown"`，
+ * **unknown 不加标记**（fail-open：宁可少标，不可错标）。
+ */
+export type SessionRunState = "running" | "idle" | "unknown";
+
+/** 从 agents.get 的返回里挖出 status（兼容 handle 包装与裸实例两种形态）。 */
+function agentStatusOf(entry: unknown): string | undefined {
+  if (!entry || typeof entry !== "object") return undefined;
+  const agent = "agent" in (entry as Record<string, unknown>)
+    ? (entry as { agent?: unknown }).agent
+    : entry;
+  if (!agent || typeof agent !== "object") return undefined;
+  const status = (agent as { status?: unknown }).status;
+  return typeof status === "string" ? status : undefined;
+}
+
+/** 查一个会话当前是不是在跑（同步；任何异常都按 unknown 处理，绝不打断列表渲染）。 */
+export function sessionRunStateOf(
+  agents: { get?(id: string): unknown } | undefined,
+  sessionId: string,
+): SessionRunState {
+  try {
+    const status = agentStatusOf(agents?.get?.(sessionId));
+    if (status === "running") return "running";
+    if (status === "idle") return "idle";
+    return "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+/**
  * 把 frame 里 image/* 附件下载到 media 目录（内容哈希命名），正文追加
  * `[图片: <绝对路径>]`；单张失败降级为 `[图片]`，**绝不阻断投递**。
  * 非 image 附件（http url、非图片 MIME）不动。
@@ -835,6 +873,18 @@ export function apply(ctx: Context): void {
         }
       };
       /**
+       * Markdown 长图字体路径（task-120 / 用户 m25767 定案）：设置项 `bot.md.font.regular` / `bot.md.font.bold`。
+       *
+       * 真源仍是 bot_setting 表；这里只把「读设置」交给**有 db 的这一侧**——
+       * `src/bot-reply.ts` 没有 db 访问，而它和 /总结 共用 md-image 的同一个读取器。
+       * 空串 = 自动（沿用 runtime 原有查找顺序，不改既有语义）；
+       * 面板写入前已把 `~` 展开成绝对路径，入库即可直接用。
+       */
+      setMdFontPathsProvider(() => ({
+        regular: (readSetting("bot.md.font.regular") ?? "").trim(),
+        bold: (readSetting("bot.md.font.bold") ?? "").trim(),
+      }));
+      /**
        * media 留存策略（用户 2026-12-02 定案）：bot.media.keep.count 默认 200（0=不限），
        * bot.media.keep.days 默认 0（0=不限）。空串/缺失按缺省，非法值按缺省。
        */
@@ -1113,6 +1163,11 @@ export function apply(ctx: Context): void {
       const SESSION_PAGE_SIZE = 5;
       /** `/列表` 只列最近活跃的 N 个会话（用户 m27000 定案）。 */
       const SESSION_RECENT_LIMIT = 20;
+      /**
+       * 运行中会话的行内标记（task-121，用户 m26087 定案）。
+       * 放在编号之后、标题之前：编号列仍然对齐，用户照旧按「N.」扫行找对应按钮。
+       */
+      const RUNNING_MARKER = "▶ ";
       /** 正文里会话标题的显示宽度上限（中文按 2 算）——正文是纯文本，没有字节风险。 */
       const SESSION_TITLE_MAX = 18;
       const clipTitle = (text: string): string => clipPanelText(text, SESSION_TITLE_MAX);
@@ -1172,13 +1227,30 @@ export function apply(ctx: Context): void {
         const safePage = Math.min(Math.max(1, page), totalPages);
         const slice = recent.slice((safePage - 1) * SESSION_PAGE_SIZE, safePage * SESSION_PAGE_SIZE);
         const base = (safePage - 1) * SESSION_PAGE_SIZE;
+        // 宿主 agents 服务（惰性取；行间零互 import，所以只做 ctx.get("agents") 最小实现，
+        // 与本行 /追问 的 deliverToSession 同一口径）。
+        const agentsService = (() => {
+          try {
+            return (ctx as unknown as { get(name: string): unknown }).get("agents") as
+              | { get?(id: string): unknown }
+              | undefined;
+          } catch {
+            return undefined;
+          }
+        })();
+        // 运行状态（task-121，用户 m26087 定案）：**只查当前页这 ≤5 个会话**，
+        // 同步读一次 status；agents 服务不可用 / 会话没开着 → unknown（不加标记，fail-open）。
+        const runStates = slice.map((s) => sessionRunStateOf(agentsService, s.id));
         const bodyLines = slice.map((s, i) => {
           const n = base + i + 1;
           const title = s.title.trim();
           const short = shortSessionId(s.id);
           // 正文补 id 短标识（用户 m27000 定案）：标题裁到 18 显示宽度后，路径类长标题
           // 肉眼分不清，靠短 id 才知道点哪一行；正文是纯文本，无字节截断风险。
-          return title ? `${n}. ${clipTitle(title)}（${short}）` : `${n}. ${short}`;
+          // 运行中的会话加「▶」标记（task-121）：标记只在行内、**不占行也不动编号** ——
+          // 「正文第 N 条 ↔ 第 N 行按钮」的契约与 5 行键盘布局完全不变。
+          const marker = runStates[i] === "running" ? RUNNING_MARKER : "";
+          return title ? `${n}. ${marker}${clipTitle(title)}（${short}）` : `${n}. ${marker}${short}`;
         });
         const buttons: QqbotButton[] = [];
         slice.forEach((s, i) => {
@@ -1199,7 +1271,11 @@ export function apply(ctx: Context): void {
         });
         // 卡片里**不放翻页按钮**（用户 m21117 定案）：5 个会话已占满 5 行键盘，没有第 6 行。
         // 页码靠参数手输（`/列表 2`），标题栏会写出当前页码与总页数。
-        const head = `📋 最近活跃 ${SESSION_PAGE_SIZE} 个 · 第 ${safePage}/${totalPages} 页（共 ${total} 个）`;
+        // 本页有运行中的会话时，标题栏补一个图例（追加在末尾，不动既有前缀文案）。
+        const runningCount = runStates.filter((x) => x === "running").length;
+        const head =
+          `📋 最近活跃 ${SESSION_PAGE_SIZE} 个 · 第 ${safePage}/${totalPages} 页（共 ${total} 个）` +
+          (runningCount > 0 ? ` · ${RUNNING_MARKER.trim()} 运行中` : "");
         // 正文（编号）与按钮行序一一对应：正文第 N 条 ↔ 第 N 行按钮（用户 m27000 定案）。
         const cardText = `${head}\n${bodyLines.join("\n")}`;
         const bot = channel;
@@ -1688,8 +1764,8 @@ export function apply(ctx: Context): void {
               // 助手正文本身可能已经是 Markdown（/总结 按 Markdown 渲染成图，
               // 用户 2026-12-03 08:30 定案）；标题由渲染器画在每张顶部。
               const pngs = await renderMarkdownPages(summary, {
-                width: 760,
-                maxHeight: 3600,
+                width: 1140,
+                maxHeight: 5400,
                 title: `会话总结：${title}`,
               });
               if (pngs.length === 0) throw new Error("渲染结果为空");
@@ -1704,7 +1780,9 @@ export function apply(ctx: Context): void {
               ctx.logger?.warn?.("[as-one] /总结 失败:", reason);
               const unavailable = reason.includes("缺少依赖")
                 ? `❌ 会话总结图片渲染不可用：${reason}`
-                : reason.includes("未找到可用中文字体") || reason.includes("字体注册失败")
+                : reason.includes("未找到可用中文字体") ||
+                    reason.includes("字体注册失败") ||
+                    reason.includes("字体路径不存在")
                   ? `❌ 会话总结图片渲染不可用：${reason}`
                   : reason.includes("发送失败") || reason.includes("QQ 通道未就绪")
                     ? `❌ 会话总结图片发送失败：${reason}`
@@ -2553,6 +2631,8 @@ export function apply(ctx: Context): void {
       return () => {
         disposed = true;
         ready = false;
+        // 行卸载：撤掉字体路径读取器，避免下次渲染还去读已 dispose 的 db。
+        setMdFontPathsProvider(undefined);
         stopHeartbeat();
         if (reconnectTimer !== null) clearTimeout(reconnectTimer);
         for (const [type, listener] of [

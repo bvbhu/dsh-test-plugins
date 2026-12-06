@@ -2626,6 +2626,42 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   /** yunzai 进程状态行（batch5 §G；compact-fix 写入 bot.mhy.yunzai.status，空=不显示）。 */
   const yunzaiStatus = (botDraft["bot.mhy"]?.["bot.mhy.yunzai.status"] ?? "").trim();
 
+  /* ── Markdown 长图字体（用户 2026-12-06 m25767 定案：「字体放数据目录，然后字体
+     路径也做设置项，c2落地」）────────────────────────────────────────
+     键：bot.md.font.regular / bot.md.font.bold（bot_setting 表，段名 bot.md）。
+     **留空 = 自动** —— 沿用 runtime 现有字体查找（~/.as-one/fonts 里第一个可用
+     字体 → 系统字体），既有语义不变；填了路径才固定到该字体文件。
+     面板只读投影（后端 mdFont）：填的路径能不能用 + 目录里有哪些候选字体。 */
+  const mdFont = botData?.mdFont;
+  const mdFontRegularSpec = botSpec("bot.md.font.regular");
+  const mdFontBoldSpec = botSpec("bot.md.font.bold");
+  /** 字体候选：用户字体目录里的字体文件（绝对路径；空值 = 自动）。
+   *  值一律给绝对路径：面板保存时会把 `~` 展开成绝对路径再入库
+   *  （panel/md-font.ts normalizeFontSettingValue），runtime 拿到的就是绝对路径。 */
+  const mdFontSuggestions: Array<{ value: string; label: string; group?: string }> = [
+    { value: "", label: "自动（留空 · 沿用默认查找）", group: "自动" },
+    ...(mdFont?.candidates ?? []).map((file) => ({
+      value: file.path,
+      label: file.name,
+      group: "用户字体目录",
+    })),
+  ];
+
+  /** 字体路径提示行：回显**已保存**的值（保存后 loadBot 重拉投影才会变）。 */
+  function mdFontHint(kind: "regular" | "bold"): React.JSX.Element | null {
+    const state = mdFont?.[kind];
+    if (!state) return null;
+    if (!state.configured) return <span className="md-font-hint">自动：沿用默认查找</span>;
+    if (!state.exists) {
+      return <span className="md-font-hint is-warn">文件不存在：{state.path}</span>;
+    }
+    return (
+      <span className="md-font-hint is-ok">
+        {state.path}（{(state.size / 1024).toFixed(1)} KB）
+      </span>
+    );
+  }
+
   // 退避曲线(随草稿实时重算,挂在 retry 卡内)
   const chartBlock = (
     <div className="ui-chart-wrap">
@@ -2871,6 +2907,65 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                         </span>
                       </label>
                     </div>
+                  </section>
+                  {/* Markdown 长图字体（用户 2026-12-06 m25767 定案：「字体放数据目录，
+                      然后字体路径也做设置项，c2落地」）：键 bot.md.font.regular /
+                      bot.md.font.bold（bot_setting 表，段名 bot.md）。
+                      **留空 = 自动** —— 沿用 runtime 现有字体查找（~/.as-one/fonts 里
+                      第一个可用字体 → 系统字体），既有语义不变；填了路径才固定到该字体
+                      文件（粗体留空 = 跟随常规）。字体文件不随包分发（OFL 授权），
+                      用户自行放进 ~/.as-one/fonts/。
+                      提示行显示的是**已保存**的值（保存后 loadBot 重拉投影）。 */}
+                  <section id="bot-md-font" className="card setting-card">
+                    <div className="card-head"><h2>Markdown 长图字体</h2></div>
+                    <p className="setting-card-intro">
+                      留空 = 自动（沿用默认查找）；填了路径就固定到该字体文件，粗体留空跟随常规。
+                      支持 <code className="setting-key">~</code> 开头，保存时会展开成绝对路径。
+                    </p>
+                    <div className="kv-grid">
+                      {mdFontRegularSpec ? (
+                        <React.Fragment>
+                          <span className="k">常规字体路径</span>
+                          <span className="v">
+                            <SuggestionInput
+                              label="常规字体路径"
+                              value={botDraft["bot.md"]?.["bot.md.font.regular"] ?? ""}
+                              busy={busy}
+                              placeholder="自动（留空 = 沿用默认查找）"
+                              popoverClassName="bot-popover"
+                              suggestions={mdFontSuggestions}
+                              onChange={(next) =>
+                                setBotValue("bot.md", mdFontRegularSpec, next)
+                              }
+                            />
+                            {mdFontHint("regular")}
+                          </span>
+                        </React.Fragment>
+                      ) : null}
+                      {mdFontBoldSpec ? (
+                        <React.Fragment>
+                          <span className="k">粗体字体路径</span>
+                          <span className="v">
+                            <SuggestionInput
+                              label="粗体字体路径"
+                              value={botDraft["bot.md"]?.["bot.md.font.bold"] ?? ""}
+                              busy={busy}
+                              placeholder="自动（留空 = 跟随常规字体）"
+                              popoverClassName="bot-popover"
+                              suggestions={mdFontSuggestions}
+                              onChange={(next) => setBotValue("bot.md", mdFontBoldSpec, next)}
+                            />
+                            {mdFontHint("bold")}
+                          </span>
+                        </React.Fragment>
+                      ) : null}
+                    </div>
+                    <p className="md-font-dir">
+                      字体目录：<code className="setting-key">{mdFont?.userFontDir ?? "…"}</code>
+                      {mdFont && mdFont.candidates.length > 0
+                        ? ` · ${mdFont.candidates.length} 个字体文件`
+                        : " · 暂无字体文件（把 .ttf / .otf / .ttc 放进去即可自动使用）"}
+                    </p>
                   </section>
                   {/* 主人绑定（batch5 §F）：bot.owner.openid 读写都在 bot_setting；页面显示
                       当前主人 + 行尾「解除主人绑定」写口（confirm → 写空串 → 刷新），

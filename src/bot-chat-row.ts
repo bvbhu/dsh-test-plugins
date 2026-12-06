@@ -390,27 +390,6 @@ export function apply(ctx: Context): void {
 		};
 
 		/**
-		 * 解析投递目标会话（用户 2026-12-01 定案）：
-		 * - 配置了 bot.chat.workspace（含旧键兼容读）→ dsh 按「聊天对象」在根目录
-		 *   自动建/维护会话；yunzai 无自动建会话功能，始终走绑定会话；
-		 * - 未配置/自动建失败 → 退回绑定会话。
-		 * 返回 { sessionId, autoKey }（autoKey 非空表示走了自动会话）。
-		 */
-		const resolveDeliverSession = async (
-			binding: BotBinding,
-			f: AsOneBotFrame,
-			bot: BotSource,
-		): Promise<{ sessionId: string; autoKey: string }> => {
-			const target: RelayRoute = { kind: f.messageType, id: f.targetId };
-			if (autoSessions.enabled()) {
-				const autoKey = `${bot}:${chatKeyOf(target.kind, target.id)}`;
-				const auto = await autoSessions.sessionFor(autoKey, bot);
-				if (auto !== "") return { sessionId: auto, autoKey };
-			}
-			return { sessionId: sessionOf(binding), autoKey: "" };
-		};
-
-		/**
 		 * 未绑定 → 自动建会话 + 写绑定 + 投递本条（用户 2026-12-04 m25000 定案：
 		 * 「未绑定时自动建 chat 模式的对话」，私聊与群都建；一个 route 只一个会话，
 		 * 已有绑定就复用；建会话用预设 `"bot"`）。
@@ -458,8 +437,14 @@ export function apply(ctx: Context): void {
 			if (!saved.ok) {
 				ctx.logger?.warn?.(`[as-one] bot-chat 自动绑定写入失败（${route}）：${saved.error ?? "未知原因"}`);
 			}
+			// 本条消息也要带人设：新建会话后指纹未写，segmentFor 会完整注入一次。
+			const freshBinding = bindingFor(loadBindings().bindings, route);
+			const deliverText =
+				freshBinding !== undefined
+					? promptPrefixOf(freshBinding, sessionId, bot) + incomingText(f)
+					: incomingText(f);
 			try {
-				await relay.deliver(sessionId, target, incomingText(f));
+				await relay.deliver(sessionId, target, deliverText);
 			} catch (err) {
 				ctx.logger?.warn?.(`[as-one] bot-chat 自动会话投递失败（${sessionId}）：`, err);
 			}
@@ -483,6 +468,8 @@ export function apply(ctx: Context): void {
 				void autoBindAndDeliver(f, route, bot);
 				return;
 			}
+			// 用户 2026-12-06 定案：绑定路由优先走绑定会话，不进 autoSessions，
+			// 避免 bot.chat.workspace 命中「笔记」时覆盖人工绑定。
 			if (!isChatWakeMode()) return;
 			// 用户 2026-11-29 定案：绑定存在即可唤醒（独立唤醒名单机制已删除）。
 
@@ -493,29 +480,17 @@ export function apply(ctx: Context): void {
 					: true;
 			if (!woken) return;
 
-			const target: RelayRoute = { kind: f.messageType, id: f.targetId };
 			void (async () => {
-				const { sessionId, autoKey } = await resolveDeliverSession(binding, f, bot);
+				const target: RelayRoute = { kind: f.messageType, id: f.targetId };
+				// 用户 2026-12-06 定案：人工绑定优先于 bot.chat.workspace 的自动会话，
+				// 防止已绑定群聊被默认工作区的「笔记」会话接管。
+				const sessionId = sessionOf(binding);
 				if (sessionId === "") return;
 				const deliverText = promptPrefixOf(binding, sessionId, bot) + incomingText(f);
 				try {
 					await relay.deliver(sessionId, target, deliverText);
 				} catch (err) {
-					if (autoKey === "") {
-						ctx.logger?.warn?.(`[as-one] bot-chat deliver failed (${sessionId}):`, err);
-						return;
-					}
-					// 自动会话归档/删除/损坏 → 丢弃缓存重建后重试一次（用户 2026-12-01 定案）。
-					autoSessions.invalidate(autoKey);
-					ctx.logger?.warn?.(`[as-one] bot-chat 自动会话投递失败，重建后重试（${autoKey}）：`, err);
-					const retry = await autoSessions.sessionFor(autoKey, bot);
-					if (retry === "") return;
-					const retryText = promptPrefixOf(binding, retry, bot) + incomingText(f);
-					try {
-						await relay.deliver(retry, target, retryText);
-					} catch (err2) {
-						ctx.logger?.warn?.(`[as-one] bot-chat deliver failed (${retry}):`, err2);
-					}
+					ctx.logger?.warn?.(`[as-one] bot-chat deliver failed (${sessionId}):`, err);
 				}
 			})();
 		});
@@ -636,10 +611,10 @@ export function apply(ctx: Context): void {
 			// 用户 2026-12-04 m25000 定案删档位后不再有「不是聊天通道」的路由：
 			// 原来这里判 `!isChatWakeMode()` 回 409，而该函数已恒为真 → 分支不可达，
 			// 已按 lead m03660 确认删除。未绑定 → 404，其余照常处理。
+			// 用户 2026-12-06 定案：绑定路由优先，自动会话只服务未绑定路由。
 			const botKey = `${request.bot}:${route}`;
-			let sessionId = "";
-			if (autoSessions.enabled()) sessionId = await autoSessions.sessionFor(botKey, request.bot);
-			if (sessionId === "" && binding) sessionId = sessionOf(binding);
+			let sessionId = binding ? sessionOf(binding) : "";
+			if (sessionId === "" && autoSessions.enabled()) sessionId = await autoSessions.sessionFor(botKey, request.bot);
 			if (sessionId === "") {
 				reply(404, { ok: false, error: `路由 ${route} 未绑定会话且未配置聊天工作区（bot.chat.workspace）` });
 				return;

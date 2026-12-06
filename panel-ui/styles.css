@@ -5864,3 +5864,25 @@ body {
     grid-template-columns: 1fr;
   }
 }
+
+/* Markdown 长图字体卡（用户 2026-12-06 m25767 定案：字体路径也做设置项）：
+   路径存在性提示（绿=已找到 / 黄=文件不存在）+ 字体目录回显行。
+   提示行要能折行（长路径），所以不用 inline-block/nowrap 的 .pill。 */
+.md-font-hint {
+  margin-left: 8px;
+  font-size: 12px;
+  color: var(--text-soft, #8a93a3);
+  overflow-wrap: anywhere;
+}
+.md-font-hint.is-ok {
+  color: var(--ok);
+}
+.md-font-hint.is-warn {
+  color: var(--warn);
+}
+.md-font-dir {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: var(--text-soft, #8a93a3);
+  overflow-wrap: anywhere;
+}
