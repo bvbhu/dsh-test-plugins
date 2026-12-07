@@ -89,11 +89,17 @@ API key 永远不是工具参数；设置页里只显示「是否已配置 / 来
 # 离线：解析 fixture、合并去重、可信度措辞、SSRF、输入归一化
 node test/unit.mjs                 # 19/19
 
+# 宿主侧：模拟 cordis，验证两个工具注册/卸载、5 条设置路由、越权拒绝、设置钳制
+node test/host.mjs                 # 7/7
+
 # 联网：真实引擎（可选传自己的图/视频）
 node test/smoke.mjs
 node test/smoke.mjs --image "D:\\some\\anime.png"
 node test/smoke.mjs --image "D:\\…\\x.png" --probe
 node test/smoke.mjs --video "D:\\…\\x.mp4" --at 2,6
+
+# 引擎改版后重录 fixture
+node test/record-fixtures.mjs "D:\\…\\anime.png"
 ```
 
 `test/fixtures/` 是 SauceNAO / iqdb / trace.moe 的原始响应快照（2026-12-07 录），离线解析测试就靠它们；站点改版后重录一份即可。
