@@ -11,6 +11,7 @@
  */
 import React from "react";
 import type { BotFileEntry, BotFileKind } from "../api";
+import { fmtBytes } from "../format.js";
 
 /* ── 文件库管理卡 ────────────────────────────────────────────────────── */
 
@@ -141,7 +142,7 @@ function BotFileGroupColumn(props: {
           <div className="bot-file-row" key={file.name}>
             <div className="bot-file-name" title={file.name}>
               <span className="bot-file-title">{file.name}</span>
-              <span className="bot-file-meta">{formatBytes(file.sizeBytes)} · {new Date(file.mtimeMs).toLocaleString()}</span>
+              <span className="bot-file-meta">{fmtBytes(file.sizeBytes)} · {new Date(file.mtimeMs).toLocaleString()}</span>
             </div>
             <div className="bot-file-actions">
               <button
@@ -168,10 +169,5 @@ function BotFileGroupColumn(props: {
   );
 }
 
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-}
 
 

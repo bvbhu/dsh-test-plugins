@@ -77,9 +77,10 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).toContain("binding-readonly-grid");
     expect(panelTs).toContain("rendererApi.getBotBindings()");
     expect(panelTs).toContain("bindings.errors.length > 0");
-    // 顶部指令说明必须存在，明确「此处只读、可解除」。
-    expect(panelTs).toContain("绑定关系由聊天指令维护");
-    expect(panelTs).toContain("/绑定 &lt;完整 session id&gt;");
+    // 2026-12-07 用户定案：顶部指令说明段已整段删除（只读表格与行尾「解除绑定」保留）。
+    // 精确断言 UI 段落已删（代码注释 :726 仍说明只读来源，保留不算 UI 文案）。
+    expect(panelTs).not.toContain('className="setting-card-intro">\n                      绑定关系由聊天指令维护');
+    expect(panelTs).not.toContain("/绑定 &lt;完整 session id&gt;");
     // 追加需求：恢复的唯一写路径是「解除绑定」——按 route 移除该行并整表写回。
     expect(panelTs).toContain("解除绑定");
     expect(panelTs).toContain("binding-unbind");
@@ -239,7 +240,13 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).not.toMatch(/<select\s/);
     expect(panelTs).toContain("SettingsSelect");
     expect(panelTs).toContain("SuggestionInput");
-    expect(panelTs).toContain("SETTINGS_CARD_INTRO");
+    // 2026-12-07 定案：任务导语常量与渲染点已整段删除，卡片头只保留 h2。
+    expect(panelTs).not.toMatch(/const SETTINGS_CARD_INTRO\b/);
+    // 字节数统一走 fmtBytes（1024 进制自动单位），裸「N 字节」不再出现。
+    expect(panelTs).toContain("fmtBytes(reqLog.size_bytes)");
+    const botToolsTs = readFileSync(join(here, "..", "panel-ui", "components", "BotBindingTools.tsx"), "utf8");
+    expect(botToolsTs).toContain('import { fmtBytes } from "../format.js"');
+    expect(botToolsTs).not.toContain("function formatBytes(");
   });
 
   it("统一下拉与候选弹层具备键盘、长文本和主题样式", () => {
@@ -327,11 +334,13 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).not.toContain("bot.channel.qqbot.groupMap");
     expect(panelTs).not.toContain("群号映射");
     expect(constants).not.toContain('key: "bot.channel.qqbot.groupMap"');
-    // Markdown 回复开关（用户 2026-12-01）：bool 缺省开；两条灰字说明已按标注 4 删除，
-    // 因此页面不再出现「会自动降级为纯文本」这类提示文案。
-    expect(panelTs).toContain("bot.channel.qqbot.markdown");
+    // 2026-12-07 用户定案：dsh 卡「Markdown 回复」开关 UI 已移除（默认启用）；
+    // 键与后端读取保留，缺省 true 即默认启用（见 src/bot-channel-row.ts）。
+    expect(panelTs).not.toContain("bot.channel.qqbot.markdown");
     expect(panelTs).not.toContain("会自动降级为纯文本");
     expect(constants).toContain('key: "bot.channel.qqbot.markdown"');
+    const botChannelRowTs = readFileSync(join(here, "..", "src", "bot-channel-row.ts"), "utf8");
+    expect(botChannelRowTs).toContain('core.runtime.db.botSetting.get("bot.channel.qqbot.markdown")?.v, true');
   });
 
   it("2026-12-06 用户截图反馈：Yunzai 页分卡（去重复标题 + 补无标题卡）", () => {
@@ -540,9 +549,10 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).not.toContain('botSelectRow("bot.mhy", "bot.mhy.persona", "聊天人设", "（不注入）", personaOptions())');
     expect(panelTs).not.toContain('botSpec("bot.mhy.qqbot.markdown")');
     expect(panelTs).not.toContain('botField("bot.mhy", botSpec("bot.mhy.qqbot.markdown")!)');
-    // dsh 卡「Markdown 回复」开关原样保留。
-    expect(panelTs).toContain('botSpec("bot.channel.qqbot.markdown")');
-    expect(panelTs).toContain('botField("bot.channel", botSpec("bot.channel.qqbot.markdown")!)');
+    // 2026-12-07 用户定案：dsh 卡的「Markdown 回复」开关也已移除（后端默认 true），
+    // 设置页不得再投影该键。
+    expect(panelTs).not.toContain('botSpec("bot.channel.qqbot.markdown")');
+    expect(panelTs).not.toContain('botField("bot.channel", botSpec("bot.channel.qqbot.markdown")!)');
     // botSpecsOf("bot.mhy") 的 filter 排除它，防止在别处被自动渲染。
     expect(panelTs).toContain('"bot.mhy.qqbot.markdown"');
     // 键定义保留作预留（常量注释写明理由）。

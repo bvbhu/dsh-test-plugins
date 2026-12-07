@@ -49,3 +49,17 @@ export function fmtDuration(s: number | null | undefined): string {
   if (m >= 1) return `${m}m ${sec}s`;
   return `${sec}s`;
 }
+
+/** 字节 → 人类可读单位（1024 进制，B/KB/MB/GB/TB；1 位小数，整数值不带 .0）。 */
+export function fmtBytes(v: number | null | undefined): string {
+  if (v === null || v === undefined || !Number.isFinite(v) || v < 0) return "—";
+  const units = ["B", "KB", "MB", "GB", "TB"] as const;
+  let value = v;
+  let unitIndex = 0;
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024;
+    unitIndex += 1;
+  }
+  const digits = unitIndex === 0 ? String(Math.round(value)) : value.toFixed(1).replace(/\.0$/, "");
+  return `${digits} ${units[unitIndex]}`;
+}

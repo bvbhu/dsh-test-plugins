@@ -55,6 +55,7 @@ import { sanitizeBoundedInt, BOT_SETTING_FIELDS } from "../../panel/constants.js
 import { SettingsSelect, SuggestionInput } from "../components/SettingsSelect.js";
 import { PopoverField } from "../components/PopoverField.js";
 import { BotFileLibraryCard } from "../components/BotBindingTools.js";
+import { fmtBytes } from "../format.js";
 import type {
   BotBindingsRead,
   BotFileEntry,
@@ -140,15 +141,7 @@ const SETTINGS_TABS = [
 ] as const;
 type SettingsTab = (typeof SETTINGS_TABS)[number]["key"];
 
-/** 设置卡的任务导语（2026-11-30「重新设计交互与页面显示」）：每屏先说明这一卡影响什么，
- *  再把字段分组；不再让用户只看技术键名猜操作后果。 */
-const SETTINGS_CARD_INTRO: Record<string, string> = {
-  gateway: "控制网关监听与访问方式；修改后保存设置。",
-  external_refresh: "控制外部数据多久刷新一次，避免请求过于频繁。",
-  retry: "决定请求失败后的重试力度与退避节奏；下方曲线随草稿实时变化。",
-  ui: "调整列表与历史记录的显示容量。",
-  image: "出站图片超限时先压缩再发送；预算保持字节单位，6 MiB ≈ 6291456 字节。",
-};
+// 2026-12-07 用户定案：设置卡的五段任务导语已删，字段分组与键名保持原样。
 
 
 /* ── 退避曲线(与 backoffChart computed 对齐,草稿值实时重算) ── */
@@ -2585,7 +2578,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
         <div className="card-head">
           <div>
             <h2>{meta.title}</h2>
-            {SETTINGS_CARD_INTRO[section] ? <p className="setting-card-intro">{SETTINGS_CARD_INTRO[section]}</p> : null}
           </div>
           <span className="card-count-pill">{specs.length} 项</span>
         </div>
@@ -2788,7 +2780,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                         <span className="setting-key-row">
                           <code className="setting-key">{reqLog.path}</code>
                           <span className="pill">{reqLog.counters?.written ?? 0} 条</span>
-                          <span className="pill">{reqLog.size_bytes} 字节</span>
+                          <span className="pill">{fmtBytes(reqLog.size_bytes)}</span>
                         </span>
                         {reqLog.last_error ? <span className="ov-err">上次记录失败:{reqLog.last_error}</span> : null}
                       </span>
@@ -2840,14 +2832,9 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                       {botSecretField("bot.channel", "bot.channel.qqbot.secret", "粘贴 dsh 机器人 ClientSecret")}
                       {botSelectRow("bot.channel", "bot.channel.qqbot.persona", "聊天人设", "（不注入）", personaOptions())}
                     </div>
-                    {/* Markdown 回复开关（用户 2026-12-01 定案）：关闭=一律纯文本；
-                        开启时上游拒绝 Markdown 会自动降级，页面不再另做提示（标注 4 删掉
-                        了原两条灰字说明）。
-                        群号 → group_openid 映射已改为通道行自动维护（收到群帧即登记
-                        并持久化到 bot.channel.qqbot.groups），页面不再提供人工填写。 */}
-                    <div className="kv-grid">
-                      {botSpec("bot.channel.qqbot.markdown") ? botField("bot.channel", botSpec("bot.channel.qqbot.markdown")!) : null}
-                    </div>
+                    {/* 2026-12-07 用户定案：dsh 卡「Markdown 回复」开关已移除，
+                        后端同一配置键缺省 true 即默认启用；
+                        群号 → group_openid 映射仍由通道行自动维护，页面不提供人工填写。 */}
                     {/* 2026-12-06 EditHere：移除「本地聊天接口」UI 入口；
                         bot.api.token 键与后端鉴权仍保留（删键会让已安装态丢值）。 */}
                     {/* 聊天会话工作区（batch5 §D1）：键 bot.chat.workspace 是所有机器人的
@@ -2923,10 +2910,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                       提示行显示的是**已保存**的值（保存后 loadBot 重拉投影）。 */}
                   <section id="bot-md-font" className="card setting-card">
                     <div className="card-head"><h2>Markdown 长图字体</h2></div>
-                    <p className="setting-card-intro">
-                      留空 = 自动（沿用默认查找）；填了路径就固定到该字体文件，粗体留空跟随常规。
-                      支持 <code className="setting-key">~</code> 开头，保存时会展开成绝对路径。
-                    </p>
                     <div className="kv-grid">
                       {mdFontRegularSpec ? (
                         <React.Fragment>
@@ -3056,9 +3039,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                   {/* 会话绑定：目标/会话只读（用户 2026-12-04 m25000 删档位后不再有可编辑格）；每行可「解除绑定」。 */}
                   <section id="bot-bindings" className="card setting-card">
                     <div className="card-head"><h2>会话绑定</h2></div>
-                    <p className="setting-card-intro">
-                      绑定关系由聊天指令维护：<code>/绑定 &lt;完整 session id&gt;</code>；此处可解除绑定。
-                    </p>
                     {bindings ? (
                       <div className="binding-editor">
                         {bindings.errors.length > 0 ? (
