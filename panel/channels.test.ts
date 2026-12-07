@@ -111,4 +111,13 @@ describe("mergedChannelModels:callable 取采集层真值", () => {
     const { domain } = setup([entry("K2", true)], [modelView("K2")], () => false);
     expect(domain.mergedChannelModels("trae")).toEqual([]);
   });
+
+  // 2026-12-07 修正定案:ctx.isChannelEnabled=true(从未装过行的 provider 恒启用,
+  // 或渠道开着)→ 面板照常显示模型 —— codearts 误屏蔽故障的面板侧回归点。
+  it("ctx.isChannelEnabled=true → 模型照常显示(未受管辖/开启)", () => {
+    const { domain } = setup([entry("K2", true)], [modelView("K2")], () => true);
+    // 目录里的 K2 与已登记的 K2 合并去重 → 1 行,callable 取采集层真值。
+    expect(domain.mergedChannelModels("trae")).toHaveLength(1);
+    expect(domain.mergedChannelModels("trae")[0]!.callable).toBe(true);
+  });
 });

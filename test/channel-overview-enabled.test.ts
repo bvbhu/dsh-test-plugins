@@ -7,6 +7,9 @@
  *
  * 现在:开关的唯一真源 = DSH 子组件行的 live `enabled`,
  * 面板把它投影成 `ChannelOverviewCard.enabled`,前端据它过滤。
+ * 2026-12-07 修正:「受管辖」不再是硬编码六渠道 —— 只有 apply 过的渠道进
+ * governed 集合(持久化在 setting 表),从未 apply 的渠道恒启用(codearts
+ * 误屏蔽故障的投影侧回归点)。
  * 这里钉住「卡片带 enabled、且随子组件 live 值变」——装配走真实
  * `createPanelHost`(不是纯面板假 ctx),所以也顺带证明 ctx 接线没漏。
  */
@@ -40,7 +43,7 @@ function seed(dbPath: string, provider: string, username: string): void {
 }
 
 describe("渠道页卡头的 enabled 投影", () => {
-  it("每张卡都带 enabled;子组件未装载 → false,装载且 live=true → true", async () => {
+  it("每张卡都带 enabled;从未 apply 的渠道恒启用,apply 后随 live 值变", async () => {
     const dbPath = join(makeTmpDir(), "as-one.db");
     seed(dbPath, "qoder", "u1");
     seed(dbPath, "trae", "u1");
@@ -58,18 +61,23 @@ describe("渠道页卡头的 enabled 投影", () => {
     for (const card of before.cards) expect(typeof card.enabled).toBe("boolean");
     const qoder = before.cards.find((c) => c.provider === "qoder");
     expect(qoder).toBeDefined();
-    // 子组件没装载(用户关掉了 channel-qoder 行)→ 卡片 enabled:false
-    expect(qoder?.enabled).toBe(false);
-    expect(before.cards.find((c) => c.provider === "trae")?.enabled).toBe(false);
-    // 有凭据照样出卡(数据层不过滤,过滤职责只在渲染层),但 enabled=false 让前端不画。
+    // 2026-12-07 修正定案:两个渠道都**从未 apply**(没装行)→ 不在 governed
+    // 集合 → 恒启用。这正是 codearts 误屏蔽故障的投影侧回归点。
+    expect(qoder?.enabled).toBe(true);
+    expect(before.cards.find((c) => c.provider === "trae")?.enabled).toBe(true);
+    // 有凭据照样出卡(数据层不过滤,过滤职责只在渲染层),enabled=true 让前端照画。
     expect(qoder?.accounts.map((a) => a.label)).toEqual(["u1"]);
 
-    // 子组件装载(行 apply 时登记 live 源)→ 同一份数据立刻变成 enabled:true。
+    // 子组件装载(行 apply 时登记 live 源)→ qoder 进 governed 集合,enabled 跟 live 值变。
     rt.setChannelLive("qoder", () => true);
     const after = await host.panel.channelOverview();
     expect(after.cards.find((c) => c.provider === "qoder")?.enabled).toBe(true);
-    // trae 仍未装载 → 依然 false(逐渠道判定,不是一刀切)。
-    expect(after.cards.find((c) => c.provider === "trae")?.enabled).toBe(false);
+    // 关掉(apply 注销 live 源)→ governed 集合保留 → enabled:false。
+    rt.setChannelLive("qoder", undefined);
+    const afterOff = await host.panel.channelOverview();
+    expect(afterOff.cards.find((c) => c.provider === "qoder")?.enabled).toBe(false);
+    // trae 从未 apply → 依然 true(逐渠道判定,不是一刀切)。
+    expect(afterOff.cards.find((c) => c.provider === "trae")?.enabled).toBe(true);
 
     rt.dispose();
   });

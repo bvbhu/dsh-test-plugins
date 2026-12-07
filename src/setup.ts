@@ -57,7 +57,6 @@ import { RequestLogWriter } from "@as-one/core/src/request-log/writer.js";
 // 面板探针写它、调度器读它，不再经 panel 包的模块级投影函数（依赖方向不再倒挂）。
 import { quotaHub } from "@as-one/core/src/datahub/index.js";
 import { AppSchedulerRepo } from "./repo.js";
-import { CHANNEL_ROWS } from "./channel-service.js";
 import { buildResolveUpstream } from "./upstream.js";
 import { rerouteSettingsFrom } from "./reroute.js";
 import { listModelEntries, providersWithCredentials, resolveModelEntry } from "./models.js";
@@ -121,14 +120,16 @@ export interface AsOneRuntime {
   /**
    * 渠道是否启用(用户 m11109 + 2026-12-06 定案):**只认 DSH 子组件的 live 值**。
    *
-   * 开关就是子组件本身 —— 子组件行装载着且其 `enabled` 为真 = 渠道开;行未装载
-   * (用户在插件列表里关掉该子组件 / 没装上)= 该渠道关闭。**不再**有 `setting`
-   * 表 `channel.enabled.<provider>` 这份镜像(旧的第二真源会让已关闭的渠道
-   * 因为镜像里还是 `1` 而「复活」,例如 qoder 关了渠道页还在)。
+   * 开关就是子组件本身 —— 子组件行 apply 过且其 `enabled` 为真 = 渠道开;
+   * 行被关/卸载 = 该渠道关闭。**不再**有 `setting` 表 `channel.enabled.<provider>`
+   * 这份镜像(旧的第二真源会让已关闭的渠道因为镜像里还是 `1` 而「复活」,
+   * 例如 qoder 关了渠道页还在)。
    *
-   * 没有对应子组件的 provider(openrouter / maas / tokenrhythm 等,见
-   * `channel-service.ts` 的 CHANNEL_ROWS)不受开关管辖,恒为启用 —— 它们从来
-   * 没有「可关的行」,若也按「行缺席即关闭」处理就再无开启途径。
+   * 2026-12-07 修正:「受开关管辖」不再硬编码六个渠道 —— 只有**真正装过渠道行**
+   * 的 provider 才进 governed 集合(持久化在 setting 表 `channel.governed`,
+   * apply 时写入、卸载时保留),从未装过行的 provider(codearts / minimax /
+   * sensenova / trae / workbuddy 在只装了 qoder 行的 profile 里)恒启用。
+   * 此前硬编码白名单正是「As One 没有这个模型:codearts/…」故障的根因。
    */
   isChannelEnabled(provider: string): boolean;
   /** live 源登记口:渠道行 apply 时注册 getter(行 → core 单向,R1 合规)。 */
@@ -530,10 +531,17 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
   const setChannelLive = (provider: string, live: unknown): void => {
     if (live === null || live === undefined) {
       channelLive.delete(provider);
+      // 行卸载:集合项**保留**(持久化在 setting 表,重启后仍屏蔽),只更新 live map。
       // 注销 = 该渠道关闭 → 必须重投影注册表,否则内存索引还留着它的模型,
       // 「关掉子组件」只关了判据没关目录(2026-12-07 屏蔽定案的关键时序)。
       syncRegistry();
       return;
+    }
+    // 行 apply:加入受管辖集合并幂等写库 —— 只有真正装过行的 provider 才归开关管
+    // (2026-12-07 修正:此前硬编码六个渠道,没装行的 codearts 等被误屏蔽)。
+    if (!governedProviders.has(provider)) {
+      governedProviders.add(provider);
+      persistGoverned();
     }
     // 形状一:直接给 getter 函数 `() => boolean`。
     if (typeof live === "function") {
@@ -557,17 +565,49 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
     // 重新判定,开/关即时生效。
     syncRegistry();
   };
-  /** 受子组件开关管辖的渠道(其余 provider 没有行,不归开关管)。 */
-  const channelGoverned = new Set(CHANNEL_ROWS.map((row) => row.provider));
   /**
-   * 渠道是否启用:**只认 DSH 子组件的 live 值**。
-   * 2026-12-06 用户定案:开关就是子组件本身,不做 setting 表镜像;
-   * 行未装载(被用户关闭 / 未装上)= 该渠道关闭。
+   * 受子组件开关管辖的渠道集合(2026-12-07 修正定案,修「As One 没有这个模型」故障)。
+   *
+   * 故障因果:此前把六个渠道**硬编码**成白名单(channelGoverned = CHANNEL_ROWS),
+   * 但当前 desktop profile 的 cordis.patch.yml **只装了 as-one-channel-qoder
+   * 一行** —— codearts / minimax / sensenova / trae / workbuddy 五个渠道根本
+   * 没有子组件行,被判「行缺席 = 关闭」→ 模型从内存注册表被摘 → 请求报
+   * 「As One 没有这个模型:codearts/deepseek-v4.1-flash-1017」(DB 数据完好)。
+   *
+   * 新语义:**只有真正装过渠道行的 provider 才受开关管辖**,且跨重启持久
+   * (setting 表 channel.governed = provider id 的 JSON 数组,不是 schema 迁移):
+   * 行 apply 时加入集合并写库;行卸载时集合项**保留**(关掉后即使行没了也
+   * 保持屏蔽)。启动时从 setting 读一次初始化内存集合。
+   */
+  const GOVERNED_SETTING_KEY = "channel.governed";
+  const parseGoverned = (raw: string | null): Set<string> => {
+    if (!raw) return new Set();
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return new Set();
+      return new Set(parsed.filter((p): p is string => typeof p === "string"));
+    } catch {
+      // 坏值(手改库 / 半截 JSON):当作空集合 —— 宁可不屏蔽,也不要把渠道判死。
+      return new Set();
+    }
+  };
+  /** 内存集合:启动时从 setting 读;行 apply 时加项(见 setChannelLive)。 */
+  const governedProviders = parseGoverned(db.setting.get(GOVERNED_SETTING_KEY)?.v ?? null);
+  /** 幂等写库:值没变就不写(避免每次 apply / 设置页拨动都落盘)。 */
+  const persistGoverned = (): void => {
+    const raw = JSON.stringify([...governedProviders]);
+    if (db.setting.get(GOVERNED_SETTING_KEY)?.v === raw) return;
+    db.setting.set(GOVERNED_SETTING_KEY, raw);
+  };
+  /**
+   * 渠道是否启用:**只认 DSH 子组件的 live 值**(2026-12-06 用户定案)。
+   * 2026-12-07 修正:判据先看 governed 集合 —— 从未装过渠道行的 provider
+   * (当前 desktop profile 的 codearts / minimax / sensenova / trae / workbuddy)
+   * 不受开关管辖、恒启用(硬编码六渠道白名单正是这次故障的根因);
+   * 在集合里才按 live 值判定:无 live(行被关/卸载)= 关闭。
    */
   const channelEnabledOf = (provider: string): boolean => {
-    // 不是六个渠道之一(openrouter / maas / tokenrhythm …):没有对应的可关行,
-    // 「行缺席即关闭」会把它们永久判死且无开启途径 → 不受开关管辖,恒启用。
-    if (!channelGoverned.has(provider)) return true;
+    if (!governedProviders.has(provider)) return true;
     const live = channelLive.get(provider);
     if (!live) return false;
     try {
@@ -581,8 +621,9 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
   /**
    * 构造注册表快照,并**按渠道 live 状态屏蔽关闭渠道的 real_model 行**
    * (2026-12-07 用户定案:「根据组件状态屏蔽模型」—— 不删库,只在内存索引里
-   * 摘掉)。判据统一走 `channelEnabledOf`,白名单是六个 channel-* 行
-   * (channelGoverned);非渠道 provider(openrouter / maas / stub …)一律不动。
+   * 摘掉)。判据统一走 `channelEnabledOf`,白名单 = governed 集合(真正装过
+   * 渠道行的 provider,持久化在 setting 表 channel.governed);从未装行的
+   * provider(openrouter / maas / stub / codearts…)一律不动。
    *
    * 为什么不删库:卸载即删会连带 DSH 正常退出(也走 disposer)把六个渠道目录
    * 清空,重启后用户得手动逐个刷新;屏蔽可逆、无副作用,库行原样保留。
@@ -594,7 +635,7 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
     const { snapshot } = snapshotFromDb(db);
     // RegistrySnapshot.realModels 是 ReadonlyMap —— 摘行要复制一份**可写**的 Map 再删,
     // 不能原地改(类型上也禁止)。`new Map(readonlyMap)` 推断出的就是可写 Map,直接在它上面 delete。
-    const closed = [...channelGoverned].filter((provider) => !channelEnabledOf(provider));
+    const closed = [...governedProviders].filter((provider) => !channelEnabledOf(provider));
     if (closed.length === 0) return snapshot;
     const realModels = new Map(snapshot.realModels);
     for (const provider of closed) {

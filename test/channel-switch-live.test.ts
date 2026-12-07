@@ -59,19 +59,53 @@ function seedChannel(dbPath: string, provider = "qoder"): void {
   db.close();
 }
 
+/**
+ * 播种两个渠道(qoder + codearts):codearts 是「从未装行」的回归场景 ——
+ * 第二个渠道用独立逻辑模型名,避免与 seedChannel 的 lg1 撞名。
+ */
+function seedTwoChannels(dbPath: string): void {
+  seedChannel(dbPath, "qoder");
+  const db = openDatabase(dbPath);
+  db.provider.insert({ id: "codearts", base_url: "http://127.0.0.1:9", protocol: "openai", env_prefix: null });
+  db.realModel.set({
+    provider: "codearts",
+    model: "deepseek-v4.1-flash-1017",
+    name: null,
+    supports_vision: 0,
+    max_input_tokens: null,
+    max_output_tokens: null,
+    hidden: 0,
+    concurrency: 1,
+  });
+  db.logicalModel.insert({
+    name: "lg2",
+    strategy: "due-first",
+    members: JSON.stringify([{ provider: "codearts", model: "deepseek-v4.1-flash-1017" }]),
+  });
+  db.credential.set({
+    provider: "codearts",
+    username: "u1",
+    secret: "dummy",
+    refresh_secret: null,
+    expires_at: null,
+    raw_json: null,
+  });
+  db.close();
+}
+
 describe("渠道开关 = DSH 子组件(2026-12-06 定案)", () => {
-  it("行未装载 → 该渠道关闭(容量 0、清单里也没有它的真实模型)", async () => {
+  // 2026-12-07 修正定案回归点:全新库(集合为空)时渠道**全部可见** ——
+  // 此前硬编码六渠道白名单,没装行的渠道被判关闭。
+  it("从未 apply 的渠道不受管辖(集合为空 → 恒启用,模型可见)", async () => {
     const dbPath = join(makeTmpDir(), "as-one.db");
     seedChannel(dbPath, "qoder");
 
     const rt = await setupAsOne({ dbPath, env: {} });
-    // 没有任何子组件登记 live 源 = 用户把这个渠道的子组件关掉了。
-    expect(rt.isChannelEnabled("qoder")).toBe(false);
-    expect(rt.subagentCapOf("qoder", "m1")).toBe(0);
-    // 逻辑模型照旧在(它是用户自己建的清单项),它的成员真实模型不在。
-    expect((await rt.listModels()).map((m) => m.id)).toEqual(["lg1"]);
-    // 链也进不去:渠道关闭 → 该渠道账号全部不进链。
-    expect(rt.scheduler.chain("lg1")).toEqual([]);
+    // 没有任何子组件 apply 过 = governed 集合为空 → qoder 不受开关管辖。
+    expect(rt.isChannelEnabled("qoder")).toBe(true);
+    expect(rt.subagentCapOf("qoder", "m1")).toBeGreaterThan(0);
+    expect((await rt.listModels()).map((m) => m.id).sort()).toEqual(["lg1", "qoder/m1"]);
+    expect(rt.scheduler.chain("lg1")).toHaveLength(1);
     rt.dispose();
   });
 
@@ -131,18 +165,27 @@ describe("渠道开关 = DSH 子组件(2026-12-06 定案)", () => {
 
     const rt = await setupAsOne({ dbPath, env: {} });
 
-    // ① 户关掉 qoder 子组件(没有 live 源)→ 镜像里的 "1" **不再**让它复活。
+    // ① qoder **从未 apply** → 不在 governed 集合 → 恒启用:镜像里的 "1"
+    //    与「行缺席」都不再把它判成关闭(2026-12-07 修正定案的核心回归点)。
+    expect(rt.isChannelEnabled("qoder")).toBe(true);
+    expect(rt.subagentCapOf("qoder", "m1")).toBeGreaterThan(0);
+    // ② qoder apply 过再注销 → governed 集合保留 → 关闭(镜像 "1" 也不能复活)。
+    rt.setChannelLive("qoder", () => true);
+    rt.setChannelLive("qoder", undefined);
     expect(rt.isChannelEnabled("qoder")).toBe(false);
     expect(rt.subagentCapOf("qoder", "m1")).toBe(0);
-    // ② 反过来:trae 行装载着、live=true → 镜像里的 "0" 也不能把它压成关闭。
+    // ③ 反过来:trae 行装载着、live=true → 镜像里的 "0" 也不能把它压成关闭。
     rt.setChannelLive("trae", () => true);
     expect(rt.isChannelEnabled("trae")).toBe(true);
 
-    // ③ 代码不再往 setting 表写这个键族(旧实现每秒写一次;给足 1s 也不能出现新行)。
+    // ④ 代码不再往 setting 表写 channel.enabled.* 镜像;governed 集合写的是
+    //    另一个键(channel.governed),旧镜像行原样保留(G:不迁移删除)。
     await new Promise((resolve) => setTimeout(resolve, 1_200));
-    expect(rt.db.setting.get("channel.enabled.qoder")?.v).toBe("1"); // 旧行原样保留(G:不迁移删除)
+    expect(rt.db.setting.get("channel.enabled.qoder")?.v).toBe("1");
     expect(rt.db.setting.get("channel.enabled.trae")?.v).toBe("0");
     expect(rt.db.setting.entries("channel.enabled.")).toHaveLength(2);
+    // ⑤ governed 集合落库且幂等:qoder + trae 两个 apply 过,值无重复项。
+    expect(JSON.parse(rt.db.setting.get("channel.governed")?.v ?? "[]")).toEqual(["qoder", "trae"]);
     rt.dispose();
   });
 
@@ -163,17 +206,80 @@ describe("渠道开关 = DSH 子组件(2026-12-06 定案)", () => {
     const dbPath = join(makeTmpDir(), "as-one.db");
     seedChannel(dbPath, "qoder");
 
+    // A 先 apply(写 governed 集合落库),**之后**才起 B —— B 启动时从库读到
+    // governed 集合,于是 qoder 受管辖但 B 没有 live 源 → 关闭。
+    // (若 B 先于 A 启动,其内存集合为空,qoder 不受管辖 → 恒启用;这也是
+    // 「从未装过行」语义的自然结果,重启后以库为准。)
     const a = await setupAsOne({ dbPath, env: {} });
+    a.setChannelLive("qoder", () => true);
     const b = await setupAsOne({ dbPath, env: {} });
 
-    // 同一份库:谁装载了子组件行谁就开,与另一个实例无关。
-    a.setChannelLive("qoder", () => true);
+    // 同一份库:A 装载了行就开;B 的 live 状态与 A 无关(各自的 channelLive)。
     expect(a.isChannelEnabled("qoder")).toBe(true);
     expect(b.isChannelEnabled("qoder")).toBe(false);
-    // 库里的镜像键族始终没有新行(A 装载了行也不会写)。
+    // 库里的镜像键族始终没有新行;governed 集合写的是另一个键。
     expect(a.db.setting.get("channel.enabled.qoder")).toBeUndefined();
+    expect(JSON.parse(a.db.setting.get("channel.governed")?.v ?? "[]")).toEqual(["qoder"]);
     a.dispose();
     b.dispose();
+  });
+
+  // 2026-12-07 修正定案:apply 过的渠道关掉后,governed 集合持久化在库 →
+  // **重启后仍屏蔽**(重新 setup 同一库即模拟重启)。
+  it("apply qoder 后关闭:屏蔽且写库;重启(重新 setup 同一库)后仍屏蔽", async () => {
+    const dbPath = join(makeTmpDir(), "as-one.db");
+    seedChannel(dbPath, "qoder");
+
+    const rt1 = await setupAsOne({ dbPath, env: {} });
+    rt1.setChannelLive("qoder", () => true);
+    rt1.setChannelLive("qoder", undefined);
+    expect(rt1.isChannelEnabled("qoder")).toBe(false);
+    expect(rt1.registry.getRealModel("qoder", "m1")).toBeNull();
+
+    // 模拟重启:重新 setup 同一个库。governed 集合从 setting 读回 → qoder 仍受
+    // 管辖、仍无 live → 仍屏蔽;DB 里的 real_model 行原样保留(屏蔽不删库)。
+    const rt2 = await setupAsOne({ dbPath, env: {} });
+    expect(rt2.isChannelEnabled("qoder")).toBe(false);
+    expect(rt2.registry.getRealModel("qoder", "m1")).toBeNull();
+    expect(rt2.db.realModel.listByProvider("qoder")).toHaveLength(1);
+    expect(rt2.db.provider.get("qoder")).toBeDefined();
+    rt1.dispose();
+    rt2.dispose();
+  });
+
+  // 本次故障回归点:codearts 从未 apply(没装行)→ 任何路径都不屏蔽,即使别的
+  // 渠道(qoder)被关掉 —— 2026-12-07「As One 没有这个模型:codearts/…」根因。
+  it("codearts 从未 apply → 始终可见(含 qoder 被关的干扰场景)", async () => {
+    const dbPath = join(makeTmpDir(), "as-one.db");
+    seedTwoChannels(dbPath);
+
+    const rt = await setupAsOne({ dbPath, env: {} });
+    // 干扰:qoder apply 后关掉(被屏蔽)。
+    rt.setChannelLive("qoder", () => true);
+    rt.setChannelLive("qoder", undefined);
+    expect(rt.isChannelEnabled("qoder")).toBe(false);
+
+    // codearts 从未 apply → 不受管辖 → 模型可见、端点链非空。
+    expect(rt.isChannelEnabled("codearts")).toBe(true);
+    expect(rt.registry.getRealModel("codearts", "deepseek-v4.1-flash-1017")).not.toBeNull();
+    expect((await rt.listModels()).map((m) => m.id).sort()).toEqual([
+      "codearts/deepseek-v4.1-flash-1017",
+      "lg1",
+      "lg2",
+    ]);
+    rt.dispose();
+  });
+
+  it("channel.governed 写库幂等:重复 apply 不产生重复项", async () => {
+    const dbPath = join(makeTmpDir(), "as-one.db");
+    seedChannel(dbPath, "qoder");
+
+    const rt = await setupAsOne({ dbPath, env: {} });
+    rt.setChannelLive("qoder", () => true);
+    rt.setChannelLive("qoder", () => false); // 重复 apply(设置页拨动也会走这)
+    rt.setChannelLive("qoder", undefined); // 卸载:集合项保留
+    expect(JSON.parse(rt.db.setting.get("channel.governed")?.v ?? "[]")).toEqual(["qoder"]);
+    rt.dispose();
   });
 
   // 2026-12-07 修正定案:渠道关闭时目录**按组件状态屏蔽**(库行保留,重开即恢复),
