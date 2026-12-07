@@ -2823,11 +2823,14 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                   {/* 机器人账号（用户 2026-12-01 定案）：dsh / yunzai 双机器人凭据并存，
                       各一组 appId+secret；secret 走 password + 显示切换 + 已配置状态。
                       2026-12-06 EditHere：dsh 凭据直接在 #bot-accounts 卡内展示，
-                      去掉灰色内层 .robot-account-card（不再有嵌套子卡）。 */}
+                      去掉灰色内层 .robot-account-card（不再有嵌套子卡）。
+                      2026-12-07 用户截图定案：卡头 h2「机器人账号」已写明本卡是机器人
+                      凭据，内层再挂 h3「dsh 机器人」属重复标题（Yunzai 页同款卡已删），
+                      故整块 .robot-account-head 移除，「已配置/未配置」胶囊上移到
+                      .card-head 右侧，与 Yunzai 卡完全同构。 */}
                   <section id="bot-accounts" className="card setting-card">
-                    <div className="card-head"><h2>机器人账号</h2></div>
-                    <div className="robot-account-head">
-                      <h3>dsh 机器人</h3>
+                    <div className="card-head">
+                      <h2>机器人账号</h2>
                       <span className={`pill${(botDraft["bot.channel"]?.["bot.channel.qqbot.appId"] ?? "").trim() !== "" ? " ok" : ""}`}>
                         {(botDraft["bot.channel"]?.["bot.channel.qqbot.appId"] ?? "").trim() !== "" ? "已配置" : "未配置"}
                       </span>

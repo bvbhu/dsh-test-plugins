@@ -4992,7 +4992,10 @@ body {
    灰色内层嵌套后，dsh / yunzai 凭据直接放在各自 setting-card 内；此处只保留
    「小标题 + 已配置胶囊」的横向排版）。
    2026-12-06 用户截图反馈（去重复标题）：Yunzai 页的同款标题行已删（标题与页面
-   重复），胶囊上移到 .card-head；本规则只剩 Bot 页「dsh 机器人」还在用，勿删。 */
+   重复），胶囊上移到 .card-head。
+   2026-12-07 用户截图定案（任务卡E）：Bot 页同款标题行也删（H2 已写明 dsh 机器人，
+   内层 H3 重复），胶囊同样上移到 .card-head —— 至此本规则已无使用方，规则保留
+   不删（保守起见，避免其它页面回归）。 */
 .robot-account-head {
   display: flex;
   align-items: center;

@@ -258,10 +258,22 @@ describe("设置页长标签卡片布局类", () => {
   it("第二批：双机器人账号、按账号人设、助理/超级助理只留注入开关（2026-12-01）", () => {
     // 机器人账号卡：dsh / yunzai 各一组 appId+secret；secret 恒为 password（无「显示」按钮）。
     expect(panelTs).toContain('id="bot-accounts"');
-    expect(panelTs).toContain("<h3>dsh 机器人</h3>");
     // 2026-12-06 用户截图反馈（去重复标题）：Yunzai 页卡内不再写一遍「yunzai 机器人」
     // （本页本身就是 Yunzai 页，H3 与页面标题重复）；该页标题只有 <h2>机器人账号</h2>。
     expect(panelTs).not.toContain("<h3>yunzai 机器人</h3>");
+    // 2026-12-07 用户截图定案（任务卡E）：Bot 页卡内重复标题 H3「dsh 机器人」同样删除
+    // （卡头 h2「机器人账号」已写明），胶囊上移到 .card-head 内。
+    expect(panelTs).not.toContain("<h3>dsh 机器人</h3>");
+    const botBranch = panelTs.slice(panelTs.indexOf('{activeTab === "bot" ?'));
+    const botAccountsCard = botBranch.slice(
+      botBranch.indexOf('id="bot-accounts"'),
+      botBranch.indexOf("</section>", botBranch.indexOf('id="bot-accounts"')),
+    );
+    expect(botAccountsCard).toContain("<h2>机器人账号</h2>");
+    expect(botAccountsCard.match(/<h2>机器人账号<\/h2>/g)).toHaveLength(1);
+    expect(botAccountsCard).toContain("card-head");
+    expect(botAccountsCard).toContain("pill");
+    expect(botAccountsCard).not.toContain("robot-account-head");
     // 2026-12-06 EditHere：两处机器人账号凭据都提到外层，去掉灰色内层卡。
     // 注释可以记录「为什么」，JSX 不得再渲染这层。
     expect(panelTs).not.toContain('className="robot-account-card"');
@@ -294,8 +306,8 @@ describe("设置页长标签卡片布局类", () => {
     expect(constants).not.toContain('key: "bot.mode');
     // 保存按钮文案保持「保存本页设置」。
     expect(panelTs).toContain("保存本页设置");
-    // 标签去重（2026-12-01 EditHere 标注 2/3/5）：Bot 页机器人账号卡 H3 已写明 dsh
-    // （Yunzai 页同名卡只留 h2，2026-12-06 用户截图反馈去重复标题），
+    // 标签去重（2026-12-01 EditHere 标注 2/3/5）：机器人账号卡标题「机器人账号」已写明
+    // 本卡是机器人凭据（卡内 H3「dsh 机器人」已按 2026-12-07 用户截图定案删除），
     // 行标签不再带通道前缀；令牌标签缩为「令牌」，回环语义留在页面 hint 里。
     expect(constants.match(/label: "AppID"/g)).toHaveLength(2);
     expect(constants.match(/label: "ClientSecret"/g)).toHaveLength(2);
