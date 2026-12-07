@@ -17,6 +17,10 @@
  *    `lastDate != 今天` 且**已过今天的签到时刻** → 立刻补签一次（与定时签到
  *    共用同一个执行函数，通知标题标「⚠️ 补签」）。异步 fire-and-forget，
  *    不阻塞行挂载；失败只 warn、不重试（等下次启动再试）。
+ *    **跨实例抢占 + 通知去重**（用户 2026-12-08 截图定案）：同一晚收到两条内容不同的
+ *    通知 = 两个 DSH 实例各跑了一次脚本；定时/补签执行前都用 bot_setting 里的
+ *    `bot.mhy.signin.claim` 抢占当天执行权，抢不到只 info 跳过、不报警不发通知；
+ *    全是「今日已签到」（没有真实成功也没有失败）也不发通知，只记 info。
  *    通知口径（用户 2026-12-01 晚间定案 batch5 §B1/B2/B3）：
  *    - **只发主人**：`bot.owner.openid` 的私聊，走 **asOneBotChannel.send()**
  *      （dsh 机器人通道）；不再用 `bot-signin-push.ts` 的 yunzai 凭据推送
@@ -41,6 +45,8 @@
  *   bot.mhy.signin.time         每天签到时刻 HH:MM（缺省 "00:02"）
  *   bot.mhy.signin.lastDate     **本行写**：最近一次成功签到日（Asia/Shanghai 本地日
  *                                YYYY-MM-DD）。用户 2026-12-07 定案：启动补签的判据。
+ *   bot.mhy.signin.claim        **本行写**：当天执行权 `YYYY-MM-DD#pid#epochMs`，
+ *                                BEGIN IMMEDIATE 事务抢占（用户 2026-12-08 定案）。
  *   bot.mhy.signin.ownerQQ      历史键（签到通知已改发主人 openid，不再使用）
  *   bot.mhy.master              主人 QQ（用户 2026-12-01；空回退 bot.owner.qq）
  *   bot.mhy.notify.targets      本行通知目标 JSON（空数组=尊重删空；缺键回退全局）
@@ -123,6 +129,16 @@ const SIGN_RESULT_REL = join("plugins", "xiaoyao-cvs-plugin", "data", "sign-all-
  * 只用 bot_setting 现有 K/V，**不改 schema、不加迁移**。
  */
 export const SIGNIN_LAST_DATE_KEY = "bot.mhy.signin.lastDate";
+
+/**
+ * 当天签到执行权键（用户 2026-12-08 截图定案：多实例并发 → 两次执行 → 两条通知）。
+ *
+ * 值 = `YYYY-MM-DD#<pid>#<epochMs>`；`BEGIN IMMEDIATE` 事务内读判 + 写入，
+ * 同一 `bot_setting` 库的所有 DSH 实例共享。日期 == 今天就算已抢占，
+ * 当天不再放行第二次（即使脚本失败也保留，避免多实例互相重跑风暴）；
+ * `lastDate` 仍只在真正成功时写。
+ */
+export const SIGNIN_CLAIM_KEY = "bot.mhy.signin.claim";
 
 /** 签到结果事件 payload（bot-notify 行消费）。 */
 export interface BotMhySigninPayload {
@@ -234,6 +250,87 @@ function readBotSetting(
     return db.get(key)?.v ?? undefined;
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * bot_setting 的最小 SQL 接口（由 `core.runtime.db.raw` 提供）。
+ *
+ * 这里不 import `core/db/database.ts`（行隔离 R1：行文件不得 import 另一个行），
+ * 只描述用到的 three methods；DatabaseSync / better-sqlite3 都满足。
+ */
+interface BotSettingSql {
+  exec(sql: string): unknown;
+  prepare(sql: string): {
+    get(...params: unknown[]): unknown;
+    run(...params: unknown[]): unknown;
+  };
+}
+
+/** `acquireSigninClaim` 的结果（info 日志 + 测试断言）。 */
+export interface ClaimResult {
+  acquired: boolean;
+  reason: string;
+}
+
+/**
+ * 原子抢占当天签到执行权（用户 2026-12-08 截图定案）。
+ *
+ * 为什么必须事务：两个实例同时 `get(claim)` 都读到「昨天/空」，再各自 `set`，
+ * 会双双通过检查 —— 这正是用户同晚收到两条通知的根因。`BEGIN IMMEDIATE`
+ * 加 SQLite 写锁，把「读旧值 + 判日期 + 写新 claim」串成临界区：第一个实例
+ * 提交后，第二个实例拿到锁再读到的就是新值，直接跳过。
+ *
+ * 失败语义：SQL 不可用 / 读到的值异常 → 放行（fail-open），宁可多跑一次，
+ * 也不能因为抢占机制故障把定时签到饿死；claim 只挡重复，不挡首次执行。
+ * `lastDate == 今天` 或 `claim` 日期 == 今天都算已签过，不再放行。
+ */
+export function acquireSigninClaim(
+  raw: BotSettingSql | undefined,
+  lastDateKey: string,
+  claimKey: string,
+  today: string,
+): ClaimResult {
+  const stamp = `${today}#${process.pid}#${Date.now()}`;
+  if (!raw || typeof raw.exec !== "function" || typeof raw.prepare !== "function") {
+    return { acquired: true, reason: "bot_setting 事务接口不可用，放行" };
+  }
+  let committed = false;
+  try {
+    raw.exec("BEGIN IMMEDIATE");
+    const get = (key: string): string => {
+      const row = raw.prepare("SELECT v FROM bot_setting WHERE k = ?").get(key) as
+        | { v?: string | null }
+        | undefined;
+      return String(row?.v ?? "").trim();
+    };
+    const last = get(lastDateKey);
+    if (last === today) {
+      return { acquired: false, reason: `今日已签到（${lastDateKey}=${today}）` };
+    }
+    const old = get(claimKey);
+    if (old.startsWith(`${today}#`)) {
+      return { acquired: false, reason: `今日已被抢占（${claimKey}=${old}）` };
+    }
+    raw.prepare(
+      "INSERT INTO bot_setting (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+    ).run(claimKey, stamp);
+    raw.exec("COMMIT");
+    committed = true;
+    return { acquired: true, reason: `抢占成功（${stamp}）` };
+  } catch (err) {
+    return {
+      acquired: true,
+      reason: `抢占事务失败，放行：${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    if (!committed) {
+      try {
+        raw.exec("ROLLBACK");
+      } catch {
+        /* 事务已回滚/未开启，忽略 */
+      }
+    }
   }
 }
 
@@ -523,6 +620,11 @@ function scheduleDaily(run: () => Promise<void>, hhmm: string, ctx: Context): vo
 // 机器休眠 / yunzai 没起）永久漏掉，用户在群里追问才发现 —— 当时**没有任何
 // 「今天签没签」的记录**，也没有补救手段。本节把「今天签没签」落到
 // bot_setting 的一个 K/V 键上，并在行挂载时补上漏掉的那一次。
+//
+// 2026-12-08 追加（用户截图定案）：同晚收到两条内容不同的签到通知 ——
+// 两个 DSH 实例（profiles/web 与 profiles/desktop）各跑了一次 sign-all.mjs。
+// 进程内 `running` 互斥挡不住跨实例并发，必须在共享的 bot_setting 上用
+// `BEGIN IMMEDIATE` 事务抢占当天执行权；同时「全是今日已签到」的结果不再通知。
 // ---------------------------------------------------------------------------
 
 /**
@@ -805,6 +907,8 @@ function runSignScript(
  *
  * 抽出来不是为了「好测」这一条：定时签到与启动补签必须**共用同一个执行函数**，
  * 否则两处的成功判定 / 通知口径 / lastDate 写入迟早漂移（用户 2026-12-07 定案）。
+ *
+ * `claim` 字段（可选）：执行前的跨实例抢占回调；不传时只靠进程内互斥（旧行为）。
  */
 export interface SigninDeps {
   /** 跑 sign-all.mjs，返回 {ok, summary}。 */
@@ -817,6 +921,8 @@ export interface SigninDeps {
   emit: (payload: BotMhySigninPayload) => void;
   /** 写 lastDate（**只有成功才调用**）。 */
   writeLastDate: (day: string) => void;
+  /** 允许抢占才调用（补签还需过判定）；返回 false → 跳过本次（不通知）。 */
+  claim?: (kind: SigninKind) => boolean;
   /** 日志。 */
   logger: { info: (message: string) => void; warn: (message: string) => void };
 }
@@ -850,12 +956,21 @@ export async function executeSignin(
   kind: SigninKind,
   now: Date,
 ): Promise<{ ok: boolean; summary: string }> {
+  // 跨实例抢占（用户 2026-12-08 截图定案）：两个 DSH 实例共享 bot_setting，
+  // 抢不到的那个**不跑脚本、不 emit、不通知**，只留 info，避免第二条通知。
+  // 抢占理由（lastDate/claim 的具体值）由 claim 回调自己写 info，这里只标记跳过。
+  if (deps.claim && !deps.claim(kind)) {
+    deps.logger.info("[as-one] bot-mhy: 今日签到已被抢占，本次跳过（不通知）");
+    return { ok: false, summary: "今日签到已由更早一次抢占，跳过" };
+  }
+
   const res = await deps.runScript();
   // 自定义事件给 bot-notify 行消费（不参与认领）；payload 形状保持不变。
   deps.emit({ ok: res.ok, summary: res.summary });
 
   const file = deps.readResult();
-  const accounts = buildSigninAccounts(Array.isArray(file?.results) ? file.results : []);
+  const results = Array.isArray(file?.results) ? file.results : [];
+  const accounts = buildSigninAccounts(results);
   const body = formatSigninNotice(accounts);
   // 补签必须一眼可辨（用户 2026-12-07 定案）：标题标「补签」，不伪装成正常签到。
   const text = kind === "catchup" ? `⚠️ 补签\n${body}` : body;
@@ -875,7 +990,47 @@ export async function executeSignin(
     }
   }
 
-  await deps.notify(text);
+  // 通知去重（用户 2026-12-08 截图定案）：同晚第二条「崩坏2 今日已签到」就是
+  // 第二次执行时**没有任何真实成功**还照样通知。判据：结果文件自报 okCount==0
+  // 且 failed 为空（全是「今日已签到」/跳过/未绑定），或每个游戏文本都不含
+  // 「签到成功」（「今日已签到」表示之前那次已经签过，不该再推一条）。
+  // 失败（有 failed）仍照常通知，不让真实故障静默。
+  const failedCount = typeof file?.failedCount === "number"
+    ? file.failedCount
+    : Array.isArray(file?.failed) ? file.failed.length : 0;
+  const reportedOkCount = typeof file?.okCount === "number" ? file.okCount : null;
+  const hasRealFailure = results.some((r) => {
+    const games = Array.isArray(r.games) ? r.games : [];
+    if (games.length > 0) {
+      return games.some((g) => String((g as { status?: unknown } | null)?.status ?? "") === "failed");
+    }
+    return /维护中|失败|错误/u.test(String(r.message ?? ""));
+  });
+  const hasRealSuccess = results.some((r) => {
+    const games = Array.isArray(r.games) ? r.games : [];
+    if (games.length > 0) {
+      return games.some((g) => {
+        const status = String((g as { status?: unknown } | null)?.status ?? "");
+        const label = String((g as { text?: unknown } | null)?.text ?? "");
+        // status=success 含「今日已签到」；只有「签到成功」文本算本次真签上。
+        return status === "success" && /签到成功/u.test(label) && !/今日已签到/u.test(label);
+      });
+    }
+    return /签到成功/u.test(String(r.message ?? "")) && !/今日已签到/u.test(String(r.message ?? ""));
+  });
+  const noopOnly =
+    reportedOkCount === 0 &&
+    failedCount === 0 &&
+    !hasRealSuccess &&
+    !hasRealFailure &&
+    results.length > 0;
+  if (noopOnly) {
+    deps.logger.info(
+      `[as-one] bot-mhy: ${kind === "catchup" ? "补签" : "签到"}结果全是「今日已签到」/跳过，不发通知`,
+    );
+  } else {
+    await deps.notify(text);
+  }
   deps.logger.info(
     `[as-one] bot-mhy: signin ${kind === "catchup" ? "补签 " : ""}${res.ok ? "ok" : "failed"}；${res.summary}`,
   );
@@ -913,6 +1068,41 @@ export function apply(ctx: Context): void {
       const yunzai = startYunzaiSupervisor(ctx, cfg, writeYunzaiStatus);
 
       if (cfg.signinEnabled) {
+        /**
+         * 跨实例抢占当天执行权（用户 2026-12-08 截图定案）。
+         *
+         * 只在「确实要跑一次」之前抢：lastDate=今天（已签过）或未到点（定时还
+         * 没触发）都不该消耗 claim，否则另一个真漏签的实例会被挡住。
+         * 事务靠 `core.runtime.db.raw` 的 getter 现取现用（不缓存 raw）。
+         */
+        const claimOnce = (kind: SigninKind): boolean => {
+          if (kind === "catchup") {
+            const plan = planSigninCatchup({
+              enabled: cfg.signinEnabled,
+              lastDate: readBotSetting(core.runtime.db.botSetting, SIGNIN_LAST_DATE_KEY),
+              signinTime: cfg.signinTime,
+              now: new Date(),
+            });
+            if (!plan.catchup) {
+              ctx.logger?.info?.(`[as-one] bot-mhy: 无需补签（${plan.reason}）`);
+              return false;
+            }
+          }
+          const today = shanghaiClock(new Date()).day;
+          const result = acquireSigninClaim(
+            core.runtime.db.raw,
+            SIGNIN_LAST_DATE_KEY,
+            SIGNIN_CLAIM_KEY,
+            today,
+          );
+          if (!result.acquired) {
+            ctx.logger?.info?.(
+              `[as-one] bot-mhy: 今日签到已被抢占（${result.reason}），本次跳过`,
+            );
+          }
+          return result.acquired;
+        };
+
         /** 主人 openid（batch5 §B1：签到通知收件人只有主人一个）。 */
         const ownerOpenId = (): string =>
           String(readBotSetting(core.runtime.db.botSetting, OWNER_OPENID_SETTING_KEY) ?? "").trim();
@@ -987,6 +1177,8 @@ export function apply(ctx: Context): void {
             // 自定义事件给 bot-notify 行消费（不参与认领）。
             ctx.emit("as-one:bot:mhy-signin", payload satisfies BotMhySigninPayload);
           },
+          /** 跨实例抢占（定时/补签都在 executeSignin 入口调用）。 */
+          claim: claimOnce,
           writeLastDate: (day: string): void => {
             try {
               core.runtime.db.botSetting?.set?.(SIGNIN_LAST_DATE_KEY, day);
@@ -1025,7 +1217,8 @@ export function apply(ctx: Context): void {
 
         // 启动补签（用户 2026-12-07 定案）：今天没签到（lastDate != 今天）且已经
         // 过今天的签到时刻 → 立刻补一次。异步 fire-and-forget，不阻塞行挂载；
-        // 失败只 warn、不重试，等下次启动再试。
+        // 失败只 warn、不重试，等下次启动再试。2026-12-08 追加：真正跑之前
+        // 再过一次跨实例抢占，防止两个实例各补一次（不靠 apply 时的旧快照）。
         startCatchupSignin({
           enabled: cfg.signinEnabled,
           lastDate: readBotSetting(core.runtime.db.botSetting, SIGNIN_LAST_DATE_KEY),

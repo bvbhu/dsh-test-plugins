@@ -136,7 +136,7 @@ export function probeDeliverMessageOfSession(
 }
 
 /** 投递所需的 agent 能力面。 */
-interface AgentLike {
+export interface AgentLike {
 	steer?(message: unknown): unknown;
 	followup?(message: unknown): unknown;
 	cancel?(reason?: unknown): void;
@@ -197,6 +197,39 @@ function rawAgentOf(entry: unknown): AgentLike | undefined {
 	if (!entry || typeof entry !== "object") return undefined;
 	const handle = entry as RelayHandle;
 	return (handle.agent ?? entry) as AgentLike;
+}
+
+/**
+ * 通用取 agent 助手（2026-12-08 用户截图 / 任务卡I）：live `agents.get` 拿不到时
+ * **resume 一次**空闲会话（DSH 里 `agents.get` 只返回正在跑的 agent，空闲会话返回空，
+ * 并不代表会话不存在），再解包成裸 agent；任何失败都返回 undefined、绝不抛。
+ *
+ * 与 createRelay 内部 ensureAgent 的关系：口径完全一致（live → resume → 解包），
+ * 这里独立成模块级导出给**非 relay 行**（bot-channel 行的 `/追问`）复用，避免复制
+ * 第二份「get + resume」逻辑造成口径漂移（用户 2026-12-08 截图正是两种口径不一致
+ * ——relay 能投进去，行却误报「会话没打开」）。
+ *
+ * 不做跨调用缓存：不同调用方的 agents 服务实例/会话状态可能不同，缓存句柄反而
+ * 把上一次的服务绑死；后面每次都先 live get、再 resume（resume 由宿主内部幂等）。
+ */
+export async function ensureSessionAgent(
+	agents: RelayAgents | undefined,
+	sessionId: string,
+): Promise<AgentLike | undefined> {
+	try {
+		const live = agents?.get?.(sessionId);
+		if (live) return rawAgentOf(live);
+	} catch {
+		// get 抛错按未找到处理，继续走 resume。
+	}
+	if (typeof agents?.resume !== "function") return undefined;
+	try {
+		const handle = await agents.resume({ resumeSessionId: sessionId });
+		return rawAgentOf(handle);
+	} catch {
+		// resume 失败（会话不存在 / 宿主拒绝 / 服务不可用）一律按拿不到处理，不抛。
+		return undefined;
+	}
 }
 
 /** 回合结束原因是否算「正常完成」（缺省也算）。 */

@@ -13,13 +13,17 @@
  */
 import { describe, expect, it } from "vitest";
 import {
+  acquireSigninClaim,
   executeSignin,
   planSigninCatchup,
   shanghaiClock,
   startCatchupSignin,
+  SIGNIN_CLAIM_KEY,
+  SIGNIN_LAST_DATE_KEY,
   type BotMhySigninPayload,
   type SigninDeps,
   type SigninKind,
+  type SignResultFile,
 } from "./bot-mhy-row.js";
 
 const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
@@ -63,7 +67,7 @@ function makeHarness(
   options: {
     ok?: boolean;
     summary?: string;
-    file?: ReturnType<typeof okResultFile> | null;
+    file?: SignResultFile | null;
     throwOnRun?: Error;
   } = {},
 ): {
@@ -277,6 +281,79 @@ describe("startCatchupSignin（行挂载后的补签触发）", () => {
   });
 });
 
+/** 最小 SQL 假库：BEGIN IMMEDIATE 串行化，模拟两个实例共享 bot_setting。 */
+function makeFakeSql(seed: Record<string, string> = {}): {
+  raw: {
+    exec(sql: string): unknown;
+    prepare(sql: string): { get(...p: unknown[]): unknown; run(...p: unknown[]): unknown };
+  };
+  values: Map<string, string>;
+  transactions: number;
+} {
+  const values = new Map(Object.entries(seed));
+  let inTx = false;
+  const state = { values, transactions: 0 };
+  const raw = {
+    exec(sql: string): unknown {
+      if (sql === "BEGIN IMMEDIATE") {
+        if (inTx) throw new Error("cannot start a transaction within a transaction");
+        inTx = true;
+        state.transactions += 1;
+      } else if (sql === "COMMIT" || sql === "ROLLBACK") {
+        inTx = false;
+      }
+      return undefined;
+    },
+    prepare(sql: string): { get(...p: unknown[]): unknown; run(...p: unknown[]): unknown } {
+      const isSelect = /^SELECT/u.test(sql);
+      return isSelect
+        ? { get: (key: unknown) => ({ v: values.get(String(key)) ?? null }), run: () => undefined }
+        : { get: () => undefined, run: (key: unknown, value: unknown) => {
+            values.set(String(key), String(value));
+            return undefined;
+          } };
+    },
+  };
+  return Object.assign(state, { raw });
+}
+
+describe("acquireSigninClaim（跨实例当天执行权抢占）", () => {
+  it("双实例共享库：只有第一个抢到，第二个被挡且不执行脚本/不通知", async () => {
+    const db = makeFakeSql();
+    const claimFor = (): boolean =>
+      acquireSigninClaim(db.raw, SIGNIN_LAST_DATE_KEY, SIGNIN_CLAIM_KEY, "2026-12-08").acquired;
+    // 模拟两个 DSH 实例在同一晚挂载：先后调用事务抢占（串行化后第二个读到新值）。
+    expect(claimFor()).toBe(true);
+    expect(claimFor()).toBe(false);
+    expect(String(db.values.get(SIGNIN_CLAIM_KEY) ?? "").startsWith("2026-12-08#")).toBe(true);
+
+    const h = makeHarness();
+    h.deps.claim = () => claimFor();
+    await executeSignin(h.deps, "scheduled", atShanghai(2026, 12, 8, 0, 17));
+    expect(h.runs).toBe(0);
+    expect(h.notified).toHaveLength(0);
+    expect(h.emitted).toHaveLength(0);
+    expect(h.written).toHaveLength(0);
+    expect(h.infos.some((m) => m.includes("已被抢占"))).toBe(true);
+  });
+
+  it("lastDate=今天 → 不抢（已签过）；claim 是昨天的 → 今天可重新抢", () => {
+    const signed = makeFakeSql({ [SIGNIN_LAST_DATE_KEY]: "2026-12-08" });
+    expect(acquireSigninClaim(signed.raw, SIGNIN_LAST_DATE_KEY, SIGNIN_CLAIM_KEY, "2026-12-08").acquired).toBe(false);
+    expect(signed.values.has(SIGNIN_CLAIM_KEY)).toBe(false);
+
+    const stale = makeFakeSql({ [SIGNIN_CLAIM_KEY]: "2026-12-07#123#456" });
+    expect(acquireSigninClaim(stale.raw, SIGNIN_LAST_DATE_KEY, SIGNIN_CLAIM_KEY, "2026-12-08").acquired).toBe(true);
+    expect(String(stale.values.get(SIGNIN_CLAIM_KEY)).startsWith("2026-12-08#")).toBe(true);
+  });
+
+  it("SQL 不可用时放行（fail-open，不饿死定时签到）", () => {
+    expect(
+      acquireSigninClaim(undefined, SIGNIN_LAST_DATE_KEY, SIGNIN_CLAIM_KEY, "2026-12-08").acquired,
+    ).toBe(true);
+  });
+});
+
 describe("executeSignin（定时与补签共用的执行函数）", () => {
   const now = atShanghai(2026, 12, 7, 13, 0);
 
@@ -337,5 +414,36 @@ describe("executeSignin（定时与补签共用的执行函数）", () => {
     const h = makeHarness({ ok: true, file: null });
     await executeSignin(h.deps, "scheduled", now);
     expect(h.written).toEqual([]);
+  });
+
+  it("全部「今日已签到」（okCount=0 且无失败）→ 不发通知，只 info", async () => {
+    const h = makeHarness({
+      ok: true,
+      file: {
+        time: "2026-12-07T17:00:00.000Z",
+        ok: true,
+        okCount: 0,
+        failedCount: 0,
+        results: [
+          {
+            qq: "3187192488",
+            ltuid: "309046837",
+            ok: true,
+            games: [
+              { game: "崩坏2", uid: "100000001", nick: "旅行者", status: "success", text: "今日已签到~" },
+            ],
+          },
+        ],
+      },
+    });
+    await executeSignin(h.deps, "scheduled", now);
+    expect(h.notified).toHaveLength(0);
+    expect(h.infos.some((m) => m.includes("全是「今日已签到」"))).toBe(true);
+  });
+
+  it("有真实成功 → 仍通知一次（不影响原口径）", async () => {
+    const h = makeHarness({ ok: true, file: okResultFile("2026-12-07T05:00:00.000Z") });
+    await executeSignin(h.deps, "scheduled", now);
+    expect(h.notified).toHaveLength(1);
   });
 });

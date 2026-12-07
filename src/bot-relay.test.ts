@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createRelay, probeDeliverMessageOfSession, QUOTE_GUIDE, type RelayAgents, type RelayEvent } from "./bot-relay.js";
+import { createRelay, ensureSessionAgent, probeDeliverMessageOfSession, QUOTE_GUIDE, type RelayAgents, type RelayEvent } from "./bot-relay.js";
 import { resetReplyState, setReplyChannel, tryDeliver } from "./bot-reply.js";
 import * as mdImageModule from "./md-image.js";
 
@@ -315,5 +315,45 @@ describe("bot-relay 生产接线：真实探测函数 + 桩 agents（task-45）"
 		expect(warns).toHaveLength(1);
 		expect(warns[0]).toContain(SESSION.slice(0, 8));
 		expect(warns[0]).toContain("deliver_message");
+	});
+});
+
+describe("ensureSessionAgent（2026-12-08 空闲会话修复：live get → resume → 解包，失败不抛）", () => {
+	const SESSION = "session-idle-1";
+
+	it("live get 命中 → 直接返回裸 agent，不 resume", async () => {
+		const agent = { steer: () => undefined };
+		const resume = vi.fn(async () => ({ agent }));
+		const got = await ensureSessionAgent({ get: () => agent, resume }, SESSION);
+		expect(got).toBe(agent);
+		expect(resume).not.toHaveBeenCalled();
+	});
+
+	it("live get 空、resume 成功 → 解包裸 agent", async () => {
+		const agent = { steer: () => undefined };
+		const resume = vi.fn(async () => ({ agent }));
+		const got = await ensureSessionAgent({ get: () => undefined, resume }, SESSION);
+		expect(got).toBe(agent);
+		expect(resume).toHaveBeenCalledWith({ resumeSessionId: SESSION });
+	});
+
+	it("resume 返回裸 agent（无 .agent 包裹）→ 照常返回", async () => {
+		const agent = { followup: () => undefined };
+		const got = await ensureSessionAgent({ get: () => undefined, resume: async () => agent as never }, SESSION);
+		expect(got).toBe(agent);
+	});
+
+	it("agents 服务缺失 / 无 resume → undefined，不抛", async () => {
+		await expect(ensureSessionAgent(undefined, SESSION)).resolves.toBeUndefined();
+		await expect(ensureSessionAgent({ get: () => undefined }, SESSION)).resolves.toBeUndefined();
+	});
+
+	it("get / resume 抛错 → undefined，不抛", async () => {
+		const throwing = {
+			get: () => { throw new Error("get denied"); },
+			resume: async () => { throw new Error("resume denied"); },
+		};
+		await expect(ensureSessionAgent(throwing, SESSION)).resolves.toBeUndefined();
+		await expect(ensureSessionAgent({ get: () => undefined, resume: async () => { throw new Error("boom"); } }, SESSION)).resolves.toBeUndefined();
 	});
 });

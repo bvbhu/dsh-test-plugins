@@ -18,7 +18,10 @@
  *
  * 不变量：
  * - 行间零互 import（arch.test R1）：只 import 类型模块 bot-channel-service.js 与
- *   core-service.js，以及非行的实现模块 bot-ws-client.js / bot-qqbot-protocol.js。
+ *   core-service.js，以及非行的实现模块 bot-ws-client.js / bot-qqbot-protocol.js /
+ *   bot-relay.js（2026-12-08 用户截图：/追问 对空闲会话误报「没打开」——bot-relay
+ *   是辅助模块不是「行」，本行 import 它的 ensureSessionAgent 复用 get→resume 口径，
+ *   不违反 R1）。
  * - 断线指数退避自动重连，重连不 throw 出 effect。
  * - 凭据读 bot_setting 表 bot.channel.qqbot.appId / secret；缺失/空 → warn 一次后不连
  *   （不抛、不空转重连风暴）。
@@ -33,6 +36,7 @@ import type { AsOneCoreService } from "./core-service.js";
 
 import { MiniWebSocket } from "./bot-ws-client.js";
 import { clipPanelText } from "./bot-qqbot-protocol.js";
+import { ensureSessionAgent } from "./bot-relay.js";
 import {
   buildHeartbeat,
   buildIdentify,
@@ -1661,45 +1665,44 @@ export function apply(ctx: Context): void {
        * 一次性追问（task-102 C 项，用户 m25000 定案；task-115 用户 m21115 改名「投递」→「追问」）：
        * 把消息转进目标会话。
        *
-       * 与 bot-notify 的 deliverToSession 同一套宿主契约（agent.steer 优先、
-       * followup 兜底、buildUserMessage 形状），但**本行不 import bot-relay**
-       * （行间零互 import 纪律），所以这里只做惰性 ctx.get("agents") + 最小实现。
+       * 宿主契约（agent.steer 优先、followup 兜底、message 形状）与 bot-notify 一致；
+       * 取 agent 改成复用 bot-relay 的 ensureSessionAgent（2026-12-08 用户截图：
+       * 空闲会话被 agents.get 误判为「没打开」，但消息其实能送达——relay 的
+       * get→resume 口径才对）。bot-relay 是辅助模块不是「行」，import 不违反 R1。
+       * 本函数内部 catch 所有异常并回执，两个入口都 void 调用，异常不外抛。
        * 结果**不自动回**（用户定案：「要看结果用获取总结或 /总结」）。
        */
-      const deliverToSession = (sessionId: string, text: string, frame: AsOneBotFrame): void => {
+      const deliverToSession = async (sessionId: string, text: string, frame: AsOneBotFrame): Promise<void> => {
         const route = { kind: frame.messageType, id: String(frame.targetId ?? "") } as const;
         const agents = (() => {
           try {
             return (ctx as unknown as { get(name: string): unknown }).get("agents") as
-              | { get?(id: string): unknown }
+              | Parameters<typeof ensureSessionAgent>[0]
               | undefined;
           } catch {
             return undefined;
           }
         })();
-        const entry = agents?.get?.(sessionId);
-        const agent = (entry && typeof entry === "object" && "agent" in (entry as Record<string, unknown>)
-          ? (entry as { agent?: unknown }).agent
-          : entry) as Record<string, unknown> | undefined;
-        if (!agent || typeof agent !== "object") {
-          commandReply(route, `⚠️ 会话「${sessionLabelOf(sessionId)}」现在没打开，问不进去：先在 DSH 里打开它再追问`);
-          return;
-        }
-        // 宿主校验要求 user/message 事件带 id + role=user（bot-relay 的注释记录过这个坑），
-        // 所以这里手工拼同样的形状，不 import 那个模块。
-        const message = {
-          id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
-          role: "user" as const,
-          content: [{ type: "text" as const, text }],
-          source: { kind: "user" as const },
-        };
         try {
+          const agent = await ensureSessionAgent(agents, sessionId);
+          if (!agent) {
+            commandReply(route, `⚠️ 无法打开会话「${sessionLabelOf(sessionId)}」：宿主未提供 agents 服务或会话无法恢复（会话不存在 / resume 失败）`);
+            return;
+          }
+          // 宿主校验要求 user/message 事件带 id + role=user（bot-relay 的注释记录过这个坑），
+          // 所以这里手工拼同样的形状。
+          const message = {
+            id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+            role: "user" as const,
+            content: [{ type: "text" as const, text }],
+            source: { kind: "user" as const },
+          };
           // steer 优先（打断当前回合、立刻进上下文）；不支持则 followup（排队）。
           const steer = agent.steer;
           if (typeof steer === "function") {
-            (steer as (m: unknown) => unknown).call(agent, message);
+            steer.call(agent, message);
           } else if (typeof agent.followup === "function") {
-            (agent.followup as (m: unknown) => unknown).call(agent, message);
+            agent.followup.call(agent, message);
           } else {
             throw new Error("该会话不接受输入（steer/followup 都不可用）");
           }
@@ -1837,7 +1840,7 @@ export function apply(ctx: Context): void {
           }
           if (rest !== "") {
             // 立即追问：复用宿主投递函数，不调用 enterDeliverMode（id 后内容即本条消息正文）。
-            deliverToSession(target, rest, frame);
+            void deliverToSession(target, rest, frame);
           } else {
             enterDeliverMode(routeKey, target);
             const viaLabel = cmd.sessionRef.trim() === "" ? "（引用）" : "";
@@ -2428,7 +2431,7 @@ export function apply(ctx: Context): void {
           const deliverRouteKey = frameRoute(frame.messageType, frame.targetId, frame.userId);
           const deliverTarget = takeDeliverTarget(deliverRouteKey);
           if (deliverTarget !== "") {
-            deliverToSession(deliverTarget, stripChatCommandPrefix(String(frame.text ?? "")), frame);
+            void deliverToSession(deliverTarget, stripChatCommandPrefix(String(frame.text ?? "")), frame);
             return;
           }
           // 群绑定私聊回执挂的是**发起请求那条群消息**的 msg_id（handleGroupBindConfirmation 内）。

@@ -2184,19 +2184,119 @@ describe("task-102 B/C：/列表 会话列表与 /追问", () => {
 		}
 	});
 
-	it("/追问 目标会话没打开 → 明确报错（不静默丢弃）", async () => {
-		// 同上：合法 id 必须是完整 uuid。
-		const uuid = "8cdfd4d8-9ca1-43a7-9be7-f1fa1cf24e0f";
-		const { f, restore } = await quoteReady([{ id: uuid, title: "甲" }]);
+	// -------------------------------------------------------------------------
+	// 2026-12-08 用户截图：空闲会话被 agents.get 误判为「没打开」，但消息其实能送达。
+	// 修复口径：复用 bot-relay 的 ensureSessionAgent（live get → resume 一次 → 解包），
+	// 真拿不到才回错误回执且带真实原因。以下 6 条覆盖两个入口 + 失败路径。
+	// -------------------------------------------------------------------------
+	const IDLE_UUID = "8cdfd4d8-9ca1-43a7-9be7-f1fa1cf24e0f";
+
+	it("/追问 空闲会话（get 空、resume 成功）→ 消息送达且回执不误报「没打开」", async () => {
+		const steered: unknown[] = [];
+		const resumed: string[] = [];
+		const { f, restore } = await quoteReady([{ id: IDLE_UUID, title: "甲" }], {
+			extraServices: {
+				agents: {
+					get: () => undefined, // 空闲：live 拿不到
+					resume: async ({ resumeSessionId }: { resumeSessionId: string }) => {
+						resumed.push(resumeSessionId);
+						return { agent: { steer: (m: unknown) => steered.push(m) } };
+					},
+				},
+			},
+		});
 		try {
-			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: `/追问 ${uuid}`, author: { user_openid: OPEN_USER } } });
-			await vi.waitFor(() => expect(f.sent.length).toBe(1));
-			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "帮我看看", author: { user_openid: OPEN_USER } } });
-			await vi.waitFor(() => expect(f.sent.length).toBe(2));
-			expect(f.sent[1]!.text).toContain("现在没打开");
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: `/追问 ${IDLE_UUID} 帮我看看`, author: { user_openid: OPEN_USER } } });
+			await vi.waitFor(() => expect(steered).toHaveLength(1));
+			expect(resumed).toEqual([IDLE_UUID]);
+			expect(f.sent.some((s) => s.text.includes("📮 已追问"))).toBe(true);
+			expect(f.sent.some((s) => s.text.includes("没打开"))).toBe(false);
 		} finally {
 			f.dispose();
 			restore();
+			resetReplyStateForTest();
+		}
+	});
+
+	it("/追问 agents 服务缺失 / 无 resume → 错误回执带真实原因（不再说「先在 DSH 里打开它」）", async () => {
+		const { f, restore } = await quoteReady([{ id: IDLE_UUID, title: "甲" }]);
+		try {
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: `/追问 ${IDLE_UUID} 帮我看看`, author: { user_openid: OPEN_USER } } });
+			await vi.waitFor(() => expect(f.sent.some((s) => s.text.includes("无法打开会话"))).toBe(true));
+			expect(f.sent.some((s) => s.text.includes("先在 DSH 里打开它"))).toBe(false);
+			expect(f.sent.some((s) => s.text.includes("resume"))).toBe(true);
+		} finally {
+			f.dispose();
+			restore();
+			resetReplyStateForTest();
+		}
+	});
+
+	it("/追问 resume 抛错 → 错误回执且异常不外抛（steer 未调用）", async () => {
+		const steered: unknown[] = [];
+		const { f, restore } = await quoteReady([{ id: IDLE_UUID, title: "甲" }], {
+			extraServices: {
+				agents: {
+					get: () => undefined,
+					resume: async () => { throw new Error("resume denied"); },
+				},
+			},
+		});
+		try {
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: `/追问 ${IDLE_UUID} 帮我看看`, author: { user_openid: OPEN_USER } } });
+			await vi.waitFor(() => expect(f.sent.some((s) => s.text.includes("无法打开会话"))).toBe(true));
+			expect(steered).toHaveLength(0);
+		} finally {
+			f.dispose();
+			restore();
+			resetReplyStateForTest();
+		}
+	});
+
+	it("/追问 连续两次空闲会话 → 两次都成功送达（steer 2 次、两条 📮）", async () => {
+		const steered: unknown[] = [];
+		const { f, restore } = await quoteReady([{ id: IDLE_UUID, title: "甲" }], {
+			extraServices: {
+				agents: {
+					get: () => undefined,
+					resume: async () => ({ agent: { steer: (m: unknown) => steered.push(m) } }),
+				},
+			},
+		});
+		try {
+			for (let i = 0; i < 2; i++) {
+				f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: `/追问 ${IDLE_UUID} 第${i + 1}次`, author: { user_openid: OPEN_USER } } });
+			}
+			await vi.waitFor(() => expect(steered).toHaveLength(2));
+			expect(f.sent.filter((s) => s.text.includes("📮 已追问"))).toHaveLength(2);
+		} finally {
+			f.dispose();
+			restore();
+			resetReplyStateForTest();
+		}
+	});
+
+	it("/追问 一次性模式（先 /追问 <id>，下一条消息）在空闲会话下同样成功", async () => {
+		const steered: unknown[] = [];
+		const { f, restore } = await quoteReady([{ id: IDLE_UUID, title: "甲" }], {
+			extraServices: {
+				agents: {
+					get: () => undefined,
+					resume: async () => ({ agent: { steer: (m: unknown) => steered.push(m) } }),
+				},
+			},
+		});
+		try {
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: `/追问 ${IDLE_UUID}`, author: { user_openid: OPEN_USER } } });
+			await vi.waitFor(() => expect(f.sent.length).toBe(1));
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 3, d: { content: "下一条消息", author: { user_openid: OPEN_USER } } });
+			await vi.waitFor(() => expect(steered).toHaveLength(1));
+			expect(f.sent.some((s) => s.text.includes("📮 已追问"))).toBe(true);
+			expect(f.sent.some((s) => s.text.includes("没打开"))).toBe(false);
+		} finally {
+			f.dispose();
+			restore();
+			resetReplyStateForTest();
 		}
 	});
 
