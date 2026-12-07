@@ -14,6 +14,55 @@ import { tmpdir } from 'node:os'
 
 import { apply } from '../src/index.mjs'
 import { PREFIX } from '../src/settings-bridge.mjs'
+import { imageEnginesTool, imageSearchTool } from '../src/tools.mjs'
+
+/**
+ * DSH registers tool schemas through `assertSupportedJsonSchema`, which rejects
+ * anything outside a small JSON Schema subset (notably union `type` arrays). A
+ * rejected schema throws inside the registration effect, so the tool silently
+ * never reaches the model — mirror the rules here to catch that before install.
+ */
+const SUBSET_KEYWORDS = new Set([
+  'type', 'oneOf', 'properties', 'required', 'additionalProperties', 'items', 'enum', 'const',
+  'description', 'title', 'default', 'examples',
+])
+const SUBSET_TYPES = new Set(['object', 'array', 'string', 'number', 'integer', 'boolean', 'null'])
+
+function schemaViolations(node, path = 'schema', violations = []) {
+  if (node === null || typeof node !== 'object' || Array.isArray(node)) {
+    violations.push(`${path} must be a schema object`)
+    return violations
+  }
+  for (const key of Object.keys(node)) {
+    if (!SUBSET_KEYWORDS.has(key)) violations.push(`${path}.${key} is not a supported keyword`)
+  }
+  if (node.type !== undefined) {
+    if (Array.isArray(node.type)) violations.push(`${path}.type must be a single type string (type arrays are not supported)`)
+    else if (!SUBSET_TYPES.has(node.type)) violations.push(`${path}.type must be one of the supported types`)
+  }
+  if (node.properties !== undefined) {
+    if (node.type !== 'object') violations.push(`${path}.properties requires type "object"`)
+    else for (const [key, child] of Object.entries(node.properties)) schemaViolations(child, `${path}.properties.${key}`, violations)
+  }
+  if (node.required !== undefined) {
+    if (!Array.isArray(node.required) || node.required.some((entry) => typeof entry !== 'string')) {
+      violations.push(`${path}.required must be an array of strings`)
+    } else if (node.type === 'object') {
+      for (const key of node.required) {
+        if (!node.properties || !Object.hasOwn(node.properties, key)) violations.push(`${path}.required names "${key}" which is not in properties`)
+      }
+    }
+  }
+  if (node.items !== undefined) {
+    if (node.type !== 'array') violations.push(`${path}.items requires type "array"`)
+    else schemaViolations(node.items, `${path}.items`, violations)
+  }
+  if (node.oneOf !== undefined) {
+    if (!Array.isArray(node.oneOf) || node.oneOf.length < 2) violations.push(`${path}.oneOf needs at least two branches`)
+    else node.oneOf.forEach((child, index) => schemaViolations(child, `${path}.oneOf[${index}]`, violations))
+  }
+  return violations
+}
 
 const rootBase = join(tmpdir(), 'dsh-image-search-host-test')
 mkdirSync(rootBase, { recursive: true })
@@ -120,6 +169,18 @@ const tests = []
 const test = (name, task) => tests.push({ name, task })
 let passed = 0
 const failures = []
+
+test('tool schemas stay inside the DSH JSON Schema subset', () => {
+  const ctx = { logger: { info() {} }, get: () => undefined, inject() {} }
+  for (const tool of [imageSearchTool({ ctx, config: {} }), imageEnginesTool({ config: {} })]) {
+    assert.equal(typeof tool.output.render, 'function', `${tool.name} needs an output.render function`)
+    const violations = [
+      ...schemaViolations(tool.parameters, `${tool.name}.parameters`),
+      ...schemaViolations(tool.output.schema, `${tool.name}.output.schema`),
+    ]
+    assert.deepEqual(violations, [], `${tool.name} schema would be rejected at registration`)
+  }
+})
 
 test('registers image_search and image_engines, and disposes them', () => {
   const { ctx, tools } = fakeCtx({ withWebServer: false })

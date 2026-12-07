@@ -49,6 +49,26 @@ function engineList(requested, settings) {
   return enginesFor(normalizeEngines(list, settings.engines))
 }
 
+/**
+ * DSH rejects a tool result that is not lossless JSON (`undefined` anywhere,
+ * `NaN`/`Infinity`, functions). Scraper output is assembled from optional fields,
+ * so the final value is projected to plain JSON before it leaves the tool.
+ */
+function jsonSafe(value) {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return value
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null
+  if (Array.isArray(value)) return value.map(jsonSafe)
+  if (typeof value === 'object') {
+    const out = {}
+    for (const [key, entry] of Object.entries(value)) {
+      if (entry === undefined) continue
+      out[key] = jsonSafe(entry)
+    }
+    return out
+  }
+  return null
+}
+
 function roundStatus(round) {
   if (round.candidates.length > 0) return round.reliable ? 'ok' : 'weak'
   return round.failed.length > 0 && round.failed.length === round.engines.length ? 'failed' : 'empty'
@@ -209,7 +229,7 @@ const CANDIDATE_SCHEMA = {
   properties: {
     engine: { type: 'string' },
     engines: { type: 'array', items: { type: 'string' } },
-    score: { type: ['number', 'null'] },
+    score: { description: '相似度 0-100；引擎不给相似度时为 null' },
     scoreKind: { type: 'string' },
     title: { type: 'string' },
     work: { type: 'string' },
@@ -227,7 +247,7 @@ const ROUND_SCHEMA = {
   type: 'object',
   additionalProperties: true,
   properties: {
-    at: { type: ['number', 'null'] },
+    at: { description: '抽帧时间点（秒）；单张图时为 null' },
     candidates: { type: 'array', items: CANDIDATE_SCHEMA },
     engines: {
       type: 'array',
@@ -246,7 +266,7 @@ const ROUND_SCHEMA = {
       },
     },
     reliable: { type: 'boolean' },
-    confidence: { type: ['number', 'null'] },
+    confidence: { description: '最高相似度 0-100；没有相似度时为 null' },
     note: { type: 'string' },
     failed: { type: 'array', items: { type: 'string' } },
     handoffs: { type: 'array', items: { type: 'object', additionalProperties: true } },
@@ -291,7 +311,7 @@ export function imageSearchTool({ ctx, config }) {
     }),
     async execute(args) {
       const value = await executeImageSearch({ args, ctx, config })
-      return value
+      return jsonSafe(value)
     },
   }
 }
@@ -365,7 +385,7 @@ export function imageEnginesTool({ config }) {
           }
         }
       }
-      return { engines, ffmpeg, settingsPath: settings.path }
+      return jsonSafe({ engines, ffmpeg, settingsPath: settings.path })
     },
   }
 }

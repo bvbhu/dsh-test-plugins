@@ -126,6 +126,11 @@ client/image-search-settings.js  设置卡片（Plugins 页槽位，无构建步
 
 引擎约定：`search({ image | imageUrl, apiKey, timeoutMs, proxyUrl, signal })` → `{ results, note?, handoff? }`，每条候选 `{ score, scoreKind, title, work, characters, author, tags, source, links, thumbnail, evidence }`。新增引擎 = 新文件 + `src/config.mjs` 的 `ENGINES` + `src/search.mjs` 的注册表。
 
+两个 DSH 侧的硬约束（踩过）：
+
+- **工具输出必须是 lossless JSON**：结果里出现 `undefined`、`NaN`、`Infinity` 或函数，宿主会以 `tool "…" returned invalid output: value is not lossless JSON` 拒绝整次调用。所以 `src/tools.mjs` 的 `jsonSafe()` 在返回前把值投影成纯 JSON（丢 `undefined`、非有限数变 `null`）。
+- **工具 schema 只能落在 DSH 的 JSON Schema 子集里**：`type` 必须是单个字符串（**不支持 `type: ["number","null"]` 这种联合**），关键词仅限 type/oneOf/properties/required/additionalProperties/items/enum/const 加 annotation。越界会在注册时抛错、工具静默消失（设置页照常工作，因为设置桥先注册）。`test/host.mjs` 里有一条用例专门扫这两个工具的 schema。
+
 ## 公开范围
 
 插件源码、配置、locale、图标、本文件与 `test/` 都可以公开。提示词编制类材料不属于本仓库（见工作区 `.gitignore`）。
