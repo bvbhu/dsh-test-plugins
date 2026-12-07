@@ -1,0 +1,11 @@
+# Runtime artifacts stay out of the repo.
+node_modules/
+.tmp/
+*.log
+__*
+.DS_Store
+
+# Prompt-authoring material is never published.
+skills/
+prompts/
+*.prompt.md

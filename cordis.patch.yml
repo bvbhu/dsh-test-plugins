@@ -1,0 +1,14 @@
+# dsh-image-search — bundle composition.
+#
+# One row: the bundle itself. Its `name` is exactly the package name, which is
+# the only row the client module loader mounts the host half on:
+#   · tools   — image_search / image_engines (registered from src/index.mjs)
+#   · webServer — settings bridge at /api/dsh-image-search/*
+#
+# Engine defaults live in <root>/settings.json (root defaults to
+# ~/.dsh/image-search). The row config here only sets `root`; keep it an
+# explicit mapping — a `config:` key with only comments parses as YAML null.
+- insert:
+    - id: image-search
+      name: 'dsh-image-search'
+      config: {}

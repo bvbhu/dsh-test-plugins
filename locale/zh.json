@@ -1,0 +1,41 @@
+{
+  "meta": {
+    "title": "识图",
+    "description": "以图搜图：给一张图（本地路径、http(s) URL 或 data URL），返回它可能对应的角色 / 作品 / 出处。引擎覆盖 SauceNAO、iqdb、trace.moe、ascii2d、Yandex Images、Google Lens，并行执行、单引擎超时不拖累整体，结果按来源合并去重；相似度低时明确标注「不可靠」，只当线索。可选 ffmpeg 抽帧，让视频按时间点直接搜。图片会被上传到第三方引擎——引擎开关、key 与隐私选项在 设置 > 插件 > 识图 里配置。"
+  },
+  "settings": {
+    "title": "以图搜图",
+    "hint": "引擎并行执行；相似度低时只给线索，不硬下结论。",
+    "privacy": "每个启用的引擎都会通过网络收到图片本体（或图片 URL）。不要用它搜不能外传的图片。",
+    "engines": "引擎",
+    "engineNeedsBytes": "上传图片本体",
+    "engineNeedsUrl": "需要公网图片 URL",
+    "defaults": "默认参数",
+    "defaultEngines": "默认引擎",
+    "maxResults": "每引擎结果数",
+    "timeoutMs": "超时（毫秒）",
+    "minConfidence": "可信阈值（%）",
+    "crop": "输入预处理",
+    "cropFull": "整张图",
+    "cropTop": "只取上半身（需要 ffmpeg）",
+    "cache": "缓存",
+    "cacheEnabled": "启用缓存",
+    "cacheTtlHours": "缓存有效期（小时）",
+    "tools": "本机工具",
+    "ffmpegPath": "ffmpeg 路径",
+    "ffmpegDetected": "已检测到",
+    "ffmpegMissing": "未找到——抽帧与裁剪不可用",
+    "proxyUrl": "代理（http://…，仅在 undici 可用时生效）",
+    "save": "保存",
+    "saved": "已保存",
+    "key": "SauceNAO API Key",
+    "keyEnv": "环境变量优先",
+    "keySet": "已保存 key",
+    "keyClear": "清除 key",
+    "keyMissing": "没有 key——走匿名 HTML 接口（有频率限制）",
+    "cacheClear": "清空缓存",
+    "cacheEntries": "条",
+    "reload": "刷新",
+    "health": "状态"
+  }
+}

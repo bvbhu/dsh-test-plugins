@@ -1,0 +1,41 @@
+{
+  "meta": {
+    "title": "Image search",
+    "description": "Reverse image search: give one image (local path, http(s) URL or data URL) and get candidate character / work / source back from SauceNAO, iqdb, trace.moe, ascii2d, Yandex Images and Google Lens. Engines run in parallel with per-engine timeout, results are merged and deduplicated, weak matches are labelled unreliable instead of being presented as an answer. Optional ffmpeg frame extraction lets a video be searched at given timestamps. Images are uploaded to the third-party engines — configure engines, keys and privacy options in Settings > Plugins > Image search."
+  },
+  "settings": {
+    "title": "Reverse image search",
+    "hint": "Engines run in parallel; weak matches are reported as leads, not answers.",
+    "privacy": "Every enabled engine receives the image bytes (or its URL) over the network. Do not use it for images you must not disclose.",
+    "engines": "Engines",
+    "engineNeedsBytes": "uploads the image",
+    "engineNeedsUrl": "needs a public image URL",
+    "defaults": "Defaults",
+    "defaultEngines": "Default engines",
+    "maxResults": "Results per engine",
+    "timeoutMs": "Timeout (ms)",
+    "minConfidence": "Reliable-match threshold (%)",
+    "crop": "Input crop",
+    "cropFull": "Whole image",
+    "cropTop": "Top half (needs ffmpeg)",
+    "cache": "Cache",
+    "cacheEnabled": "Cache results",
+    "cacheTtlHours": "Cache TTL (hours)",
+    "tools": "Local tools",
+    "ffmpegPath": "ffmpeg path",
+    "ffmpegDetected": "detected",
+    "ffmpegMissing": "not found — frame extraction and cropping stay off",
+    "proxyUrl": "Proxy (http://…, used when undici is available)",
+    "save": "Save",
+    "saved": "Saved",
+    "key": "SauceNAO API key",
+    "keyEnv": "Environment variable wins",
+    "keySet": "Key stored",
+    "keyClear": "Clear key",
+    "keyMissing": "No key — anonymous HTML endpoint is used (rate limited)",
+    "cacheClear": "Clear cache",
+    "cacheEntries": "entries",
+    "reload": "Reload",
+    "health": "Status"
+  }
+}
