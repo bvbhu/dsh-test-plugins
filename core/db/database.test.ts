@@ -232,6 +232,56 @@ describe("real_model CRUD", () => {
 		expect(db.realModel.list()).toHaveLength(0);
 	});
 
+	// 回归(2026-12-07 用户定案):渠道子组件关闭时清空该渠道的模型目录 ——
+	// deleteByProvider 只删 real_model 行,**不删 provider 行**(provider 与
+	// credential 保留,重开子组件不用重填 CK)。与 provider.delete 的级联
+	// 语义刻意区分:那个删整渠道,这个只删目录。
+	it("deleteByProvider 清空该 provider 的目录但保留 provider 行", () => {
+		db.provider.insert({ id: "p1", protocol: "openai", env_prefix: null });
+		db.provider.insert({ id: "p2", protocol: "openai", env_prefix: null });
+		db.realModel.set({
+			provider: "p1",
+			model: "m1",
+			name: null,
+			supports_vision: 0,
+			max_input_tokens: null,
+			max_output_tokens: null,
+			hidden: 0,
+			concurrency: 1,
+		});
+		db.realModel.set({
+			provider: "p1",
+			model: "m2",
+			name: null,
+			supports_vision: 0,
+			max_input_tokens: null,
+			max_output_tokens: null,
+			hidden: 0,
+			concurrency: 1,
+		});
+		db.realModel.set({
+			provider: "p2",
+			model: "m1",
+			name: null,
+			supports_vision: 0,
+			max_input_tokens: null,
+			max_output_tokens: null,
+			hidden: 0,
+			concurrency: 1,
+		});
+
+		// 删 p1 的目录:两行都删,返回删除行数;p2 的目录不受影响。
+		expect(db.realModel.deleteByProvider("p1")).toBe(2);
+		expect(db.realModel.listByProvider("p1")).toHaveLength(0);
+		expect(db.realModel.listByProvider("p2")).toHaveLength(1);
+
+		// provider 行与 credential 保留(渠道重开不用重填 CK)。
+		expect(db.provider.get("p1")).toBeDefined();
+
+		// 幂等:没有行时返回 0,不抛。
+		expect(db.realModel.deleteByProvider("p1")).toBe(0);
+	});
+
 	// 回归:node:sqlite 的 run() 只接受 number/string/bigint/Uint8Array/null,
 	// 绑 true/false 会抛 `TypeError: Provided value cannot be bound to SQLite
 	// parameter N`。RealModelRow.reasoning_allows_off 的类型是 boolean|null,

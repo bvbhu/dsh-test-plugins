@@ -133,6 +133,23 @@ export interface AsOneRuntime {
   isChannelEnabled(provider: string): boolean;
   /** live 源登记口:渠道行 apply 时注册 getter(行 → core 单向,R1 合规)。 */
   setChannelLive(provider: string, live: unknown): void;
+  /**
+   * 行卸载时清空该渠道的模型目录(2026-12-07 用户定案):删 `real_model` 该
+   * provider 的行,**保留** provider 行与凭据(渠道重开不用重填 CK)。
+   *
+   * 渠道开关(上面)与目录清空(这里)分开两个方法:开关是**判定**语义(每次现读
+   * live 值),清空是**一次性动作**(只在行卸载时发生),混在一个名字里会让调用方
+   * 分不清「问一句」还是「做一件事」。
+   *
+   * 三条边界(与实现处注释一致):
+   * - 渠道**重新装载**(apply)不自动联网刷新目录 —— 目录空时面板给可见提示,
+   *   用户点「刷新模型列表」才重拉(重启后需手动点一次,用户已定案接受);
+   * - 多实例共享同一份库时,任一行卸载都会清空目录(目录本身就是全局共享的,
+   *   本轮接受该代价,不为隔离引入机制);
+   * - 路由侧由 repo 的渠道门禁兜底(`#rowsFor` 缺 real_model / 渠道关即空),
+   *   清空后不可能取到号。
+   */
+  purgeChannelCatalog(provider: string): number;
   /** `setting` 表只读口(面板设置页 / 重路由共用;每次现读)。 */
   getSetting(key: string): string | null;
   resolveUpstream: (model: string) => Upstream | undefined;
@@ -552,7 +569,6 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
       return false;
     }
   };
-
   // 2. 注册表 = 数据库在内存里的索引(provider / real_model / logical_model /
   //    scheduler.rules 全部来自表;JSON 已退化为导入/导出格式)。
   const registry = ProviderRegistry.fromSnapshot(snapshotFromDb(db).snapshot);
@@ -565,6 +581,36 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
       // 投影失败不阻断写路径:注册表停留在旧快照,scheduler.invalidate 仍会重读 db。
       console.error("[as-one] registry reprojection failed:", err);
     }
+  };
+
+  /**
+   * 清空某渠道的模型目录(real_model 该 provider 行)—— 用户 2026-12-07 定案:
+   * 「渠道子组件关闭时删除其模型目录,保留 provider 与凭据」。
+   *
+   * 只在**行卸载**(子组件被关掉)时由 channel-row-factory 的 disposer 调用,
+   * apply(装载/开)时**不**自动联网刷新 —— 目录空了用户点面板的「刷新模型列表」
+   * 再拉(面板会提示「目录为空,点刷新」)。幂等:没有行也返回 0 不抛。
+   *
+   * ⚠️ **必须同步内存注册表**:registry 是库快照的内存索引,`getRealModel` /
+   * `listRealModels` 走它。只删库不重投影的话,本次进程内该渠道的模型仍然
+   * 「可用」—— 开关关了等于没关,直到下次 syncRegistry 才消失。syncRegistry
+   * 内部吞错(投影失败只记日志),不会把删库动作变成抛错。
+   *
+   * 放在 registry / syncRegistry 定义**之后**(const 不提升,放前面会踩到
+   * 未初始化引用)。
+   *
+   * 边界(任务卡写明,留档):
+   * ① 重启成本:DSH 重启后子组件行重新装载 → 目录空 → 需手动点刷新一次。
+   *    用户已定案接受,并要求面板给出可见提示。
+   * ② 多实例共享同一个 as-one.db 时,实例 A 卸载渠道会删掉实例 B 正在用的目录。
+   *    本轮按任务卡接受(单实例为主),代码注释写明,不引入实例隔离机制。
+   * ③ 路由侧:删库 + registry 重投影后,`listEndpoints` 对该渠道天然为空
+   *    (缺 real_model 即 return []),叠加 repo 的渠道门禁,关闭渠道不可能取到号。
+   */
+  const purgeChannelCatalog = (provider: string): number => {
+    const removed = db.realModel.deleteByProvider(provider);
+    syncRegistry();
+    return removed;
   };
 
   // 3. 凭据库(表后端;credential 表是唯一真源)。
@@ -868,6 +914,11 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
     /** 渠道开关判定(只认 DSH 子组件 live 值;见 `channelEnabledOf`)。 */
     isChannelEnabled: channelEnabledOf,
     setChannelLive,
+    /**
+     * 清空渠道模型目录(行卸载时由 channel-row-factory 调用;apply 不调用,
+     * 不自动联网刷新 —— 见 `purgeChannelCatalog` 的边界注释)。
+     */
+    purgeChannelCatalog,
     getSetting: (key: string) => settingOf(db, key),
     secretPresence,
     subagentCapOf: (provider, model) => {

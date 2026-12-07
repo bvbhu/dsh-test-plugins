@@ -227,6 +227,65 @@ describe("setupAsOne", () => {
     second.dispose();
   });
 
+  it("purgeChannelCatalog 删库后立刻同步内存注册表(别家 provider 不受影响)", async () => {
+    const dir = makeTmpDir();
+    const dbPath = join(dir, "as-one.db");
+
+    // 两个 provider:purge 一个,另一个必须原样保留(用户 2026-12-07 定案:
+    // 只删 real_model 该 provider 行,provider 行与凭据保留)。
+    const seed = openDatabase(dbPath);
+    for (const [id, base] of [
+      ["stub", "http://127.0.0.1:9"],
+      ["other", "http://127.0.0.1:9"],
+    ] as const) {
+      seed.provider.insert({ id, base_url: base, protocol: "openai", env_prefix: null });
+      seed.realModel.set({
+        provider: id,
+        model: `m-${id}`,
+        name: null,
+        supports_vision: 0,
+        max_input_tokens: null,
+        max_output_tokens: null,
+        hidden: 0,
+        concurrency: 1,
+      });
+      seed.credential.set({
+        provider: id,
+        username: `u-${id}`,
+        secret: "sk-dummy-not-real",
+        refresh_secret: null,
+        expires_at: null,
+        raw_json: null,
+      });
+    }
+    seed.close();
+
+    const rt = await setupAsOne({ dbPath, env: {} });
+
+    // purge 前:两个模型的目录都在注册表里
+    expect(rt.registry.getRealModel("stub", "m-stub")).toBeDefined();
+    expect(rt.registry.getRealModel("other", "m-other")).toBeDefined();
+
+    // 行卸载清空 stub 的目录(2026-12-07 用户定案)
+    expect(rt.purgeChannelCatalog("stub")).toBe(1);
+
+    // ⚠️ 关键断言:registry 必须**立刻**同步 —— 只删库不重投影的话,
+    // 本次进程内 stub 的模型仍然「可用」(路由/调度照旧取号),等于开关没关。
+    // (getRealModel 缺行返回 null,不是 undefined。)
+    expect(rt.registry.getRealModel("stub", "m-stub")).toBeNull();
+    // 别家 provider 的模型不受影响
+    expect(rt.registry.getRealModel("other", "m-other")).toBeDefined();
+
+    // provider 行与凭据保留(重开子组件不用重填 CK)
+    expect(rt.db.provider.get("stub")).toBeDefined();
+    expect(rt.db.credential.listByProvider("stub")).toHaveLength(1);
+
+    // 幂等:再清一次返回 0,仍不抛
+    expect(rt.purgeChannelCatalog("stub")).toBe(0);
+
+    rt.dispose();
+  });
+
   it("重路由设置来自 setting 表(默认空 → 不重路由)", async () => {
     const dir = makeTmpDir();
     const rt = await setupAsOne({ dbPath: join(dir, "as-one.db"), env: {} });

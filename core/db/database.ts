@@ -144,6 +144,15 @@ export interface AsOneDatabase {
 			row: Partial<RealModelRow> & Pick<RealModelRow, "provider" | "model">,
 		): void;
 		delete(provider: string, model: string): void;
+		/**
+		 * 删除该 provider 的**全部** real_model 行,返回删除的行数(无行时返回 0,不抛)。
+		 *
+		 * 用途:渠道子组件行卸载时清空该渠道的模型目录(用户 2026-12-07 定案:
+		 * 「渠道子组件关闭时删除其模型目录,保留 provider 与凭据」)。与
+		 * `provider.delete` 的级联不同:这里**不删 provider 行**,provider 与
+		 * credential 保留,credential 表本就不按 provider 级联。
+		 */
+		deleteByProvider(provider: string): number;
 	};
 
 	// ---- logical_model ---------------------------------------------
@@ -547,6 +556,12 @@ export function openDatabase(target: string | ":memory:"): AsOneDatabase {
 			},
 			delete(provider, model) {
 				deleteRow("real_model", "provider = ? AND model = ?", [provider, model]);
+			},
+			deleteByProvider(provider) {
+				const res = handle()
+					.prepare("DELETE FROM real_model WHERE provider = ?")
+					.run(provider);
+				return Number(res.changes);
 			},
 		},
 

@@ -15,6 +15,8 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "@as-one/core/src/db/database.js";
+import { ProviderRegistry } from "@as-one/core/src/config/providers.js";
+import { AppSchedulerRepo } from "../src/repo.js";
 import { setupAsOne } from "../src/setup.js";
 
 function makeTmpDir(): string {
@@ -173,5 +175,78 @@ describe("渠道开关 = DSH 子组件(2026-12-06 定案)", () => {
     expect(a.db.setting.get("channel.enabled.qoder")).toBeUndefined();
     a.dispose();
     b.dispose();
+  });
+
+  // 2026-12-07 用户定案:渠道子组件关闭时清空其模型目录(real_model 该 provider 行)。
+  // 路由侧由 repo 的渠道门禁兜底 —— 目录删了 + isChannelEnabled 关闭,双保险后
+  // 关闭渠道不可能取到号(边界 ③ 的代码注释与本用例互为印证)。
+  it("渠道关闭 / 目录清空后,repo 端点链为空(路由门禁)", async () => {
+    const dbPath = join(makeTmpDir(), "as-one.db");
+    seedChannel(dbPath, "qoder");
+
+    const rt = await setupAsOne({ dbPath, env: {} });
+    const registry = ProviderRegistry.fromSnapshot({
+      providers: new Map([
+        ["qoder", { id: "qoder", baseUrl: "http://127.0.0.1:9", protocol: "openai", envPrefix: null }],
+      ]),
+      realModels: new Map([
+        [
+          "qoder/m1",
+          {
+            provider: "qoder",
+            model: "m1",
+            name: "m1",
+            supportsVision: false,
+            maxInputTokens: null,
+            maxOutputTokens: null,
+            hidden: false,
+            concurrency: 1,
+          },
+        ],
+      ]),
+      accounts: new Map([
+        ["qoder/u1", { credentialRef: "qoder/u1", enabled: true, cooldownOverrideMinutes: null, sessionPinTtlSeconds: null }],
+      ]),
+      logicalModels: new Map([
+        ["lg1", { name: "lg1", strategy: "due-first", members: [{ provider: "qoder", model: "m1" }] }],
+      ]),
+      schedulerRules: [],
+    });
+    const envOn = {
+      hasSecret: () => true,
+      isAccountEnabled: () => true,
+      isChannelEnabled: () => true,
+      quotaSnapshot: () => null,
+    };
+    const repoOn = new AppSchedulerRepo(rt.db, registry, envOn);
+    expect(repoOn.endpointChain("lg1")).toHaveLength(1);
+
+    // ① 渠道门禁:isChannelEnabled=false → 端点链空(目录还在也取不到号)。
+    const repoOff = new AppSchedulerRepo(rt.db, registry, {
+      ...envOn,
+      isChannelEnabled: () => false,
+    });
+    expect(repoOff.endpointChain("lg1")).toEqual([]);
+
+    // ② 目录清空(行卸载 → purgeChannelCatalog 的效果)+ registry 重投影:
+    //    真实系统里 setup.ts 的 syncRegistry 会同步删掉内存索引。
+    expect(rt.db.realModel.deleteByProvider("qoder")).toBe(1);
+    expect(rt.db.realModel.listByProvider("qoder")).toHaveLength(0);
+    // provider 行与凭据保留(渠道重开不用重填 CK)。
+    expect(rt.db.provider.get("qoder")).toBeDefined();
+    const registryPurged = ProviderRegistry.fromSnapshot({
+      providers: new Map([
+        ["qoder", { id: "qoder", baseUrl: "http://127.0.0.1:9", protocol: "openai", envPrefix: null }],
+      ]),
+      realModels: new Map(),
+      accounts: new Map([
+        ["qoder/u1", { credentialRef: "qoder/u1", enabled: true, cooldownOverrideMinutes: null, sessionPinTtlSeconds: null }],
+      ]),
+      logicalModels: new Map(),
+      schedulerRules: [],
+    });
+    const repoPurged = new AppSchedulerRepo(rt.db, registryPurged, envOn);
+    expect(repoPurged.endpointChain("lg1")).toEqual([]);
+    rt.dispose();
   });
 });

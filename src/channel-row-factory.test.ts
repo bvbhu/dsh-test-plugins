@@ -16,11 +16,17 @@ import { defineChannelRow, type ChannelRowConfig } from "../src/channel-row-fact
 import type { AsOneChannelService } from "../src/channel-service.js";
 
 /** 假宿主 ctx:只实现工厂真正用到的那三个成员。 */
-function fakeCtx(options: { dbSet?: ReturnType<typeof vi.fn>; setChannelLive: ReturnType<typeof vi.fn> }) {
+function fakeCtx(options: {
+  dbSet?: ReturnType<typeof vi.fn>;
+  setChannelLive: ReturnType<typeof vi.fn>;
+  purgeChannelCatalog?: ReturnType<typeof vi.fn>;
+}) {
   const provided = new Map<string, unknown>();
   const disposers: Array<() => void> = [];
   const runtime = {
     setChannelLive: options.setChannelLive,
+    // 2026-12-07 定案:行卸载时清空渠道模型目录(apply 不调)。
+    purgeChannelCatalog: options.purgeChannelCatalog ?? vi.fn(),
     // 旧实现会往这里写镜像;留着它才能证明「一次都没被调用」。
     db: { setting: { set: options.dbSet ?? vi.fn() } },
   };
@@ -77,19 +83,26 @@ describe("defineChannelRow(渠道子组件行工厂)", () => {
     expect(dbSet).not.toHaveBeenCalled();
   });
 
-  it("行卸载时注销 live 源(行未装载 = 该渠道关闭)", () => {
+  it("行卸载时注销 live 源并清空渠道目录(行未装载 = 该渠道关闭)", () => {
     const setChannelLive = vi.fn();
-    const fake = fakeCtx({ setChannelLive });
+    const purgeChannelCatalog = vi.fn();
+    const fake = fakeCtx({ setChannelLive, purgeChannelCatalog });
     const row = defineChannelRow("trae", "Trae");
     row.apply(fake.ctx, { enabled: { get: () => true } } as unknown as ChannelRowConfig);
 
     // 工厂注册了一个 ctx.effect 的 disposer(交给 cordis 在行卸载时调用)。
     expect(fake.disposers).toHaveLength(1);
+    // apply(装载/开)不自动联网刷新目录 —— 清空只发生在卸载。
+    expect(purgeChannelCatalog).not.toHaveBeenCalled();
+
     setChannelLive.mockClear();
     fake.disposers[0]!();
 
     // 传 undefined = 注销(不是传 false:false 是「行在、开关关」,语义不同)。
     expect(setChannelLive).toHaveBeenCalledWith("trae", undefined);
+    // 2026-12-07 定案:卸载时清空该渠道的模型目录(provider/credential 不动)。
+    expect(purgeChannelCatalog).toHaveBeenCalledTimes(1);
+    expect(purgeChannelCatalog.mock.calls[0]?.[0]).toBe("trae");
   });
 
   it("六个渠道行名与 patch 行一致(改名会静默丢掉开关)", () => {

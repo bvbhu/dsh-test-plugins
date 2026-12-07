@@ -364,6 +364,14 @@ export default function ChannelPage({ provider }: ChannelPageProps): React.JSX.E
               ⚠️ 2026-10-31:保存按钮删掉了(用户定案「能实时保存则删除所有页面的保存
               按钮」),勾选/改名/改窗口都在 blur 或回车时直接落库。 */}
           <article className="chan-card">
+            {/* 2026-12-07 用户定案:渠道子组件关闭时,其模型目录随行卸载清空
+                (apply 不自动联网刷新)。目录空时给可见提示,引导点「刷新模型列表」
+                重新拉取 —— 否则用户只会看到一个空表,不知道发生了什么。 */}
+            {page.models.length === 0 ? (
+              <p className="chan-hint warn-line">
+                模型目录为空 —— 子组件关闭时目录会清空，点上方「刷新模型列表」重新拉取
+              </p>
+            ) : null}
             <ModelTable
               rows={draft}
               disabled={saving}
