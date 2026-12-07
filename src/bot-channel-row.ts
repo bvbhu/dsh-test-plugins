@@ -145,6 +145,18 @@ const RECONNECT_BASE_MS = 500;
 const RECONNECT_MAX_MS = 30_000;
 /** 发 API 调用（access_token / 发送消息）超时（ms）。 */
 const SEND_TIMEOUT_MS = 10_000;
+/**
+ * 媒体上传 fetch 超时（ms）——与渲染超时分开配置(用户 2026-12-07 定案)。
+ * 长图渲染实测 ~435ms(编码占 95%),渲染上限给宽松值;真正卡 10s 的是
+ * base64 上传 QQ 的 fetch,单独一个常量,改一个不动另一个。
+ */
+const RENDER_TIMEOUT_MS = 30_000;
+const UPLOAD_TIMEOUT_MS = 10_000;
+/**
+ * 上传失败降档重试一次的放宽超时(ms):首次超时后用更宽松的预算重试一次,
+ * 仍超时才判「发送失败」(用户 2026-12-07 定案)。
+ */
+const UPLOAD_RETRY_TIMEOUT_MS = 20_000;
 /** 网关未 ready 时 warn 一次（同旧语义）。 */
 const SOCKET_OPEN = 1; // ws.OPEN
 /** 本地「见过」目标缓存上限（LRU 淘汰）。 */
@@ -282,6 +294,11 @@ async function fetchJson(
   } catch {
     throw new Error(`QQ 官方机器人：响应不是 JSON（HTTP ${res.status}）`);
   }
+}
+
+/** 超时错误识别（AbortSignal.timeout 的 DOMException named TimeoutError）。 */
+function isTimeoutError(err: unknown): boolean {
+  return err instanceof Error && (err as Error).name === "TimeoutError";
 }
 
 // ---------------------------------------------------------------------------
@@ -1926,7 +1943,11 @@ export function apply(ctx: Context): void {
               // 用户 2026-12-03 08:34 定案：全部大声失败，四类错误文案含真实原因。
               const reason = err instanceof Error ? err.message : String(err);
               ctx.logger?.warn?.("[as-one] /总结 失败:", reason);
-              const unavailable = reason.includes("缺少依赖")
+              // 用户 2026-12-07 定案：TimeoutError(上传 fetch 超时)归「发送失败」——
+              // 它发生在渲染完成之后,此前被 catch-all 误归「渲染失败」,误导排查。
+              const unavailable = isTimeoutError(err)
+                ? `❌ 会话总结图片发送失败：${reason}`
+                : reason.includes("缺少依赖")
                 ? `❌ 会话总结图片渲染不可用：${reason}`
                 : reason.includes("未找到可用中文字体") ||
                     reason.includes("字体注册失败") ||
@@ -2157,17 +2178,37 @@ export function apply(ctx: Context): void {
         };
         const name = fileName ?? (kind === "image" ? "image.png" : "file.bin");
         const base64 = Buffer.from(bytes).toString("base64");
-        const uploaded = await fetchJson(uploadMediaUrl(target), {
-          method: "POST",
-          headers: auth,
-          body: JSON.stringify(uploadMediaByBinaryBody(name, QQBOT_FILE_TYPE[kind], base64)),
-        });
+        // 上传 fetch 超时(用户 2026-12-07 定案):首次 UPLOAD_TIMEOUT_MS,
+        // 超时降档重试一次(UPLOAD_RETRY_TIMEOUT_MS),仍超时才抛 —— 上面的
+        // catch-all 会把 TimeoutError 归为「发送失败」而不是「渲染失败」。
+        const attemptUpload = async (timeoutMs: number): Promise<unknown> =>
+          fetchJson(
+            uploadMediaUrl(target),
+            {
+              method: "POST",
+              headers: auth,
+              body: JSON.stringify(uploadMediaByBinaryBody(name, QQBOT_FILE_TYPE[kind], base64)),
+            },
+            timeoutMs,
+          );
+        let uploaded: unknown;
+        try {
+          uploaded = await attemptUpload(UPLOAD_TIMEOUT_MS);
+        } catch (err) {
+          if (!isTimeoutError(err)) throw err;
+          ctx.logger?.warn?.("[as-one] QQ 媒体上传首次超时,降档重试一次");
+          uploaded = await attemptUpload(UPLOAD_RETRY_TIMEOUT_MS);
+        }
         const { fileInfo } = parseUploadResponse(uploaded);
-        const resp = await fetchJson(sendUrl(target), {
-          method: "POST",
-          headers: auth,
-          body: JSON.stringify(sendMediaBody(fileInfo)),
-        });
+        const resp = await fetchJson(
+          sendUrl(target),
+          {
+            method: "POST",
+            headers: auth,
+            body: JSON.stringify(sendMediaBody(fileInfo)),
+          },
+          UPLOAD_TIMEOUT_MS,
+        );
         parseSendResponse(resp);
         const messageId = parseSentMessageId(resp);
         if (messageId !== undefined) rememberSent(messageId);

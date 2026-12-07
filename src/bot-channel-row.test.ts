@@ -1181,6 +1181,64 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 			pagesSpy.mockRestore();
 		}
 	});
+
+	// 用户 2026-12-07 定案:上传 fetch 首次超时 → 降档重试一次(放宽超时)后成功。
+	// 注意:这里**不**替换 sendImage —— 要走真实 sendMediaFromBytes 上传链路,
+	// 才能观察到 fetch 的两次调用与降档重试 warn。
+	it("/总结 上传首次超时 → 降档重试一次后图片照发", async () => {
+		const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+		const readSession = vi.fn(async () => ({ events: SUMMARY_EVENTS }));
+		const f = await summaryReady({ sessionQuery: { readSession } });
+		rememberLastNoticeForTest("private:" + OPEN_USER, "session-1");
+		const pagesSpy = vi
+			.spyOn(await import("./md-image.js"), "renderMarkdownPages")
+			.mockResolvedValue([png]);
+		const timeoutErr = Object.assign(new Error("The operation was aborted"), { name: "TimeoutError" });
+		const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
+		let uploadCalls = 0;
+		fetchMock.mockImplementation(async (url: string) => {
+			if (String(url).includes("/files")) {
+				uploadCalls += 1;
+				if (uploadCalls === 1) throw timeoutErr; // 首次上传超时
+				return { ok: true, status: 200, text: async () => JSON.stringify({ file_info: "fi-1" }) };
+			}
+			return { ok: true, status: 200, text: async () => JSON.stringify({ id: "sent-1" }) };
+		});
+		try {
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/总结", author: { user_openid: OPEN_USER } } });
+			// 降档重试:上传 fetch 恰好两次(首次超时 + 重试成功),随后发送成功。
+			await vi.waitFor(() => expect(uploadCalls).toBe(2));
+			await vi.waitFor(() => expect(f.sent.some((s) => s.text.includes("❌"))).toBe(false));
+			expect(f.warns.some((w) => w.includes("降档重试"))).toBe(true);
+			f.dispose();
+		} finally {
+			pagesSpy.mockRestore();
+		}
+	});
+
+	// 用户 2026-12-07 定案:TimeoutError 归「发送失败」而不是被 catch-all 误归
+	// 「渲染失败」——超时发生在渲染完成之后。
+	it("/总结 上传超时且重试仍超时 → 回「发送失败」而不是「渲染失败」", async () => {
+		const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+		const readSession = vi.fn(async () => ({ events: SUMMARY_EVENTS }));
+		const f = await summaryReady({ sessionQuery: { readSession } });
+		rememberLastNoticeForTest("private:" + OPEN_USER, "session-1");
+		const pagesSpy = vi
+			.spyOn(await import("./md-image.js"), "renderMarkdownPages")
+			.mockResolvedValue([png]);
+		const timeoutErr = Object.assign(new Error("The operation was aborted"), { name: "TimeoutError" });
+		vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(timeoutErr)));
+		try {
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/总结", author: { user_openid: OPEN_USER } } });
+			await vi.waitFor(() =>
+				expect(f.sent.some((s) => s.text.includes("会话总结图片发送失败"))).toBe(true),
+			);
+			expect(f.sent.every((s) => !s.text.includes("渲染失败"))).toBe(true);
+			f.dispose();
+		} finally {
+			pagesSpy.mockRestore();
+		}
+	});
 });
 
 // ---------------------------------------------------------------------------

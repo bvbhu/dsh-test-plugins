@@ -570,6 +570,45 @@ describe("标题去重（用户 m21120）", () => {
     expect(titleHits).toHaveLength(1);
     expect(fillTexts.some((t) => t.includes("正文第一行"))).toBe(true);
   });
+
+  // 用户 2026-12-07 定案:长图 PNG 编码走压缩档(@napi-rs/canvas 原生
+  // PngEncodeOptions)——编码占渲染 95%,level 6+全 filter 要 410ms。
+  it("PNG 编码传压缩档参数(level 1 + filters=None)", async () => {
+    const encodeOptions: unknown[] = [];
+    await renderMarkdownPages("# 压缩档", { width: 760, maxHeight: 3600 }, {
+      importers: {
+        canvas: async () => ({
+          createCanvas: () => ({
+            width: 1,
+            height: 1,
+            getContext: () => ({
+              font: "",
+              fillStyle: "",
+              strokeStyle: "",
+              textBaseline: "",
+              fillText: () => {},
+              fillRect: () => {},
+              beginPath: () => {},
+              moveTo: () => {},
+              lineTo: () => {},
+              stroke: () => {},
+              measureText: () => ({ width: 0 }),
+            }),
+            toBuffer: (_kind: string, options?: unknown) => {
+              encodeOptions.push(options);
+              return fakePng;
+            },
+          }),
+          GlobalFonts: { registerFromPath: () => "AsOneCjk", families: [{ family: "AsOneCjk" }] },
+        }),
+        marked: async () => ({
+          lexer: () => [{ type: "heading", depth: 1, text: "压缩档", raw: "# 压缩档", tokens: [{ type: "text", text: "压缩档" }] }],
+        }),
+      },
+      resolveFont: () => ({ path: "C:\\fake\\f.ttf", family: "AsOneCjk" }),
+    });
+    expect(encodeOptions).toEqual([{ compressionLevel: 1, filters: 0x08 }]);
+  });
 });
 
 describe("大声失败（用户 2026-12-03 08:34 定案）", () => {

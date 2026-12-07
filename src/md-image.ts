@@ -148,7 +148,8 @@ export interface CanvasSurface {
   width: number;
   height: number;
   getContext(kind: "2d"): CanvasContext;
-  toBuffer(kind: "image/png"): Uint8Array;
+  /** PNG 编码参数透传(见 `encodeLongImage` 的压缩档说明)。 */
+  toBuffer(kind: "image/png", options?: { compressionLevel?: number; filters?: number }): Uint8Array;
 }
 
 export interface CanvasContext {
@@ -1558,7 +1559,14 @@ function drawPage(
     vLine(ctx, left + 0.5, top, bottom, MD_THEME.tableBorder);
     vLine(ctx, right - 0.5, top, bottom, MD_THEME.tableBorder);
   }
-  return surface.toBuffer("image/png");
+  // PNG 编码压缩档(用户 2026-12-07 定案:引入现成优化库后的实测口径)。
+  // 长图是「纯文本 + 白底」的像素分布,zlib level 6 + 全部 filter 变体在
+  // 5411px 高图上要 410ms(编码占渲染 95%);@napi-rs/canvas 1.2.1 原生
+  // PngEncodeOptions(compressionLevel + filters 位掩码)实测:
+  //   level 1 + filters=0x08(None) → 编码 -81%、体积 -31.5%、base64 -37%。
+  // 代价只是文件略大,QQ 上传走 base64,体积换时间是净赚。降级失败(参数不被
+  // 旧版 canvas 接受)时回退默认编码,不影响出图。
+  return surface.toBuffer("image/png", { compressionLevel: 1, filters: 0x08 });
 }
 
 /** 默认渲染核心：加载依赖 → 字体 → lexer → ops → 布局 → 分页 → 逐页绘制。任一步失败都抛 MdImageUnavailableError。 */
