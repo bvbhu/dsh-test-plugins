@@ -84,7 +84,6 @@ export function defineChannelRow(provider: string, label: string): ChannelRowDef
       | {
           runtime?: {
             setChannelLive?: (provider: string, live: unknown) => void;
-            purgeChannelCatalog?: (provider: string) => number;
           };
         }
       | undefined;
@@ -92,17 +91,15 @@ export function defineChannelRow(provider: string, label: string): ChannelRowDef
 
     // ③ 行卸载 = 该渠道关闭(2026-12-06 定案):注销 live 源,而不是留下一个
     //    悬空 getter 继续读已销毁行的 config(那样「关掉子组件」不会真关)。
+    //    ⚠️ 2026-12-07 修正定案:卸载**不再**删模型目录 —— 目录按组件状态屏蔽
+    //    (setup 的 maskedSnapshot,live 注销后重投影即摘掉该渠道目录;库行保留,
+    //    渠道重开立刻恢复)。删库会让 DSH 正常退出也清空目录,重启后全得手动
+    //    刷新,用户明确否掉了这条路。
     ctx.effect(
       () => () => {
         core?.runtime?.setChannelLive?.(provider, undefined);
-        // 2026-12-07 用户定案:行卸载时同时清空该渠道的模型目录(real_model 该
-        // provider 行,保留 provider 行与凭据 —— 重开子组件不用重填 CK)。apply
-        // (装载/开)不自动联网刷新目录,目录空时面板会提示「目录为空,点刷新」。
-        // purge 幂等(没有行返回 0 不抛);多实例共享库的代价见 setup.ts 的
-        // purgeChannelCatalog 边界注释。
-        core?.runtime?.purgeChannelCatalog?.(provider);
       },
-      `@bvbhu/as-one/channel-${provider}: live 注销 + 目录清空`,
+      `@bvbhu/as-one/channel-${provider}: live 注销`,
     );
   };
 

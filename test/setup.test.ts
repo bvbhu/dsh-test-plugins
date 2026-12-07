@@ -233,6 +233,8 @@ describe("setupAsOne", () => {
 
     // 两个 provider:purge 一个,另一个必须原样保留(用户 2026-12-07 定案:
     // 只删 real_model 该 provider 行,provider 行与凭据保留)。
+    // ⚠️ 2026-12-07 修正定案后这是**手动**入口(渠道关闭主路径已改为 maskedSnapshot
+    // 屏蔽,不删库),用例钉住的是「手动删库也要同步 registry」这条不变量。
     const seed = openDatabase(dbPath);
     for (const [id, base] of [
       ["stub", "http://127.0.0.1:9"],
@@ -266,7 +268,8 @@ describe("setupAsOne", () => {
     expect(rt.registry.getRealModel("stub", "m-stub")).toBeDefined();
     expect(rt.registry.getRealModel("other", "m-other")).toBeDefined();
 
-    // 行卸载清空 stub 的目录(2026-12-07 用户定案)
+    // 手动清空 stub 的目录(2026-12-07 修正定案:主路径是「按组件状态屏蔽」,
+    // 本用例钉的是手动删库入口 —— 真删后 registry 必须立刻同步)。
     expect(rt.purgeChannelCatalog("stub")).toBe(1);
 
     // ⚠️ 关键断言:registry 必须**立刻**同步 —— 只删库不重投影的话,
@@ -282,6 +285,67 @@ describe("setupAsOne", () => {
 
     // 幂等:再清一次返回 0,仍不抛
     expect(rt.purgeChannelCatalog("stub")).toBe(0);
+
+    rt.dispose();
+  });
+
+  it("渠道关闭时按组件状态屏蔽:registry 摘掉该渠道目录,DB 行保留、重开即恢复", async () => {
+    const dir = makeTmpDir();
+    const dbPath = join(dir, "as-one.db");
+
+    // stub 不是六个渠道之一(不受开关管辖,恒启用)→ 用它当「非渠道 provider」
+    // 的对照;qoder 是渠道(有 channel-qoder 行,受 live 开关管辖)。
+    const seed = openDatabase(dbPath);
+    for (const [id, base] of [
+      ["qoder", "http://127.0.0.1:9"],
+      ["stub", "http://127.0.0.1:9"],
+    ] as const) {
+      seed.provider.insert({ id, base_url: base, protocol: "openai", env_prefix: null });
+      seed.realModel.set({
+        provider: id,
+        model: `m-${id}`,
+        name: null,
+        supports_vision: 0,
+        max_input_tokens: null,
+        max_output_tokens: null,
+        hidden: 0,
+        concurrency: 1,
+      });
+      seed.credential.set({
+        provider: id,
+        username: `u-${id}`,
+        secret: "sk-dummy-not-real",
+        refresh_secret: null,
+        expires_at: null,
+        raw_json: null,
+      });
+    }
+    seed.close();
+
+    const rt = await setupAsOne({ dbPath, env: {} });
+
+    // 初始:两个渠道的目录都在注册表(setup 时行未装载?—— setupAsOne 不登记
+    // live 源,渠道行由 DSH 装载时才 setChannelLive;这里先手动登记 qoder 开启)。
+    rt.setChannelLive("qoder", () => true);
+    expect(rt.registry.getRealModel("qoder", "m-qoder")).toBeDefined();
+    expect(rt.registry.getRealModel("stub", "m-stub")).toBeDefined();
+
+    // ① 渠道关闭(行卸载 → setChannelLive(undefined)):registry 重投影摘掉
+    //    qoder 的 real_model;DB 行**保留**(屏蔽不是删库)。
+    rt.setChannelLive("qoder", undefined);
+    expect(rt.registry.getRealModel("qoder", "m-qoder")).toBeNull();
+    expect(rt.db.realModel.listByProvider("qoder")).toHaveLength(1);
+    // 非渠道 provider 的模型不受影响(白名单外一律不动)。
+    expect(rt.registry.getRealModel("stub", "m-stub")).toBeDefined();
+
+    // ② 重开:setChannelLive 恢复 → registry 重投影 → 模型立刻回来(免重启)。
+    rt.setChannelLive("qoder", () => true);
+    expect(rt.registry.getRealModel("qoder", "m-qoder")).toBeDefined();
+
+    // ③ 再关:可逆、无残留。
+    rt.setChannelLive("qoder", undefined);
+    expect(rt.registry.getRealModel("qoder", "m-qoder")).toBeNull();
+    expect(rt.db.realModel.listByProvider("qoder")).toHaveLength(1);
 
     rt.dispose();
   });

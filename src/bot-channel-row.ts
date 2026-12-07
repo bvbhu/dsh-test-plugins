@@ -1236,6 +1236,62 @@ export function apply(ctx: Context): void {
         }
       };
       /**
+       * 从「引用消息」定位会话（task-66 用户 2026-12-03 21:59 定案 B 方案；
+       * 2026-12-07 扩展：/追问 复用同一套）。
+       *
+       * 为什么抽出来共用而不是各写一套：/总结 与 /追问 的引用定位口径必须**逐字一致**
+       * ——「引用的不是会话完成通知」「只找到同名的子代理会话」「匹配到 N 个同名会话」
+       * 这些报错文案一旦分叉，用户从 /追问 得到「X 错误」、从 /总结 得到「Y 错误」，
+       * 排查时只能靠记忆区分两条指令；抽成一处后改口径只改这里。
+       *
+       * 判别口径（与 /总结 完全一致）：`quotedText` **undefined = 没引用**，**"" = 有引用
+       * 但没解析出正文** —— 两者必须区分开（别用 quotedText === "" 兼表两义）。
+       *
+       * 返回：`{ sessionId }` 定位成功；`{ errorText }` 沿用 /总结 的既有报错文案
+       * （调用方回执后 return true，**不回落绑定会话** —— 让失败可诊断）。
+       */
+      const resolveSessionIdFromQuote = (
+        frame: AsOneBotFrame,
+        route: { kind: "private" | "group"; id: string },
+      ): { sessionId: string } | { errorText: string } => {
+        if (typeof frame.quotedText !== "string") {
+          return { errorText: "⚠️ 请引用某条「会话完成」通知，或直接用 /总结 <sessionId>" };
+        }
+        const quotedText = String(frame.quotedText).trim();
+        if (quotedText === "") {
+          return { errorText: "⚠️ 识别到引用但没解析出正文，请把这条反馈给开发者" };
+        }
+        const title = sessionTitleFromQuote(quotedText);
+        if (title === "") {
+          return { errorText: `⚠️ 引用的不是会话完成通知：读到「${clipQuoteText(quotedText)}」` };
+        }
+        const hits = searchSessions(title, process.env);
+        // 用户 m20800 实证：三个会话同标题，hits[0] 落在子代理上。
+        // 不改 searchSessions 语义（别处也在用），只在引用定位处按 projcache 的
+        // rows.subagent.val.identity 排除子代理会话（实测 335 条里 334 条一致）。
+        const candidates = hits.filter((h) => !isSubagentSession(h.id));
+        const exact = candidates.filter((h) => h.title.trim().toLowerCase() === title.toLowerCase());
+        if (exact.length === 0) {
+          const subagentTitles = hits.filter((h) => h.title.trim().toLowerCase() === title.toLowerCase());
+          return {
+            errorText:
+              subagentTitles.length > 0
+                ? `⚠️ 只找到同名的子代理会话，请用完整 session id 指定：${clipQuoteText(quotedText)}`
+                : `⚠️ 引用文本没定位到会话：读到「${clipQuoteText(quotedText)}」，匹配到 ${hits.length} 条`,
+          };
+        }
+        if (exact.length > 1) {
+          // 去掉子代理后仍多条：绝不替用户猜第一条。
+          return {
+            errorText: `⚠️ 引用文本匹配到 ${exact.length} 个同名会话，请用完整 session id 指定：${exact
+              .slice(0, 5)
+              .map((h) => h.id)
+              .join("、")}`,
+          };
+        }
+        return { sessionId: exact[0]!.id };
+      };
+      /**
        * `/列表` 按钮卡片（task-102 B 项，用户 m25000 定案；task-108 用户 m27000 再定案；
        * task-115 用户 m21117 三次定案）。
        *
@@ -1740,23 +1796,35 @@ export function apply(ctx: Context): void {
         // 用户 2026-12-05 定案：id 后跟正文也合法 —— 那句话立即作为追问内容转发，
         // 本条消息自身即完成一次追问，**不进入「等下一条」模式**；只有 id 后什么都没有
         // 才保留原一次性模式。两种回执分开，用户一眼能看出是哪一种。
+        // 2026-12-07 用户定案（任务卡B）：不带参数时也接受「引用一条会话完成通知」
+        // 定位会话 —— 复用 /总结 的同一套解析（见 resolveSessionIdFromQuote），
+        // **不新增「回落最近完成通知」的第 3 级**（无参无引用仍是原一次性追问模式）。
         if (cmd.kind === "deliver") {
           if (ownerOpenId() === "" || !isOwner(actorId)) {
             commandReply(route, "⛔ 仅主人可操作");
             return true;
           }
-          const target = cmd.sessionRef.trim();
-          if (target === "" || !exactSessionId(target)) {
+          const rest = cmd.rest ?? "";
+          let target = cmd.sessionRef.trim();
+          if (target === "") {
+            // 无参：引用了「✅ 会话完成：…」通知 → 按引用定位会话（与 /总结 同口径）。
+            const resolved = resolveSessionIdFromQuote(frame, route);
+            if ("errorText" in resolved) {
+              commandReply(route, resolved.errorText);
+              return true;
+            }
+            target = resolved.sessionId;
+          } else if (!exactSessionId(target)) {
             commandReply(route, "⚠️ 未找到该完整 session id");
             return true;
           }
-          const rest = cmd.rest ?? "";
           if (rest !== "") {
             // 立即追问：复用宿主投递函数，不调用 enterDeliverMode（id 后内容即本条消息正文）。
             deliverToSession(target, rest, frame);
           } else {
             enterDeliverMode(routeKey, target);
-            commandReply(route, `📮 下一条消息将追问「${sessionLabelOf(target)}」（只转发，结果不自动回）`);
+            const viaLabel = cmd.sessionRef.trim() === "" ? "（引用）" : "";
+            commandReply(route, `📮 下一条消息将追问「${sessionLabelOf(target)}」${viaLabel}（只转发，结果不自动回）`);
           }
           return true;
         }
@@ -1815,44 +1883,12 @@ export function apply(ctx: Context): void {
           } else if (typeof frame.quotedText === "string") {
             // 注意判别方式：quotedText **undefined = 没引用**，**"" = 有引用但
             // 没解析出正文** —— 两者必须区分开（别用 quotedText === "" 兼表两义）。
-            const quotedText = String(frame.quotedText).trim();
-            if (quotedText === "") {
-              commandReply(route, "⚠️ 识别到引用但没解析出正文，请把这条反馈给开发者");
+            const resolved = resolveSessionIdFromQuote(frame, route);
+            if ("errorText" in resolved) {
+              commandReply(route, resolved.errorText);
               return true;
             }
-            const title = sessionTitleFromQuote(quotedText);
-            if (title === "") {
-              commandReply(route, `⚠️ 引用的不是会话完成通知：读到「${clipQuoteText(quotedText)}」`);
-              return true;
-            }
-            const hits = searchSessions(title, process.env);
-            // 用户 m20800 实证：三个会话同标题，hits[0] 落在子代理上。
-            // 不改 searchSessions 语义（别处也在用），只在引用定位处按 projcache 的
-            // rows.subagent.val.identity 排除子代理会话（实测 335 条里 334 条一致）。
-            const candidates = hits.filter((h) => !isSubagentSession(h.id));
-            const exact = candidates.filter((h) => h.title.trim().toLowerCase() === title.toLowerCase());
-            if (exact.length === 0) {
-              const subagentTitles = hits.filter((h) => h.title.trim().toLowerCase() === title.toLowerCase());
-              commandReply(
-                route,
-                subagentTitles.length > 0
-                  ? `⚠️ 只找到同名的子代理会话，请用完整 session id 指定：${clipQuoteText(quotedText)}`
-                  : `⚠️ 引用文本没定位到会话：读到「${clipQuoteText(quotedText)}」，匹配到 ${hits.length} 条`,
-              );
-              return true;
-            }
-            if (exact.length > 1) {
-              // 去掉子代理后仍多条：绝不替用户猜第一条。
-              commandReply(
-                route,
-                `⚠️ 引用文本匹配到 ${exact.length} 个同名会话，请用完整 session id 指定：${exact
-                  .slice(0, 5)
-                  .map((h) => h.id)
-                  .join("、")}`,
-              );
-              return true;
-            }
-            sessionId = exact[0]!.id;
+            sessionId = resolved.sessionId;
           } else {
             // ③ 无引用 → 最近一条完成通知对应的会话（用户 m21119：id > 引用 > 最近完成 > 提示）。
             // 这个 id 由 bot-notify 行在发出通知时直接写入，是**内部可信来源**，

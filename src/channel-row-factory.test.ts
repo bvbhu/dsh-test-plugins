@@ -25,7 +25,8 @@ function fakeCtx(options: {
   const disposers: Array<() => void> = [];
   const runtime = {
     setChannelLive: options.setChannelLive,
-    // 2026-12-07 定案:行卸载时清空渠道模型目录(apply 不调)。
+    // 2026-12-07 修正定案:行卸载**不再**调 purgeChannelCatalog —— 留这个 spy
+    // 只是为了断言「一次都没被调用」。
     purgeChannelCatalog: options.purgeChannelCatalog ?? vi.fn(),
     // 旧实现会往这里写镜像;留着它才能证明「一次都没被调用」。
     db: { setting: { set: options.dbSet ?? vi.fn() } },
@@ -83,7 +84,7 @@ describe("defineChannelRow(渠道子组件行工厂)", () => {
     expect(dbSet).not.toHaveBeenCalled();
   });
 
-  it("行卸载时注销 live 源并清空渠道目录(行未装载 = 该渠道关闭)", () => {
+  it("行卸载时只注销 live 源、**不再**清空渠道目录(2026-12-07 修正定案)", () => {
     const setChannelLive = vi.fn();
     const purgeChannelCatalog = vi.fn();
     const fake = fakeCtx({ setChannelLive, purgeChannelCatalog });
@@ -92,7 +93,8 @@ describe("defineChannelRow(渠道子组件行工厂)", () => {
 
     // 工厂注册了一个 ctx.effect 的 disposer(交给 cordis 在行卸载时调用)。
     expect(fake.disposers).toHaveLength(1);
-    // apply(装载/开)不自动联网刷新目录 —— 清空只发生在卸载。
+    // 2026-12-07 修正定案:目录按组件状态**屏蔽**(setup 的 maskedSnapshot),
+    // 卸载不再触发改库 —— 库行保留,渠道重开立刻恢复。
     expect(purgeChannelCatalog).not.toHaveBeenCalled();
 
     setChannelLive.mockClear();
@@ -100,9 +102,8 @@ describe("defineChannelRow(渠道子组件行工厂)", () => {
 
     // 传 undefined = 注销(不是传 false:false 是「行在、开关关」,语义不同)。
     expect(setChannelLive).toHaveBeenCalledWith("trae", undefined);
-    // 2026-12-07 定案:卸载时清空该渠道的模型目录(provider/credential 不动)。
-    expect(purgeChannelCatalog).toHaveBeenCalledTimes(1);
-    expect(purgeChannelCatalog.mock.calls[0]?.[0]).toBe("trae");
+    // 删目录那一步必须消失:删库会让 DSH 正常退出也清空目录,重启后全得手动刷新。
+    expect(purgeChannelCatalog).not.toHaveBeenCalled();
   });
 
   it("六个渠道行名与 patch 行一致(改名会静默丢掉开关)", () => {

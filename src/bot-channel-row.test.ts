@@ -2142,12 +2142,52 @@ describe("task-102 B/C：/列表 会话列表与 /追问", () => {
 		}
 	});
 
-	it("/追问 未知 session id → 报错且不进入追问模式（下一条消息照常进 LLM）", async () => {
+	it("/追问 无参且引用了完成通知 → 定位会话进入追问模式（回执带「（引用）」）", async () => {
+		resetReplyStateForTest();
+		const uuid = "8cdfd4d8-9ca1-43a7-9be7-f1fa1cf24e0f";
+		const steered: unknown[] = [];
+		const { f, restore } = await quoteReady([{ id: uuid, title: "甲" }], {
+			extraServices: {
+				agents: {
+					get: (id: string) =>
+						id === uuid ? { steer: (m: unknown) => steered.push(m) } : undefined,
+				},
+			},
+		});
+		try {
+			f.sock.message({
+				op: 0,
+				t: "C2C_MESSAGE_CREATE",
+				s: 2,
+				d: {
+					content: "/追问",
+					author: { user_openid: OPEN_USER },
+					msg_elements: [{ message_type: 103, msg_elements: [{ message_type: 0, content: "✅ 会话完成：甲" }] }],
+				},
+			});
+			await vi.waitFor(() => expect(f.sent.length).toBe(1));
+			expect(f.sent[0]!.text).toContain("下一条消息将追问");
+			expect(f.sent[0]!.text).toContain("甲");
+			expect(f.sent[0]!.text).toContain("（引用）");
+			// 下一条普通消息被追问模式吃掉，真进了目标会话。
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "帮我看看", author: { user_openid: OPEN_USER } } });
+			await vi.waitFor(() => expect(steered).toHaveLength(1));
+			expect(JSON.stringify(steered[0])).toContain("帮我看看");
+			expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(0);
+		} finally {
+			f.dispose();
+			restore();
+			resetReplyStateForTest();
+		}
+	});
+
+	it("/追问 无参无引用 → 沿用 /总结 的提示（不回落、不进入追问模式）", async () => {
+		resetReplyStateForTest();
 		const { f, restore } = await quoteReady([{ id: "session-a", title: "甲" }]);
 		try {
-			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/追问 nope", author: { user_openid: OPEN_USER } } });
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/追问", author: { user_openid: OPEN_USER } } });
 			await vi.waitFor(() => expect(f.sent.length).toBe(1));
-			expect(f.sent[0]!.text).toContain("未找到该完整 session id");
+			expect(f.sent[0]!.text).toContain("请引用某条「会话完成」通知，或直接用 /总结 <sessionId>");
 			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "普通聊天", author: { user_openid: OPEN_USER } } });
 			await vi.waitFor(() =>
 				expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(1),
@@ -2155,6 +2195,90 @@ describe("task-102 B/C：/列表 会话列表与 /追问", () => {
 		} finally {
 			f.dispose();
 			restore();
+			resetReplyStateForTest();
+		}
+	});
+
+	it("/追问 引用普通聊天 → 沿用 /总结 的报错文案（不进入追问模式，下一条照常进 LLM）", async () => {
+		resetReplyStateForTest();
+		const { f, restore } = await quoteReady([{ id: "session-a", title: "甲" }]);
+		try {
+			f.sock.message({
+				op: 0,
+				t: "C2C_MESSAGE_CREATE",
+				s: 2,
+				d: {
+					content: "/追问",
+					author: { user_openid: OPEN_USER },
+					msg_elements: [{ message_type: 103, msg_elements: [{ message_type: 0, content: "随便聊聊今天天气" }] }],
+				},
+			});
+			await vi.waitFor(() =>
+				expect(f.sent.some((s) => s.text.includes("引用的不是会话完成通知：读到「随便聊聊今天天气」"))).toBe(true),
+			);
+			// 关键：没进入追问模式 —— 下一条普通消息照常进 LLM。
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "普通聊天", author: { user_openid: OPEN_USER } } });
+			await vi.waitFor(() =>
+				expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(1),
+			);
+		} finally {
+			f.dispose();
+			restore();
+			resetReplyStateForTest();
+		}
+	});
+
+	it("/追问 引用但没解析出正文（quotedText 空串）→ 报错且不进入追问模式", async () => {
+		resetReplyStateForTest();
+		const { f, restore } = await quoteReady([{ id: "session-a", title: "甲" }]);
+		try {
+			f.sock.message({
+				op: 0,
+				t: "C2C_MESSAGE_CREATE",
+				s: 2,
+				d: {
+					content: "/追问",
+					author: { user_openid: OPEN_USER },
+					msg_elements: [{ message_type: 103 }], // 引用了，但没正文
+				},
+			});
+			await vi.waitFor(() =>
+				expect(f.sent.some((s) => s.text.includes("识别到引用但没解析出正文，请把这条反馈给开发者"))).toBe(true),
+			);
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "普通聊天", author: { user_openid: OPEN_USER } } });
+			await vi.waitFor(() =>
+				expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(1),
+			);
+		} finally {
+			f.dispose();
+			restore();
+			resetReplyStateForTest();
+		}
+	});
+
+	// 引用字段在群/私聊两种帧上都会出现，但 /追问 的权限口径不变：群聊仍被拦
+	// （「仅限私聊使用」），引用不影响放行 —— 与群指令拦截口径一致。
+	it("/追问 在群聊帧上仍被拦（引用字段不影响权限）", async () => {
+		resetReplyStateForTest();
+		const { f, restore } = await quoteReady([{ id: "8cdfd4d8-9ca1-43a7-9be7-f1fa1cf24e0f", title: "甲" }]);
+		try {
+			f.sock.message({
+				op: 0,
+				t: "GROUP_AT_MESSAGE_CREATE",
+				s: 2,
+				d: {
+					content: "/追问",
+					author: { user_openid: OPEN_USER },
+					group_openid: "GROUP1",
+					message_scene: { ext: ["msg_idx=GROUP_REFIDX=="] },
+				},
+			});
+			await vi.waitFor(() => expect(f.sent.length).toBe(1));
+			expect(f.sent[0]!.text).toContain("仅限私聊使用");
+		} finally {
+			f.dispose();
+			restore();
+			resetReplyStateForTest();
 		}
 	});
 

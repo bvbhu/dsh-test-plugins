@@ -45,7 +45,7 @@ function modelView(model: string, callable?: boolean): ModelView {
   } as ModelView;
 }
 
-function setup(entries: CatalogEntry[], views: ModelView[]) {
+function setup(entries: CatalogEntry[], views: ModelView[], channelEnabled: () => boolean = () => true) {
   const ctx = {
     db: {
       setting: { get: () => null, set: () => undefined },
@@ -59,6 +59,9 @@ function setup(entries: CatalogEntry[], views: ModelView[]) {
       getAccount: () => null,
       listAccounts: () => [],
     },
+    // 2026-12-07 屏蔽定案:渠道未装载/关闭 → mergedChannelModels 返回空(库行保留,
+    // 重开即恢复)。ctx 上没有这个口(旧宿主/部分测试)时按启用处理,行为不变。
+    isChannelEnabled: channelEnabled,
     secretPresence: new Map<string, boolean>(),
     vault: { list: async () => [] },
     scheduler: { invalidate: () => undefined },
@@ -100,5 +103,12 @@ describe("mergedChannelModels:callable 取采集层真值", () => {
     const row = domain.mergedChannelModels("trae").find((m) => m.name === "K2");
     expect(row).toBeDefined();
     expect(row!.callable).toBe(true);
+  });
+
+  // 2026-12-07 屏蔽定案:渠道未装载/关闭时 mergedChannelModels 返回空 —— 库行保留,
+  // 子组件重新打开(setChannelLive 恢复)后重投影即恢复,不需要刷新页面。
+  it("渠道关闭 → mergedChannelModels 返回空(按组件状态屏蔽,库行保留)", () => {
+    const { domain } = setup([entry("K2", true)], [modelView("K2")], () => false);
+    expect(domain.mergedChannelModels("trae")).toEqual([]);
   });
 });

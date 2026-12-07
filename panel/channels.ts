@@ -938,6 +938,11 @@ export function createChannelsDomain(
    *   否则表单绑定空值、placeholder 显示上游值,保存后库里永远是 null。
    */
   const mergedChannelModels = (pid: string): CatalogModel[] => {
+    // 2026-12-07 屏蔽定案:渠道未装载/关闭时,模型目录整体返回空 —— 库行保留,
+    // 子组件重新打开(setChannelLive 恢复)后重投影即恢复,不需要刷新页面。
+    // 判据与 registry 屏蔽同源(ctx.isChannelEnabled → live 值;行未装载 = 关闭)。
+    // ctx 上没有这个口(旧宿主/部分测试)时按启用处理,保持既有行为。
+    if (ctx.isChannelEnabled && !ctx.isChannelEnabled(pid)) return [];
     const withKey = accountsWithKeySync(pid);
     const accountsCount = withKey.length;
     const usableCount = withKey.filter((a) => a.hasKey).length;

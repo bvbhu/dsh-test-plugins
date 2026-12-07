@@ -21,7 +21,7 @@ import type { AsOneDatabase } from "@as-one/core/src/db/database.js";
 // 生产打开点改走「共享句柄 + 引用计数」(用户 2026-12-06 定案,方案 B):
 // 行重载时 dispose 只是 release 一次引用,不会把还有在飞请求在用的库关掉。
 import { acquireDatabase } from "@as-one/core/src/db/shared.js";
-import { ProviderRegistry } from "@as-one/core/src/config/providers.js";
+import { ProviderRegistry, type RegistrySnapshot } from "@as-one/core/src/config/providers.js";
 import { defaultConcurrencyOf } from "@as-one/core/src/config/concurrency-defaults.js";
 import { CredentialVault } from "@as-one/core/src/config/credentials.js";
 import { DbCredentialBackend } from "@as-one/core/src/db/credential-backend.js";
@@ -134,20 +134,20 @@ export interface AsOneRuntime {
   /** live 源登记口:渠道行 apply 时注册 getter(行 → core 单向,R1 合规)。 */
   setChannelLive(provider: string, live: unknown): void;
   /**
-   * 行卸载时清空该渠道的模型目录(2026-12-07 用户定案):删 `real_model` 该
-   * provider 的行,**保留** provider 行与凭据(渠道重开不用重填 CK)。
+   * 手动清空该渠道的模型目录(2026-12-07 用户定案「按组件状态屏蔽」的**手动**入口):
+   * 删 `real_model` 该 provider 的行,**保留** provider 行与凭据。
    *
-   * 渠道开关(上面)与目录清空(这里)分开两个方法:开关是**判定**语义(每次现读
-   * live 值),清空是**一次性动作**(只在行卸载时发生),混在一个名字里会让调用方
-   * 分不清「问一句」还是「做一件事」。
+   * ⚠️ 2026-12-07 修正定案:渠道关闭的**主路径**是 maskedSnapshot 按 live 状态屏蔽
+   * (不删库、重开即恢复),行卸载 disposer **不再**调用本方法 —— 本方法只在
+   * 面板/运维明确要「真删」时用。开关是**判定**语义(每次现读 live 值),删库是
+   * **一次性动作**,分开两个方法让调用方分清「问一句」还是「做一件事」。
    *
-   * 三条边界(与实现处注释一致):
-   * - 渠道**重新装载**(apply)不自动联网刷新目录 —— 目录空时面板给可见提示,
-   *   用户点「刷新模型列表」才重拉(重启后需手动点一次,用户已定案接受);
-   * - 多实例共享同一份库时,任一行卸载都会清空目录(目录本身就是全局共享的,
-   *   本轮接受该代价,不为隔离引入机制);
+   * 边界(与实现处注释一致):
+   * - 删库后渠道重开,目录就是空的,需手动「刷新模型列表」重拉(与屏蔽不同);
+   * - 多实例共享同一份库时,任一边删都会清空目录(屏蔽则各按自己的 live 状态
+   *   判定,互不影响 —— 这是选屏蔽不选删库的原因);
    * - 路由侧由 repo 的渠道门禁兜底(`#rowsFor` 缺 real_model / 渠道关即空),
-   *   清空后不可能取到号。
+   *   删库后不可能取到号。
    */
   purgeChannelCatalog(provider: string): number;
   /** `setting` 表只读口(面板设置页 / 重路由共用;每次现读)。 */
@@ -530,23 +530,32 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
   const setChannelLive = (provider: string, live: unknown): void => {
     if (live === null || live === undefined) {
       channelLive.delete(provider);
+      // 注销 = 该渠道关闭 → 必须重投影注册表,否则内存索引还留着它的模型,
+      // 「关掉子组件」只关了判据没关目录(2026-12-07 屏蔽定案的关键时序)。
+      syncRegistry();
       return;
     }
     // 形状一:直接给 getter 函数 `() => boolean`。
     if (typeof live === "function") {
       channelLive.set(provider, live as () => boolean);
+      syncRegistry();
       return;
     }
     const source = live as { enabled?: unknown };
     // 形状二:`{ enabled: () => boolean }`(最老的调用形状,保留兼容)。
     if (typeof source.enabled === "function") {
       channelLive.set(provider, source.enabled as () => boolean);
+      syncRegistry();
       return;
     }
     // 形状三(生产真身):`{ get enabled(): boolean }` —— 每次访问即当前 Volatile 值。
     // 必须注册一个**每次现读**的包装:取一次快照会让设置页拨动后永远读到装配时
     // 那一刻的值(免重启语义直接失效)。
     channelLive.set(provider, () => Boolean(source.enabled));
+    // 设置页拨动 enabled 不会重新 apply 行(getter 每次现读),所以 live map 的
+    // 值没变 —— 但 syncRegistry 重投影后 maskedSnapshot 会按**当前** live 值
+    // 重新判定,开/关即时生效。
+    syncRegistry();
   };
   /** 受子组件开关管辖的渠道(其余 provider 没有行,不归开关管)。 */
   const channelGoverned = new Set(CHANNEL_ROWS.map((row) => row.provider));
@@ -569,14 +578,42 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
       return false;
     }
   };
+  /**
+   * 构造注册表快照,并**按渠道 live 状态屏蔽关闭渠道的 real_model 行**
+   * (2026-12-07 用户定案:「根据组件状态屏蔽模型」—— 不删库,只在内存索引里
+   * 摘掉)。判据统一走 `channelEnabledOf`,白名单是六个 channel-* 行
+   * (channelGoverned);非渠道 provider(openrouter / maas / stub …)一律不动。
+   *
+   * 为什么不删库:卸载即删会连带 DSH 正常退出(也走 disposer)把六个渠道目录
+   * 清空,重启后用户得手动逐个刷新;屏蔽可逆、无副作用,库行原样保留。
+   *
+   * 逻辑模型成员不摘:`#rowsFor` 缺 real_model 即返回空,端点自然消失;
+   * 逻辑模型行本身仍是用户自己建的清单项,留着才能在渠道重开后立刻恢复。
+   */
+  const maskedSnapshot = (): RegistrySnapshot => {
+    const { snapshot } = snapshotFromDb(db);
+    // RegistrySnapshot.realModels 是 ReadonlyMap —— 摘行要复制一份**可写**的 Map 再删,
+    // 不能原地改(类型上也禁止)。`new Map(readonlyMap)` 推断出的就是可写 Map,直接在它上面 delete。
+    const closed = [...channelGoverned].filter((provider) => !channelEnabledOf(provider));
+    if (closed.length === 0) return snapshot;
+    const realModels = new Map(snapshot.realModels);
+    for (const provider of closed) {
+      for (const key of [...realModels.keys()]) {
+        if (key.startsWith(`${provider}/`)) realModels.delete(key);
+      }
+    }
+    snapshot.realModels = realModels;
+    return snapshot;
+  };
+
   // 2. 注册表 = 数据库在内存里的索引(provider / real_model / logical_model /
   //    scheduler.rules 全部来自表;JSON 已退化为导入/导出格式)。
-  const registry = ProviderRegistry.fromSnapshot(snapshotFromDb(db).snapshot);
+  const registry = ProviderRegistry.fromSnapshot(maskedSnapshot());
 
   /** 把库里的最新状态重新投影进注册表(面板写库之后调用,索引即时对齐)。 */
   const syncRegistry = (): void => {
     try {
-      registry.refreshFromSnapshot(snapshotFromDb(db).snapshot);
+      registry.refreshFromSnapshot(maskedSnapshot());
     } catch (err) {
       // 投影失败不阻断写路径:注册表停留在旧快照,scheduler.invalidate 仍会重读 db。
       console.error("[as-one] registry reprojection failed:", err);
@@ -587,25 +624,23 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
    * 清空某渠道的模型目录(real_model 该 provider 行)—— 用户 2026-12-07 定案:
    * 「渠道子组件关闭时删除其模型目录,保留 provider 与凭据」。
    *
-   * 只在**行卸载**(子组件被关掉)时由 channel-row-factory 的 disposer 调用,
-   * apply(装载/开)时**不**自动联网刷新 —— 目录空了用户点面板的「刷新模型列表」
-   * 再拉(面板会提示「目录为空,点刷新」)。幂等:没有行也返回 0 不抛。
+   * ⚠️ 2026-12-07 修正定案:主路径已改为**按组件状态屏蔽**(见 maskedSnapshot),
+   * 本函数**不再**由行卸载 disposer 调用 —— 卸载只注销 live 源,目录留在库里,
+   * 渠道重开后模型立刻恢复。本函数保留为面板/运维的**手动**入口(真删库,
+   * 与屏蔽不同:删了之后重开渠道目录就是空的,得重新拉取)。
    *
-   * ⚠️ **必须同步内存注册表**:registry 是库快照的内存索引,`getRealModel` /
-   * `listRealModels` 走它。只删库不重投影的话,本次进程内该渠道的模型仍然
-   * 「可用」—— 开关关了等于没关,直到下次 syncRegistry 才消失。syncRegistry
-   * 内部吞错(投影失败只记日志),不会把删库动作变成抛错。
+   * 幂等:没有行也返回 0 不抛。删完必须 syncRegistry 重投影,否则本次进程内
+   * registry 还留着该渠道模型(开关关了等于没关);syncRegistry 内部吞错,
+   * 不会把删库动作变成抛错。
    *
    * 放在 registry / syncRegistry 定义**之后**(const 不提升,放前面会踩到
    * 未初始化引用)。
    *
-   * 边界(任务卡写明,留档):
-   * ① 重启成本:DSH 重启后子组件行重新装载 → 目录空 → 需手动点刷新一次。
-   *    用户已定案接受,并要求面板给出可见提示。
-   * ② 多实例共享同一个 as-one.db 时,实例 A 卸载渠道会删掉实例 B 正在用的目录。
-   *    本轮按任务卡接受(单实例为主),代码注释写明,不引入实例隔离机制。
-   * ③ 路由侧:删库 + registry 重投影后,`listEndpoints` 对该渠道天然为空
-   *    (缺 real_model 即 return []),叠加 repo 的渠道门禁,关闭渠道不可能取到号。
+   * 边界(留档):
+   * ① 多实例共享同一个 as-one.db 时,实例 A 手动清空会删掉实例 B 正在用的目录
+   *    (屏蔽则各按自己的 live 状态判定,互不影响 —— 这是选屏蔽不选删库的原因)。
+   * ② 路由侧:删库 + registry 重投影后,该渠道端点天然为空(缺 real_model 即
+   *    return []),叠加 repo 的渠道门禁,不可能取到号。
    */
   const purgeChannelCatalog = (provider: string): number => {
     const removed = db.realModel.deleteByProvider(provider);
@@ -915,8 +950,9 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
     isChannelEnabled: channelEnabledOf,
     setChannelLive,
     /**
-     * 清空渠道模型目录(行卸载时由 channel-row-factory 调用;apply 不调用,
-     * 不自动联网刷新 —— 见 `purgeChannelCatalog` 的边界注释)。
+     * 手动清空渠道模型目录(真删库,运维/面板入口)—— 2026-12-07 修正定案后
+     * **不再**由行卸载调用:卸载只注销 live 源,目录改走 maskedSnapshot 屏蔽。
+     * 详见 purgeChannelCatalog 的边界注释。
      */
     purgeChannelCatalog,
     getSetting: (key: string) => settingOf(db, key),
