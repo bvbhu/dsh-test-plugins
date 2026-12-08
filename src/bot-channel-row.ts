@@ -312,6 +312,30 @@ function isTimeoutError(err: unknown): boolean {
   return err instanceof Error && (err as Error).name === "TimeoutError";
 }
 
+/**
+ * 传输层可重试失败判定（用户 2026-12-09 定案）：`/总结` 图片报「渲染失败：
+ * fetch failed」的根因 —— undici 传输层失败（休眠唤醒首个连接 / 瞬时
+ * ECONNRESET / DNS 抖动）被 catch-all 误归「渲染失败」，且上传段只对
+ * TimeoutError 重试，传输层失败直接上抛。
+ *
+ * 范围：TimeoutError；TypeError("fetch failed")；errno ∈
+ * ECONNRESET/ECONNREFUSED/EPIPE/ENOTFOUND/EAI_AGAIN/ETIMEDOUT；
+ * undici 错误码前缀 UND_ERR_（cause 或自身 code）。
+ */
+function isTransientNetworkError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as Error & { code?: string; cause?: unknown };
+  if (typeof e.name === "string" && e.name === "TimeoutError") return true;
+  if (typeof e.name === "string" && e.name === "TypeError" && typeof e.message === "string" && e.message.includes("fetch failed")) return true;
+  const codes = [e.code, (e.cause as { code?: string } | undefined)?.code];
+  for (const code of codes) {
+    if (typeof code !== "string") continue;
+    if (["ECONNRESET", "ECONNREFUSED", "EPIPE", "ENOTFOUND", "EAI_AGAIN", "ETIMEDOUT"].includes(code)) return true;
+    if (code.startsWith("UND_ERR_")) return true;
+  }
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // 入站图片附件下载（task-56 B 方案，用户 m17560）
 // 表情标签文本化（A 方案）在 protocol 层；贴纸若带腾讯 CDN 附件，这里下载落盘，
@@ -1959,8 +1983,11 @@ export function apply(ctx: Context): void {
               ctx.logger?.warn?.("[as-one] /总结 失败:", reason);
               // 用户 2026-12-07 定案：TimeoutError(上传 fetch 超时)归「发送失败」——
               // 它发生在渲染完成之后,此前被 catch-all 误归「渲染失败」,误导排查。
-              const unavailable = isTimeoutError(err)
-                ? `❌ 会话总结图片发送失败：${reason}`
+              // 2026-12-09 扩展：传输层失败(undici "fetch failed" / 网络 errno)同样归
+              // 「发送失败」并提示已重试 1 次 —— 它们与渲染无关(本地渲染 435ms、
+              // PNG ~1.7MB),误报「渲染失败」把排查方向带偏。
+              const unavailable = isTransientNetworkError(err)
+                ? `❌ 会话总结图片发送失败：${reason}（已重试 1 次）`
                 : reason.includes("缺少依赖")
                 ? `❌ 会话总结图片渲染不可用：${reason}`
                 : reason.includes("未找到可用中文字体") ||
@@ -2192,9 +2219,10 @@ export function apply(ctx: Context): void {
         };
         const name = fileName ?? (kind === "image" ? "image.png" : "file.bin");
         const base64 = Buffer.from(bytes).toString("base64");
-        // 上传 fetch 超时(用户 2026-12-07 定案):首次 UPLOAD_TIMEOUT_MS,
-        // 超时降档重试一次(UPLOAD_RETRY_TIMEOUT_MS),仍超时才抛 —— 上面的
-        // catch-all 会把 TimeoutError 归为「发送失败」而不是「渲染失败」。
+        // 上传 fetch 失败重试一次（用户 2026-12-07 超时定案 + 2026-12-09 传输层扩展）：
+        // 首次失败属可重试传输层错误（超时 / undici "fetch failed" / 网络 errno）→
+        // 短退避 400ms 后用放宽上限重试一次，仍失败才抛 —— 上面的 catch-all 会把它
+        // 归为「发送失败」而不是「渲染失败」。
         const attemptUpload = async (timeoutMs: number): Promise<unknown> =>
           fetchJson(
             uploadMediaUrl(target),
@@ -2209,8 +2237,12 @@ export function apply(ctx: Context): void {
         try {
           uploaded = await attemptUpload(UPLOAD_TIMEOUT_MS);
         } catch (err) {
-          if (!isTimeoutError(err)) throw err;
-          ctx.logger?.warn?.("[as-one] QQ 媒体上传首次超时,降档重试一次");
+          if (!isTransientNetworkError(err)) throw err;
+          ctx.logger?.warn?.(
+            "[as-one] QQ 媒体上传首次失败（传输层），400ms 后重试一次",
+            err,
+          );
+          await new Promise((resolve) => setTimeout(resolve, 400));
           uploaded = await attemptUpload(UPLOAD_RETRY_TIMEOUT_MS);
         }
         const { fileInfo } = parseUploadResponse(uploaded);

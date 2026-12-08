@@ -25,6 +25,32 @@ import type { BotBinding } from "./bot-bindings.js";
 import { renderMarkdownPages } from "./md-image.js";
 import { shouldRenderReplyImage } from "./reply-image.js";
 
+/**
+ * 传输层可重试失败判定（与 bot-channel-row.ts 的 isTransientNetworkError 同口径，
+ * 用户 2026-12-09 定案）。本模块是共享模块不能 import 行文件（arch R1 行间零互
+ * import），故在此内联一份纯函数；两处口径必须同步修改。
+ */
+function isTransientNetworkError(err: unknown): boolean {
+	if (!err || typeof err !== "object") return false;
+	const e = err as Error & { code?: string; cause?: unknown };
+	if (typeof e.name === "string" && e.name === "TimeoutError") return true;
+	if (
+		typeof e.name === "string" &&
+		e.name === "TypeError" &&
+		typeof e.message === "string" &&
+		e.message.includes("fetch failed")
+	) {
+		return true;
+	}
+	const codes = [e.code, (e.cause as { code?: string } | undefined)?.code];
+	for (const code of codes) {
+		if (typeof code !== "string") continue;
+		if (["ECONNRESET", "ECONNREFUSED", "EPIPE", "ENOTFOUND", "EAI_AGAIN", "ETIMEDOUT"].includes(code)) return true;
+		if (code.startsWith("UND_ERR_")) return true;
+	}
+	return false;
+}
+
 /** 工具/中继自投消息的认领前缀（防止自我投递刷新次数）。 */
 export const TOOL_RPC_PREFIX = "as-one-tool:";
 
@@ -143,17 +169,25 @@ export async function sendReply(sessionId: string, text: string): Promise<ReplyR
 				error: "❌ 回复发送失败：QQ 通道未提供 sendImage（bot-channel 行未就绪），请重启 DSH",
 			};
 		}
+		let rendered = false;
 		try {
 			// task-121（用户 m25732 选 C2 = 真 1.5x）：画布 1140×1.5，字号同步 ×1.5。
 			const pngs = await renderMarkdownPages(body, { width: 1140, maxHeight: 5400 });
 			if (pngs.length === 0) throw new Error("渲染结果为空");
+			rendered = true;
 			for (const png of pngs) await channel.sendImage(route, png);
 		} catch (err) {
 			logger?.warn?.(`[as-one] bot-reply 回复转图片失败 (${sessionId}):`, err);
 			const raw = err instanceof Error ? err.message : String(err);
-			// 错误文案必须 ≤300 字（QQ 单条上限），含真实原因 + 原文长度 + 「未发送」。
+			// 2026-12-09 定案：渲染已完成（rendered）之后 sendImage 的传输层失败
+			// （undici fetch failed / 超时等）与转图无关 → 归「发送失败」并提示已重试
+			// 一次（sendMediaFromBytes 内部已重试）。渲染阶段的错误仍归「转图失败」。
 			const reason = raw.length > 180 ? `${raw.slice(0, 180)}…` : raw;
-			return { ok: false, error: `❌ 回复转图片失败：${reason}（原文 ${body.length} 字，未发送，请重试或让模型精简）` };
+			const error =
+				rendered && isTransientNetworkError(err)
+					? `❌ 回复发送失败：${reason}（已重试 1 次）`
+					: `❌ 回复转图片失败：${reason}（原文 ${body.length} 字，未发送，请重试或让模型精简）`;
+			return { ok: false, error };
 		}
 	} else {
 		// 短纯文字直接走文本通道。≤REPLY_IMAGE_MIN_CHARS(200) 的文本不可能超过 3000 字，

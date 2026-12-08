@@ -221,6 +221,23 @@ describe("bot-reply 次数与路由限制", () => {
 		}
 	});
 
+	it("sendImage 传输层失败（fetch failed）→ 归「发送失败」，不报「转图失败」（用户 2026-12-09 定案）", async () => {
+		const dir = mkTmp();
+		writeBindings(dir, [{ route: `private:${PRIVATE_ID}`, session: "session-reply-netfail", mode: "chat" }]);
+		process.env.AS_ONE_HOME = dir;
+		const send = vi.fn(async () => {});
+		const sendImage = vi.fn(async () => {
+			throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } });
+		});
+		setReplyChannel({ send, sendImage });
+		const result = await sendReply("session-reply-netfail", "# 网络抖动测试");
+		expect(result.ok).toBe(false);
+		expect(result.error).toContain("❌ 回复发送失败");
+		expect(result.error).not.toContain("转图片失败");
+		expect(send).not.toHaveBeenCalled();
+		expect(wasDelivered("session-reply-netfail")).toBe(false);
+	});
+
 	it("空回复不渲染，走原有逻辑", async () => {
 		const dir = mkTmp();
 		writeBindings(dir, [{ route: `private:${PRIVATE_ID}`, session: "session-reply-empty", mode: "chat" }]);

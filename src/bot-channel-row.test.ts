@@ -1212,7 +1212,7 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 			// 降档重试:上传 fetch 恰好两次(首次超时 + 重试成功),随后发送成功。
 			await vi.waitFor(() => expect(uploadCalls).toBe(2));
 			await vi.waitFor(() => expect(f.sent.some((s) => s.text.includes("❌"))).toBe(false));
-			expect(f.warns.some((w) => w.includes("降档重试"))).toBe(true);
+			expect(f.warns.some((w) => w.includes("重试一次"))).toBe(true);
 			f.dispose();
 		} finally {
 			pagesSpy.mockRestore();
@@ -1236,6 +1236,67 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 			await vi.waitFor(() =>
 				expect(f.sent.some((s) => s.text.includes("会话总结图片发送失败"))).toBe(true),
 			);
+			expect(f.sent.every((s) => !s.text.includes("渲染失败"))).toBe(true);
+			f.dispose();
+		} finally {
+			pagesSpy.mockRestore();
+		}
+	});
+
+	// 用户 2026-12-09 定案：undici 传输层失败（fetch failed）首次 → 短退避重试
+	// 一次后成功（uploadCalls=2）—— 与超时同一条重试路径。
+	it("/总结 上传首次 fetch failed → 400ms 退避重试一次后图片照发", async () => {
+		const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+		const readSession = vi.fn(async () => ({ events: SUMMARY_EVENTS }));
+		const f = await summaryReady({ sessionQuery: { readSession } });
+		rememberLastNoticeForTest("private:" + OPEN_USER, "session-1");
+		const pagesSpy = vi
+			.spyOn(await import("./md-image.js"), "renderMarkdownPages")
+			.mockResolvedValue([png]);
+		const fetchErr = Object.assign(new TypeError("fetch failed"), {
+			cause: { code: "ECONNRESET" },
+		});
+		const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
+		let uploadCalls = 0;
+		fetchMock.mockImplementation(async (url: string) => {
+			if (String(url).includes("/files")) {
+				uploadCalls += 1;
+				if (uploadCalls === 1) throw fetchErr; // 首次传输层失败
+				return { ok: true, status: 200, text: async () => JSON.stringify({ file_info: "fi-1" }) };
+			}
+			return { ok: true, status: 200, text: async () => JSON.stringify({ id: "sent-1" }) };
+		});
+		try {
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/总结", author: { user_openid: OPEN_USER } } });
+			await vi.waitFor(() => expect(uploadCalls).toBe(2));
+			await vi.waitFor(() => expect(f.sent.some((s) => s.text.includes("❌"))).toBe(false));
+			expect(f.warns.some((w) => w.includes("400ms 后重试一次"))).toBe(true);
+			f.dispose();
+		} finally {
+			pagesSpy.mockRestore();
+		}
+	});
+
+	// 用户 2026-12-09 定案：传输层失败重试仍失败 → 归「发送失败」并提示已重试 1 次，
+	// 不再误报「渲染失败」（本地渲染 435ms、PNG ~1.7MB，与渲染无关）。
+	it("/总结 上传 fetch failed 且重试仍失败 → 回「发送失败（已重试 1 次）」而不是「渲染失败」", async () => {
+		const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+		const readSession = vi.fn(async () => ({ events: SUMMARY_EVENTS }));
+		const f = await summaryReady({ sessionQuery: { readSession } });
+		rememberLastNoticeForTest("private:" + OPEN_USER, "session-1");
+		const pagesSpy = vi
+			.spyOn(await import("./md-image.js"), "renderMarkdownPages")
+			.mockResolvedValue([png]);
+		const fetchErr = Object.assign(new TypeError("fetch failed"), {
+			cause: { code: "ECONNRESET" },
+		});
+		vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(fetchErr)));
+		try {
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/总结", author: { user_openid: OPEN_USER } } });
+			await vi.waitFor(() =>
+				expect(f.sent.some((s) => s.text.includes("会话总结图片发送失败"))).toBe(true),
+			);
+			expect(f.sent.some((s) => s.text.includes("已重试 1 次"))).toBe(true);
 			expect(f.sent.every((s) => !s.text.includes("渲染失败"))).toBe(true);
 			f.dispose();
 		} finally {
