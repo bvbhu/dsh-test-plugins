@@ -592,6 +592,16 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
     kind: "str",
     label: "聊天会话工作区",
   },
+  {
+    // 聊天会话默认模型（用户 2026-12-08 定案）：聊天模式自动建会话成功后设的模型，
+    // 值为 `provider/model`（与 subagent.default_model 同格式），留空 = 跟随
+    // DSH 默认模型。应用逻辑在 src/bot-chat-default-model.ts（compact-fix），
+    // 键名与语义不动；设置页只投影本键，不引入第二真源。
+    key: "bot.chat.default_model",
+    def: "",
+    kind: "str",
+    label: "聊天会话默认模型",
+  },
   // 图片留存（用户 2026-12-02 定案）：机器人收到图片下载到 ~/.as-one/media，
   // 两个维度各自独立、超出即删最早的：`bot.media.keep.count` 最多保留多少张
   // （0 = 不限），`bot.media.keep.days` 最多保留多少天（0 = 不限）。

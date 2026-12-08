@@ -810,6 +810,23 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     return botFiles.persona.map((file) => ({ value: file.name, label: file.name }));
   }
 
+  /** 聊天会话默认模型候选（用户 2026-12-08 定案）：逻辑模型成员的 provider/model，
+   *  去重排序。留空 = 跟随 DSH 默认模型；与 subagent.default_model 同格式，
+   *  应用逻辑由 src/bot-chat-default-model.ts 读取（compact-fix）。 */
+  function chatDefaultModelOptions(): Array<{ value: string; label: string }> {
+    const seen = new Set<string>();
+    const options: Array<{ value: string; label: string }> = [];
+    for (const group of logicalModels) {
+      for (const member of group.members) {
+        if (member.trim() === "" || seen.has(member)) continue;
+        seen.add(member);
+        options.push({ value: member, label: member });
+      }
+    }
+    options.sort((a, b) => a.value.localeCompare(b.value));
+    return options;
+  }
+
   /** bot 下拉行（str 键 + 固定候选 + 空选项）：设置页统一弹层，Bot 页白底。 */
   function botSelectRow(
     section: string,
@@ -2840,11 +2857,23 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                     {/* 聊天会话工作区（batch5 §D1）：键 bot.chat.workspace 是所有机器人的
                         聊天会话根目录；2026-12-06 用户定案 dshbot 直接在根目录建会话，
                         yunzai 无自动建会话功能，故不再分子目录。旧键 bot.mhy.workspace
-                        只在后端兼容读（新键非空优先），设置页不再投影。 */}
+                        只在后端兼容读（新键非空优先），设置页不再投影。
+                        2026-12-08 用户定案：同组加 bot.chat.default_model —— 自动建会话
+                        后设的默认模型（provider/model），留空 = 跟随 DSH 默认模型。 */}
                     <div className="card-subhead"><h3>聊天会话</h3></div>
                     <div className="kv-grid">
                       {botSpec("bot.chat.workspace") ? botField("bot.chat", botSpec("bot.chat.workspace")!) : null}
+                      {botSpec("bot.chat.default_model") ? (
+                        botSelectRow(
+                          "bot.chat",
+                          "bot.chat.default_model",
+                          "聊天会话默认模型",
+                          "（跟随 DSH 默认模型）",
+                          chatDefaultModelOptions(),
+                        )
+                      ) : null}
                     </div>
+                    <div className="hint">留空 = 跟随 DSH 默认模型；选了就对之后新建的聊天会话生效（已有会话不改）。</div>
                   </section>
                   {/* 图片缓存（用户 2026-12-02 定案）：bot.media.keep.count / bot.media.keep.days，
                       src/bot-channel-row.ts 的 pruneMediaDir 读取（compact-fix 落地）。

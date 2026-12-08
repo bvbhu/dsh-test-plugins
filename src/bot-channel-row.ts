@@ -21,7 +21,8 @@
  *   core-service.js，以及非行的实现模块 bot-ws-client.js / bot-qqbot-protocol.js /
  *   bot-relay.js（2026-12-08 用户截图：/追问 对空闲会话误报「没打开」——bot-relay
  *   是辅助模块不是「行」，本行 import 它的 ensureSessionAgent 复用 get→resume 口径，
- *   不违反 R1）。
+ *   不违反 R1）/ bot-ack-recall.js（2026-12-08 用户截图：收到回执会话结束/回复
+ *   送达即撤，bot-relay 与本行共享同一个撤回登记，均非「行」）。
  * - 断线指数退避自动重连，重连不 throw 出 effect。
  * - 凭据读 bot_setting 表 bot.channel.qqbot.appId / secret；缺失/空 → warn 一次后不连
  *   （不抛、不空转重连风暴）。
@@ -35,6 +36,12 @@ import type { Context } from "./context-types.js";
 import type { AsOneCoreService } from "./core-service.js";
 
 import { MiniWebSocket } from "./bot-ws-client.js";
+import {
+  ackRecallRouteKeysForTest,
+  clearAckRecall,
+  scheduleAckRecall,
+  setAckRecallLogger,
+} from "./bot-ack-recall.js";
 import { clipPanelText } from "./bot-qqbot-protocol.js";
 import { ensureSessionAgent } from "./bot-relay.js";
 import {
@@ -1585,8 +1592,13 @@ export function apply(ctx: Context): void {
         replyOwnerReceipt(`✅ 群绑定成功：${sessionLabelOf(picked.sessionId)}（群 ${groupTail}）`);
         return true;
       };
-      /** 回执 60 秒后撤回（task-102 H 项）。 */
+      /**
+       * 回执兜底撤回延时（2026-12-08 定案：只作兜底；回复送达/会话结束由
+       * bot-ack-recall.flushAckRecall 提前撤，60s 是「永远不 flush」时的保险）。
+       */
       const ACK_RECALL_DELAY_MS = 60_000;
+      // 撤回失败日志走本行 logger（bot-ack-recall 只认窄接口，不建立行↔行依赖）。
+      setAckRecallLogger(ctx.logger);
       /**
        * 直发一条文本并返回 messageId（被动回复优先）；未就绪/失败返回 undefined。
        *
@@ -1651,15 +1663,14 @@ export function apply(ctx: Context): void {
           return;
         }
         if (messageId === undefined) return; // 未就绪/无 id：发不出去或撤不回，直接放弃
-        const timer = setTimeout(() => {
-          void Promise.resolve()
-            .then(() => channel!.recall?.({ ...route }, messageId))
-            .catch((err: unknown) => {
-              // 撤回失败只 warn（官方撤回限 2 分钟，超时/已删都算正常）。
-              ctx.logger?.warn?.("[as-one] 「收到」回执撤回失败:", err);
-            });
-        }, ACK_RECALL_DELAY_MS);
-        timer.unref?.();
+        // 2026-12-08 用户截图定案：登记到共享撤回模块，回复送达/会话结束由 relay
+        // 调 flushAckRecall 提前撤；这里的 60s 定时器只作兜底（旧内联 setTimeout 已删）。
+        scheduleAckRecall({
+          routeKey: inboundKeyOf(frame.messageType, route.id),
+          messageId,
+          delayMs: ACK_RECALL_DELAY_MS,
+          recall: (id) => channel!.recall?.({ ...route }, id),
+        });
       };
       /**
        * 一次性追问（task-102 C 项，用户 m25000 定案；task-115 用户 m21115 改名「投递」→「追问」）：
@@ -2825,6 +2836,8 @@ export function apply(ctx: Context): void {
         ready = false;
         // 行卸载：撤掉字体路径读取器，避免下次渲染还去读已 dispose 的 db。
         setMdFontPathsProvider(undefined);
+        // 2026-12-08：清掉本行登记的回执兜底定时器（不触发 recall，行已卸载）。
+        for (const key of ackRecallRouteKeysForTest()) clearAckRecall(key);
         stopHeartbeat();
         if (reconnectTimer !== null) clearTimeout(reconnectTimer);
         for (const [type, listener] of [

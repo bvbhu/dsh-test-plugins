@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { ackRecallRouteKeysForTest, resetAckRecallForTest, scheduleAckRecall } from "./bot-ack-recall.js";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createRelay, ensureSessionAgent, probeDeliverMessageOfSession, QUOTE_GUIDE, type RelayAgents, type RelayEvent } from "./bot-relay.js";
-import { resetReplyState, setReplyChannel, tryDeliver } from "./bot-reply.js";
+import { createRelay, ensureSessionAgent, QUOTE_GUIDE, type RelayAgents, type RelayEvent } from "./bot-relay.js";
+import { resetReplyState, setReplyChannel } from "./bot-reply.js";
 import * as mdImageModule from "./md-image.js";
 
 const temps: string[] = [];
@@ -17,14 +18,12 @@ function mkTmp(): string {
 afterEach(() => {
 	for (const dir of temps.splice(0)) rmSync(dir, { recursive: true, force: true });
 	resetReplyState();
+	resetAckRecallForTest();
+	vi.restoreAllMocks();
 });
 
 function writeBindings(dir: string, bindings: unknown[]): void {
-	writeFileSync(
-		join(dir, "bot-bindings.json"),
-		JSON.stringify({ bindings }, null, 2),
-		"utf8",
-	);
+	writeFileSync(join(dir, "bot-bindings.json"), JSON.stringify({ bindings }, null, 2), "utf8");
 }
 
 const SESSION = "session-relay-1";
@@ -38,40 +37,28 @@ function ev(e: unknown): RelayEvent {
 }
 
 function assistantText(text: string): RelayEvent {
-	return ev({
-		type: "assistant/message",
-		data: { message: { content: [{ type: "text", text }] } },
-	});
+	return ev({ type: "assistant/message", data: { message: { content: [{ type: "text", text }] } } });
 }
 
-function setup(
-	dir: string,
-	probeTools?: (sessionId: string) => boolean | undefined,
-	logger?: { warn?: (...args: unknown[]) => void },
-	agents?: RelayAgents,
-): {
+function setup(dir: string, opts: { renderError?: Error; warn?: (...args: unknown[]) => void } = {}): {
 	relay: ReturnType<typeof createRelay>;
 	sent: string[];
 	steered: string[];
 	warns: string[];
 	imgs: unknown[];
 } {
+	writeBindings(dir, [{ route: `private:${PRIVATE_ID}`, session: SESSION }]);
+	process.env.AS_ONE_HOME = dir;
 	const sent: string[] = [];
 	const steered: string[] = [];
 	const warns: string[] = [];
 	const imgs: unknown[] = [];
 	setReplyChannel({
-		send: async (_route, text) => {
-			sent.push(text);
-		},
-		// 用户 2026-12-03 09:24 定案：模型回复正文一律走 sendImage；这里补上图片通道，
-		// 否则 tryDeliver 会走「通道未提供 sendImage」大声失败分支（build-verify m12217 清理）。
-		sendImage: async (_route, png) => {
-			imgs.push(png);
-		},
+		send: async (_route, text) => { sent.push(text); },
+		sendImage: async (_route, png) => { imgs.push(png); },
 	});
-	// 渲染被 mock：这些用例只验证中继兜底/催复语义，不需要真实画布。
-	vi.spyOn(mdImageModule, "renderMarkdownPages").mockResolvedValue([PNG]);
+	if (opts.renderError) vi.spyOn(mdImageModule, "renderMarkdownPages").mockRejectedValue(opts.renderError);
+	else vi.spyOn(mdImageModule, "renderMarkdownPages").mockResolvedValue([PNG]);
 	const agent = {
 		steer: (message: unknown) => {
 			const text = (message as { content?: Array<{ text?: string }> })?.content?.[0]?.text ?? "";
@@ -79,242 +66,115 @@ function setup(
 		},
 	};
 	const relay = createRelay({
-		agents: agents ?? { get: () => agent },
+		agents: { get: () => agent },
 		channel: { send: async (_route, text) => { sent.push(text); } },
-		probeTools,
-		logger: logger ?? { warn: (...args: unknown[]) => { warns.push(String(args[0])); } },
+		logger: { warn: (...args: unknown[]) => { warns.push(String(args[0])); opts.warn?.(...args); } },
 	});
 	return { relay, sent, steered, warns, imgs };
 }
 
-function endTurn(relay: ReturnType<typeof createRelay>, sessionId: string): Promise<void> {
+function endTurn(relay: ReturnType<typeof createRelay>, sessionId: string, text?: string): void {
 	relay.onSessionEvent(sessionId, ev({ type: "turn/start" }));
-	relay.onSessionEvent(sessionId, assistantText("会话里的回复"));
+	relay.onSessionEvent(sessionId, assistantText(text ?? "会话里的回复"));
 	relay.onSessionEvent(sessionId, ev({ type: "turn/end", data: { reason: { kind: "completed" } } }));
-	// 催复指令走 ensureAgent().then（微任务+宏任务），等一拍再断言。
-	return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-describe("bot-relay 兜底与催复指令（m25000 删档位后唯一口径）", () => {
-	it("模型没调用工具就结束回合 → 兜底发会话输出，再投催复指令", async () => {
-		const dir = mkTmp();
-		writeBindings(dir, [
-			{ route: `private:${PRIVATE_ID}`, session: SESSION },
-		]);
-		process.env.AS_ONE_HOME = dir;
-		const { relay, sent, steered } = setup(dir);
+/** 等待 sendReply 的 async then 链跑完。 */
+const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 
-		const ok = await relay.deliver(SESSION, { kind: "private", id: PRIVATE_ID }, "你好");
-		expect(ok).toBe(true);
-		await endTurn(relay, SESSION);
-
-		expect(sent).toEqual(["会话里的回复"]);
-		// steered[0] 是投递本身，steered[1] 是催复指令
-		expect(steered).toHaveLength(2);
-		expect(steered[1]).toContain("deliver_message");
-	});
-
-	it("模型已调用工具 → 不回读会话输出，也不催复", async () => {
-		const dir = mkTmp();
-		writeBindings(dir, [
-			{ route: `private:${PRIVATE_ID}`, session: SESSION },
-		]);
-		process.env.AS_ONE_HOME = dir;
-		const { relay, sent, steered, imgs } = setup(dir);
-
-		const ok = await relay.deliver(SESSION, { kind: "private", id: PRIVATE_ID }, "你好");
-		expect(ok).toBe(true);
-		const delivered = await tryDeliver(SESSION, "# 工具直发的回复");
-		expect(delivered.ok).toBe(true);
-		// 工具直发正文带 Markdown → 判 image:true，走 sendImage，文本 send 不落字。
+describe("bot-relay turn/end 兜底（2026-12-08 工具删除后统一走 sendReply）", () => {
+	it("长文（>200 字）兜底 → 转图：sendImage 一次、文本 send 零调用", async () => {
+		const { relay, sent, imgs } = setup(mkTmp());
+		expect(await relay.deliver(SESSION, { kind: "private", id: PRIVATE_ID }, "你好")).toBe(true);
+		endTurn(relay, SESSION, "字".repeat(201));
+		await tick();
 		expect(imgs).toHaveLength(1);
 		expect(sent).toEqual([]);
-
-		await endTurn(relay, SESSION);
-
-		// 工具直发后：兜底跳过、催复跳过；steered 只有投递本身一条。
-		expect(imgs).toHaveLength(1);
-		expect(steered).toHaveLength(1);
 	});
 
-	it("探测到缺 deliver_message → 跳过催复，兜底发送作为终点", async () => {
-		const dir = mkTmp();
-		writeBindings(dir, [
-			{ route: `private:${PRIVATE_ID}`, session: SESSION },
-		]);
-		process.env.AS_ONE_HOME = dir;
-		const { relay, sent, steered, warns } = setup(dir, () => false);
+	it("含 Markdown 的短回复兜底 → 转图（sendReply 判据与工具时代一致）", async () => {
+		const { relay, sent, imgs } = setup(mkTmp());
+		await relay.deliver(SESSION, { kind: "private", id: PRIVATE_ID }, "你好");
+		endTurn(relay, SESSION, "# 标题\n要点");
+		await tick();
+		expect(imgs).toHaveLength(1);
+		expect(sent).toEqual([]);
+	});
 
-		const ok = await relay.deliver(SESSION, { kind: "private", id: PRIVATE_ID }, "你好");
-		expect(ok).toBe(true);
-		await endTurn(relay, SESSION);
+	it("短纯文字（≤200 字）兜底 → 走文本 send，sendImage 零调用", async () => {
+		const { relay, sent, imgs } = setup(mkTmp());
+		await relay.deliver(SESSION, { kind: "private", id: PRIVATE_ID }, "你好");
+		endTurn(relay, SESSION, "好的，马上处理");
+		await tick();
+		expect(sent).toEqual(["好的，马上处理"]);
+		expect(imgs).toHaveLength(0);
+	});
 
-		// 兜底发送仍在；模型没有 deliver_message，催复指令无意义 → 不投第二条 steer。
-		expect(sent).toEqual(["会话里的回复"]);
+	it("转图抛错 → warn 且原文不静默丢（走 sendReply 的错误文案路径）", async () => {
+		const { relay, sent, imgs, warns } = setup(mkTmp(), { renderError: new Error("缺少依赖 @napi-rs/canvas") });
+		await relay.deliver(SESSION, { kind: "private", id: PRIVATE_ID }, "你好");
+		endTurn(relay, SESSION, "# 渲染失败测试原文");
+		await tick();
+		// sendReply 的转图失败分支返回「未发送」错误，由 relay 侧 warn；
+		// 不静默丢消息 = 日志里能看到原始错误与会话 id。
+		expect(imgs).toHaveLength(0);
+		expect(sent).toEqual([]);
+		expect(warns.some((w) => w.includes("bot relay reply failed"))).toBe(true);
+		expect(warns.some((w) => w.includes(SESSION))).toBe(true);
+	});
+
+	it("错误/取消回合 → 不回传（send 与 sendImage 都不调用）", async () => {
+		for (const reason of [{ kind: "error" }, { kind: "cancelled" }]) {
+			const { relay, sent, imgs } = setup(mkTmp());
+			await relay.deliver(SESSION, { kind: "private", id: PRIVATE_ID }, "你好");
+			relay.onSessionEvent(SESSION, ev({ type: "turn/start" }));
+			relay.onSessionEvent(SESSION, assistantText("半截回复"));
+			relay.onSessionEvent(SESSION, ev({ type: "turn/end", data: { reason } }));
+			await tick();
+			expect(sent).toEqual([]);
+			expect(imgs).toEqual([]);
+		}
+	});
+
+	it("本回合已发过（wasDelivered）→ 兜底不再重复发送", async () => {
+		const { relay, sent, imgs } = setup(mkTmp());
+		await relay.deliver(SESSION, { kind: "private", id: PRIVATE_ID }, "你好");
+		// 先发一次（模拟别处已通过 sendReply 发过；旧工具时代即工具直发）。
+		const { sendReply } = await import("./bot-reply.js");
+		expect((await sendReply(SESSION, "# 已发")).ok).toBe(true);
+		expect(imgs).toHaveLength(1);
+		endTurn(relay, SESSION, "回合输出");
+		await tick();
+		expect(sent).toEqual([]);
+		expect(imgs).toHaveLength(1);
+	});
+
+	it("催复指令已删除：turn/end 不再向会话投第二条 steer", async () => {
+		const { relay, steered } = setup(mkTmp());
+		await relay.deliver(SESSION, { kind: "private", id: PRIVATE_ID }, "你好");
+		endTurn(relay, SESSION);
+		await tick();
+		// steered 只有投递本身一条 —— 已删除的催复指令不再回来。
 		expect(steered).toHaveLength(1);
 		expect(steered[0]).toBe("你好");
-		// 跳过时打一条日志（sessionId 前 8 位），且每条新消息只打一次。
-		expect(warns).toHaveLength(1);
-		expect(warns[0]).toContain(SESSION.slice(0, 8));
-		expect(warns[0]).toContain("deliver_message");
-	});
-
-	it("探测到 deliver_message 可用 → 保留催复指令", async () => {
-		const dir = mkTmp();
-		writeBindings(dir, [
-			{ route: `private:${PRIVATE_ID}`, session: SESSION },
-		]);
-		process.env.AS_ONE_HOME = dir;
-		const { relay, sent, steered } = setup(dir, () => true);
-
-		const ok = await relay.deliver(SESSION, { kind: "private", id: PRIVATE_ID }, "你好");
-		expect(ok).toBe(true);
-		await endTurn(relay, SESSION);
-
-		expect(sent).toEqual(["会话里的回复"]);
-		expect(steered).toHaveLength(2);
-		expect(steered[1]).toContain("deliver_message");
-	});
-
-	it("错误回合 → 不回传也不催复", async () => {
-		const dir = mkTmp();
-		writeBindings(dir, [
-			{ route: `private:${PRIVATE_ID}`, session: SESSION },
-		]);
-		process.env.AS_ONE_HOME = dir;
-		const { relay, sent, steered } = setup(dir);
-
-		const ok = await relay.deliver(SESSION, { kind: "private", id: PRIVATE_ID }, "你好");
-		expect(ok).toBe(true);
-		relay.onSessionEvent(SESSION, ev({ type: "turn/start" }));
-		relay.onSessionEvent(SESSION, assistantText("半截回复"));
-		relay.onSessionEvent(SESSION, ev({ type: "turn/end", data: { reason: { kind: "error" } } }));
-
-		expect(sent).toHaveLength(0);
-		// 错误回合不回传也不催复；steered 只有投递本身一条。
-		expect(steered).toHaveLength(1);
 	});
 });
 
 describe("bot-relay 引用回复解读指引（QUOTE_GUIDE）", () => {
 	it("引用回复：投递带「[引用 …]」前缀的消息 → steer 收到含 QUOTE_GUIDE 的文本", async () => {
-		const dir = mkTmp();
-		const { relay, steered } = setup(dir);
-
-		const ok = await relay.deliver(SESSION, { kind: "group", id: "123" }, "[引用 群 123] 爱莉：hello");
-		expect(ok).toBe(true);
-		// steered[0] 是投递本身：正文 + 换行 + QUOTE_GUIDE。
+		const { relay, steered } = setup(mkTmp());
+		expect(await relay.deliver(SESSION, { kind: "group", id: "123" }, "[引用 群 123] 爱莉：hello")).toBe(true);
 		expect(steered).toHaveLength(1);
 		expect(steered[0]).toContain("[引用 群 123] 爱莉：hello");
 		expect(steered[0]).toContain(QUOTE_GUIDE);
 	});
 
 	it("普通消息：投递不带「[引用 …]」前缀的消息 → steer 收到的文本不含 QUOTE_GUIDE", async () => {
-		const dir = mkTmp();
-		const { relay, steered } = setup(dir);
-
-		const ok = await relay.deliver(SESSION, { kind: "private", id: PRIVATE_ID }, "你好");
-		expect(ok).toBe(true);
+		const { relay, steered } = setup(mkTmp());
+		expect(await relay.deliver(SESSION, { kind: "private", id: PRIVATE_ID }, "你好")).toBe(true);
 		expect(steered).toHaveLength(1);
 		expect(steered[0]).toBe("你好");
 		expect(steered[0]).not.toContain(QUOTE_GUIDE);
-	});
-});
-
-describe("probeDeliverMessageOfSession 会话级工具探测（task-45 接线）", () => {
-	it("requestHeader 链：最近请求工具集不含 deliver_message → false（跳过催复）", () => {
-		const agents: RelayAgents = {
-			get: () => ({
-				session: {
-					requestHeader: () => ({ tools: [{ name: "search_sessions" }, { name: "send_to_session" }] }),
-				},
-			}),
-		};
-		expect(probeDeliverMessageOfSession(agents, SESSION)).toBe(false);
-	});
-
-	it("requestHeader 链：工具集含 deliver_message → true（保留催复）", () => {
-		const agents: RelayAgents = {
-			get: () => ({
-				session: {
-					requestHeader: () => ({ tools: [{ name: "deliver_message" }, { name: "read_session" }] }),
-				},
-			}),
-		};
-		expect(probeDeliverMessageOfSession(agents, SESSION)).toBe(true);
-	});
-
-	it("requestHeader 抛错 → 退 ctx.tools.get 链：作用域可见 → true", () => {
-		const agents: RelayAgents = {
-			get: () => ({
-				session: { requestHeader: () => { throw new Error("boom"); } },
-				ctx: { tools: { get: (name: string) => name === "deliver_message" ? { name } : undefined } },
-			}),
-		};
-		expect(probeDeliverMessageOfSession(agents, SESSION)).toBe(true);
-	});
-
-	it("无 session 字段 → ctx.tools.get 链：作用域不可见 → false", () => {
-		const agents: RelayAgents = {
-			get: () => ({ ctx: { tools: { get: () => undefined } } }),
-		};
-		expect(probeDeliverMessageOfSession(agents, SESSION)).toBe(false);
-	});
-
-	it("agents.get 抛错 / agents 缺失 → undefined（fail-open，不误跳）", () => {
-		expect(probeDeliverMessageOfSession(undefined, SESSION)).toBeUndefined();
-		expect(probeDeliverMessageOfSession({}, SESSION)).toBeUndefined();
-		expect(probeDeliverMessageOfSession({ get: () => { throw new Error("boom"); } }, SESSION)).toBeUndefined();
-	});
-
-	it("两条链都拿不到（无 session 无 ctx.tools）→ undefined（fail-open）", () => {
-		const agents: RelayAgents = { get: () => ({}) };
-		expect(probeDeliverMessageOfSession(agents, SESSION)).toBeUndefined();
-	});
-});
-
-describe("bot-relay 生产接线：真实探测函数 + 桩 agents（task-45）", () => {
-	it("真实探测发现缺 deliver_message → 只兜底发送，不投催复", async () => {
-		const dir = mkTmp();
-		writeBindings(dir, [
-			{ route: `private:${PRIVATE_ID}`, session: SESSION },
-		]);
-		process.env.AS_ONE_HOME = dir;
-		// 桩宿主 agents：会话在 registry，requestHeader 的精确工具集里没有 deliver_message
-		// （模拟用户 m17240 截图：会话的预设根本没有工具）。
-		const agents: RelayAgents = {
-			get: () => ({
-				steer: (message: unknown) => {
-					const text = (message as { content?: Array<{ text?: string }> })?.content?.[0]?.text ?? "";
-					steered.push(text);
-				},
-				session: {
-					requestHeader: () => ({ tools: [{ name: "search_sessions" }] }),
-				},
-			}),
-		};
-		const sent: string[] = [];
-		const steered: string[] = [];
-		const warns: string[] = [];
-		setReplyChannel({ send: async (_route, text) => { sent.push(text); } });
-		const relay = createRelay({
-			agents,
-			channel: { send: async (_route, text) => { sent.push(text); } },
-			// 与 bot-chat-row 生产接线同口径：真实探测函数。
-			probeTools: (sid) => probeDeliverMessageOfSession(agents, sid),
-			logger: { warn: (...args: unknown[]) => { warns.push(String(args[0])); } },
-		});
-
-		const ok = await relay.deliver(SESSION, { kind: "private", id: PRIVATE_ID }, "你好");
-		expect(ok).toBe(true);
-		await endTurn(relay, SESSION);
-
-		// 兜底发送保留；催复指令被跳过；告警只打一次且带 sessionId 前 8 位。
-		expect(sent).toEqual(["会话里的回复"]);
-		expect(steered).toHaveLength(1);
-		expect(warns).toHaveLength(1);
-		expect(warns[0]).toContain(SESSION.slice(0, 8));
-		expect(warns[0]).toContain("deliver_message");
 	});
 });
 
@@ -355,5 +215,48 @@ describe("ensureSessionAgent（2026-12-08 空闲会话修复：live get → resu
 		};
 		await expect(ensureSessionAgent(throwing, SESSION)).resolves.toBeUndefined();
 		await expect(ensureSessionAgent({ get: () => undefined, resume: async () => { throw new Error("boom"); } }, SESSION)).resolves.toBeUndefined();
+	});
+});
+
+describe("bot-ack-recall 提前撤回触发（2026-12-08 任务卡K：送达/会话结束即撤，60s 兜底）", () => {
+	const ROUTE_KEY = `private:${PRIVATE_ID}`;
+
+	/** 登记一条「收到」回执，返回撤回 spy（成功发送即撤 / 会话结束即撤共用）。 */
+	function armAck(): ReturnType<typeof vi.fn> {
+		const recall = vi.fn(async () => {});
+		scheduleAckRecall({ routeKey: ROUTE_KEY, messageId: "ack-relay", delayMs: 60_000, recall });
+		expect(ackRecallRouteKeysForTest()).toContain(ROUTE_KEY);
+		return recall;
+	}
+
+	it("回复送达成功（短纯文字）→ flush：撤回一次、登记清空", async () => {
+		const { relay } = setup(mkTmp());
+		const recall = armAck();
+		await relay.deliver(SESSION, { kind: "private", id: PRIVATE_ID }, "你好");
+		endTurn(relay, SESSION, "好的，马上处理");
+		await tick();
+		expect(recall).toHaveBeenCalledTimes(1);
+		expect(ackRecallRouteKeysForTest()).toEqual([]);
+	});
+
+	it("回复送达成功（Markdown 转图）→ flush：撤回一次、登记清空", async () => {
+		const { relay } = setup(mkTmp());
+		const recall = armAck();
+		await relay.deliver(SESSION, { kind: "private", id: PRIVATE_ID }, "你好");
+		endTurn(relay, SESSION, "# 标题\n要点");
+		await tick();
+		expect(recall).toHaveBeenCalledTimes(1);
+		expect(ackRecallRouteKeysForTest()).toEqual([]);
+	});
+
+	it("会话提前结束（错误回合、无回复）→ 仍 flush：撤回一次、登记清空", async () => {
+		const { relay } = setup(mkTmp());
+		const recall = armAck();
+		await relay.deliver(SESSION, { kind: "private", id: PRIVATE_ID }, "你好");
+		relay.onSessionEvent(SESSION, ev({ type: "turn/start" }));
+		relay.onSessionEvent(SESSION, ev({ type: "turn/end", data: { reason: { kind: "error" } } }));
+		await tick();
+		expect(recall).toHaveBeenCalledTimes(1);
+		expect(ackRecallRouteKeysForTest()).toEqual([]);
 	});
 });

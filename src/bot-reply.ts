@@ -1,17 +1,18 @@
 /**
- * QQ 回复控制（chat / assistant 两行与 bot-session-tools 行共享）。
+ * QQ 回复发送（bot-chat 行的中继兜底与 bot-session-tools 行的桥接共享）。
  *
- * 2026-11-27 用户定案：
- *   - 私聊与群聊路由的会话：回复 = 调用 deliver_message 工具输出（工具把
- *     文本直接发回 QQ），中继不再回读会话输出；
- *   - deliver_message 限制：每个「新到的人类消息」只能成功发送一次；
- *     超过 3000 字拒绝（返回指引，不消耗次数）；只有真人消息刷新次数
- *     （本插件自己投的 as-one-bot: 消息也视为新消息；工具自己投的
- *     as-one-tool: 消息不刷新，避免无限自我投递）；
- *   - 模型没调用工具就结束回合时，中继兜底发一条文本，并追加发指令
- *     要求模型用工具回复（见 bot-relay.ts 的 turn/end）。
+ * 2026-12-08 用户定案：`deliver_message` 工具删除，长文/Markdown 转图能力
+ * 下沉为 `sendReply()`，由 bot-relay 的 turn/end 兜底直接调用（见 bot-relay.ts）。
  *
- * 进程内单例：行与工具行都 import 本模块，天然共享同一份状态。
+ * 规则：
+ *   - 每个「新到的人类消息」只能成功发送一次（跨工具与兜底共用同一去重）；
+ *     只有真人消息刷新次数（本插件自己投的 as-one-bot: 消息也视为新消息；
+ *     工具自投的 as-one-tool: 消息不刷新，避免无限自我投递）；
+ *   - 无格式纯文字且 ≤200 字走文本；其它（Markdown 或超长）转图逐页发送；
+ *   - 控制器短回执（/绑定 等）走 send，不经本路径。
+ *
+ * 进程内单例：bot-chat 行与 bot-session-tools 行都 import 本模块，
+ * 天然共享同一份状态；不要复制第二份真源。
  */
 import type { RelayRoute } from "./bot-relay.js";
 import {
@@ -24,13 +25,13 @@ import type { BotBinding } from "./bot-bindings.js";
 import { renderMarkdownPages } from "./md-image.js";
 import { shouldRenderReplyImage } from "./reply-image.js";
 
-/** deliver_message 工具投递的消息认领前缀（防止工具投递的消息刷新次数）。 */
+/** 工具/中继自投消息的认领前缀（防止自我投递刷新次数）。 */
 export const TOOL_RPC_PREFIX = "as-one-tool:";
 
 /** 发送失败/被拒时的结构化结果。 */
 export interface ReplyResult {
 	ok: boolean;
-	/** 失败时的中文原因（直接作为工具错误返回给模型）。 */
+	/** 失败时的中文原因（兜底只记日志，不加给用户第二份回执）。 */
 	error?: string;
 }
 
@@ -45,7 +46,7 @@ export interface ReplyChannel {
 	/**
 	 * 模型回复正文专用：除「无格式纯文字且 ≤200 字」外的正文渲染成图片发送
 	 * （用户 2026-12-03 09:24 定案「一律转图」，11:50 调整为短纯文字直接发文字）。
-	 * 只由 tryDeliver 调用；控制器回执（/绑定 等）走 send，不经此路。
+	 * 只由 sendReply 调用；控制器回执（/绑定 等）走 send，不经此路。
 	 */
 	sendImage?(route: RelayRoute, png: Uint8Array): Promise<unknown>;
 }
@@ -103,19 +104,19 @@ export function onUserMessage(sessionId: string, rpcId?: unknown): void {
 	delivered.set(sessionId, false);
 }
 
-/** 本回合是否已通过工具回复（中继兜底判断用；未初始化按未回复）。 */
+/** 本回合是否已通过 sendReply 回复（中继兜底判断用；未初始化按未回复）。 */
 export function wasDelivered(sessionId: string): boolean {
 	return delivered.get(sessionId) === true;
 }
 
 /**
- * deliver_message 的发送入口：
+ * 通用回复发送入口（deliver_message 工具删除后，由 bot-relay 兜底直接调用）：
  *   - 校验会话绑定存在（私聊/群聊路由均可）；
  *   - 校验次数（本回合未发送过）；
  *   - 成功发送后消耗次数。
- * 未绑定/通道未就绪被拒时**不**消耗次数（模型可修正后重试）。
+ * 未绑定/通道未就绪被拒时**不**消耗次数（下一次兜底仍可尝试）。
  */
-export async function tryDeliver(sessionId: string, text: string): Promise<ReplyResult> {
+export async function sendReply(sessionId: string, text: string): Promise<ReplyResult> {
 	if (sessionId === "") return { ok: false, error: "无法确定当前会话" };
 	const body = String(text ?? "").trim();
 	if (body === "") return { ok: false, error: "发送内容不能为空" };
@@ -125,7 +126,7 @@ export async function tryDeliver(sessionId: string, text: string): Promise<Reply
 		return { ok: false, error: "当前会话未绑定 QQ 路由（检查 ~/.as-one/bot-bindings.json），无法发送" };
 	}
 	if (delivered.get(sessionId) === true) {
-		return { ok: false, error: "本回合已发送过一次消息；只有新的用户消息才会刷新次数，请直接结束回合" };
+		return { ok: false, error: "本回合已发送过一次消息；只有新的用户消息才会刷新次数" };
 	}
 	if (!channel) {
 		return { ok: false, error: "QQ 通道未就绪（插件行未挂载），发送失败" };
@@ -133,7 +134,7 @@ export async function tryDeliver(sessionId: string, text: string): Promise<Reply
 	const route = { kind: target.kind, id: target.id };
 	// 用户 2026-12-03 09:24 定案「一律转图」→ 11:50 调整为：**无格式纯文字且 ≤200 字直接输出
 	// 文字**，其它一切（Markdown 特征或超长）转图片；空回复走原有逻辑（上面 body==="" 已拦）。
-	// 控制器短回执（/绑定 等）不经 tryDeliver，保持文本。阈值常量在 src/reply-image.ts。
+	// 控制器短回执（/绑定 等）不经 sendReply，保持文本。阈值常量在 src/reply-image.ts。
 	const decision = shouldRenderReplyImage(body);
 	if (decision.image) {
 		if (!channel.sendImage) {

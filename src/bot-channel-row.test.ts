@@ -12,6 +12,7 @@
  * MiniWebSocket 用 FakeSocket 替身（vi.mock）；access_token / 发送的 fetch 用 stub 替换，不打真实网络。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ackRecallRouteKeysForTest, resetAckRecallForTest } from "./bot-ack-recall.js";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -179,6 +180,8 @@ afterEach(() => {
 	// task-115：`/总结` 的「最近一条完成通知」是模块级内存状态，用例之间必须清干净，
 	// 否则上一个用例注入的 sessionId 会让下一个用例的「都没有 → 提示」分支走不到。
 	resetReplyStateForTest();
+	// task-K：回执撤回登记是进程内单例，用例之间清干净（含兜底定时器）。
+	resetAckRecallForTest();
 });
 
 describe("resolveQqbotCredential", () => {
@@ -2992,6 +2995,8 @@ describe("task-102 H：「收到」回执 + 60 秒撤回（2026-12-07 改造：�
 			expect(acks[0]!.msg_id).toBe("IN-1");
 			expect(acks[0]!.message_reference).toEqual({ message_id: "REFIDX_in1==" });
 		});
+		// task-K：回执成功后登记到共享撤回模块，60s 兜底（routeKey 与 inboundKeyOf 同形）。
+		expect(ackRecallRouteKeysForTest()).toContain("private:" + OPEN_USER);
 		f.dispose();
 	});
 

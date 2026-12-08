@@ -639,6 +639,15 @@ describe("设置页长标签卡片布局类", () => {
     expect(constants).toContain('key: "bot.chat.workspace"');
     expect(constants).toContain('label: "聊天会话工作区"');
     expect(constants).toContain('key: "bot.mhy.workspace"');
+    // 2026-12-08 用户定案：聊天会话默认模型 bot.chat.default_model（provider/model，
+    // 留空 = 跟随 DSH 默认模型；应用逻辑由 compact-fix 在 src/ 侧做）。
+    expect(constants).toContain('key: "bot.chat.default_model"');
+    expect(constants).toContain('label: "聊天会话默认模型"');
+    expect(panelTs).toContain('botSpec("bot.chat.default_model")');
+    expect(panelTs).toContain('botSelectRow(');
+    expect(panelTs).toContain('"（跟随 DSH 默认模型）"');
+    expect(panelTs).toContain("chatDefaultModelOptions()");
+    expect(panelTs).toContain("留空 = 跟随 DSH 默认模型；选了就对之后新建的聊天会话生效（已有会话不改）");
     // §G：yunzai 状态行（读 bot.mhy.yunzai.status，空则不渲染）。
     expect(panelTs).toContain("bot.mhy.yunzai.status");
     expect(panelTs).toContain("bot-yunzai-status");

@@ -38,7 +38,7 @@ import {
 	upsertBinding,
 } from "./bot-bindings.js";
 import type { BotBinding } from "./bot-bindings.js";
-import { createRelay, assistantTextOf, probeDeliverMessageOfSession } from "./bot-relay.js";
+import { createRelay, assistantTextOf } from "./bot-relay.js";
 import type { RelayAgents, RelayRoute } from "./bot-relay.js";
 import { createAutoSessions } from "./bot-auto-session.js";
 import type { AutoSessionDeps, AutoSessions } from "./bot-auto-session.js";
@@ -52,6 +52,8 @@ import {
 import type { ChatSessionBot } from "./bot-chat-workspace.js";
 import { createBotSessionViaHost } from "./bot-session-host.js";
 import type { HostSessionDeps } from "./bot-session-host.js";
+import { applyDefaultChatModel, parseDefaultChatModel } from "./bot-chat-default-model.js";
+import { subagentModelDepsOf } from "./subagent-model-api.js";
 import {
 	chatPersonaKeyOf,
 	createPersonaInjector,
@@ -175,9 +177,8 @@ export function apply(ctx: Context): void {
 	ctx.effect(() => {
 		const agents = (ctx as unknown as { agents?: RelayAgents }).agents;
 		// 用户 2026-12-04 m25000 定案删档位后，本行是唯一的 QQ 会话入口，
-		// 兜底与催复对所有绑定生效；probeTools 用于「模型没有 deliver_message、
-		// 催了也照做不了」时跳过催复（探测失败 fail-open，保持催复）。
-		const relay = createRelay({ agents, channel, logger: ctx.logger, probeTools: (sid) => probeDeliverMessageOfSession(agents, sid) });
+		// turn/end 兜底对所有绑定生效（2026-12-08 工具删除后不再探测/催复）。
+		const relay = createRelay({ agents, channel, logger: ctx.logger });
 
 		/**
 		 * bot_setting 读取器（用户 2026-12-01 定案）。用户 2026-12-04 m25000 删档位后
@@ -432,6 +433,20 @@ export function apply(ctx: Context): void {
 			}
 			unboundCreateFailed.delete(route);
 			const sessionId = created.sessionId;
+			// 任务卡 L（用户 2026-12-08 定案）：自动建会话后按 `bot.chat.default_model`
+			// 设置默认模型。复用 subagent-model-api 的 selectModel/pending 机制；
+			// 配置为空完全不动，失败/待唤醒只 warn、绝不阻塞绑定与投递（fail-open）。
+			// pending drain 只在 agent/created 对 subagent 生效（见 subagent-model-api.ts:348），
+			// 故这里用刚建好的 live 会话直接 apply，不留静默 pending。
+			const defaultChatModel = parseDefaultChatModel(settings("bot.chat.default_model"));
+			if (defaultChatModel !== null) {
+				const modelDeps = subagentModelDepsOf(ctx);
+				void applyDefaultChatModel(modelDeps, sessionId, defaultChatModel).then((result) => {
+					if (result === "pending") {
+						ctx.logger?.warn?.("[as-one] bot-chat 默认模型待唤醒应用");
+					}
+				});
+			}
 			// 写绑定表（唯一真源）：失败只降级为一次性会话，不阻塞本条消息。
 			const saved = upsertBinding(route, sessionId);
 			if (!saved.ok) {

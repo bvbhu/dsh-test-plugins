@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { apply as applyChat } from "./bot-chat-row.js";
+import { resetReplyState, setReplyChannel } from "./bot-reply.js";
 import type { Context } from "./context-types.js";
 
 /** 极简 cordis Context 替身：只实现行用到的 get/on/effect/logger + agents + inject。 */
@@ -88,6 +89,9 @@ afterEach(() => {
 	for (const dir of temps.splice(0)) rmSync(dir, { recursive: true, force: true });
 	delete process.env.DSH_HOME;
 	delete process.env.AS_ONE_BOT_BINDINGS;
+	delete process.env.AS_ONE_HOME;
+	resetReplyState();
+	setReplyChannel(undefined, undefined);
 });
 
 /** 测试夹具：临时 DSH_HOME + 会话目录 + 绑定表文件，并通过环境变量指给行。 */
@@ -112,6 +116,7 @@ function run(
 	options: { createError?: string; settings?: Record<string, string> } = {},
 ) {
 	const sent: { t: unknown; text: string }[] = [];
+	const images: unknown[] = [];
 	const live = new Map<string, { steers: unknown[]; followups: unknown[] }>();
 	const agents = fakeAgents(live as never);
 	const created: Array<{ workspaceId?: string; cwd?: string; agentPreset?: string }> = [];
@@ -143,7 +148,16 @@ function run(
 		agents,
 	);
 	applyChat(ctx as unknown as Context);
-	return { ctx, agents, live, sent, created };
+	// 2026-12-08 工具删除后，兜底统一走 sendReply（bot-reply 单例通道）——
+	// 旧夹具只给 asOneBotChannel，必须再把同一通道接到 sendReply 才能回传。
+	setReplyChannel(
+		{
+			send: async (t: unknown, text: string) => { sent.push({ t, text }); },
+			sendImage: async (_t: unknown, png: unknown) => { images.push(png); },
+		},
+		ctx.logger,
+	);
+	return { ctx, agents, live, sent, images, created };
 }
 
 describe("bot-chat 行：配置文件绑定 + 唤醒 + 投递 + 回传", () => {

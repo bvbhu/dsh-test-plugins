@@ -10,14 +10,20 @@
  *   - 回复只发**由 QQ 投递触发的内容**：主路径是消息自带的 source.rpcId 认领
  *     （插话不产生新 turn/start 也能认领），turn/start 时的 FIFO 只做兜底；
  *     回合以错误/取消结束时**不**回传（不打扰 QQ）；
- *   - 2026-11-27 定案：回复统一走 deliver_message 工具直发（私聊/群聊都算），
- *     中继只兜底——回合结束时若模型没调用工具，先把会话输出发回 QQ，
- *     再投一条催复指令要求模型用工具回复（每条新消息只催一次）；
- *   - 用户 2026-12-04 m25000 定案移除档位：原来「聊天档不兜底 / 助理档兜底」
- *     的分叉随之消失，统一保留兜底 + 催复（见 turn/end 分支注释）。
+ *   - 2026-12-08 定案：deliver_message 工具删除，回复统一由本中继的 turn/end
+ *     兜底发回 QQ —— 调 `sendReply(sessionId, text)`，长文/Markdown 转图、
+ *     短文走文本；每回合只发一次（sendReply 内部去重）；
+ *   - 旧的「探测模型是否看得见发送工具 + 催复」逻辑已随工具删除（无意义，
+ *     且每回合刷 warn）。
  */
 import { randomUUID } from "node:crypto";
-import { wasDelivered } from "./bot-reply.js";
+import { flushAckRecall } from "./bot-ack-recall.js";
+import { sendReply, wasDelivered } from "./bot-reply.js";
+
+/** 与 bot-channel-row.inboundKeyOf 同形的路由键（接回执登记）。 */
+function ackRouteKey(route: { kind: "private" | "group"; id: string }): string {
+	return `${route.kind}:${route.id}`;
+}
 
 /** 投递进会话的用户消息结构（dsh-llm createUserMessage 的形状 + 认领标记）。 */
 export function buildUserMessage(
@@ -66,75 +72,6 @@ export interface RelayHandle {
 	dispose?(): void | Promise<void>;
 }
 
-/**
- * 装配级探测：当前会话此刻是否真的看得见 deliver_message（task-45）：
- * 行创建 relay 时把本函数接进 probeTools，替 relay 走一遍
- * `agents.get(sessionId) → (agent.session.requestHeader() | agent.ctx.tools.get)`
- * 的会话级工具可见性查询。
- *
- * 依据（DSH 0.2.2-rc.5 安装包源码，app.asar 可直读；两条链都验证过，任一生效即可）：
- *   - @deepseek-ai/dsh-session lib/index.js：`session.requestHeader()` 是同步
- *     缓存 fold，返回的 `header.tools` 即最近一次请求的**精确工具集**
- *     （dsh-agent-loop toolsChanged 事件用的同一份，arch-audit 复核）；
- *   - @deepseek-ai/dsh-agent-loop lib/index.js：ReactLoopAgent 持有 `session`
- *     字段（`this.session.id` / `session.requestContext()` 同款访问路径）；
- *   - @deepseek-ai/dsh-agent src/index.ts:155-158：`ctx.agents.get(id)` 返回
- *     **裸 Agent**（句柄只暴露给创建者）；
- *   - @deepseek-ai/dsh-agent src/index.ts:270-275：Agent 带 agent 作用域的
- *     `ctx`（typert `contexts.registerHost('agent', … resolve: id => this.get(id)?.ctx)`）；
- *   - @deepseek-ai/dsh-tools src/index.ts:229-241：`tools.get(name, scope)` 返回
- *     该作用域解析到的定义（scoped shadowing / restrict 之后），不可见为 undefined。
- *     不用 `executable`：它对无 toolSet 的条件注册一律当 absent（:251-255），
- *     会高估「工具消失」；`get` 只答「模型此刻看不看得见」。
- *
- * 查询顺序：先 arch-audit 复核的 requestHeader 链（精确工具集口径），
- * 拿不到（老版本形状 / 抛错）再退 ctx.tools.get 链；两条都拿不到 →
- * undefined，relay 按 fail-open 维持催复现状，绝不因探测失败误跳。
- */
-export function probeDeliverMessageOfSession(
-	agents: RelayAgents | undefined,
-	sessionId: string,
-): boolean | undefined {
-	if (!agents || typeof agents.get !== "function") return undefined;
-	let entry: unknown;
-	try {
-		entry = agents.get(sessionId);
-	} catch {
-		return undefined;
-	}
-	// resume 句柄可能包一层裸 agent（与 rawAgentOf 同口径解包）。
-	const agent = (entry !== null && typeof entry === "object" && "agent" in entry
-		? (entry as { agent: unknown }).agent
-		: entry) as
-		| {
-				session?: {
-					requestHeader?: () => {
-						tools?: ReadonlyArray<{ name?: unknown }> | null | undefined;
-					};
-				};
-				ctx?: { tools?: { get?: (name: string, scope?: unknown) => unknown } };
-		  }
-		| undefined;
-	// 链一（arch-audit 复核）：session.requestHeader() 的精确工具集口径。
-	try {
-		const header = agent?.session?.requestHeader?.();
-		const tools = header?.tools;
-		if (tools !== undefined && tools !== null) {
-			return Array.isArray(tools) && tools.some((t) => t?.name === "deliver_message");
-		}
-	} catch {
-		// 落到链二。
-	}
-	// 链二：agent 作用域 tools.get 口径。
-	try {
-		const tools = agent?.ctx?.tools;
-		if (!tools || typeof tools.get !== "function") return undefined;
-		return tools.get("deliver_message", agent) !== undefined;
-	} catch {
-		return undefined;
-	}
-}
-
 /** 投递所需的 agent 能力面。 */
 export interface AgentLike {
 	steer?(message: unknown): unknown;
@@ -175,12 +112,6 @@ const CLAIM_PREFIX = "as-one-bot:";
 export const QUOTE_GUIDE =
 	"（说明：消息开头以「[引用 …]」标注的若干行是用户引用的原消息，其后才是用户真正想说的话。" +
 	"请先针对被引用的内容回应，再谈自己的观点；不要复述引用全文。）";
-
-/** 模型没调用工具就结束回合时的催复指令（投回会话，要求它用工具回复）。 */
-const NUDGE_TEXT =
-	"（系统提示）你刚才的回复没有通过 deliver_message 工具发送，QQ 用户没有收到。" +
-	"请立即调用 deliver_message 工具，把给用户的回复发出去（简洁：结论与要点即可，细节留在会话里）；" +
-	"如果没有新内容可发，就发一句简短的确认。";
 
 /** FIFO 兜底记账的有效期：超过这个时间还没 turn/start 的，视为用户自己发起的回合。 */
 const PENDING_TTL_MS = 10 * 60_000;
@@ -245,17 +176,6 @@ export function createRelay(options: {
 	agents: RelayAgents | undefined;
 	channel: RelayChannel;
 	logger?: RelayLogger;
-	/**
-	 * 探测当前会话此刻是否真的有 deliver_message（task-42 用户 m17240 截图：
-	 * 会话的工具集可能变化、工具整体不在场）。返回 false 才跳过催复；
-	 * 返回 true/undefined（探测不到）维持现状。默认不传 = fail-open。
-	 *
-	 * ⚠️ 用户 m17299 澄清：会话里那次工具调整是**用户另一套插件的自身行为**，
-	 * 与 as-one 及「切换模型/preset 工具组」都没有因果关系。所以这里只写
-	 * 「工具可能不在场」这个观测事实，不要去推测成因 —— 本修复对「为什么不在」
-	 * 保持无意见，只要不在就不催。
-	 */
-	probeTools?: (sessionId: string) => boolean | undefined;
 }): {
 	deliver(sessionId: string, route: RelayRoute, text: string): Promise<boolean>;
 	onSessionEvent(sessionId: string, event: RelayEvent): void;
@@ -271,8 +191,6 @@ export function createRelay(options: {
 	const claims = new Map<string, { sessionId: string; route: RelayRoute; at: number }>();
 	/** sessionId → 本回合是否归 QQ 投递。 */
 	const claimed = new Set<string>();
-	/** sessionId → 是否已就「没调用工具」发过催复指令（每条新消息重置）。 */
-	const nudged = new Set<string>();
 	/** sessionId → 本回合最后一条助手文本（回合结束时统一发一条）。 */
 	const lastText = new Map<string, string>();
 	/** sessionId → 最近一次投递的路由（回复发回这里）。 */
@@ -289,7 +207,6 @@ export function createRelay(options: {
 	const claimMessage = (sessionId: string, route: RelayRoute): void => {
 		claimed.add(sessionId);
 		routes.set(sessionId, route);
-		nudged.delete(sessionId);
 	};
 
 	/** 取会话 agent：live 直接用；否则 resume 一次并缓存句柄。失败返回 undefined。 */
@@ -405,56 +322,32 @@ export function createRelay(options: {
 			if (type === "turn/end") {
 				if (!claimed.has(sessionId)) return;
 				claimed.delete(sessionId);
+				// 2026-12-08 用户截图定案：会话一结束就撤「收到」（哪怕这回合没发
+				// 任何回复给用户，也不让回执继续挂在 QQ 上）。bot-ack-recall 是
+				// 非行的辅助模块，import 不违反行间零互 import（arch R1）。
+				const ackRoute = routes.get(sessionId);
+				if (ackRoute) flushAckRecall(ackRouteKey(ackRoute));
 				const text = lastText.get(sessionId);
 				lastText.delete(sessionId);
 				const route = routes.get(sessionId);
 				if (text === undefined || text.trim() === "" || route === undefined) return;
 				// 错误/取消的回合不回传（不打扰 QQ，细节留在界面里看）。
 				if (!isCleanEnd(event.data?.reason)) return;
-				// 回复由 deliver_message 工具直发：工具已发过则不再兜底回读会话输出。
+				// sendReply 内部也做一次去重（双保险）；本回合已发过则不重复回传。
 				if (wasDelivered(sessionId)) return;
-				// 用户 2026-12-04 m25000 定案「移除档位概念」：原来聊天档（chat）不兜底回读、
-				// 助理档（assistant）兜底发会话输出再投催复指令。档位删掉后统一按助理档口径
-				// ——必须回复：兜底发会话输出，再投催复指令要求用工具。
-				// 能力拓展（用户 2026-12-01 定案）：通道提供 sendMarkdown 时优先走它
-				// （失败由通道实现自己降级纯文本）；缺失 → 原 send 行为不变。
-				const sending =
-					typeof channel.sendMarkdown === "function"
-						? channel.sendMarkdown(route, text).then(() => undefined)
-						: Promise.resolve(channel.send(route, text));
-				void sending.catch((err: unknown) => {
+				// 2026-12-08 用户定案：兜底直接走 sendReply —— 长文/Markdown 转图、
+				// 短文走文本；失败只 warn（错误文案已在 sendReply 内部处理，
+				// 不再向会话追加催复指令：工具已删、催了也做不到）。
+				void sendReply(sessionId, text).then((result) => {
+					// 回复真的送达（文本或长文转图）才提前撤「收到」；失败则保留回执，
+					// 让 60s 兜底接管，至少用户看得到一条确认。
+					if (result.ok && ackRoute) flushAckRecall(ackRouteKey(ackRoute));
+					if (!result.ok && result.error) {
+						logger?.warn?.(`[as-one] bot relay reply failed (${sessionId}):`, result.error);
+					}
+				}).catch((err: unknown) => {
 					logger?.warn?.(`[as-one] bot relay reply failed (${sessionId}):`, err);
 				});
-				// 每条新消息只催一次（claimMessage 重置），避免催回复环。
-				if (!nudged.has(sessionId)) {
-					nudged.add(sessionId);
-					// task-42：只有探测到缺 deliver_message 才跳过催复（模型没有工具，
-					// 催了也照做不了），兜底发送已是终点。探测失败一律 fail-open，维持既有催复行为。
-					// 用户 2026-12-04 m25000 定案删档位前，这里只对 personal-assistant/assistant
-					// 「放宽档」探测；档位删掉后所有绑定同一口径，探测恒定生效（组内的
-					// probeTools 由调用方注入，聊天/助理两个行都注入了同一个探测函数）。
-					// 工具为何不在场不在本判断范围内（用户 m17299：那是别的插件行为）。
-					let toolsAvailable: boolean | undefined;
-					try {
-						toolsAvailable = options.probeTools?.(sessionId);
-					} catch {
-						toolsAvailable = undefined;
-					}
-					if (toolsAvailable === false) {
-						logger?.warn?.(
-							`[as-one] bot relay: session ${sessionId.slice(0, 8)} 缺 deliver_message，跳过催复指令（兜底回复已发送）`,
-						);
-					} else {
-						void ensureAgent(sessionId).then((agent) => {
-							if (!agent?.steer) return;
-							try {
-								agent.steer(buildUserMessage(NUDGE_TEXT));
-							} catch (err) {
-								logger?.warn?.(`[as-one] bot relay nudge failed (${sessionId}):`, err);
-							}
-						});
-					}
-				}
 			}
 		},
 
@@ -476,7 +369,6 @@ export function createRelay(options: {
 			pending.clear();
 			claims.clear();
 			claimed.clear();
-			nudged.clear();
 			lastText.clear();
 			routes.clear();
 		},
