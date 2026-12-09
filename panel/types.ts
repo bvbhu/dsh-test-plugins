@@ -74,6 +74,10 @@ export interface RecentRequest {
   error: string | null;
   latency_ms: number | null;
   ttft_ms: number | null;
+  /** 三段计时（用户 2026-12-09 定案，任务卡 O）—— 缺失/非流式回落 null。 */
+  first_byte_ms?: number | null;
+  first_content_ms?: number | null;
+  first_reasoning_ms?: number | null;
   prompt_tokens: number | null;
   completion_tokens: number | null;
   cached_tokens: number | null;

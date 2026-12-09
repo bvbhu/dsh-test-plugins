@@ -316,7 +316,7 @@ export function buildGatewayRoutes(
               upstream,
               upstreamReq,
               signal,
-              (outcome, usage, firstChunkMs, totalMs) => {
+              (outcome, usage, firstChunkMs, totalMs, streamTiming) => {
                 if (outcome !== "ok") {
                   logger.warn?.(
                     `[as-one] stream ${outcome} model=${model} ttft=${firstChunkMs ?? "-"}ms total=${totalMs}ms`,
@@ -338,6 +338,11 @@ export function buildGatewayRoutes(
                   error_kind: outcome === "ok" ? null : outcome === "client_disconnected" ? "connection" : "timeout",
                   latency_ms: Math.round(totalMs),
                   ttft_ms: firstChunkMs === undefined ? null : Math.round(firstChunkMs),
+                  // 三段计时（用户 2026-12-09 定案，任务卡 O）：缺失回落 null，
+                  // ttft_ms 语义保持不变（仍是现有首块口径）。
+                  first_byte_ms: streamTiming?.firstByteMs ?? null,
+                  first_content_ms: streamTiming?.firstContentMs ?? null,
+                  first_reasoning_ms: streamTiming?.firstReasoningMs ?? null,
                   usage: usageOf(usage),
                   session_id: sessionId,
                   prompt_cache_key: cacheKey,

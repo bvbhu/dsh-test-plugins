@@ -386,6 +386,32 @@ describe("prepareRow(_prepare_row)", () => {
     expect(row.payload).toEqual({ messages: [{ role: "user", content: "hi" }] });
   });
 
+  it("三段计时（任务卡 O）：落 prepareRow 三字段，缺省/非法为 null，ttft_ms 老字段不受影响", () => {
+    const row = prepareRow({
+      real_model_id: "p/m", ok: true, ttft_ms: 3.2,
+      first_byte_ms: 1.4, first_content_ms: 3.0, first_reasoning_ms: 2.1,
+    });
+    expect(row.ttft_ms).toBe(3.2); // 老字段语义不变
+    expect(row.first_byte_ms).toBe(1.4);
+    expect(row.first_content_ms).toBe(3.0);
+    expect(row.first_reasoning_ms).toBe(2.1);
+    // 缺省（老日志行没有三字段）→ null
+    const legacy = prepareRow({ real_model_id: "p/m", ok: true, ttft_ms: 5 });
+    expect(legacy.ttft_ms).toBe(5);
+    expect(legacy.first_byte_ms).toBeNull();
+    expect(legacy.first_content_ms).toBeNull();
+    expect(legacy.first_reasoning_ms).toBeNull();
+    // 显式 null（非流式）→ null
+    const nonStream = prepareRow({
+      real_model_id: "p/m", ok: true, ttft_ms: null,
+      first_byte_ms: null, first_content_ms: null, first_reasoning_ms: null,
+    });
+    expect(nonStream.ttft_ms).toBeNull();
+    expect(nonStream.first_byte_ms).toBeNull();
+    expect(nonStream.first_content_ms).toBeNull();
+    expect(nonStream.first_reasoning_ms).toBeNull();
+  });
+
   it("ok 默认 = 无 error 且 status<400;失败行 fails=1", () => {
     const good = prepareRow({ status: 503, error: undefined });
     expect(good.ok).toBe(false);
@@ -453,7 +479,7 @@ describe("writeStats(_write_stats)", () => {
 
 describe("detail(_detail)", () => {
   it("元数据永远写全,usage 三键恒定,ts 保留 6 位小数", () => {
-    const item = prepareRow({ ts: 1234.5678912, day: "2026-10-15", real_model_id: "p/m", logical_model: null, username: "u", session_id: "s", status: 200, ok: true, latency_ms: 12.6, ttft_ms: 3.25, usage: { prompt_tokens: 3, cached_tokens: 1, completion_tokens: 2 }, request: {} });
+    const item = prepareRow({ ts: 1234.5678912, day: "2026-10-15", real_model_id: "p/m", logical_model: null, username: "u", session_id: "s", status: 200, ok: true, latency_ms: 12.6, ttft_ms: 3.25, first_byte_ms: 1.6, first_content_ms: 3.7, first_reasoning_ms: 2.5, usage: { prompt_tokens: 3, cached_tokens: 1, completion_tokens: 2 }, request: {} });
     const rec = detail(item, "structure");
     expect(rec.ts).toBe(1234.567891);
     expect(rec.day).toBe("2026-10-15");
@@ -470,7 +496,7 @@ describe("detail(_detail)", () => {
 
 describe("logRequests(log_requests) 集成", () => {
   const makeRows = (): RequestLogRow[] => [
-    { ts: new Date(2026, 9, 15, 12).getTime() / 1000, real_model_id: "p/m", logical_model: "flash", ok: true, status: 200, latency_ms: 20, ttft_ms: 4, usage: { prompt_tokens: 10, cached_tokens: 2, completion_tokens: 8 }, request: { messages: [{ role: "user", content: "你好" }] } },
+    { ts: new Date(2026, 9, 15, 12).getTime() / 1000, real_model_id: "p/m", logical_model: "flash", ok: true, status: 200, latency_ms: 20, ttft_ms: 4, first_byte_ms: 2, first_content_ms: 4, first_reasoning_ms: 3, usage: { prompt_tokens: 10, cached_tokens: 2, completion_tokens: 8 }, request: { messages: [{ role: "user", content: "你好" }] } },
   ];
 
   function withMode(mode: import("./writer.js").ContentMode): () => import("./writer.js").ContentMode {

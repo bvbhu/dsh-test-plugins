@@ -443,7 +443,10 @@ export default function OverviewPage(): React.JSX.Element {
                       >
                         {fmtMsRange(g.latencyMin, g.latencyMax)}
                       </span>
-                      <span className="ov-num" title="TTFT 首字延迟(卡内最小–最大)">
+                      <span
+                        className="ov-num"
+                        title="TTFT 首字延迟(卡内最小–最大)：现有首块口径，保持不变；首个正文增量均值请看 request_log 的 first_content_ms"
+                      >
                         TTFT {fmtMsRange(g.ttftMin, g.ttftMax)}
                       </span>
                       <span className="ov-num">{fmtTps(g.tpsAvg)}</span>
@@ -487,7 +490,14 @@ export default function OverviewPage(): React.JSX.Element {
                               ) : null}
                             </span>
                             <span className="ov-num">{fmtMs(r.latency_ms)}</span>
-                            <span className="ov-num">{fmtMs(r.ttft_ms)}</span>
+                            {/* 「首字」列（用户 2026-12-09 定案，任务卡 O）：读 first_byte_ms
+                                （首字节，非正文），缺失回落 ttft_ms；tooltip 写清口径。 */}
+                            <span
+                              className="ov-num"
+                              title="首字节（非正文）：收到第一个 SSE data 帧；缺失回落 ttft_ms（现有首块口径）"
+                            >
+                              {fmtMs(r.first_byte_ms ?? r.ttft_ms)}
+                            </span>
                             <span className="ov-num">{fmtTps(r.tps)}</span>
                             <span className="ov-num ov-dim">
                               {fmtCount(r.prompt_tokens || 0)} / {fmtCount(r.completion_tokens || 0)}{" "}

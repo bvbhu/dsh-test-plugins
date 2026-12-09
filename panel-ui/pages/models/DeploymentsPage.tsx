@@ -149,7 +149,9 @@ function hasCache(d: DeploymentItem): boolean {
 function latencyTitle(d: DeploymentItem): string {
   const parts: string[] = [];
   if (d.latency_day) parts.push(`${d.latency_day} 记录`);
-  if (d.avg_ttft_ms != null) parts.push(`平均 TTFT ${d.avg_ttft_ms} ms`);
+  // 用户 2026-12-09 定案（任务卡 O）：TTFT 是「现有首块口径」，保持不变；
+  // 「首 token 平均」= 首个正文增量均值 = request_log 的 first_content_ms。
+  if (d.avg_ttft_ms != null) parts.push(`平均 TTFT ${d.avg_ttft_ms} ms（现有首块口径；首个正文增量均值 = first_content_ms）`);
   if (d.avg_tps != null) parts.push(`平均 TPS ${d.avg_tps}`);
   if (d.cache_hit_rate != null) parts.push(`缓存命中 ${fmtPct(d.cache_hit_rate)}(cached ÷ prompt)`);
   return parts.join(" · ");

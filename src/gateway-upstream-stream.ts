@@ -32,6 +32,65 @@ export interface ChunkMeta {
    * 可选字段:既有调用点不传即无此诊断,不改变任何既有行为。
    */
   onFirstRawLine?: (line: string) => void;
+  /**
+   * 三段计时回调（用户 2026-12-09 定案，任务卡 O）：每个 yield 出来的 chunk
+   * 按「首字节 / 首正文 / 首推理」三类首次出现各回调一次。计时由调用方按
+   * 自己的 t0 完成（本模块不碰 clock）。可选：既有调用点不传即零开销。
+   */
+  onChunkKind?: (kind: "byte" | "content" | "reasoning") => void;
+}
+
+/**
+ * 判一个 chunk 属于哪类「首次」信号（用户 2026-12-09 定案）。
+ * - `byte`：任意 chunk（含 role-only / 空 delta / usage-only），由调用方在
+ *   每个 yield 处无条件记一次首字节；
+ * - `reasoning`：`choices[0].delta.reasoning_content` / `reasoning` 非空；
+ * - `content`：`choices[0].delta.content` / `message.content` 非空。
+ *
+ * 判定全程 unknown + 收窄，畸形上游帧一律当「无此信号」，绝不抛错
+ * （任务卡 §1：判定失败只记 null + debug warn，不影响主流）。
+ */
+function chunkSignals(chunk: unknown): { content: boolean; reasoning: boolean } {
+  let content = false;
+  let reasoning = false;
+  try {
+    if (!chunk || typeof chunk !== "object") return { content, reasoning };
+    const obj = chunk as Record<string, unknown>;
+    const choices = obj.choices;
+    if (!Array.isArray(choices) || choices.length === 0) return { content, reasoning };
+    const first = choices[0];
+    if (!first || typeof first !== "object") return { content, reasoning };
+    const choice = first as Record<string, unknown>;
+    // 流式 delta 优先；非流式归一化块（message.content）也认，兼容上游差异。
+    const delta = (choice.delta && typeof choice.delta === "object" ? choice.delta : choice.message) as Record<string, unknown> | null;
+    if (!delta) return { content, reasoning };
+    const c = delta.content;
+    if (typeof c === "string" && c.length > 0) content = true;
+    // 部分厂商用 `reasoning`、规范名是 `reasoning_content`，两者都认。
+    for (const key of ["reasoning_content", "reasoning"] as const) {
+      const r = delta[key];
+      if (typeof r === "string" && r.length > 0) {
+        reasoning = true;
+        break;
+      }
+    }
+  } catch {
+    // 判定失败 = 没有信号；绝不因诊断逻辑抛断主流。
+  }
+  return { content, reasoning };
+}
+
+/** 对单个 chunk 触发三段回调（首字节无条件、正文/推理按信号）。 */
+function reportChunkKinds(meta: ChunkMeta, chunk: unknown): void {
+  if (!meta.onChunkKind) return;
+  try {
+    meta.onChunkKind("byte");
+    const { content, reasoning } = chunkSignals(chunk);
+    if (reasoning) meta.onChunkKind("reasoning");
+    if (content) meta.onChunkKind("content");
+  } catch {
+    // 回调异常不得影响主流（诊断逻辑零副作用）。
+  }
 }
 
 /**
@@ -118,6 +177,7 @@ export async function* iterUpstreamChunks(
       for (const [event, data] of parser.push(`${line}\n`)) {
         const decoded = decodeTraeEvent(event, data);
         for (const chunk of builder.feed([decoded])) {
+          reportChunkKinds(meta, chunk);
           yield chunk;
         }
       }
@@ -126,9 +186,11 @@ export async function* iterUpstreamChunks(
       const decoded = decodeTraeEvent(event, data);
       return builder.feed([decoded]);
     })) {
+      reportChunkKinds(meta, chunk);
       yield chunk;
     }
     for (const chunk of builder.finish()) {
+      reportChunkKinds(meta, chunk);
       yield chunk;
     }
     return;
@@ -154,6 +216,7 @@ export async function* iterUpstreamChunks(
         });
       }
       for (const chunk of tr.handle(obj)) {
+        reportChunkKinds(meta, chunk);
         yield chunk as unknown as ChatCompletionChunk;
       }
       if (tr.finished) return;
@@ -167,7 +230,9 @@ export async function* iterUpstreamChunks(
       const obj = sseDataPayload(line);
       if (obj === null || typeof obj !== "object") continue;
       const chunk = filterWorkbuddyChunk(obj as Record<string, unknown>, flt);
-      yield decorateWorkbuddyChunk(chunk, meta.completionId, meta.created, meta.model);
+      const decorated = decorateWorkbuddyChunk(chunk, meta.completionId, meta.created, meta.model);
+      reportChunkKinds(meta, decorated);
+      yield decorated;
     }
     flt.finish();
     return;
@@ -197,6 +262,7 @@ export async function* iterUpstreamChunks(
     // 永远收不到 → 日志/统计缺 token、tps 算不出来。
     // 与 sensenova 分支同口径(choices 与 usage 都空才丢)。
     if ((!Array.isArray(choices) || choices.length === 0) && raw.usage == null) continue;
+    reportChunkKinds(meta, raw);
     yield raw as unknown as ChatCompletionChunk;
   }
 }

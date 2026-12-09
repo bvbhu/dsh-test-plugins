@@ -811,6 +811,11 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
       error_kind: info.error_kind ?? undefined,
       latency_ms: info.latency_ms,
       ttft_ms: info.ttft_ms,
+      // 三段计时（用户 2026-12-09 定案，任务卡 O）：只进 request-log(JSONL)，
+      // 不进 stats_daily 聚合；缺失按 null 落盘。
+      first_byte_ms: info.first_byte_ms ?? null,
+      first_content_ms: info.first_content_ms ?? null,
+      first_reasoning_ms: info.first_reasoning_ms ?? null,
       usage: info.usage ?? undefined,
       request: info.request,
     };

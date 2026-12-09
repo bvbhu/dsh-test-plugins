@@ -596,6 +596,10 @@ export class InflightLedger {
         error: outcome.error,
         latencyMs: outcome.latencyMs,
         ttftMs: outcome.ttftMs,
+        // 三段计时（任务卡 O）：可选字段，缺省=老数据/非流式。
+        firstByteMs: outcome.firstByteMs ?? null,
+        firstContentMs: outcome.firstContentMs ?? null,
+        firstReasoningMs: outcome.firstReasoningMs ?? null,
         promptTokens: outcome.promptTokens,
         completionTokens: outcome.completionTokens,
         cachedTokens: outcome.cachedTokens,

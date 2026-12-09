@@ -27,6 +27,7 @@ import {
 } from "@as-one/core/src/gateway/sse.js";
 import type {
   ChatCompletionChunk,
+  StreamTiming,
   Upstream,
   UpstreamRequest,
 } from "@as-one/core/src/gateway/types.js";
@@ -34,12 +35,19 @@ import type {
 /** 流式结局（与 `forwardStream` 注入方回调同口径）。 */
 export type StreamOutcome = "ok" | "client_disconnected" | "failed_after_start";
 
-/** 流式结果回调（注入方记账用）。 */
+/**
+ * 流式结果回调（注入方记账用）。
+ *
+ * 第 5 参 `streamTiming` 是新增的三段计时（用户 2026-12-09 定案，任务卡 O），
+ * 由网关上游 stream 路径经共享对象回写；`firstChunkMs` 仍是现有首块口径
+ * （ttft_ms），语义不变。可选参：旧调用方忽略即可。
+ */
 export type OnStreamResult = (
   outcome: StreamOutcome,
   usage: Record<string, unknown> | undefined,
   firstChunkMs: number | undefined,
   totalMs: number,
+  streamTiming?: StreamTiming,
 ) => void;
 
 /**
@@ -84,6 +92,10 @@ export async function forwardSseStream(
   let firstChunkMs: number | undefined;
   let usage: Record<string, unknown> | undefined;
   let headSent = false;
+  // 三段计时（任务卡 O）：共享对象交给上游 stream 路径原地回写，流结束后读出。
+  // 不传就没有计时（纯 mock upstream 的既有用例行为不变）。
+  const streamTiming: StreamTiming = { firstByteMs: null, firstContentMs: null, firstReasoningMs: null };
+  req.streamTiming = streamTiming;
   const iterator = upstream.stream(req)[Symbol.asyncIterator]();
 
   const writeHead = (): void => {
@@ -97,7 +109,7 @@ export async function forwardSseStream(
     // 首块之后抛错 = 已开流,只能让流断在那里(lazy head)。
     for (;;) {
       if (signal.aborted) {
-        onStreamResult?.("client_disconnected", usage, firstChunkMs, Date.now() - t0);
+        onStreamResult?.("client_disconnected", usage, firstChunkMs, Date.now() - t0, streamTiming);
         return;
       }
       const next = await iterator.next();
@@ -118,15 +130,15 @@ export async function forwardSseStream(
     }
     for (const frame of codec.close()) res.write(frame);
     res.end();
-    onStreamResult?.("ok", usage, firstChunkMs, Date.now() - t0);
+    onStreamResult?.("ok", usage, firstChunkMs, Date.now() - t0, streamTiming);
   } catch (exc) {
     if (signal.aborted) {
-      onStreamResult?.("client_disconnected", usage, firstChunkMs, Date.now() - t0);
+      onStreamResult?.("client_disconnected", usage, firstChunkMs, Date.now() - t0, streamTiming);
       return;
     }
     if (headSent) {
       // 已发字节:状态码改不了,让流断在这里(app.py:2073-2093 的语义)。
-      onStreamResult?.("failed_after_start", usage, firstChunkMs, Date.now() - t0);
+      onStreamResult?.("failed_after_start", usage, firstChunkMs, Date.now() - t0, streamTiming);
       try {
         res.end();
       } catch {

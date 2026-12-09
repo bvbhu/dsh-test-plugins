@@ -220,7 +220,7 @@ export async function handleChatCompletions(
   const t0 = Date.now();
   if (stream) {
     try {
-      await forwardStream(res, upstream, upstreamReq, signal, (outcome, usage, firstChunkMs, totalMs) => {
+      await forwardStream(res, upstream, upstreamReq, signal, (outcome, usage, firstChunkMs, totalMs, streamTiming) => {
         if (outcome !== "ok") {
           deps.logger?.warn?.(
             `[gateway] stream ${outcome} model=${model} ttft=${firstChunkMs ?? "-"}ms total=${totalMs}ms`,
@@ -240,6 +240,10 @@ export async function handleChatCompletions(
           error_kind: null,
           latency_ms: totalMs,
           ttft_ms: firstChunkMs ?? null,
+          // 三段计时（用户 2026-12-09 定案，任务卡 O）：缺失回落 null。
+          first_byte_ms: streamTiming?.firstByteMs ?? null,
+          first_content_ms: streamTiming?.firstContentMs ?? null,
+          first_reasoning_ms: streamTiming?.firstReasoningMs ?? null,
           usage: usageToTokens(usage),
           session_id: sessionId ?? null,
           prompt_cache_key: cacheRoutingKeyOf(body),

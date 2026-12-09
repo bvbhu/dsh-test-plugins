@@ -814,6 +814,14 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
 
           let firstChunkEmitted = false;
           let ttftMs: number | null = null;
+          // 三段计时(用户 2026-12-09 定案，任务卡 O)：与 ttftMs 共用同一个 t0，
+          // 但终点分别是「首个 SSE data 帧 / 首个正文增量 / 首个推理增量」。
+          // 初始 null；iterUpstreamChunks 的 onChunkKind 回调按每类首次写入。
+          // 判定失败只留 null + debug warn，绝不因诊断逻辑抛断主流。
+          let firstByteMs: number | null = null;
+          let firstContentMs: number | null = null;
+          let firstReasoningMs: number | null = null;
+          let timingWarned = false;
           // 诊断位(2026-12-01):iterUpstreamChunks 回调的第一条原始行,
           // 仅用于「上游 200 但零 chunk」的错误详情,不进日志 / 数据库。
           let firstRawLine: string | undefined;
@@ -954,7 +962,27 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               throw await classifyResponse(res, connector);
             }
 
-          const chunkMeta = { completionId: completionIdOf(), created: createdOf(), model: req.model, onFirstRawLine: (line: string) => { firstRawLine = line; } };
+          const chunkMeta = {
+            completionId: completionIdOf(),
+            created: createdOf(),
+            model: req.model,
+            onFirstRawLine: (line: string) => { firstRawLine = line; },
+            // 三段计时的唯一触发点（任务卡 O §1）：每类首次出现时按 t0 计时。
+            // 用 try/catch 包住诊断写入，任何异常只记一次 debug warn 并留 null。
+            onChunkKind: (kind: "byte" | "content" | "reasoning") => {
+              try {
+                const elapsed = Math.round(performance.now() - t0);
+                if (kind === "byte" && firstByteMs === null) firstByteMs = elapsed;
+                else if (kind === "content" && firstContentMs === null) firstContentMs = elapsed;
+                else if (kind === "reasoning" && firstReasoningMs === null) firstReasoningMs = elapsed;
+              } catch (err) {
+                if (!timingWarned) {
+                  timingWarned = true;
+                  console.debug(`[as-one] stream 三段计时写入失败 (${kind}):`, err);
+                }
+              }
+            },
+          };
           // ⚠️ 流式 token 统计:usage-only 尾块(include_usage 的载体)已被
           // iterUpstreamChunks 放行,yield 出来的最后一个 chunk 带着 usage。
           // 以前只给 complete() 传 token 三件套,流式请求的实时日志 token 恒为 0。
@@ -990,12 +1018,23 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
           if (snRuntime) {
             snConnector?.recordSpendFor(snRuntime.name, usage, ttftMs === null ? 0 : Math.round(ttftMs));
           }
+          // 三段计时回写到共享对象（任务卡 O §2）：上层路由在流结束后读它，
+          // 透传进 request-log(JSONL)。ttftMs 走原来的 firstChunkMs 语义，不动。
+          if (req.streamTiming) {
+            req.streamTiming.firstByteMs = firstByteMs;
+            req.streamTiming.firstContentMs = firstContentMs;
+            req.streamTiming.firstReasoningMs = firstReasoningMs;
+          }
           router.finish(item, {
             leaseId,
             ok: true,
             status: 200,
             latencyMs: Math.round(performance.now() - t0),
             ttftMs: ttftMs === null ? undefined : Math.round(ttftMs),
+            // 三段计时（任务卡 O）：进账本保留区 → 面板「首字」列读取。
+            firstByteMs,
+            firstContentMs,
+            firstReasoningMs,
             promptTokens: usage?.prompt_tokens,
             completionTokens: usage?.completion_tokens,
             cachedTokens: usage?.prompt_tokens_details?.cached_tokens,

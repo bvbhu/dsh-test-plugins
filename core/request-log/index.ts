@@ -70,8 +70,13 @@ export interface RequestLogRow {
   error_kind?: unknown;
   error_status?: unknown;
   latency_ms?: unknown;
-  /** 到首块耗时 ms;None 时 ttft_requests 不计数。 */
+  /** 到首块耗时 ms;None 时 ttft_requests 不计数。
+   *  ⚠️ = 现有首块口径（保持不变）；新分析请用 first_content_ms。 */
   ttft_ms?: unknown;
+  /** 三段计时（用户 2026-12-09 定案，任务卡 O）：只进 JSONL，不进 stats_daily。 */
+  first_byte_ms?: unknown;
+  first_content_ms?: unknown;
+  first_reasoning_ms?: unknown;
   requests?: unknown;
   fails?: unknown;
   /** usage{prompt,cached,completion} 语义(或逐 token 字段直接给)。 */
@@ -101,6 +106,9 @@ export interface PreparedRequestLogRow {
   error_status: unknown;
   latency_ms: number;
   ttft_ms: number | null;
+  first_byte_ms: number | null;
+  first_content_ms: number | null;
+  first_reasoning_ms: number | null;
   requests: number;
   fails: number;
   prompt_tokens: number;
@@ -144,6 +152,9 @@ export function prepareRow(row: RequestLogRow): PreparedRequestLogRow {
   const ttft = row.ttft_ms === undefined || row.ttft_ms === null
     ? null
     : parseMs(row.ttft_ms, 0);
+  // 三段计时（任务卡 O）：缺省/非法 → null，与 ttft 同口径；不参与 stats 聚合。
+  const parseOptional = (v: unknown): number | null =>
+    v === undefined || v === null ? null : parseMs(v, 0);
   const error = row.error ?? null;
   const status = parseMs(row.status, 200);
   // ok 显式给了就用;否则 无错误 && status<400 默认真(`ok or` 语义)。
@@ -165,6 +176,9 @@ export function prepareRow(row: RequestLogRow): PreparedRequestLogRow {
     error_status: row.error_status ?? null,
     latency_ms: parseMs(row.latency_ms, 0),
     ttft_ms: ttft,
+    first_byte_ms: parseOptional(row.first_byte_ms),
+    first_content_ms: parseOptional(row.first_content_ms),
+    first_reasoning_ms: parseOptional(row.first_reasoning_ms),
     requests: parseMs(row.requests, 1),
     fails: parseMs(row.fails, ok ? 0 : 1),
     prompt_tokens: parseMs(row.prompt_tokens, parseMs(usage.prompt_tokens, 0)),
@@ -280,6 +294,10 @@ export function detail(
     error_status: item.error_status,
     latency_ms: Math.round(item.latency_ms),
     ttft_ms: item.ttft_ms === null ? null : Math.round(item.ttft_ms),
+    // 三段计时（任务卡 O）：integer ms 或 null；ttft_ms 语义不变。
+    first_byte_ms: item.first_byte_ms === null ? null : Math.round(item.first_byte_ms),
+    first_content_ms: item.first_content_ms === null ? null : Math.round(item.first_content_ms),
+    first_reasoning_ms: item.first_reasoning_ms === null ? null : Math.round(item.first_reasoning_ms),
     usage: {
       prompt_tokens: item.prompt_tokens,
       cached_tokens: item.cached_tokens,

@@ -544,6 +544,13 @@ export interface RequestOutcome {
   promptTokens: number;
   completionTokens: number;
   cachedTokens: number;
+  /**
+   * 三段计时（用户 2026-12-09 定案，任务卡 O）—— 可选，缺省=老数据/非流式。
+   * 与 ttftMs 共用请求进网关的 t0，终点不同：首个 SSE 帧 / 首个正文 / 首个推理。
+   */
+  firstByteMs?: number | null;
+  firstContentMs?: number | null;
+  firstReasoningMs?: number | null;
 }
 
 /**
@@ -563,6 +570,10 @@ export interface CompletedRequest {
   promptTokens: number;
   completionTokens: number;
   cachedTokens: number;
+  /** 三段计时（任务卡 O）—— 可选，缺省=老数据/非流式。 */
+  firstByteMs?: number | null;
+  firstContentMs?: number | null;
+  firstReasoningMs?: number | null;
 }
 
 // ---------------------------------------------------------------------------

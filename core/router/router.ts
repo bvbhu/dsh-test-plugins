@@ -677,6 +677,10 @@ export class Router {
       status?: number;
       latencyMs?: number;
       ttftMs?: number | null;
+      /** 三段计时（任务卡 O）—— 可选，缺省=老数据/非流式。 */
+      firstByteMs?: number | null;
+      firstContentMs?: number | null;
+      firstReasoningMs?: number | null;
       promptTokens?: number;
       completionTokens?: number;
       cachedTokens?: number;
@@ -742,6 +746,10 @@ export class Router {
           error: opts.error ?? "",
           latencyMs: Math.trunc(latencyMs || 0),
           ttftMs: ttftMs === null || ttftMs === undefined ? null : Math.trunc(ttftMs),
+          // 三段计时（任务卡 O）：可选，缺省走 null，不参与 counted 判据。
+          firstByteMs: opts.firstByteMs ?? null,
+          firstContentMs: opts.firstContentMs ?? null,
+          firstReasoningMs: opts.firstReasoningMs ?? null,
           promptTokens: Math.trunc(promptTokens || 0),
           completionTokens: Math.trunc(completionTokens || 0),
           cachedTokens: Math.trunc(cachedTokens || 0),

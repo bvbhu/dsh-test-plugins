@@ -388,6 +388,24 @@ export class UpstreamError extends Error {
 // ---------------------------------------------------------------------------
 
 /**
+ * 流式三段计时（用户 2026-12-09 定案，任务卡 O）。
+ *
+ * 三者共用请求进网关的 `t0`（含排队/等待），终点不同：
+ * - `firstByteMs`：第一个 SSE data 帧（任意 type，含 role-only / 空 delta）；
+ * - `firstContentMs`：第一个正文增量（`delta.content` / `message.content` 非空）；
+ * - `firstReasoningMs`：第一个推理增量（`reasoning_content` / `reasoning` 非空，没有则 null）。
+ *
+ * ⚠️ 这是**新增分析口径**，与 `ttft_ms`（现有首块口径）并存；`ttft_ms` 语义不变。
+ * 本类型挂在 `UpstreamRequest.streamTiming` 上做进程内观测传递，**不进上游报文体**
+ *（`bodyFor` 是白名单构造），最终落到 request-log(JSONL) 与面板「首字」列。
+ */
+export interface StreamTiming {
+  firstByteMs: number | null;
+  firstContentMs: number | null;
+  firstReasoningMs: number | null;
+}
+
+/**
  * 发往上游的一次调用(与 `UpstreamRequest` 对齐,
  * 网关层只关心网关侧字段)。
  */
@@ -450,6 +468,15 @@ export interface UpstreamRequest {
   discarded_fields?: string[];
   /** 协议特定扩展;`session_id` 是网关内部键,上游实现必须摘除不进报文体。 */
   extra?: Record<string, unknown>;
+  /**
+   * 流式三段计时回写位（用户 2026-12-09 定案，任务卡 O）。
+   *
+   * 由网关上游 stream 路径在收到首帧/首正文/首推理时**原地**写入；上层路由
+   * 在流结束后从同一个对象读取，透传进 request-log。调用方按需传入；不传
+   * 则不影响任何既有行为（计时逻辑仍可运行，只是无人读取）。
+   * ⚠️ 不进上游 body（`bodyFor` 白名单构造），纯进程内观测对象。
+   */
+  streamTiming?: StreamTiming;
   /**
    * **块投影**（DSH 路径专用，可选）：把 DSH 的内容块原样带下来。
    *
@@ -578,8 +605,15 @@ export interface RequestDoneInfo {
   error_kind?: string | null;
   /** 请求总耗时 ms(网关侧计时,含排队到发完)。 */
   latency_ms: number;
-  /** 到首块耗时 ms;非流式(无首块概念)为 null ⇒ ttft_requests 不计数。 */
+  /** 到首块耗时 ms;非流式(无首块概念)为 null ⇒ ttft_requests 不计数。
+   *  ⚠️ = 现有首块口径（保持不变）；新分析请用 first_content_ms。 */
   ttft_ms: number | null;
+  /** 首 SSE data 帧耗时 ms（首个任意 type 帧；非流式/无帧为 null）。 */
+  first_byte_ms?: number | null;
+  /** 首个正文增量耗时 ms（delta.content / message.content 非空；无则 null）。 */
+  first_content_ms?: number | null;
+  /** 首个推理增量耗时 ms（reasoning_content / reasoning 非空；无则 null）。 */
+  first_reasoning_ms?: number | null;
   usage?: {
     prompt_tokens?: number;
     cached_tokens?: number;

@@ -396,6 +396,10 @@ export function createOverviewDomain(ctx: PanelContext, deps: OverviewDomainDeps
         error: r.error ?? null,
         latency_ms: r.latencyMs ?? null,
         ttft_ms: r.ttftMs ?? null,
+        // 三段计时（任务卡 O）：缺失/非流式按 null，面板「首字」列读 first_byte_ms。
+        first_byte_ms: r.firstByteMs ?? null,
+        first_content_ms: r.firstContentMs ?? null,
+        first_reasoning_ms: r.firstReasoningMs ?? null,
         prompt_tokens: r.promptTokens ?? null,
         completion_tokens: r.completionTokens ?? null,
         cached_tokens: r.cachedTokens ?? null,

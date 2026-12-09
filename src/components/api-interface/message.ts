@@ -811,7 +811,7 @@ export async function handleMessages(
   if (stream) {
     const codec = createAnthropicSseCodec({ id: messageId, model });
     try {
-      await forwardSseStream(res, upstream, upstreamReq, signal, codec, (outcome, usage, firstChunkMs, totalMs) => {
+      await forwardSseStream(res, upstream, upstreamReq, signal, codec, (outcome, usage, firstChunkMs, totalMs, streamTiming) => {
         if (outcome !== "ok") {
           deps.logger?.warn?.(
             `[gateway] messages stream ${outcome} model=${model} ttft=${firstChunkMs ?? "-"}ms total=${totalMs}ms`,
@@ -831,6 +831,10 @@ export async function handleMessages(
           error_kind: null,
           latency_ms: totalMs,
           ttft_ms: firstChunkMs ?? null,
+          // 三段计时（用户 2026-12-09 定案，任务卡 O）：缺失回落 null。
+          first_byte_ms: streamTiming?.firstByteMs ?? null,
+          first_content_ms: streamTiming?.firstContentMs ?? null,
+          first_reasoning_ms: streamTiming?.firstReasoningMs ?? null,
           usage: usageToTokens(usage),
         });
       });
