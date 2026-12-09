@@ -810,20 +810,22 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     return botFiles.persona.map((file) => ({ value: file.name, label: file.name }));
   }
 
-  /** 聊天会话默认模型候选（用户 2026-12-08 定案）：逻辑模型成员的 provider/model，
-   *  去重排序。留空 = 跟随 DSH 默认模型；与 subagent.default_model 同格式，
-   *  应用逻辑由 src/bot-chat-default-model.ts 读取（compact-fix）。 */
+  /** 聊天会话默认模型候选（用户 2026-12-09 定案）：只列逻辑模型，不再展开 members。
+   *  value = `as-one/${group.model}`（与 DSH 暴露的逻辑模型 provider 一致），
+   *  label = `${group.display_name ?? group.model}（逻辑模型）`；去重 + 按 label 自然序。
+   *  留空 = 跟随 DSH 默认模型；应用逻辑由 src/bot-chat-default-model.ts 读取。 */
   function chatDefaultModelOptions(): Array<{ value: string; label: string }> {
     const seen = new Set<string>();
     const options: Array<{ value: string; label: string }> = [];
     for (const group of logicalModels) {
-      for (const member of group.members) {
-        if (member.trim() === "" || seen.has(member)) continue;
-        seen.add(member);
-        options.push({ value: member, label: member });
-      }
+      if (group.model.trim() === "" || seen.has(group.model)) continue;
+      seen.add(group.model);
+      options.push({
+        value: `as-one/${group.model}`,
+        label: `${group.display_name ?? group.model}（逻辑模型）`,
+      });
     }
-    options.sort((a, b) => a.value.localeCompare(b.value));
+    options.sort((a, b) => a.label.localeCompare(b.label, "zh-CN"));
     return options;
   }
 
