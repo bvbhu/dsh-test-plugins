@@ -315,6 +315,30 @@ describe("traeCheckinClaim(confirm 语义:false 恒为零写请求)", () => {
     expect(calls[0].url).toContain(TRAE_CHECKIN_STATUS_PATH);
   });
 
+  it("账号级拒绝(200 + code 4014 + enable:false)→ 独立话术:不是登录失效、别重登", async () => {
+    // 实测(2026-12-10):同一令牌打额度接口正常(2767/3500),打签到回 4014。
+    // 文案必须区分开,否则用户会反复重登却每次都是 4014。
+    const { fetchFn, calls } = makeFetch(() =>
+      STATUS_OK({
+        checked_in: false,
+        code: 4014,
+        enable: false,
+        message:
+          "We're sorry, but we are not able to authenticate you. If you continue to experience issues, please contact our support team for assistance.",
+      }),
+    );
+    const r = await traeCheckinClaim(traeAccount(), { fetchFn, confirm: true });
+    expect(r.claimed).toBe(false);
+    expect(r.auth_failed).toBe(true);
+    expect(r.code).toBe(4014);
+    expect(r.message).toContain("4014");
+    expect(r.message).toContain("不是登录失效");
+    expect(r.message).toContain("额度查询仍正常");
+    // 关键回归:不能再沿用 1001 的「重新登录」话术
+    expect(r.message).not.toContain("重新登录");
+    expect(calls).toHaveLength(1);
+  });
+
   it("认证类文案兜底:码不是 1001 但 message 说 authenticate 也算登录失效", async () => {
     const { fetchFn } = makeFetch(() =>
       STATUS_OK({ checked_in: false, code: 4003, enable: false, message: "We are unable to authenticate you." }),

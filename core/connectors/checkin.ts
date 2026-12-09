@@ -106,6 +106,22 @@ export const TRAE_CODE_CROWDED = 9074;
  */
 export const TRAE_CODE_AUTH_FAILED = 1001;
 
+/**
+ * 上游拒发签到的**账号级拒绝**(2026-12-10 实测)。
+ *
+ * ⚠️ 与 1001 的区别(实测证据,不要合并成一句「登录已失效」):
+ * - 同一个令牌打额度接口 `/trae/api/v2/pay/web_user_ent_usage` **正常**返回
+ *   剩余/上限(实测 2767/3500),打签到 `/ug/checkin_credits/status` 却回
+ *   `200 + code 4014 + "not able to authenticate you"`;
+ * - 换成额度探针那套 `build_headers`(带 x-machine-id / x-request-id)重试,
+ *   **结果一字不差**——所以不是请求头/设备号缺陷,而是上游按账号/资格拒绝;
+ * - 同一账号的模型目录同时从 34 条塌到 4 条,说明是**可用面收窄**,不是令牌过期。
+ *
+ * 因此话术必须让用户「别去重登、先换号或找官方确认」。上游 issue(12-09)也只写
+ * 「4014 语义未定」,故本文件只按**账号级拒绝**记录,不臆测封号。
+ */
+export const TRAE_CODE_CHECKIN_REFUSED = 4014;
+
 /** 判定「认证失败」的文案线索(码优先;文案兜底,兼容上游改文案)。 */
 const TRAE_AUTH_HINTS = [
   "not able to authenticate",
@@ -500,6 +516,24 @@ export async function traeCheckinClaim(
       Partial<TraeClaimResult>,
   ): TraeClaimResult => ({ attempts: 0, retries: 0, ...base, ...over });
   if (status.enable === false) {
+    // ⚠️ 4014 是**账号级拒绝**,不是登录失效(2026-12-10 实测:同令牌额度接口正常)。
+    // 必须排在 1001 分支之前,否则会被文案兜底 `not able to authenticate` 吞成
+    // 「请重新登录」——用户重登一次还是 4014,只会更困惑。
+    if (status.code === TRAE_CODE_CHECKIN_REFUSED) {
+      return settled({
+        claimed: false,
+        enabled: false,
+        would_claim: false,
+        auth_failed: true,
+        code: status.code,
+        message:
+          `上游拒绝该账号参与签到(上游 code ${TRAE_CODE_CHECKIN_REFUSED}` +
+          `${status.message ? `:${status.message}` : ""}) —— ` +
+          "额度查询仍正常,说明**不是登录失效**;疑为账号级限制或签到资格不符," +
+          "请在 Trae 官方客户端确认该账号能否签到,或改用其他账号",
+        checkin: status,
+      });
+    }
     // ⚠️ 上游用「200 + code 1001 + enable:false」表达**登录失效**（2026-11-22 实测）。
     // 若这一支落到 enabled:false，上层会把它当「无签到活动」，用户永远看不到真因。
     if (isTraeAuthFailure(status.code, status.message)) {

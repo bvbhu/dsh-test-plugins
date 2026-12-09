@@ -211,6 +211,8 @@ export interface ChannelsDomain {
       region?: string,
       /** 发现阶段的身份字段(device_id/user_id/edition…),整包写进 raw。 */
       extra?: Record<string, unknown>,
+      /** 显式 true 才覆盖「同名但 user_id 不同」的已有账号(2026-12-10 事故保护)。 */
+      overwrite?: boolean,
     ): Promise<ApiResult>;
   };
   /**
@@ -331,6 +333,7 @@ export function createChannelsDomain(
 
   let lastTraeAdoptMsg = "";
 
+
   /**
    * trae 计费/签到接口的身份门禁(实测,非猜测):只认**桌面版** storage.json
    * 签发的 JWT —— claims 里 `data.source === "refresh_token"`。CLI 版 token
@@ -396,9 +399,9 @@ export function createChannelsDomain(
   /**
    * trae 自动采纳(m02117「自然是希望自动完成登录」)。
    *
-   * ⚠️ 自动登录的边界:只在**库里有凭据、本机能发现到同账号登录态、且 token
-   * 与库里不同**时采纳。三条件缺一就不动 —— 不凭空建账号(那是「自动发现」按钮
-   * 的活),也不覆盖用户改过的凭据(库里没有这账号就不管)。
+   * ⚠️ 自动登录的边界(2026-12-10 身份优先修订):只在**库里有凭据、本机发现到
+   * 同一 user_id 的登录态、且 token 与库里不同**时采纳。绝不按昵称覆盖 ——
+   * 同名不同 user_id 只提示不动库(那是「自动发现」按钮自取用户名的活)。
    *
    * 调用点:getProviderPage / getChannelAccounts 每次读都跑一遍;开面板就会
    * 顺带对齐一次本机登录态(参考插件 #29 的 liveLogin 方案:「检测到本机登录态
@@ -414,6 +417,7 @@ export function createChannelsDomain(
     lastTraeAdoptMsg = ""; // 每轮重算:上一轮的「已采用/只有 CLI」结论过期就撤
     let adopted = 0;
     let rejectedAuth = 0; // 桌面版 token 但被上游拒绝(吊销/风控)的个数
+    let nameCollisions = 0; // 同名不同 user_id:绝不采纳,只提示(2026-12-10 事故)
     try {
       const creds = await ctx.vault.list("trae").catch(() => []);
       if (creds.length === 0) return "";
@@ -431,13 +435,33 @@ export function createChannelsDomain(
           continue;
         }
         // 本机登录态账号(CLI 的 username = user_id;桌面版 username = 昵称)。
-        const uid = acc.user_id ?? acc.username ?? "";
-        // 匹配库里同账号:优先 user_id/uid 一致,退而求 username 一致。
+        // ⚠️ 2026-12-10 用户事故定案:桌面版 username 是**昵称**,不是稳定身份。
+        // 旧实现最后一项 `c.username === acc.username` 无条件按昵称兜底,把
+        // 「本机 user_id=B、库里 bvbhu user_id=A」当成同一账号覆盖 —— 旧账号
+        // 凭据被同名冲掉、refresh 也 401,不可恢复。现在**身份优先**:
+        // - 本机 user_id 非空:只认 raw.uid/user_id 相同的行;
+        // - 只有库里该行**没有** rawUid(历史脏数据)才退到昵称匹配;
+        // - 「同名但 user_id 不同」绝不采纳,只提示。
+        const uid = String(acc.user_id ?? acc.username ?? "");
+        const rawUidOf = (c: { raw?: Record<string, unknown> }): string | null =>
+          strOf(c.raw ?? {}, "uid") ?? strOf(c.raw ?? {}, "user_id");
+        // 「同名不同号」检测:库里有同昵称、但 rawUid 明确且与本机 user_id 不同 →
+        // 绝不采纳,只提示(旧实现就在这一步把旧账号凭据冲掉了)。
+        const sameNameDiffUid =
+          typeof acc.user_id === "string" && acc.user_id !== "" &&
+          creds.some((c) => c.username === acc.username && rawUidOf(c) !== null && rawUidOf(c) !== acc.user_id);
         const match = creds.find((c) => {
-          const rawUid = strOf(c.raw, "uid") ?? strOf(c.raw, "user_id");
-          return (uid !== "" && (rawUid === uid || c.username === uid)) || c.username === acc.username;
+          const rawUid = rawUidOf(c);
+          // 身份优先:rawUid 与本机身份一致才算同一账号。
+          if (uid !== "" && rawUid === uid) return true;
+          // 只有库里该行根本没有 rawUid(历史脏数据)才退到同名兼容。
+          // 同名但 rawUid 明确不同 → 上面已判为冲突,这里也不会命中。
+          return rawUid === null && c.username === acc.username;
         });
-        if (!match) continue;
+        if (!match) {
+          if (sameNameDiffUid) nameCollisions += 1;
+          continue;
+        }
         const secret = await ctx.vault.secret("trae", match.username);
         if (secret === acc.token) continue; // 已是最新
         // 采纳前自检:桌面版 token 也可能被上游整体吊销(2026-10-22 实测:
@@ -511,6 +535,12 @@ export function createChannelsDomain(
       if (adopted === 0 && rejectedAuth > 0) {
         lastTraeAdoptMsg =
           "本机 Trae 桌面版登录态已被上游拒绝(计费/签到接口返回认证失败)—— 请在 Trae 桌面客户端重新登录,登录后本页会自动采用新令牌";
+      }
+      // 同名不同号:库里昵称相同但 user_id 不同 —— 该账号绝不写库,给明确提示。
+      // 安全提示优先于其它提示(CLI/rejectedAuth),事故账号不能被静默略过。
+      if (nameCollisions > 0) {
+        lastTraeAdoptMsg =
+          "本机登录态与库里同名账号 user_id 不同（同名不同号），已跳过自动采纳；如需接入请用「自动发现」并自取用户名";
       }
     } catch {
       /* 自动采纳失败不影响读(下轮再试)。 */

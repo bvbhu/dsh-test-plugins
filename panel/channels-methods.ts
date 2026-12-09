@@ -49,7 +49,7 @@ import {
   CH_CATALOG_PROVIDERS,
   CH_QUOTA_PROVIDERS,
 } from "./constants.js";
-import { refreshSupported } from "./refresh.js";
+import { refreshSupported, strOf } from "./refresh.js";
 import { splitRef } from "./utils.js";
 import type {
   ApiResult,
@@ -1810,12 +1810,33 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
        * 现在把发现结果整包透传,只保留调用方明确给出的 region 优先。
        */
       extra?: Record<string, unknown>,
+      /**
+       * 2026-12-10 事故保护:同名但 user_id 不同的已有账号默认**拒绝覆盖**。
+       * 只有调用方显式 `overwrite:true` 才放行(自知风险:旧凭据会被冲掉)。
+       */
+      overwrite = false,
     ): Promise<ApiResult> {
       const pid = String(provider ?? "");
       const name = String(username ?? "").trim();
       const tok = String(token ?? "").trim();
       if (!pid || !name || !tok) {
         return { ok: false, provider: pid, message: "adopt 需要 provider/username/token" };
+      }
+      // ⚠️ 身份冲突门禁(2026-12-10 用户实测事故):adopt 按 username 合并,
+      // 若库里同名行的 user_id 与本次发现身份不同,直接拒绝 —— 这正是当日
+      // 「bvbhu 凭据被同名覆盖且 refresh 401 不可恢复」的另一条入口。
+      if (!overwrite && typeof extra?.user_id === "string" && extra.user_id !== "") {
+        const existing = await ctx.vault.list(pid).catch(() => []);
+        const hit = existing.find((c) => c.username === name);
+        const oldUid = hit ? strOf(hit.raw, "uid") ?? strOf(hit.raw, "user_id") : null;
+        if (oldUid !== null && oldUid !== extra.user_id) {
+          return {
+            ok: false,
+            provider: pid,
+            username: name,
+            message: `用户名已被另一个账号占用（user_id 不同）：${name} 库里是 ${oldUid}，本次是 ${extra.user_id}；如需替换请显式 overwrite`,
+          };
+        }
       }
       // ⚠️ 字段构造统一走 `adopt-fields.ts`（纯函数 + 单测）：它负责三件事 ——
       // 身份字段整包透传（不含 token）、到期时间毫秒→秒、refresh token 落
