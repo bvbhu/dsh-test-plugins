@@ -557,6 +557,12 @@ export interface RequestOutcome {
    * `firstByteMs − dispatchMs` = 发出后到首帧的出站时间（派生，不落库）。
    */
   dispatchMs?: number | null;
+  /** 请求来源五字段(2026-12-10):由 api-interface 在 fireRequestDone 里记录。 */
+  origin?: "bill" | "direct" | null;
+  purpose?: string | null;
+  agent?: string | null;
+  conversation?: string | null;
+  purposeSource?: "header" | "heuristic" | null;
 }
 
 /**
@@ -582,6 +588,12 @@ export interface CompletedRequest {
   firstReasoningMs?: number | null;
   /** 派单延迟（任务卡 Q）—— 可选，缺省=老数据/非流式。 */
   dispatchMs?: number | null;
+  /** 请求来源五字段(2026-12-10)—— 老数据/非 bill 为 null。 */
+  origin?: "bill" | "direct" | null;
+  purpose?: string | null;
+  agent?: string | null;
+  conversation?: string | null;
+  purposeSource?: "header" | "heuristic" | null;
 }
 
 // ---------------------------------------------------------------------------

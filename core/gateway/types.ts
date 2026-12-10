@@ -511,6 +511,18 @@ export interface UpstreamRequest {
    * 「客户端断开:必须记失败并结账,否则端点会一直被占着」。
    */
   clientSignal?: AbortSignal;
+  /**
+   * 请求来源五字段(2026-12-10):只用于日志/账本展示,不进上游 body。
+   * 由 api-interface 在构造 UpstreamRequest 时记录,供 gateway-upstream 的
+   * router.finish 透传进 CompletedRequest → panel RecentRequest。
+   */
+  requestSource?: {
+    origin?: "bill" | "direct" | null;
+    purpose?: string | null;
+    agent?: string | null;
+    conversation?: string | null;
+    purposeSource?: "header" | "heuristic" | null;
+  };
 }
 
 /**
@@ -637,4 +649,14 @@ export interface RequestDoneInfo {
   discarded_fields?: string[] | null;
   /** 请求体原文(供正文裁剪;可能较大)。 */
   request?: unknown;
+  /** 请求来源:bill(billion-context/DSH 带 x-bili-* 头或启发式命中) / direct。 */
+  origin?: "bill" | "direct" | null;
+  /** bill 请求用途:header 原值或启发式判定的 compaction;非 bill 为 null。 */
+  purpose?: string | null;
+  /** x-bili-plugin-agent 原值。 */
+  agent?: string | null;
+  /** x-bili-plugin-conversation 原值(DSH 会话 id)。 */
+  conversation?: string | null;
+  /** purpose 的判定依据:header / heuristic / null。 */
+  purpose_source?: "header" | "heuristic" | null;
 }

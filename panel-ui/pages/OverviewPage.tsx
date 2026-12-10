@@ -1,20 +1,18 @@
 /**
  * 总览频道。
  *
- * 页面结构:状态行(标题 + 运行时长 + 就绪/健康与冷却计数)→
- * 「运行中」在途租约卡片(按逻辑模型分卡,直连高亮)→「实时日志」按对话分组
- * 的可展开卡片列表(固定按时间排序 / 条数输入 / 默认折叠)。供应商概览与指标表在
- * 原实现里已整块删除(2026-10-12),本页同样不放回。
+ * 页面结构:状态行(标题 + 运行时长 + 就绪/健康计数)→ TTFT 分级手动开关 →
+ * 「运行中」在途租约卡片 →「实时日志」表格(顶部固定在途行 + 可折叠分组行,
+ * 统一 14 列 grid / 默认折叠 / 展开态记忆)。供应商概览与指标表在原实现里
+ * 已整块删除(2026-10-12),本页同样不放回。
  *
- * 数据契约(见 src/renderer/src/api.ts):rendererApi.getStatus() →
- * GatewayStatus;rendererApi.getRuntime() → RuntimeSnapshot(含
- * in_flight_total / by_logical_model / leases / recent / recent_limit)。
- * 轮询沿用固定 5s 间隔。
+ * 数据契约(见 panel/types.ts):rendererApi.getStatus() → GatewayStatus;
+ * rendererApi.getRuntime() → RuntimeSnapshot(含 in_flight_total / leases /
+ * recent / recent_limit)。轮询沿用固定 5s 间隔。
  *
- * ⚠️ 既有前端自己给 recent/lease 补的 ``conv``(整数)在 As One 契约里是
- * 后端直出的 ``string | null``(装配层 ``String(convNo)``,"0" = 无会话 id,
- * 与 ``conv === 0`` 同义),页面直接消费,不再本地派生。契约允许的
- * 真 null(防御分支)按用户定案「conv 为 null 的按 real_model_id 归类」处理。
+ * ⚠️ conv 是后端直出的 string | null(装配层 String(convNo),"0" = 无会话 id)。
+ * 来源相关字段(origin/purpose/conversation…)由 compact-fix 追加为可选字段,
+ * 旧数据缺字段一律按「直连 / 非摘要」处理,不在前端编造。
  */
 import React from "react";
 import { rendererApi } from "../api";
@@ -23,13 +21,25 @@ import type {
   InflightLogicalGroup,
   RecentRequest,
   RuntimeSnapshot,
+  TtftOffState,
 } from "../api";
 import { fmtCount, fmtDuration } from "../format";
 import {
+  cacheHitRate,
+  compactionCount,
   DIRECT_LABEL,
+  EXPANDED_GROUPS_KEY,
   filterRecentRequests,
   groupRecentRequests,
+  inflightRows,
+  logicalModelSummary,
+  parseExpandedGroups,
+  realModelSummary,
+  sessionLabel,
   sortRecentGroups,
+  sourceLabel,
+  sourceSummary,
+  subGroupsByRealModel,
   type RecentFilterMode,
   type RecentGroup,
   type RecentGroupMode,
@@ -41,7 +51,8 @@ const DEFAULT_LIMIT = 50;
 /** 分组模式选择记忆的 localStorage 键(用户 2026-12-10 定案,任务卡S)。 */
 const GROUP_MODE_KEY = "as-one.overview.recentGroupMode";
 
-// ── 实时日志排序:只按时间(最新在前),不再提供排序档选择器(2026-10-25 定案) ──
+/** 来源过滤档(与 全部/仅失败/仅流式 正交,叠加生效)。 */
+type CompactFilterMode = "all" | "compact" | "no_compact";
 
 /** 毫秒 → 「2.6s」(一位小数);空值给「—」。 */
 function fmtMs(ms: number | null | undefined): string {
@@ -55,13 +66,28 @@ function fmtTps(tps: number | null | undefined): string {
   return `${Number(tps).toFixed(1)} tok/s`;
 }
 
-/** 错误串截断:卡片里放不下,完整内容在 title 属性里。 */
+/** p50/max 同格:两侧都空给「—」。 */
+function fmtRange(p50: number | null, max: number | null): string {
+  if (p50 == null && max == null) return "—";
+  return `${fmtMs(p50)}/${fmtMs(max)}`;
+}
+
+/** 错误串截断:表格放不下,完整内容在 title 属性里。 */
 function truncate(text: string, max: number): string {
   const s = String(text || "");
   return s.length > max ? `${s.slice(0, max)}…` : s;
 }
 
-/** 「运行中」卡片里的真实模型 → 在途条数行(条数自同卡 leases 前端计数)。 */function realModelRows(lm: InflightLogicalGroup): Array<{ real_model: string; n: number }> {
+/** 后端 ttftOffState().source → 状态小字(原样映射,不在前端推断)。 */
+function ttftSourceText(source: TtftOffState["source"] | undefined): string {
+  if (source === "auto_off_window") return "自动（夜间关闭时段）";
+  if (source === "auto_day") return "自动（白天）";
+  if (source === "manual") return "手动";
+  return "—";
+}
+
+/** 「运行中」卡片里的真实模型 → 在途条数行(条数自同卡 leases 前端计数)。 */
+function realModelRows(lm: InflightLogicalGroup): Array<{ real_model: string; n: number }> {
   const counts = new Map<string, number>();
   for (const l of lm.leases) {
     counts.set(l.real_model_id, (counts.get(l.real_model_id) ?? 0) + 1);
@@ -69,6 +95,19 @@ function truncate(text: string, max: number): string {
   return [...counts.entries()]
     .map(([real_model, n]) => ({ real_model, n }))
     .sort((a, b) => b.n - a.n || a.real_model.localeCompare(b.real_model));
+}
+
+/** 供应商/真实模型拆列:provider 淡色 + 模型名;title 保留全名。 */
+function RealModelCell({ id }: { id: string }): React.JSX.Element {
+  const slash = id.indexOf("/");
+  const provider = slash > 0 ? id.slice(0, slash) : "";
+  const model = slash > 0 ? id.slice(slash + 1) : id;
+  return (
+    <span className="ov-mono ov-logReal" title={id}>
+      {provider ? <span className="ov-provider">{provider}/</span> : null}
+      {model}
+    </span>
+  );
 }
 
 export default function OverviewPage(): React.JSX.Element {
@@ -80,17 +119,24 @@ export default function OverviewPage(): React.JSX.Element {
   const [recentLimitSaved, setRecentLimitSaved] = React.useState(DEFAULT_LIMIT);
   const [recentLimitSaving, setRecentLimitSaving] = React.useState(false);
   const [recentLimitError, setRecentLimitError] = React.useState("");
-  const [expandedGroups, setExpandedGroups] = React.useState<Set<string>>(new Set());
-  /** 分组模式(任务卡S):按对话=现状默认;localStorage 记忆上次选择。 */
+  /** 展开的组 id 集合(用户强制折叠:默认空=全折叠,展开态记 localStorage)。 */
+  const [expandedGroups, setExpandedGroups] = React.useState<Set<string>>(() =>
+    parseExpandedGroups(window.localStorage.getItem(EXPANDED_GROUPS_KEY)),
+  );
+  /** 分组模式(任务卡S):按对话=默认;localStorage 记忆上次选择。 */
   const [groupMode, setGroupMode] = React.useState<RecentGroupMode>(() => {
     const saved = window.localStorage.getItem(GROUP_MODE_KEY);
     return saved === "real_model" || saved === "logical_model" ? saved : "conv";
   });
-  /** 轻量过滤(任务卡S §5):全部 / 仅失败 / 仅流式 + 模型名搜索。 */
   const [filterMode, setFilterMode] = React.useState<RecentFilterMode>("all");
+  const [compactMode, setCompactMode] = React.useState<CompactFilterMode>("all");
   const [modelQuery, setModelQuery] = React.useState("");
   /** 组内二级折叠(按 real_model_id 聚合)的展开态。 */
   const [expandedSubGroups, setExpandedSubGroups] = React.useState<Set<string>>(new Set());
+  /** TTFT 分级手动开关状态(依赖 compact-fix 的后端方法,缺失只提示不崩)。 */
+  const [ttftState, setTtftState] = React.useState<TtftOffState | null>(null);
+  const [ttftBusy, setTtftBusy] = React.useState(false);
+  const [ttftError, setTtftError] = React.useState("");
 
   const load = React.useCallback(async () => {
     //: 独立 try/catch:在途明细失败不该把网关状态一起刷掉。
@@ -104,6 +150,14 @@ export default function OverviewPage(): React.JSX.Element {
       setInflight(await rendererApi.getRuntime());
     } catch {
       setInflight(null);
+    }
+    // TTFT 分级状态:旧宿主没有该方法时静默留空(不崩页面)。
+    if (rendererApi.ttftOffState) {
+      try {
+        setTtftState(await rendererApi.ttftOffState());
+      } catch {
+        setTtftState(null);
+      }
     }
   }, []);
 
@@ -165,14 +219,197 @@ export default function OverviewPage(): React.JSX.Element {
     }
   }, [recentLimit, recentLimitSaved, load]);
 
+  /** 展开/收起一个分组,并把展开 id 集合写回 localStorage。 */
   const toggleGroup = React.useCallback((id: string) => {
     setExpandedGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      window.localStorage.setItem(EXPANDED_GROUPS_KEY, JSON.stringify([...next]));
+      return next;
+    });
+  }, []);
+
+  const toggleSubGroup = React.useCallback((id: string) => {
+    setExpandedSubGroups((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
   }, []);
+
+  /** TTFT 分级开关:off=true 关 / false 开 / null 恢复自动;点击后立即刷新。 */
+  const setTtft = React.useCallback(
+    async (off: boolean | null) => {
+      if (!rendererApi.setTtftOffManual) {
+        setTtftError("当前宿主不支持 TTFT 分级开关（依赖 compact-fix 后端方法）");
+        return;
+      }
+      setTtftBusy(true);
+      setTtftError("");
+      try {
+        await rendererApi.setTtftOffManual(off);
+        await load();
+      } catch (e) {
+        setTtftError(`切换失败:${e instanceof Error ? e.message : String(e)}`);
+      } finally {
+        setTtftBusy(false);
+      }
+    },
+    [load],
+  );
+
+  /**
+   * 实时日志:先按过滤条件筛行(来源过滤与 全部/失败/流式 正交叠加),再分组 ——
+   * 过滤后的组只包含命中行,组摘要口径随之成立。
+   */
+  const recentGroups = React.useMemo<RecentGroup[]>(() => {
+    const list = inflight?.recent ?? [];
+    let filtered = filterRecentRequests(list, filterMode, modelQuery);
+    if (compactMode !== "all") filtered = filterRecentRequests(filtered, compactMode, "");
+    const grouped = groupRecentRequests(filtered, groupMode);
+    return sortRecentGroups(grouped);
+  }, [inflight, filterMode, compactMode, groupMode, modelQuery]);
+
+  /** 单条请求行:14 列与表头/组头共用 .ov-logRow 网格,逐列对齐。 */
+  const renderRecentRow = (r: RecentRequest): React.JSX.Element => {
+    const src = sourceLabel(r);
+    return (
+      <div key={`req:${r.seq}:${r.endpoint_id}`} className={`ov-logRow ov-logDetail${!r.ok ? " fail" : ""}`}>
+        <span className="ov-num ov-dim" title="距结束时间">
+          {r.finished_s_ago == null ? "—" : `${r.finished_s_ago}s 前`}
+        </span>
+        <span className={`ov-mono ov-logLm${!r.logical_model ? " direct" : ""}`} title={r.logical_model || DIRECT_LABEL}>
+          {r.logical_model || DIRECT_LABEL}
+        </span>
+        <RealModelCell id={r.real_model_id} />
+        <span className={`ov-logSource${src.heuristic ? " heuristic" : ""}`} title={src.heuristic ? "按文本特征识别" : src.text}>
+          {src.text}
+          {src.heuristic ? "?" : ""}
+        </span>
+        <span className="ov-mono ov-dim" title={sessionLabel(r)}>{sessionLabel(r)}</span>
+        <span className="ov-logStatus">
+          <span className={`ov-badge${r.ok ? " ok" : " bad"}`} title={r.error ?? undefined}>
+            {r.ok ? r.status || "OK" : r.status || "失败"}
+          </span>
+          {!r.ok && r.error ? (
+            <span className="ov-errText" title={r.error}>{truncate(r.error, 80)}</span>
+          ) : null}
+        </span>
+        <span className="ov-num">{fmtMs(r.latency_ms)}</span>
+        <span className="ov-num" title="TTFT 首字延迟（首块口径）">{fmtMs(r.ttft_ms)}</span>
+        <span className="ov-num" title="首字节（非正文）：收到第一个 SSE data 帧">
+          {fmtMs(r.first_byte_ms)}
+        </span>
+        <span className="ov-num" title="派单(进网关→发出)">{fmtMs(r.dispatch_ms)}</span>
+        <span className="ov-num ov-dim">
+          {fmtCount(r.prompt_tokens)} / {fmtCount(r.completion_tokens)}
+        </span>
+        <span className="ov-num" title="缓存命中率 = cached / prompt">
+          {cacheHitRate(r.cached_tokens ?? 0, r.prompt_tokens ?? 0) == null
+            ? "—"
+            : `${cacheHitRate(r.cached_tokens ?? 0, r.prompt_tokens ?? 0)!.toFixed(1)}%`}
+        </span>
+        <span className="ov-num">{fmtTps(r.tps)}</span>
+        <span className="ov-num ov-dim">1</span>
+      </div>
+    );
+  };
+
+  /** 折叠态组头:14 列全部填有效信息(不出现只有 #n / 只有模型名的空行)。 */
+  const renderGroupHead = (g: RecentGroup, open: boolean): React.JSX.Element => {
+    const nCompact = compactionCount(g.rows);
+    const sourceText =
+      nCompact > 0
+        ? nCompact === g.rows.length
+          ? `压缩摘要 ${nCompact} 条`
+          : `含摘要 ${nCompact} 条`
+        : sourceSummary(g.rows);
+    // 按对话分组:会话列给 #n;按真实/逻辑模型分组:会话列给涉及会话数。
+    const sessionCell =
+      g.id.startsWith("conv:")
+        ? g.label
+        : g.sessionCount > 0
+          ? `${g.sessionCount} 会话`
+          : "—";
+    return (
+      <div
+        className={`ov-logRow ov-logGroup${g.hasFail ? " hasFail" : ""}${open ? " open" : ""}`}
+        title={open ? "收起明细" : "展开明细"}
+        onClick={() => toggleGroup(g.id)}
+      >
+        <span className="ov-num ov-dim" title={open ? "收起明细" : "展开明细"}>
+          <span className="ov-groupCaret">{open ? "▾" : "▸"}</span>
+          {g.finishedSago}s 前
+        </span>
+        <span className="ov-mono ov-logLm" title={logicalModelSummary(g.rows)}>
+          {logicalModelSummary(g.rows)}
+        </span>
+        <RealModelCell id={realModelSummary(g.rows)} />
+        <span className="ov-logSource" title={g.firstError || sourceText}>{sourceText}</span>
+        <span className="ov-mono" title={sessionCell}>{sessionCell}</span>
+        <span className="ov-logStatus">
+          <span className="ov-recentConvN">{g.rows.length} 条</span>
+          <span className={`ov-badge${g.failCount ? " bad" : " ok"}`}>OK×{g.okCount}</span>
+          {g.hasFail ? (
+            <span className="ov-failBadge" title={g.firstError}>FAIL×{g.failCount}</span>
+          ) : null}
+        </span>
+        <span className="ov-num" title="延迟 p50/max">{fmtRange(g.latencyP50, g.latencyMax)}</span>
+        <span className="ov-num" title="TTFT p50/max（非流式无样本不算）">
+          {fmtRange(g.ttftP50, g.ttftMax)}
+        </span>
+        <span className="ov-num ov-dim">—</span>
+        <span className="ov-num ov-dim">—</span>
+        <span className="ov-num ov-dim">
+          {fmtCount(g.promptSum)} / {fmtCount(g.completionSum)}
+        </span>
+        <span className="ov-num" title="缓存命中率 = cached_sum / prompt_sum">
+          {cacheHitRate(g.cachedSum, g.promptSum) == null
+            ? "—"
+            : `${cacheHitRate(g.cachedSum, g.promptSum)!.toFixed(1)}%`}
+        </span>
+        <span className="ov-num">{fmtTps(g.tpsAvg)}</span>
+        <span className="ov-num">{g.rows.length}</span>
+      </div>
+    );
+  };
+
+  /** 组内二级折叠头(按 real_model_id),对齐到同一网格。 */
+  const renderSubGroup = (g: RecentGroup): React.JSX.Element[] => {
+    if (g.subs.length === 0) return g.rows.map((r) => renderRecentRow(r));
+    return g.subs.map((sub) => {
+      const open = expandedSubGroups.has(sub.id);
+      return (
+        <React.Fragment key={sub.id}>
+          <div className="ov-logRow ov-logSub" title={open ? "收起请求" : "展开请求"} onClick={() => toggleSubGroup(sub.id)}>
+            <span className="ov-num ov-dim"><span className="ov-groupCaret">{open ? "▾" : "▸"}</span></span>
+            <span className="ov-mono ov-dim">—</span>
+            <RealModelCell id={sub.realModel} />
+            <span className="ov-dim">—</span>
+            <span className="ov-dim">—</span>
+            <span className="ov-logStatus">
+              <span className="ov-recentConvN">{sub.rows.length} 条</span>
+              <span className={`ov-badge${sub.failCount ? " bad" : " ok"}`}>OK×{sub.okCount}</span>
+              {sub.failCount > 0 ? <span className="ov-failBadge">FAIL×{sub.failCount}</span> : null}
+            </span>
+            <span className="ov-dim">—</span>
+            <span className="ov-num" title="TTFT p50/max">{fmtRange(sub.ttftP50, sub.ttftMax)}</span>
+            <span className="ov-dim">—</span>
+            <span className="ov-dim">—</span>
+            <span className="ov-dim">—</span>
+            <span className="ov-dim">—</span>
+            <span className="ov-dim">—</span>
+            <span className="ov-num">{sub.rows.length}</span>
+          </div>
+          {open ? sub.rows.map((r) => renderRecentRow(r)) : null}
+        </React.Fragment>
+      );
+    });
+  };
+
+  const inflightRowList = inflightRows(inflight?.leases);
 
   /** 网关健康摘要:就绪 / 运行秒数 / 健康与冷却模型数。 */
   const summary = status
@@ -184,76 +421,6 @@ export default function OverviewPage(): React.JSX.Element {
         cooldown: status.cooldown_count,
       }
     : null;
-
-  const toggleSubGroup = React.useCallback((id: string) => {
-    setExpandedSubGroups((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  }, []);
-
-  /**
-   * 实时日志分组(任务卡S):先按过滤条件筛行,再按所选模式分组 ——
-   * 过滤后的组只包含命中行,组摘要口径随之成立。
-   * 组排序:有失败的置顶,其余按最近活动;conv 模式无对话组垫底。
-   */
-  const recentGroups = React.useMemo<RecentGroup[]>(() => {
-    const list = inflight?.recent ?? [];
-    const filtered = filterRecentRequests(list, filterMode, modelQuery);
-    const grouped = groupRecentRequests(filtered, groupMode);
-    return sortRecentGroups(grouped);
-  }, [inflight, filterMode, groupMode, modelQuery]);
-
-  /** 明细行:字段与旧表格逐列一致(编号/逻辑模型/真实模型/结果/延迟/TTFT/TPS/
-   *  token 三格/结束),二级折叠打开后逐条渲染。 */
-  const renderRecentRow = (r: RecentRequest): React.JSX.Element => (
-    <div key={r.seq} className={`ov-recentConvRow${!r.ok ? " fail" : ""}`}>
-      <span
-        className="ov-mono ov-recentConvSeq"
-        title={`第 ${r.conv ?? 0} 个对话的第 ${r.seq} 个请求`}
-      >
-        #{r.conv ?? 0}#{r.seq}
-      </span>
-      {/* 空逻辑模型 = 直连,与「运行中」卡片同一文案。 */}
-      <span className={`ov-mono ov-recentConvLm${!r.logical_model ? " direct" : ""}`}>
-        {r.logical_model || DIRECT_LABEL}
-      </span>
-      <span className="ov-mono ov-dim ov-recentConvRm" title={r.real_model_id}>
-        {r.real_model_id}
-      </span>
-      <span className="ov-recentConvRes">
-        <span className={`ov-badge${r.ok ? " ok" : " bad"}`}>
-          {r.ok ? r.status || "OK" : r.status || "失败"}
-        </span>
-        {!r.ok && r.error ? (
-          <span className="ov-errText" title={r.error}>{truncate(r.error, 80)}</span>
-        ) : null}
-      </span>
-      <span className="ov-num">{fmtMs(r.latency_ms)}</span>
-      {/* 「首字」列（用户 2026-12-09 定案，任务卡 O）：读 first_byte_ms
-          （首字节，非正文），缺失回落 ttft_ms；tooltip 写清口径。 */}
-      <span
-        className="ov-num"
-        title={
-          r.dispatch_ms != null
-            ? `首字节（非正文）：${fmtMs(r.first_byte_ms ?? r.ttft_ms)}；派单(进网关→发出) ${fmtMs(r.dispatch_ms)}，出站到首帧 ${fmtMs((r.first_byte_ms ?? r.ttft_ms ?? 0) - (r.dispatch_ms ?? 0))}`
-            : "首字节（非正文）：收到第一个 SSE data 帧；缺失回落 ttft_ms（现有首块口径）"
-        }
-      >
-        {fmtMs(r.first_byte_ms ?? r.ttft_ms)}
-      </span>
-      <span className="ov-num">{fmtTps(r.tps)}</span>
-      <span className="ov-num ov-dim">
-        {fmtCount(r.prompt_tokens || 0)} / {fmtCount(r.completion_tokens || 0)}{" "}
-        / {fmtCount(r.cached_tokens || 0)}
-      </span>
-      <span className="ov-num ov-dim">
-        {r.finished_s_ago == null ? "—" : `${r.finished_s_ago}s 前`}
-      </span>
-    </div>
-  );
 
   return (
     <React.Fragment>
@@ -285,6 +452,18 @@ export default function OverviewPage(): React.JSX.Element {
         </div>
       ) : null}
 
+      {/* TTFT 分级手动开关(用户要求放总览页;依赖 compact-fix 后端方法,失败只提示)。 */}
+      <div className="ov-ttftCtl">
+        <span className="ov-ttftLabel">TTFT 分级：</span>
+        <div className="ov-seg" role="group" aria-label="TTFT 分级开关">
+          <button type="button" className="ov-segBtn" disabled={ttftBusy || !ttftState || !ttftState.off} onClick={() => void setTtft(false)}>开</button>
+          <button type="button" className="ov-segBtn" disabled={ttftBusy || !ttftState || ttftState.off} onClick={() => void setTtft(true)}>关</button>
+          <button type="button" className="ov-segBtn" disabled={ttftBusy || !ttftState} onClick={() => void setTtft(null)} title="恢复自动（按夜间时段）">自动</button>
+        </div>
+        <span className="ov-ttftSource" title="状态来源由后端返回">{ttftSourceText(ttftState?.source)}</span>
+        {ttftError ? <span className="ov-ttftErr" title={ttftError}>⚠ {truncate(ttftError, 40)}</span> : null}
+      </div>
+
       {inflight ? (
         <>
           {/* ── 运行中:此刻哪些逻辑模型在用哪些真实模型(5s 刷新) ── */}
@@ -295,19 +474,14 @@ export default function OverviewPage(): React.JSX.Element {
             </div>
             {inflight.in_flight_total === 0 ? null : (
               <div className="ov-inflightGrid">
-                {/* 按逻辑模型:谁在用谁。空逻辑模型 = 直连,套 ov-inflightDirect 高亮。 */}
                 {inflight.by_logical_model.map((lm) => (
                   <div
                     key={lm.logical_model}
                     className={`ov-inflightCard${lm.logical_model === "" ? " ov-inflightDirect" : ""}`}
                   >
                     <div className="ov-inflightCardHead">
-                      {/* 直连卡给固定文案 + 解释(title),别露一个空白标题让人猜。 */}
                       {lm.logical_model === "" ? (
-                        <span
-                          className="ov-inflightLm"
-                          title="客户端直接调用真实模型(provider/model),未经过逻辑模型"
-                        >
+                        <span className="ov-inflightLm" title="客户端直接调用真实模型(provider/model),未经过逻辑模型">
                           {DIRECT_LABEL}
                         </span>
                       ) : (
@@ -316,7 +490,6 @@ export default function OverviewPage(): React.JSX.Element {
                       <span className="count">{lm.in_flight}</span>
                     </div>
                     <ul className="ov-inflightMap">
-                      {/* 每行带该真实模型的在途条数(leases 前端计数),条数降序。 */}
                       {realModelRows(lm).map((rm) => (
                         <li key={rm.real_model}>
                           <span className="ov-mono">→ {rm.real_model}</span>
@@ -324,17 +497,6 @@ export default function OverviewPage(): React.JSX.Element {
                         </li>
                       ))}
                     </ul>
-                    <div className="ov-inflightLeases">
-                      {lm.leases.map((l) => (
-                        <span
-                          key={l.seq}
-                          className="ov-lease"
-                          title={`${l.real_model_id} · ${l.stream ? "流式" : "非流式"} · 已跑 ${l.elapsed_s}s`}
-                        >
-                          #{l.conv ?? 0}#{l.seq}
-                        </span>
-                      ))}
-                    </div>
                   </div>
                 ))}
               </div>
@@ -368,7 +530,7 @@ export default function OverviewPage(): React.JSX.Element {
               </label>
               {recentLimitError ? <span className="ov-recentLimitErr">{recentLimitError}</span> : null}
             </div>
-            {/* 分组模式选择器 + 轻量过滤(任务卡S):纯前端,模式记 localStorage。 */}
+            {/* 分组模式 + 过滤(纯前端,模式记 localStorage)。 */}
             <div className="ov-recentTools">
               <div className="ov-seg" role="tablist" aria-label="实时日志分组方式">
                 {(["conv", "real_model", "logical_model"] as const).map((m) => (
@@ -399,108 +561,73 @@ export default function OverviewPage(): React.JSX.Element {
                   </button>
                 ))}
               </div>
+              <div className="ov-seg" role="group" aria-label="压缩摘要过滤">
+                {(["all", "compact", "no_compact"] as const).map((c) => (
+                  <button
+                    key={c}
+                    type="button"
+                    className={`ov-segBtn${compactMode === c ? " on" : ""}`}
+                    onClick={() => setCompactMode(c)}
+                  >
+                    {c === "all" ? "全部来源" : c === "compact" ? "仅压缩摘要" : "排除压缩摘要"}
+                  </button>
+                ))}
+              </div>
               <input
                 className="input ov-modelQuery"
                 type="search"
-                placeholder="搜索模型名"
+                placeholder="搜索模型名/会话"
                 value={modelQuery}
                 onChange={(e) => setModelQuery(e.target.value)}
               />
             </div>
-            {!inflight.recent?.length ? (
-              <p className="hint on">暂无已结束的请求。</p>
-            ) : recentGroups.length === 0 ? (
-              <p className="hint on">没有符合过滤条件的请求。</p>
-            ) : (
-              <div className="ov-recentConvList">
-                {/* 一张卡一个组:卡头汇总(p50 口径)+ 组内二级折叠/逐条(默认收起)。 */}
-                {recentGroups.map((g) => (
-                  <div
-                    key={g.id}
-                    className={`ov-recentConv${g.hasFail ? " hasFail" : ""}${expandedGroups.has(g.id) ? " open" : ""}`}
-                  >
-                    <div
-                      className="ov-recentConvHead"
-                      title={expandedGroups.has(g.id) ? "收起明细" : "展开明细"}
-                      onClick={() => toggleGroup(g.id)}
-                    >
-                      <span className="ov-recentConvHeadId">
-                        <span className="ov-recentConvCaret">
-                          {expandedGroups.has(g.id) ? "▾" : "▸"}
-                        </span>
-                        {/* 模型名不做中间截断:title 保留全名,列宽不足尾部省略(CSS)。 */}
-                        {groupMode === "real_model" ? (
-                          <span className="ov-recentConvTitle ov-mono" title={g.label}>
-                            <span className="ov-provider">{g.label.split("/")[0]}</span>
-                            {g.label.split("/").slice(1).join("/") || g.label}
-                          </span>
-                        ) : (
-                          <span className="ov-recentConvTitle ov-mono" title={g.label}>
-                            {g.label}
-                          </span>
-                        )}
-                      </span>
-                      <span className="ov-recentConvRes">
-                        <span className="ov-recentConvN">{g.rows.length} 条</span>
-                        <span className={`ov-badge${g.failCount ? " bad" : " ok"}`}>OK ×{g.okCount}</span>
-                        {/* 有失败的组置顶并给红色 FAIL×n 徽标(任务卡S §4)。 */}
-                        {g.hasFail ? (
-                          <span className="ov-failBadge" title={g.firstError}>
-                            FAIL×{g.failCount}
-                          </span>
-                        ) : null}
-                        {g.firstError ? (
-                          <span className="ov-errText" title={g.firstError}>
-                            {truncate(g.firstError, 80)}
-                          </span>
-                        ) : null}
-                      </span>
-                      <span
-                        className="ov-num"
-                        title={`延迟 p50 ${fmtMs(g.latencyP50)} / 最大 ${fmtMs(g.latencyMax)}`}
-                      >
-                        延迟 {fmtMs(g.latencyP50)}/{fmtMs(g.latencyMax)}
-                      </span>
-                      <span
-                        className="ov-num"
-                        title="TTFT 首字延迟 p50/最大(有样本才算;非流式无样本显示 —)"
-                      >
-                        TTFT {fmtMs(g.ttftP50)}/{fmtMs(g.ttftMax)}
-                      </span>
-                      <span className="ov-num">{fmtTps(g.tpsAvg)}</span>
-                      <span className="ov-num" title="缓存命中率 = cached_sum / prompt_sum">
-                        {g.promptSum > 0 ? `${((g.cachedSum / g.promptSum) * 100).toFixed(1)}%` : "—"}
-                      </span>
-                      <span className="ov-num ov-dim">{g.finishedSago}s 前</span>
-                    </div>
-                    {expandedGroups.has(g.id)
-                      ? g.subs.length > 0
-                        ? /* 组内二级折叠:按 real_model_id 聚合(任务卡S §2)。 */
-                          g.subs.map((sub) => (
-                            <div key={sub.id}>
-                              <div
-                                className="ov-subGroupHead"
-                                title={expandedSubGroups.has(sub.id) ? "收起请求" : "展开请求"}
-                                onClick={() => toggleSubGroup(sub.id)}
-                              >
-                                <span className="ov-mono ov-subGroupModel">{sub.realModel}</span>
-                                <span className="ov-dim">
-                                  {sub.rows.length} 条 · OK×{sub.okCount}
-                                  {sub.failCount > 0 ? ` / FAIL×${sub.failCount}` : ""} · TTFT{" "}
-                                  {fmtMs(sub.ttftP50)}/{fmtMs(sub.ttftMax)}
-                                </span>
-                              </div>
-                              {expandedSubGroups.has(sub.id)
-                                ? sub.rows.map((r) => renderRecentRow(r))
-                                : null}
-                            </div>
-                          ))
-                        : g.rows.map((r) => renderRecentRow(r))
-                      : null}
-                  </div>
-                ))}
+
+            {/* 统一 14 列表头:组头 / 明细 / 在途共用 .ov-logRow 网格,逐列对齐。 */}
+            <div className="ov-logTable">
+              <div className="ov-logRow ov-logHead" aria-hidden="true">
+                <span>时间</span><span>逻辑模型</span><span>供应商/真实模型</span><span>来源</span>
+                <span>会话</span><span>状态</span><span>延迟</span><span>TTFT</span>
+                <span>首字节</span><span>派单</span><span>prompt/completion</span><span>缓存</span>
+                <span>tok/s</span><span>条数</span>
               </div>
-            )}
+
+              {/* 在途区:固定顶部、不可折叠,只用现有 lease 字段,缺失格 —。 */}
+              {inflightRowList.length > 0 ? (
+                <div className="ov-logInflight">
+                  {inflightRowList.map((l) => (
+                    <div key={l.key} className="ov-logRow ov-logLive">
+                      <span className="ov-num ov-dim">{l.time}</span>
+                      <span className={`ov-mono ov-logLm${l.logicalModel === DIRECT_LABEL ? " direct" : ""}`}>{l.logicalModel}</span>
+                      <RealModelCell id={l.realModel} />
+                      <span className="ov-dim">—</span>
+                      <span className="ov-mono ov-dim">{l.session}</span>
+                      <span className="ov-logStatus"><span className="ov-badge live">进行中{l.stream ? " · 流式" : ""}</span></span>
+                      <span className="ov-dim">—</span><span className="ov-dim">—</span>
+                      <span className="ov-dim">—</span><span className="ov-dim">—</span>
+                      <span className="ov-dim">—</span><span className="ov-dim">—</span>
+                      <span className="ov-dim">—</span><span className="ov-dim">—</span>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+
+              {/* 分组行:默认折叠,展开态记忆;组内再按 real_model 二级折叠。 */}
+              {recentGroups.length === 0 ? (
+                <p className="hint on">没有符合过滤条件的请求。</p>
+              ) : (
+                <div className="ov-logGroups">
+                  {recentGroups.map((g) => {
+                    const open = expandedGroups.has(g.id);
+                    return (
+                      <div key={g.id} className={`ov-logGroupWrap${g.hasFail ? " hasFail" : ""}`}>
+                        {renderGroupHead(g, open)}
+                        {open ? renderSubGroup(g) : null}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </div>
         </>
       ) : null}

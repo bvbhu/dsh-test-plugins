@@ -80,6 +80,14 @@ export interface RecentRequest {
   first_reasoning_ms?: number | null;
   /** 派单延迟（任务卡 Q）—— 进网关→真正发出；非流式/老数据 null。 */
   dispatch_ms?: number | null;
+  /** 请求来源（2026-12-10）：bill(billion-context/DSH 的 x-bili-* 头或文本启发式命中) / direct。 */
+  origin?: "bill" | "direct" | null;
+  /** bill 请求用途(header 原值或启发式 compaction);非 bill 为 null。 */
+  purpose?: string | null;
+  /** bill 插件名 / DSH 会话 id / purpose 判定依据。 */
+  agent?: string | null;
+  conversation?: string | null;
+  purpose_source?: "header" | "heuristic" | null;
   prompt_tokens: number | null;
   completion_tokens: number | null;
   cached_tokens: number | null;

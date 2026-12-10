@@ -61,14 +61,17 @@ import {
   isBlackout,
   isGrantTier,
   isRecord,
+  inClockWindow,
   jsonSetting,
   key,
   legacySectionsToRules,
   memberPair,
+  msToNextClockBoundary,
   normalizeStrategy,
   numSettingOf,
   quotaKey,
   round1,
+  stringSettingOf,
   rowMember,
   rulesKeyOf,
   stableBy,
@@ -94,6 +97,8 @@ export interface SchedulerOptions {
   ttlSeconds?: number;
   seed?: number;
   now?: () => number;
+  /** TTFT 自动时段/手动覆盖用的本地时钟(测试可注入);缺省 new Date()。 */
+  clockDate?: () => Date;
 }
 
 function sortReason(m: ScheduledMemberData): string {
@@ -125,11 +130,16 @@ export class Scheduler {
   private _cfgCache: SchedulerConfig | null = null;
   private _cfgAt = 0.0;
   private readonly _now: () => number;
+  /** TTFT 分级手动覆盖(纯内存,不落库);{ value, untilMs }。 */
+  private _ttftOffManual: { value: boolean; untilMs: number } | null = null;
+  /** 可注入时钟(测试手动边界失效用);缺省 Date。 */
+  private readonly _clockDate: () => Date;
 
   constructor(repo: SchedulerRepo, opts: SchedulerOptions = {}) {
     this.repo = repo;
     this.ttl = opts.ttlSeconds ?? DEFAULT_TTL_SECONDS;
     this._now = opts.now ?? (() => Date.now() / 1000);
+    this._clockDate = opts.clockDate ?? (() => new Date());
     this._rng = opts.seed !== undefined ? new SeededRng(opts.seed) : MathRng;
     this._seedConfigSettings();
     this._seedRetrySettings();
@@ -138,6 +148,41 @@ export class Scheduler {
 
   now(): number {
     return this._now();
+  }
+
+  /**
+   * 手动覆盖 TTFT 分级(总览页开关;纯内存,不落库、不持久化)。
+   * null=取消手动、回到自动;手动值只在下一个时段边界前有效,过边界自动失效。
+   */
+  setTtftOffManual(value: boolean | null): void {
+    if (value === null) {
+      this._ttftOffManual = null;
+      return;
+    }
+    const now = this._clockDate();
+    const offAt = stringSettingOf(this.repo, "fast.ttft_off_at");
+    const onAt = stringSettingOf(this.repo, "fast.ttft_on_at");
+    const untilMs = now.getTime() + msToNextClockBoundary(now, offAt, onAt);
+    this._ttftOffManual = { value, untilMs };
+  }
+
+  /** 面板显示用:当前分级关闭态 + 来源(手动优先,其次自动窗口)。 */
+  ttftOffState(): { effective_off: boolean; source: "auto_off_window" | "auto_day" | "manual" } {
+    const now = this._clockDate();
+    const offAt = stringSettingOf(this.repo, "fast.ttft_off_at");
+    const onAt = stringSettingOf(this.repo, "fast.ttft_on_at");
+    const auto = inClockWindow(now, offAt, onAt);
+    const manual = this._ttftOffManual;
+    if (manual !== null) {
+      if (now.getTime() < manual.untilMs) {
+        return { effective_off: manual.value, source: "manual" };
+      }
+      this._ttftOffManual = null; // 过时段边界:手动失效,回到自动
+    }
+    return {
+      effective_off: auto.valid && auto.active,
+      source: auto.valid && auto.active ? "auto_off_window" : "auto_day",
+    };
   }
 
   // ------------------------------------------------------------- 播种
@@ -882,14 +927,24 @@ export class Scheduler {
     now: number,
   ): { order: number[]; reasons: Map<string, string> } {
     const base = this._dueFirstOrder(members, logicalName, expiry, now);
-    // ① 现读四个 fast.* 阈值(每次选号都读,绝不缓存到 planner 字段)。
+    // ① 现读 fast.* 阈值(每次选号都读,绝不缓存到 planner 字段)。
     const maxMs = numSettingOf(this.repo, "fast.ttft_max_ms", 8000);
     const excludeRatio = numSettingOf(this.repo, "fast.ttft_exclude_ratio", 2.0);
-    const days = Math.max(1, Math.round(numSettingOf(this.repo, "fast.history_days", 3)));
-    // ② 历史 TTFT(无样本的键不出现 → 待探测)。
+    // ①-b 自动时段/手动覆盖:关闭分级时**原序返回 due-first**。
+    const offState = this.ttftOffState();
+    if (offState.effective_off) {
+      const reasons = new Map<string, string>();
+      const label = `TTFT 分级已关闭(${stringSettingOf(this.repo, "fast.ttft_off_at")}-${stringSettingOf(this.repo, "fast.ttft_on_at")})`;
+      for (const src of base.order) {
+        const mid = key(members[src]![0], members[src]![1]);
+        const baseReason = base.reasons.get(mid) ?? "";
+        reasons.set(mid, baseReason ? `${baseReason}; ${label}` : label);
+      }
+      return { order: base.order, reasons };
+    }
+    // ② 历史 TTFT(无样本的键不出现 → 待探测;口径同面板 modelDayStats)。
     const hist = this.repo.ttftHistoryOf(
       members.map((m) => [m[0], m[1]] as readonly [string, string]),
-      days,
     );
     const eligible: number[] = [];
     const probeable: number[] = [];
@@ -1187,7 +1242,6 @@ export class InMemoryRepo implements SchedulerRepo {
   }
   ttftHistoryOf(
     pairs: ReadonlyArray<readonly [string, string]>,
-    _days: number,
   ): Map<string, { avgMs: number; samples: number }> {
     const out = new Map<string, { avgMs: number; samples: number }>();
     for (const [provider, model] of pairs) {

@@ -91,15 +91,25 @@ export const FREE_MODEL_PREFIXES: readonly string[] = FREE_TIER_ENTRIES.map(
 );
 export const FREE_TIER_ORDER: readonly string[] = FREE_MODEL_PREFIXES;
 
-/** 设置缺省(与 SETTING_DEFAULTS 逐字一致)。 */
+/** 数值设置缺省(与 SETTING_DEFAULTS 逐字一致)。 */
 export const SETTING_DEFAULTS: Record<string, number> = {
   "abstract.timeout_s": 10.0,
   "real.wait_budget_s": 60.0,
-  // fast-due-first(用户 2026-12-10 定案):历史 TTFT 阈值 / 禁选倍数 / 统计窗口 / 首字停滞。
+  // fast-due-first(用户 2026-12-10 定案):TTFT 阈值 / 禁选倍数 / 首字停滞。
+  // TTFT 窗口口径改为「模型总览页最近有计时数据的一天」,不再有 history_days。
   "fast.ttft_max_ms": 8000,
   "fast.ttft_exclude_ratio": 2.0,
-  "fast.history_days": 3,
   "fast.first_token_timeout_ms": 8000,
+};
+
+/**
+ * 字符串设置缺省(数值表塞不下 HH:MM)。fast-due-first 自动关闭时段:
+ * `fast.ttft_off_at` / `fast.ttft_on_at`,本地时区;任一为空/非法/两者相等 =
+ * 不做自动关闭。
+ */
+export const STRING_SETTING_DEFAULTS: Record<string, string> = {
+  "fast.ttft_off_at": "01:00",
+  "fast.ttft_on_at": "06:00",
 };
 /** 配置 TTL(秒)。 */
 export const CONFIG_TTL_SECONDS = 5.0;

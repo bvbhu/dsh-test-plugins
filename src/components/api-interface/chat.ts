@@ -103,6 +103,67 @@ export function logFieldReport(
 // ---------------------------------------------------------------------------
 
 /**
+ * 请求来源标记(2026-12-10 用户定案):bill/billion-context 会给请求加
+ * `x-bili-plugin-*` 头,purpose=compaction 的就是压缩摘要请求 —— 必须能在
+ * 明细日志/面板里单独认出来。header 缺失时按最后一条 system/user 文本里的
+ * 特征串兜底,并**如实记录 purpose_source**(启发式不能伪装成事实)。
+ * 只读入站头与 body,不改协议/鉴权/选路。
+ */
+export function requestSourceOf(
+  headers: NodeJS.Dict<string | string[]>,
+  body: unknown,
+): Pick<RequestDoneInfo, "origin" | "purpose" | "agent" | "conversation" | "purpose_source"> {
+  const head = (name: string): string | null => {
+    const wanted = name.toLowerCase();
+    const key = Object.keys(headers).find((k) => k.toLowerCase() === wanted);
+    const value = key === undefined ? undefined : headers[key];
+    if (value === undefined || value === null) return null;
+    return Array.isArray(value) ? (value[0] ?? null) : value;
+  };
+  const purpose = head("x-bili-plugin-purpose");
+  const agent = head("x-bili-plugin-agent");
+  const conversation = head("x-bili-plugin-conversation");
+  // 任一 x-bili-* 头存在 → bill(不要求是我们认识的三个;未知头也算来源证据)。
+  const anyBili = Object.keys(headers).some((k) => k.toLowerCase().startsWith("x-bili-") && head(k) !== null);
+  if (anyBili) {
+    return {
+      origin: "bill",
+      purpose,
+      agent,
+      conversation,
+      purpose_source: purpose === null ? null : "header",
+    };
+  }
+  // 兜底:最后一条 system/user 文本含 bill 压缩摘要特征串 → 启发式判 compaction。
+  const textOf = (v: unknown): string => {
+    if (typeof v === "string") return v;
+    if (Array.isArray(v)) {
+      return v.map((piece) => {
+        if (typeof piece === "string") return piece;
+        if (piece && typeof piece === "object") {
+          const obj = piece as Record<string, unknown>;
+          return typeof obj.text === "string" ? obj.text : "";
+        }
+        return "";
+      }).join("\n");
+    }
+    return "";
+  };
+  const root = body && typeof body === "object" ? (body as Record<string, unknown>) : {};
+  const messages = Array.isArray(root.messages) ? root.messages : [];
+  let lastText = textOf(root.system);
+  for (const msg of messages) {
+    if (!msg || typeof msg !== "object") continue;
+    const m = msg as Record<string, unknown>;
+    if (m.role === "system" || m.role === "user") lastText = textOf(m.content);
+  }
+  if (/scannable bullets/i.test(lastText) || /COMPACTION/i.test(lastText)) {
+    return { origin: "bill", purpose: "compaction", agent: null, conversation: null, purpose_source: "heuristic" };
+  }
+  return { origin: "direct", purpose: null, agent: null, conversation: null, purpose_source: null };
+}
+
+/**
  * 触发 onRequestDone 挂钩。挂钩抛错不得影响已发出的响应/请求流程:
  * 记账失败是观测问题,不是请求问题 —— 内部吞掉并走 logger.error。
  */
@@ -190,6 +251,7 @@ export async function handleChatCompletions(
     throw new GatewayHttpError(400, { detail: "缺少 model" });
   }
   const stream = Boolean(body.stream);
+  const source = requestSourceOf(req.headers, body);
 
   // 宿主钩子（额度预热）与渠道级熔断：核心网关不注入 = 完全保持旧行为。
   if (deps.beforeResolve) await deps.beforeResolve();
@@ -216,6 +278,7 @@ export async function handleChatCompletions(
   // catch 里的 router.finish 会归还并发槽位。不做这一步,槽位要等到租期
   // (inflight-ledger 600s)被 purge 扫掉 —— 客户端一断开,该档位就卡死。
   upstreamReq.clientSignal = signal;
+  upstreamReq.requestSource = source;
 
   const t0 = Date.now();
   if (stream) {
@@ -228,6 +291,7 @@ export async function handleChatCompletions(
         }
         const ok = outcome === "ok";
         fireRequestDone(deps, {
+          ...source,
           model,
           stream: true,
           ok,

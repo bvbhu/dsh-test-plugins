@@ -44,14 +44,17 @@ function endpointRow(provider: string, model: string, username: string) {
   };
 }
 
+/** 白天固定时钟:TTFT 时段开关默认 01:00-06:00 关闭分级;既有分级用例必须跑在窗外。 */
+const dayClock = () => new Date(2026, 11, 11, 12, 0, 0, 0);
+
 /** due-first 对照链序(同 repo、同成员)。 */
 function dueOrder(repo: InMemoryRepo): string[] {
-  return new Scheduler(repo).chain("lm-due").map((c) => c.endpoint.realModelKey);
+  return new Scheduler(repo, { clockDate: dayClock }).chain("lm-due").map((c) => c.endpoint.realModelKey);
 }
 
 /** 链序 = 成员顺序(realModelKey 保序)。 */
 function orderOf(repo: InMemoryRepo): string[] {
-  return new Scheduler(repo).chain("lm").map((c) => c.endpoint.realModelKey);
+  return new Scheduler(repo, { clockDate: dayClock }).chain("lm").map((c) => c.endpoint.realModelKey);
 }
 
 describe("fast-due-first", () => {
@@ -86,7 +89,7 @@ describe("fast-due-first", () => {
     const repo = makeRepo();
     repo.setTtft("p1", "m1", 5000, 10);
     repo.setTtft("p2", "m2", 12000, 10);
-    const sched = new Scheduler(repo);
+    const sched = new Scheduler(repo, { clockDate: dayClock });
     repo.setSetting("fast.ttft_max_ms", "8000");
     // p1 合格;p3/p4 无样本=待探测(优先于超阈值);p2 超阈值沉底。
     expect(sched.chain("lm").map((c) => c.endpoint.realModelKey)).toEqual(["p1/m1", "p3/m3", "p4/m4", "p2/m2"]);

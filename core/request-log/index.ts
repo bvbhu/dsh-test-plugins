@@ -89,6 +89,16 @@ export interface RequestLogRow {
   /** 请求正文(payload 优先,request 兜底 —— `payload or request`)。 */
   payload?: unknown;
   request?: unknown;
+  /** 请求来源(2026-12-10 用户定案):bill(billion-context/DSH 带 x-bili-* 头或文本启发式命中) / direct。 */
+  origin?: unknown;
+  /** bill 请求用途:header 原值或启发式判定的 compaction;非 bill 为 null。 */
+  purpose?: unknown;
+  /** x-bili-plugin-agent 原值。 */
+  agent?: unknown;
+  /** x-bili-plugin-conversation 原值(DSH 会话 id)。 */
+  conversation?: unknown;
+  /** purpose 的判定依据:header / heuristic / null。 */
+  purpose_source?: unknown;
 }
 
 /** _prepare_row 之后的定型行。 */
@@ -123,6 +133,12 @@ export interface PreparedRequestLogRow {
   discarded_fields: unknown;
   /** 缓存路由键(`prompt_cache_key`,billion-context)—— 用于端点亲和的内部键。 */
   prompt_cache_key: unknown;
+  /** 请求来源五字段(2026-12-10):只进 JSONL 明细，不进 stats_daily 聚合。 */
+  origin: "bill" | "direct" | null;
+  purpose: string | null;
+  agent: string | null;
+  conversation: string | null;
+  purpose_source: "header" | "heuristic" | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -192,6 +208,12 @@ export function prepareRow(row: RequestLogRow): PreparedRequestLogRow {
     payload: row.payload !== undefined ? row.payload : row.request,
     discarded_fields: row.discarded_fields ?? null,
     prompt_cache_key: row.prompt_cache_key ?? null,
+    origin: row.origin === "bill" || row.origin === "direct" ? row.origin : null,
+    purpose: typeof row.purpose === "string" && row.purpose.length > 0 ? row.purpose : null,
+    agent: typeof row.agent === "string" && row.agent.length > 0 ? row.agent : null,
+    conversation: typeof row.conversation === "string" && row.conversation.length > 0 ? row.conversation : null,
+    purpose_source:
+      row.purpose_source === "header" || row.purpose_source === "heuristic" ? row.purpose_source : null,
   };
 }
 
@@ -315,6 +337,12 @@ export function detail(
     // 否则一个客户端参数静默消失,排查成本极高(「我明明传了 X,上游说没收到」)。
     discarded_fields: item.discarded_fields ?? null,
     prompt_cache_key: item.prompt_cache_key ?? null,
+    // 请求来源五字段(2026-12-10):bill/billion-context 压缩摘要识别。
+    origin: item.origin ?? null,
+    purpose: item.purpose ?? null,
+    agent: item.agent ?? null,
+    conversation: item.conversation ?? null,
+    purpose_source: item.purpose_source ?? null,
   };
   if (mode === "full") {
     record.payload = trim(item.payload, fullLimit);

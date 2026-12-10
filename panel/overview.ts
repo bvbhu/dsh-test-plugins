@@ -402,6 +402,12 @@ export function createOverviewDomain(ctx: PanelContext, deps: OverviewDomainDeps
         first_reasoning_ms: r.firstReasoningMs ?? null,
         // 派单延迟（任务卡 Q）：进网关→真正发出；非流式/老数据 null。
         dispatch_ms: r.dispatchMs ?? null,
+        // 请求来源五字段(2026-12-10):老数据/非 bill 请求按 null 显示。
+        origin: r.origin ?? null,
+        purpose: r.purpose ?? null,
+        agent: r.agent ?? null,
+        conversation: r.conversation ?? null,
+        purpose_source: r.purposeSource ?? null,
         prompt_tokens: r.promptTokens ?? null,
         completion_tokens: r.completionTokens ?? null,
         cached_tokens: r.cachedTokens ?? null,

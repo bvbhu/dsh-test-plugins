@@ -122,6 +122,77 @@ describe("fast.first_token_timeout_ms 首字停滞跳号(2026-12-10)", () => {
     warnSpy.mockRestore();
   });
 
+  it("响应头本身超过时限(fetch 迟迟不 resolve)→ 也按首字停滞跳号", async () => {
+    // 旧实现在拿到 res 之后才 arm firstTokenTimer,这里首档 300ms 才回响应头、
+    // 时限 50ms → 必须在 fetch 等待期间就 abort 换档。
+    const { runtime } = makeRuntime(
+      [{ endpoint: ENDPOINT }, { endpoint: { ...ENDPOINT, provider: "backup", model: "backup-model" } }],
+      50,
+    );
+    const resolve = buildResolveUpstream(runtime);
+    let callCount = 0;
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      callCount += 1;
+      if (callCount === 1) {
+        await new Promise<void>((resolveWait) => {
+          const t = setTimeout(resolveWait, 300);
+          (init?.signal as AbortSignal | undefined)?.addEventListener("abort", () => {
+            clearTimeout(t);
+            resolveWait();
+          }, { once: true });
+        });
+        if ((init?.signal as AbortSignal | undefined)?.aborted) throw new Error("aborted");
+        return new Response(SSE_ONE, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      return new Response(SSE_ONE, { status: 200, headers: { "content-type": "text/event-stream" } });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const got: string[] = [];
+    for await (const chunk of resolve("logical-model")!.stream({ messages: [{ role: "user", content: "hi" }], model: "logical-model", stream: true })) {
+      got.push((chunk as { choices?: Array<{ delta?: { content?: string } }> }).choices?.[0]?.delta?.content ?? "");
+    }
+    expect(got.join("")).toBe("hi");
+    expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("首字停滞 50ms，跳过 fake/fake-model"));
+    vi.unstubAllGlobals();
+    warnSpy.mockRestore();
+  });
+
+  it("响应头本身超过时限 → 请求发出后即触发跳号(不等 res)", async () => {
+    // 首档 fetch 300ms 后才 resolve 响应头;时限 50ms → 必须在等待响应头期间
+    // 就 abort+换档。旧实现拿到 res 才 arm timer,这一场景会漏掉(用户实测
+    // 34.6s TTFT 没被 15s 闸拦住)。
+    const { runtime } = makeRuntime(
+      [{ endpoint: ENDPOINT }, { endpoint: { ...ENDPOINT, provider: "backup", model: "backup-model" } }],
+      50,
+    );
+    const resolve = buildResolveUpstream(runtime);
+    let callCount = 0;
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      callCount += 1;
+      if (callCount === 1) {
+        await new Promise<void>((resolveWait) => {
+          const t = setTimeout(resolveWait, 300);
+          init?.signal?.addEventListener("abort", () => { clearTimeout(t); resolveWait(); }, { once: true });
+        });
+        if (init?.signal?.aborted) throw new Error("aborted");
+      }
+      return new Response(SSE_ONE, { status: 200, headers: { "content-type": "text/event-stream" } });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const got: string[] = [];
+    for await (const chunk of resolve("logical-model")!.stream({ messages: [{ role: "user", content: "hi" }], model: "logical-model", stream: true })) {
+      got.push((chunk as { choices?: Array<{ delta?: { content?: string } }> }).choices?.[0]?.delta?.content ?? "");
+    }
+    expect(got.join("")).toBe("hi");
+    expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("首字停滞 50ms，跳过 fake/fake-model"));
+    vi.unstubAllGlobals();
+    warnSpy.mockRestore();
+  });
+
   it("时限内到达首帧 → 不跳号(回归)", async () => {
     const { runtime } = makeRuntime([{ endpoint: ENDPOINT }], 5000);
     const resolve = buildResolveUpstream(runtime);

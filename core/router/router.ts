@@ -683,6 +683,12 @@ export class Router {
       firstReasoningMs?: number | null;
       /** 派单延迟（任务卡 Q）—— 可选，缺省=老数据/非流式。 */
       dispatchMs?: number | null;
+      /** 请求来源五字段(2026-12-10):只给 ledger 明细/面板展示。 */
+      origin?: "bill" | "direct" | null;
+      purpose?: string | null;
+      agent?: string | null;
+      conversation?: string | null;
+      purposeSource?: "header" | "heuristic" | null;
       promptTokens?: number;
       completionTokens?: number;
       cachedTokens?: number;
@@ -754,6 +760,12 @@ export class Router {
           firstReasoningMs: opts.firstReasoningMs ?? null,
           // 派单延迟（任务卡 Q）：可选，缺省走 null，不参与 counted 判据。
           dispatchMs: opts.dispatchMs ?? null,
+          // 请求来源五字段(2026-12-10):仅明细展示，不参与 counted 判据。
+          origin: opts.origin ?? null,
+          purpose: opts.purpose ?? null,
+          agent: opts.agent ?? null,
+          conversation: opts.conversation ?? null,
+          purposeSource: opts.purposeSource ?? null,
           promptTokens: Math.trunc(promptTokens || 0),
           completionTokens: Math.trunc(completionTokens || 0),
           cachedTokens: Math.trunc(cachedTokens || 0),

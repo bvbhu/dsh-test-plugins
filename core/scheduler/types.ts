@@ -410,13 +410,15 @@ export interface SchedulerRepo extends SettingsRepo {
   /** 全部额度快照,键 "provider/username"。 */
   quotas(): Record<string, QuotaSnapshot>;
   /**
-   * 历史 TTFT 统计(供 fast-due-first,用户 2026-12-10 定案):按真实模型聚合
-   * 近 `days` 天的 avg ttft。返回键 `provider/model` → { avgMs, samples };
-   * **无样本的键不出现**(调用方视为「待探测」)。不新建表、不加 EWMA。
+   * 历史 TTFT 统计(供 fast-due-first,用户 2026-12-10 定案):按真实模型,
+   * **与模型总览页 `panel/models.ts` 的 `modelDayStats()` 完全同源** ——
+   * 从最近一天往前找第一个计时三列(latency/ttft_sum/ttft_requests)均 > 0 的
+   * 日子,只用那天的 `ttft_sum_ms / ttft_requests`。返回键 `provider/model` →
+   * { avgMs, samples };无样本的键不出现(调用方视为「待探测」)。
+   * ⚠️ 改口径要同时改 `modelDayStats()`,避免「面板显示」与「调度分级」两真源。
    */
   ttftHistoryOf(
     pairs: ReadonlyArray<readonly [string, string]>,
-    days: number,
   ): Map<string, { avgMs: number; samples: number }>;
   /** 全部设置行(播种迁移用)。 */
   settings(): Record<string, string>;

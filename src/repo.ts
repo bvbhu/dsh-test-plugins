@@ -19,7 +19,6 @@ import type {
 } from "@as-one/core/src/scheduler/types.js";
 import { endpointIdOf, splitModelId } from "@as-one/core/src/scheduler/engine.js";
 import { defaultConcurrencyOf } from "@as-one/core/src/config/concurrency-defaults.js";
-import { dayKey } from "@as-one/core/src/request-log/writer.js";
 
 /** 装配层注入的环境函数(repo 不直接依赖 vault/overlay 实现)。 */
 export interface RepoEnv {
@@ -126,40 +125,41 @@ export class AppSchedulerRepo implements SchedulerRepo {
   }
 
   /**
-   * fast-due-first 历史 TTFT(用户 2026-12-10 定案):按**真实模型**聚合
-   * stats_daily 近 `days` 天的 avg = ttft_sum_ms / ttft_requests。
+   * fast-due-first 历史 TTFT(用户 2026-12-10 定案):按**真实模型**,口径与
+   * 模型总览页 `panel/models.ts:modelDayStats()` **逐字同源** —— 从最近一天
+   * 倒序找第一个「latency_sum_ms>0 && ttft_sum_ms>0 && ttft_requests>0」的
+   * 日子,只用那天的 ttft_sum_ms / ttft_requests。
    *
-   * ⚠️ 不新建表、不加 EWMA —— 直接复用现有 stats_daily(请求日志聚合层写的)。
-   * 无样本的 (provider/model) 不出现在返回 Map 里,调用方视为「待探测」。
-   * 查询失败返回空 Map(诚实降级:退化为 due-first 兜底序,不阻断调度)。
+   * ⚠️ 不新建表、不加 EWMA,也不按近 N 天合并 —— 「面板显示多少、调度就按
+   * 多少分级」是唯一口径。改这里要同时改 modelDayStats()。无样本的
+   * (provider/model) 不出现在返回 Map 里,调用方视为「待探测」。查询失败返回
+   * 空 Map(诚实降级:退化为 due-first 兜底序,不阻断调度)。
    */
   ttftHistoryOf(
     pairs: ReadonlyArray<readonly [string, string]>,
-    days: number,
   ): Map<string, { avgMs: number; samples: number }> {
     const out = new Map<string, { avgMs: number; samples: number }>();
     try {
-      const nowMs = Date.now();
-      const dayFrom = dayKey(nowMs - Math.max(1, days) * 86_400_000);
-      const dayTo = dayKey(nowMs);
-      const rows = this.db.statsDaily.range(dayFrom, dayTo) as unknown as {
+      const rows = this.db.statsDaily.range("0000-01-01", "9999-12-31") as unknown as {
+        day: string;
         provider: string;
         model: string;
+        latency_sum_ms: number;
         ttft_sum_ms: number;
         ttft_requests: number;
       }[];
-      const acc = new Map<string, { sum: number; samples: number }>();
-      for (const row of rows) {
-        const k = `${row.provider}/${row.model}`;
-        const cur = acc.get(k) ?? { sum: 0, samples: 0 };
-        cur.sum += Number(row.ttft_sum_ms) || 0;
-        cur.samples += Number(row.ttft_requests) || 0;
-        acc.set(k, cur);
-      }
       for (const [provider, model] of pairs) {
-        const k = `${provider}/${model}`;
-        const a = acc.get(k);
-        if (a && a.samples > 0) out.set(k, { avgMs: a.sum / a.samples, samples: a.samples });
+        const days = [...new Set(rows.filter((r) => r.provider === provider && r.model === model).map((r) => r.day))].sort().reverse();
+        for (const day of days) {
+          const same = rows.filter((r) => r.day === day && r.provider === provider && r.model === model);
+          if (!same.some((r) => r.latency_sum_ms > 0 && r.ttft_sum_ms > 0 && r.ttft_requests > 0)) continue;
+          const samples = same.reduce((a, r) => a + (Number(r.ttft_requests) || 0), 0);
+          if (samples > 0) {
+            const sum = same.reduce((a, r) => a + (Number(r.ttft_sum_ms) || 0), 0);
+            out.set(`${provider}/${model}`, { avgMs: sum / samples, samples });
+          }
+          break;
+        }
       }
     } catch {
       /* stats 查询失败不阻断调度:空 Map → 全部待探测 → due-first 兜底 */

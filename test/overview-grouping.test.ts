@@ -1,16 +1,35 @@
 import { describe, expect, it } from "vitest";
 import {
   cacheHitRate,
+  compactionCount,
+  EXPANDED_GROUPS_KEY,
   filterRecentRequests,
   groupRecentRequests,
+  inflightRows,
+  isCompaction,
+  logicalModelSummary,
   median,
+  parseExpandedGroups,
+  realModelSummary,
+  sessionLabel,
   sortRecentGroups,
+  sourceLabel,
+  sourceSummary,
   subGroupsByRealModel,
   DIRECT_LABEL,
   type RecentGroup,
 } from "../panel-ui/recent-groups";
 // RecentRequest 定义在 panel/types.ts（recent-groups 只 import 不 re-export）。
-import type { RecentRequest } from "../panel/types.js";
+import type { InflightLease, RecentRequest } from "../panel/types.js";
+
+/** 请求来源可选字段（compact-fix 在后端追加，panel/types.ts 可能尚未同步）。 */
+type OriginFields = {
+  origin?: "bill" | "direct";
+  purpose?: "compaction" | "conversation" | null;
+  agent?: string | null;
+  conversation?: string | null;
+  purpose_source?: "header" | "heuristic" | null;
+};
 
 /** 构造一条 RecentRequest（字段按任务卡S需要覆盖的填）。 */
 function req(over: Partial<RecentRequest> & { seq: number }): RecentRequest {
@@ -36,6 +55,11 @@ function req(over: Partial<RecentRequest> & { seq: number }): RecentRequest {
     finished_s_ago: 5,
     ...over,
   };
+}
+
+/** 给请求挂来源字段（用断言写入，模拟后端新字段）。 */
+function withOrigin(r: RecentRequest, origin: OriginFields): RecentRequest {
+  return Object.assign(r, origin);
 }
 
 describe("median / cacheHitRate", () => {
@@ -98,6 +122,9 @@ describe("groupRecentRequests:三种模式", () => {
     expect(cacheHitRate(conv7.cachedSum, conv7.promptSum)).toBeCloseTo(110 / 3, 5);
     expect(conv7.okCount).toBe(3);
     expect(conv7.failCount).toBe(0);
+    // 新增的组头列：压缩摘要计数 / 会话数。
+    expect(conv7.compactCount).toBe(0);
+    expect(conv7.sessionCount).toBe(1); // conv=7 三条同会话。
   });
 });
 
@@ -108,6 +135,7 @@ describe("sortRecentGroups:失败置顶", () => {
       okCount: 2, failCount: 0, hasFail: false, firstError: "",
       ttftP50: null, ttftMax: null, latencyP50: null, latencyMax: null,
       tpsAvg: null, promptSum: 0, completionSum: 0, cachedSum: 0, finishedSago: 10,
+      compactCount: 0, sessionCount: 1,
     };
     const failGroup: RecentGroup = { ...okGroup, id: "conv:2", label: "#2", failCount: 1, hasFail: true, firstError: "boom", finishedSago: 30 };
     const noConv: RecentGroup = { ...okGroup, id: "rm:x/y", label: "x/y", finishedSago: 1 };
@@ -116,7 +144,7 @@ describe("sortRecentGroups:失败置顶", () => {
   });
 });
 
-describe("filterRecentRequests:轻量过滤 + 模型名搜索", () => {
+describe("filterRecentRequests:轻量过滤 + 模型名/会话搜索", () => {
   it("仅失败 / 仅流式 / 模型名子串(大小写不敏感)", () => {
     const rows = [
       req({ seq: 1, ok: true, stream: true, real_model_id: "CodeArts/A" }),
@@ -128,6 +156,74 @@ describe("filterRecentRequests:轻量过滤 + 模型名搜索", () => {
     expect(filterRecentRequests(rows, "all", "codearts").map((r) => r.seq)).toEqual([1]);
     expect(filterRecentRequests(rows, "all", "AUTO").map((r) => r.seq)).toEqual([3]);
     expect(filterRecentRequests(rows, "all", "").length).toBe(3);
+  });
+
+  it("仅压缩摘要 / 排除压缩摘要;旧数据缺字段按非摘要(不误伤)", () => {
+    const plain = req({ seq: 1 });
+    const compact = withOrigin(req({ seq: 2 }), {
+      purpose: "compaction",
+      purpose_source: "header",
+      origin: "bill",
+      conversation: "summary-1",
+    });
+    const bill = withOrigin(req({ seq: 3 }), { origin: "bill" });
+    const rows = [plain, compact, bill];
+    expect(isCompaction(compact)).toBe(true);
+    expect(isCompaction(plain)).toBe(false);
+    expect(filterRecentRequests(rows, "compact", "").map((r) => r.seq)).toEqual([2]);
+    expect(filterRecentRequests(rows, "no_compact", "").map((r) => r.seq)).toEqual([1, 3]);
+    // 会话名搜索走 conversation 可选字段。
+    expect(filterRecentRequests(rows, "all", "summary-1").map((r) => r.seq)).toEqual([2]);
+  });
+});
+
+describe("来源列 / 会话列 / 组头摘要", () => {
+  it("来源:压缩摘要(bill + heuristic 标记) > bill > 直连", () => {
+    const compactHeuristic = withOrigin(req({ seq: 1 }), {
+      purpose: "compaction", purpose_source: "heuristic", origin: "bill",
+    });
+    const compactHeader = withOrigin(req({ seq: 2 }), {
+      purpose: "compaction", purpose_source: "header",
+    });
+    const bill = withOrigin(req({ seq: 3 }), { origin: "bill" });
+    expect(sourceLabel(compactHeuristic)).toEqual({ text: "压缩摘要", heuristic: true });
+    expect(sourceLabel(compactHeader)).toEqual({ text: "压缩摘要", heuristic: false });
+    expect(sourceLabel(bill).text).toBe("bill");
+    expect(sourceLabel(req({ seq: 4 })).text).toBe("直连");
+  });
+
+  it("会话列:优先 conversation,其次 #conv,都没有 → —", () => {
+    const withConv = withOrigin(req({ seq: 1, conv: "7" }), { conversation: "当前会话" });
+    expect(sessionLabel(withConv)).toBe("当前会话");
+    expect(sessionLabel(req({ seq: 2, conv: "9" }))).toBe("#9");
+    expect(sessionLabel(req({ seq: 3, conv: null }))).toBe("—");
+  });
+
+  it("组头:真实模型 +N、逻辑模型 +N、来源摘要(含摘要/压缩摘要)", () => {
+    const rows = [
+      withOrigin(req({ seq: 1, conv: "7", real_model_id: "codearts/a", logical_model: "auto" }), {
+        purpose: "compaction",
+      }),
+      withOrigin(req({ seq: 2, conv: "7", real_model_id: "maas/b", logical_model: "free" }), {
+        origin: "bill",
+      }),
+    ];
+    expect(realModelSummary(rows)).toBe("codearts/a +1");
+    expect(logicalModelSummary(rows)).toBe("auto +1");
+    expect(sourceSummary(rows)).toBe("含摘要");
+    expect(compactionCount(rows)).toBe(1);
+    expect(sourceSummary([rows[0]])).toBe("压缩摘要");
+  });
+
+  it("conv 模式组头同时给出模型与会话:即便按对话分组也不只剩 #n", () => {
+    const rows = [
+      req({ seq: 1, conv: "7", real_model_id: "codearts/a", logical_model: "auto" }),
+      req({ seq: 2, conv: "7", real_model_id: "maas/b", logical_model: "auto" }),
+    ];
+    const group = groupRecentRequests(rows, "conv").find((g) => g.id === "conv:7")!;
+    expect(realModelSummary(group.rows)).toContain("codearts/a");
+    expect(sessionLabel(group.rows[0])).toBe("#7");
+    expect(group.sessionCount).toBe(1);
   });
 });
 
@@ -142,5 +238,40 @@ describe("subGroupsByRealModel", () => {
     expect(subs[0].rows.length).toBe(2);
     expect(subs[0].failCount).toBe(1);
     expect(subs[0].ttftP50).toBe(200);
+  });
+});
+
+/** 在途租约（只用现有字段，不请求 status/ttft 等后端字段）。 */
+function lease(over: Partial<InflightLease> & { seq: number }): InflightLease {
+  return {
+    conv: null,
+    real_model_id: "codearts/a",
+    logical_model: "auto",
+    endpoint_id: "ep1",
+    stream: true,
+    elapsed_s: 3,
+    ...over,
+  };
+}
+
+describe("在途区 + 展开记忆", () => {
+  it("在途行状态固定「进行中」,只用现有字段,缺会话显示 —", () => {
+    const rows = inflightRows([lease({ seq: 1 }), lease({ seq: 2, conv: "7", logical_model: null, stream: false, elapsed_s: 12 })]);
+    expect(rows.length).toBe(2);
+    expect(rows[0].status).toBe("进行中");
+    expect(rows[0].session).toBe("—");
+    expect(rows[1].session).toBe("#7");
+    expect(rows[1].logicalModel).toBe(DIRECT_LABEL);
+    expect(rows[1].time).toBe("12s");
+    expect(rows[1].stream).toBe(false);
+    expect(inflightRows(undefined)).toEqual([]);
+  });
+
+  it("展开态 localStorage:默认空(全折叠);可记忆多个组;坏数据回退空", () => {
+    expect(EXPANDED_GROUPS_KEY).toBe("as-one.overview.recentExpandedGroups");
+    expect(parseExpandedGroups(null).size).toBe(0);
+    expect(parseExpandedGroups('["conv:7","rm:trae/c"]')).toEqual(new Set(["conv:7", "rm:trae/c"]));
+    expect(parseExpandedGroups("not json").size).toBe(0);
+    expect(parseExpandedGroups('[1,"conv:8"]')).toEqual(new Set(["conv:8"]));
   });
 });

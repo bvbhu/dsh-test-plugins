@@ -749,9 +749,10 @@ describe("设置页长标签卡片布局类", () => {
   });
 
 
-  it("首字优先（fast 段）在设置页有渲染入口（否则四个 fast.* 是死开关）", () => {
-    // 用户 2026-12-10：fast-due-first 的四个阈值必须能在页面里改，
+  it("首字优先（fast 段）在设置页有渲染入口（否则五个 fast.* 是死开关）", () => {
+    // 用户 2026-12-10：fast-due-first 的五个阈值/时间必须能在页面里改，
     // 否则后端认、UI 无入口 = 用户改不了、以为功能没做。
+    // 口径改为与总览页同源，不再单独配置窗口（history_days 已删）。
     expect(panelTs).toContain("fast: {");
     expect(panelTs).toContain('title: "首字优先（fast-due-first）"');
     expect(panelTs).toContain('sectionCard("fast")');
@@ -759,11 +760,13 @@ describe("设置页长标签卡片布局类", () => {
     for (const key of [
       "fast.ttft_max_ms",
       "fast.ttft_exclude_ratio",
-      "fast.history_days",
       "fast.first_token_timeout_ms",
+      "fast.ttft_off_at",
+      "fast.ttft_on_at",
     ]) {
       expect(constants).toContain(`key: "${key}"`);
     }
+    expect(constants).not.toContain('key: "fast.history_days"');
   });
   it("图片压缩（image 段）在设置页有渲染入口且能进 client 产物", () => {
     // panel/constants.ts 早已登记三键，但页面此前完全没有 image 段入口（死开关）。

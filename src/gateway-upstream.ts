@@ -928,6 +928,21 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             // ⚠️ 时长来自设置项「请求超时时间(秒)」(`real.wait_budget_s`),
             // 0 = 不设超时 → `armConnectTimeout` 返回 null(没有句柄可清)。
             const timer = armConnectTimeout(abort, remainingBudgetS(t0));
+            // 首字停滞跳号(fast-due-first 任务卡 §三):计时起点必须是「请求真正
+            // 发出」之前 —— 上游迟迟不吐响应头也属于首字停滞;旧实现在拿到 res
+            // 后才 arm,20s 才回头的请求完全不受 15s 闸控制(用户实测 34.6s TTFT
+            // 没被拦住)。首个 chunk 到达时撤表,finally 仍兜底撤表。
+            // 0/负数 = 关闭(设置项 fast.first_token_timeout_ms)。
+            const firstTokenLimitMs = runtime.firstTokenTimeoutMs?.() ?? 0;
+            let firstTokenTimer: ReturnType<typeof setTimeout> | null = null;
+            if (firstTokenLimitMs > 0) {
+              firstTokenTimer = setTimeout(() => {
+                console.warn(
+                  `[as-one] stream 首字停滞 ${firstTokenLimitMs}ms，跳过 ${item.endpoint.provider}/${item.endpoint.model}`,
+                );
+                abort.abort();
+              }, firstTokenLimitMs);
+            }
             let res: Response;
             try {
               if (item.endpoint.protocol === "sensenova") {
@@ -1012,20 +1027,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
           // iterUpstreamChunks 放行,yield 出来的最后一个 chunk 带着 usage。
           // 以前只给 complete() 传 token 三件套,流式请求的实时日志 token 恒为 0。
           let usage: ChatCompletionChunk["usage"] = null;
-          // 首字停滞跳号(fast-due-first 任务卡 §三):头 200 之后、首个 SSE
-          // 帧之前的静默 —— 正是「卡在某个模型上」的场景。到时限 abort 本轮,
-          // 既有 catch 按超时换档(用户无感),沿用 attempt 上限不无限循环。
-          // 0/负数 = 关闭(设置项 fast.first_token_timeout_ms)。
-          const firstTokenLimitMs = runtime.firstTokenTimeoutMs?.() ?? 0;
-          let firstTokenTimer: ReturnType<typeof setTimeout> | null = null;
-          if (firstTokenLimitMs > 0) {
-            firstTokenTimer = setTimeout(() => {
-              console.warn(
-                `[as-one] stream 首字停滞 ${firstTokenLimitMs}ms，跳过 ${item.endpoint.provider}/${item.endpoint.model}`,
-              );
-              abort.abort();
-            }, firstTokenLimitMs);
-          }
+          // 首字停滞 timer 已在 fetch 发出前 arm(见上),首个 SSE 帧到达才撤表。
           try {
             for await (const chunk of iterUpstreamChunks(res.body, wireProtocolOf(item.endpoint.protocol), chunkMeta, item.endpoint.provider)) {
               // 首个 chunk 到达 = 不再停滞:立刻撤表(此后靠 STREAM_IDLE_TIMEOUT_MS)。
@@ -1081,6 +1083,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             req.streamTiming.dispatchMs = dispatchMs;
           }
           router.finish(item, {
+              ...(req.requestSource ?? {}),
             leaseId,
             ok: true,
             status: 200,
@@ -1092,6 +1095,12 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             firstReasoningMs,
             // 派单延迟（任务卡 Q）：进账本保留区 → 面板 tooltip 读取。
             dispatchMs,
+            // 请求来源五字段(2026-12-10):账本保留区 → 面板来源列读取。
+            origin: req.requestSource?.origin ?? null,
+            purpose: req.requestSource?.purpose ?? null,
+            agent: req.requestSource?.agent ?? null,
+            conversation: req.requestSource?.conversation ?? null,
+            purposeSource: req.requestSource?.purposeSource ?? null,
             promptTokens: usage?.prompt_tokens,
             completionTokens: usage?.completion_tokens,
             cachedTokens: usage?.prompt_tokens_details?.cached_tokens,
@@ -1120,6 +1129,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             // 一次再换档,凭空慢一轮。
             if (preemptedBy !== null) {
               router.finish(item, {
+              ...(req.requestSource ?? {}),
                 leaseId,
                 ok: false,
                 preempted: true,
@@ -1170,6 +1180,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             // 一致),且不换档、不抛错。
             if (clientGone) {
               router.finish(item, {
+              ...(req.requestSource ?? {}),
                 leaseId,
                 // ⚠️ 打断**既不算成功也不算上游失败**（2026-11-17 用户报「手动打断
                 // 会话也会让模型进冷却」）：`ok:false` + `kind:"client_disconnected"`
@@ -1242,6 +1253,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               isReasoningEffortRejection(gerr.detail)
             ) {
               router.finish(item, {
+              ...(req.requestSource ?? {}),
                 leaseId,
                 ok: false,
                 voidAttempt: true,
@@ -1258,6 +1270,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               }
             }
             router.finish(item, {
+              ...(req.requestSource ?? {}),
               leaseId,
               ok: firstChunkEmitted, // 首块已发则不算上游失败(客户端断开属正常)
               // 上下文超窗且压到底仍被拒 / 11128 渠道校验拦截 → 不记失败
@@ -1633,10 +1646,17 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               snConnector?.recordSpendFor(snRuntime.name, data.usage, 0);
             }
             router.finish(item, {
+              ...(req.requestSource ?? {}),
               leaseId,
               ok: true,
               status: 200,
               latencyMs: Math.round(performance.now() - t0),
+              // 请求来源五字段(2026-12-10):非流式同样进账本/面板。
+              origin: req.requestSource?.origin ?? null,
+              purpose: req.requestSource?.purpose ?? null,
+              agent: req.requestSource?.agent ?? null,
+              conversation: req.requestSource?.conversation ?? null,
+              purposeSource: req.requestSource?.purposeSource ?? null,
               promptTokens: data.usage?.prompt_tokens,
               completionTokens: data.usage?.completion_tokens,
               cachedTokens: data.usage?.prompt_tokens_details?.cached_tokens,
@@ -1652,6 +1672,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             // 错误会落成 `timeout`,凭空多退避一轮。
             if (preemptedBy !== null) {
               router.finish(item, {
+              ...(req.requestSource ?? {}),
                 leaseId,
                 ok: false,
                 preempted: true,
@@ -1679,6 +1700,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             // 抛 `client_disconnected` 让 server 侧按断连记账(status 0)。
             if (clientGone) {
               router.finish(item, {
+              ...(req.requestSource ?? {}),
                 leaseId,
                 ok: false,
                 status: 0,
@@ -1724,6 +1746,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             // 本轮尝试作废(`voidAttempt`),端点没做错任何事 —— 是参数不对。
             if (!stripReasoningEffort && isReasoningEffortRejection(gerr.detail)) {
               router.finish(item, {
+              ...(req.requestSource ?? {}),
                 leaseId,
                 ok: false,
                 voidAttempt: true,
@@ -1740,6 +1763,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               }
             }
             router.finish(item, {
+              ...(req.requestSource ?? {}),
               leaseId,
               ok: false,
               // 上下文超窗压到底仍被拒 / 11128 渠道校验拦截 → 不记失败

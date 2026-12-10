@@ -58,7 +58,7 @@ import type {
 import { cacheRoutingKeyOf } from "@as-one/core/src/gateway/request-fields.js";
 import { inboundReasoningEffort } from "@as-one/core/src/gateway/thinking-control.js";
 
-import { doneFromError, fireRequestDone, runFailureHook, toUpstreamRequest, usageToTokens } from "./chat.js";
+import { doneFromError, fireRequestDone, requestSourceOf, runFailureHook, toUpstreamRequest, usageToTokens } from "./chat.js";
 import { forwardSseStream, sseEventFrame, type SseStreamCodec } from "./stream.js";
 import type { ApiHttpRequest, ApiHttpResponse, ApiInterfaceDeps } from "./types.js";
 
@@ -783,6 +783,7 @@ export async function handleMessages(
   }
   const inbound = fromAnthropicRequest({ ...body, model });
   const stream = inbound.stream;
+  const source = requestSourceOf(req.headers, body);
 
   if (deps.beforeResolve) await deps.beforeResolve();
   if (deps.guard?.(model, req, res)) return;
@@ -803,10 +804,12 @@ export async function handleMessages(
   const sessionId = deps.deriveSessionId?.(inbound.chat);
   if (sessionId !== undefined) (upstreamReq.extra ??= {}).session_id = sessionId;
   upstreamReq.clientSignal = signal;
+  upstreamReq.requestSource = source;
 
   const messageId = (deps.newMessageId ?? newMessageId)();
   const t0 = Date.now();
   const doneBase = {
+    ...source,
     model,
     stream,
     session_id: sessionId ?? null,

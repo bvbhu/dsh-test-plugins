@@ -166,6 +166,10 @@ export interface AsOneRuntime {
    * ⚠️ 面板的「用量统计」只读 `stats_daily`;不调这里,统计页永远是空的。
    */
   onRequestDone(info: RequestDoneInfo): void;
+  /** 总览页 TTFT 分级手动开关(纯内存,过时段边界自动失效;null=回到自动)。 */
+  setTtftOffManual(value: boolean | null): void;
+  /** 总览页 TTFT 分级状态(自动窗口/手动/白天)。 */
+  ttftOffState(): { effective_off: boolean; source: "auto_off_window" | "auto_day" | "manual" };
   /** 密钥在场表:repo 的 hasSecret 需同步读,装配时一次性探测(不碰明文)。 */
   secretPresence: Map<string, boolean>;
   /**
@@ -818,6 +822,12 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
       first_reasoning_ms: info.first_reasoning_ms ?? null,
       // 派单延迟（任务卡 Q）：进网关→真正发出；非流式 null。
       dispatch_ms: info.dispatch_ms ?? null,
+      // 请求来源五字段(2026-12-10):只进 JSONL 明细，不进 stats_daily 聚合。
+      origin: info.origin ?? null,
+      purpose: info.purpose ?? null,
+      agent: info.agent ?? null,
+      conversation: info.conversation ?? null,
+      purpose_source: info.purpose_source ?? null,
       usage: info.usage ?? undefined,
       request: info.request,
     };
@@ -1055,6 +1065,12 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
      */
     resolveModelEntry: (id: string) => resolveModelEntry(registry, db, id),
     onRequestDone,
+    setTtftOffManual(value: boolean | null) {
+      scheduler.setTtftOffManual(value);
+    },
+    ttftOffState() {
+      return scheduler.ttftOffState();
+    },
     startedAtMs,
     setSensenovaKeyRepair(fn) {
       sensenovaKeyRepair = fn;

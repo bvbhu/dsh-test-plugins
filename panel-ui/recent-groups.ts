@@ -1,5 +1,5 @@
 /**
- * 实时日志分组纯函数（用户 2026-12-10 定案，任务卡S）。
+ * 实时日志分组纯函数（用户 2026-12-10 定案，任务卡S + 来源列追加）。
  *
  * 三种分组模式（OverviewPage 的选择器记忆在 localStorage）：
  * - conv        按对话（conv 为 null/0 的按 real_model_id 归类）—— 现状默认；
@@ -7,12 +7,13 @@
  * - logical_model 按逻辑模型（null → 「直连」）。
  *
  * 组摘要指标：条数/OK/FAIL、TTFT p50+max（有样本才算，非流式显示 —）、
- * latency p50+max、tok/s 均值、缓存命中率（cached_sum/prompt_sum）、最近活动。
+ * latency p50+max、tok/s 均值、缓存命中率（cached_sum/prompt_sum）、最近活动，
+ * 以及压缩摘要计数（purpose === "compaction"，可选字段，旧数据缺字段按非摘要）。
  * 有失败的组置顶；组内按 real_model_id 二级折叠。
  *
  * 本模块不依赖 React，便于单测（test/overview-grouping.test.ts）。
  */
-import type { RecentRequest } from "../panel/types.js";
+import type { InflightLease, RecentRequest } from "../panel/types.js";
 
 /** 「直连」文案：逻辑模型为空 = 客户端直接调真实模型。 */
 export const DIRECT_LABEL = "直连";
@@ -53,6 +54,10 @@ export interface RecentGroup {
   completionSum: number;
   cachedSum: number;
   finishedSago: number;
+  /** 压缩摘要请求条数（purpose === "compaction"，可选字段）。 */
+  compactCount: number;
+  /** 组内涉及的会话数（conversation / conv 去重）。 */
+  sessionCount: number;
 }
 
 /** 中位数（空数组 NaN）。 */
@@ -67,6 +72,87 @@ export function median(values: number[]): number {
 export function cacheHitRate(cachedSum: number, promptSum: number): number | null {
   if (promptSum <= 0) return null;
   return (cachedSum / promptSum) * 100;
+}
+
+/**
+ * 请求来源（compact-fix 追加的可选字段，用户 2026-12-10「区分 bill 压缩摘要」定案）。
+ * panel/types.ts 当前可能尚未带这些字段，故用本地最小接口 + 断言读取：
+ * 字段缺失一律按「直连 / 非摘要」处理，旧数据渲染不报错。
+ */
+type OriginFields = {
+  origin?: "bill" | "direct";
+  purpose?: "compaction" | "conversation" | null;
+  agent?: string | null;
+  conversation?: string | null;
+  purpose_source?: "header" | "heuristic" | null;
+};
+function originOf(r: RecentRequest): OriginFields {
+  return r as RecentRequest & OriginFields;
+}
+
+/** 是否为压缩摘要请求（purpose === "compaction"；旧数据缺字段按否）。 */
+export function isCompaction(r: RecentRequest): boolean {
+  return originOf(r).purpose === "compaction";
+}
+
+/** 一组里压缩摘要请求的条数。 */
+export function compactionCount(rows: RecentRequest[]): number {
+  return rows.reduce((n, r) => n + (isCompaction(r) ? 1 : 0), 0);
+}
+
+/** 来源列文案：压缩摘要 > bill > 直连；heuristic 标记用于 title 提示。 */
+export function sourceLabel(r: RecentRequest): { text: string; heuristic: boolean } {
+  const o = originOf(r);
+  if (o.purpose === "compaction") {
+    return { text: "压缩摘要", heuristic: o.purpose_source === "heuristic" };
+  }
+  if (o.origin === "bill") return { text: "bill", heuristic: false };
+  return { text: "直连", heuristic: false };
+}
+
+/** 会话列文案：优先 conversation（DSH 会话名），其次 conv（#n），都没有 → —。 */
+export function sessionLabel(r: RecentRequest): string {
+  const o = originOf(r);
+  if (o.conversation) return o.conversation;
+  const conv = r.conv;
+  return conv && conv !== "0" ? `#${conv}` : "—";
+}
+
+/** 一组里涉及的会话数（按 conversation / conv 去重，无会话不计）。 */
+export function recentSessionCount(rows: RecentRequest[]): number {
+  const ids = new Set<string>();
+  for (const r of rows) {
+    const o = originOf(r);
+    const id = o.conversation ? `c:${o.conversation}` : r.conv && r.conv !== "0" ? `v:${r.conv}` : "";
+    if (id) ids.add(id);
+  }
+  return ids.size;
+}
+
+/** 组头真实模型：主模型 +N（多模型时）；空组 → —。 */
+export function realModelSummary(rows: RecentRequest[]): string {
+  const counts = new Map<string, number>();
+  for (const r of rows) counts.set(r.real_model_id, (counts.get(r.real_model_id) ?? 0) + 1);
+  const sorted = [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  if (sorted.length === 0) return "—";
+  return sorted.length === 1 ? sorted[0][0] : `${sorted[0][0]} +${sorted.length - 1}`;
+}
+
+/** 组头逻辑模型：主逻辑模型 +N（多模型时）；空逻辑模型按「直连」。 */
+export function logicalModelSummary(rows: RecentRequest[]): string {
+  const values = rows.map((r) => r.logical_model || DIRECT_LABEL);
+  const distinct = [...new Set(values)];
+  if (distinct.length === 0) return "—";
+  return distinct.length === 1 ? distinct[0] : `${distinct[0]} +${distinct.length - 1}`;
+}
+
+/** 组头来源：全摘要 → 压缩摘要；混合 → 含摘要；否则取首条来源。 */
+export function sourceSummary(rows: RecentRequest[]): string {
+  if (rows.length === 0) return "—";
+  const n = compactionCount(rows);
+  if (n === rows.length) return "压缩摘要";
+  if (n > 0) return "含摘要";
+  return sourceLabel(rows[0]).text;
 }
 
 /** 分组键：conv 模式 conv 为 null/0 时按 real_model_id 归类（用户定案）。 */
@@ -147,6 +233,8 @@ export function groupRecentRequests(rows: RecentRequest[], mode: RecentGroupMode
       completionSum: groupRows.reduce((a, r) => a + (r.completion_tokens || 0), 0),
       cachedSum: groupRows.reduce((a, r) => a + (r.cached_tokens || 0), 0),
       finishedSago: fago.length ? Math.min(...fago) : 0,
+      compactCount: compactionCount(groupRows),
+      sessionCount: recentSessionCount(groupRows),
     });
   }
   return groups;
@@ -162,8 +250,49 @@ export function sortRecentGroups(groups: RecentGroup[]): RecentGroup[] {
   return [...pinned.sort(byActivity), ...rest.sort(byActivity), ...noConv.sort(byActivity)];
 }
 
-/** 轻量前端过滤（任务卡S §5）：全部/仅失败/仅流式 + 模型名子串搜索。 */
-export type RecentFilterMode = "all" | "fail" | "stream";
+/**
+ * 在途行（用户 2026-12-10 定案）：固定顶部、不可折叠，只用现有 InflightLease 字段。
+ * 状态只显示「进行中」；TTFT/首字节/派单/缓存/tok/s 等后端尚无的字段留 —。
+ */
+export interface InflightRow {
+  key: string;
+  time: string;
+  logicalModel: string;
+  realModel: string;
+  session: string;
+  status: string;
+  stream: boolean;
+  elapsedS: number;
+}
+
+export function inflightRows(leases: InflightLease[] | undefined): InflightRow[] {
+  return (leases ?? []).map((l) => ({
+    key: `lease:${l.seq}:${l.endpoint_id}`,
+    time: `${Math.round(l.elapsed_s)}s`,
+    logicalModel: l.logical_model || DIRECT_LABEL,
+    realModel: l.real_model_id,
+    session: l.conv && l.conv !== "0" ? `#${l.conv}` : "—",
+    status: "进行中",
+    stream: l.stream,
+    elapsedS: l.elapsed_s,
+  }));
+}
+
+/** 展开态 localStorage 键（用户强制折叠：默认空集=全折叠，展开的组 id 记忆）。 */
+export const EXPANDED_GROUPS_KEY = "as-one.overview.recentExpandedGroups";
+
+export function parseExpandedGroups(raw: string | null): Set<string> {
+  try {
+    const value: unknown = raw ? JSON.parse(raw) : null;
+    if (!Array.isArray(value)) return new Set();
+    return new Set(value.filter((x): x is string => typeof x === "string"));
+  } catch {
+    return new Set();
+  }
+}
+
+/** 轻量前端过滤（任务卡S §5 + 压缩摘要过滤）：全部/仅失败/仅流式/仅压缩摘要/排除压缩摘要 + 模型名子串搜索。 */
+export type RecentFilterMode = "all" | "fail" | "stream" | "compact" | "no_compact";
 
 export function filterRecentRequests(
   rows: RecentRequest[],
@@ -174,8 +303,11 @@ export function filterRecentRequests(
   return rows.filter((r) => {
     if (filter === "fail" && r.ok) return false;
     if (filter === "stream" && !r.stream) return false;
+    if (filter === "compact" && !isCompaction(r)) return false;
+    if (filter === "no_compact" && isCompaction(r)) return false;
     if (q !== "") {
-      const haystack = `${r.real_model_id} ${r.logical_model ?? ""}`.toLowerCase();
+      const o = originOf(r);
+      const haystack = `${r.real_model_id} ${r.logical_model ?? ""} ${o.conversation ?? ""}`.toLowerCase();
       if (!haystack.includes(q)) return false;
     }
     return true;

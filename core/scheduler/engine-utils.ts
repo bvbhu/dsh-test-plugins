@@ -23,6 +23,7 @@ import {
   GRANT_TIERS,
   SETTING_DEFAULTS,
   SETTING_WINDOW_PROFILES,
+  STRING_SETTING_DEFAULTS,
   STRATEGIES,
   WINDOW_PROFILES_DEFAULTS_JSON,
 } from "./engine-constants.js";
@@ -378,6 +379,56 @@ export function numSettingOf(
   if (raw === null || raw === undefined) return def;
   const v = Number.parseFloat(String(raw));
   return Number.isFinite(v) ? v : def;
+}
+
+/** 字符串设置现读(缺失 → 内置默认表;空串原样返回=非法,按「不自动切换」处理)。 */
+export function stringSettingOf(
+  repo: { getSetting(key: string): string | null },
+  key: string,
+): string {
+  const raw = repo.getSetting(key);
+  return raw === null || raw === undefined ? (STRING_SETTING_DEFAULTS[key] ?? "") : raw;
+}
+
+/** 解析本地 HH:MM;非法返回 null(空值/越界/非数字都不算 0 点)。 */
+export function parseClockHHMM(raw: string): { hour: number; minute: number } | null {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(raw ?? "").trim());
+  if (!m) return null;
+  const hour = Number(m[1]);
+  const minute = Number(m[2]);
+  return hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 ? { hour, minute } : null;
+}
+
+/** 当前本地时间是否落在 [start,end);支持跨零点;start/end 无效或相等 → false。 */
+export function inClockWindow(
+  now: Date,
+  startRaw: string,
+  endRaw: string,
+): { active: boolean; valid: boolean; label: string } {
+  const s = parseClockHHMM(startRaw);
+  const e = parseClockHHMM(endRaw);
+  const label = `${String(startRaw).trim()}-${String(endRaw).trim()}`;
+  if (!s || !e) return { active: false, valid: false, label };
+  const cur = now.getHours() * 60 + now.getMinutes();
+  const from = s.hour * 60 + s.minute;
+  const to = e.hour * 60 + e.minute;
+  if (from === to) return { active: false, valid: false, label };
+  const active = from < to ? cur >= from && cur < to : cur >= from || cur < to;
+  return { active, valid: true, label };
+}
+
+/** 距离当前最近的时段边界(off_at / on_at)的毫秒数;无有效边界 → Infinity。 */
+export function msToNextClockBoundary(
+  now: Date,
+  startRaw: string,
+  endRaw: string,
+): number {
+  const s = parseClockHHMM(startRaw);
+  const e = parseClockHHMM(endRaw);
+  if (!s || !e || (s.hour * 60 + s.minute) === (e.hour * 60 + e.minute)) return Infinity;
+  const cur = now.getHours() * 60 + now.getMinutes() + now.getSeconds() / 60;
+  const candidates = [s, e].map((x) => (x.hour * 60 + x.minute - cur + 1440) % 1440);
+  return Math.min(...candidates) * 60_000;
 }
 
 export function jsonSetting(raw: string | null, defaultJson: string): unknown {

@@ -87,7 +87,7 @@ export const STRATEGY_LABELS: Record<string, string> = {
   "least-busy": "最少在途 Least busy",
   balanced: "平均使用 Balanced",
   // fast-due-first(用户 2026-12-10 定案):due-first 档序 + 同层内按历史 TTFT
-  // 分级(合格 > 待探测 > 超阈值沉底 > ratio 禁选);阈值见设置页 fast.* 四项。
+  // 分级(合格 > 待探测 > 超阈值沉底 > ratio 禁选);阈值见设置页 fast.* 五项。
   "fast-due-first": "首字优先 Fast due first",
 };
 
@@ -298,13 +298,19 @@ export const SETTING_FIELDS: SettingFieldSpec[] = [
     max: 10,
   },
   {
-    // 统计窗口(天):stats_daily 近 N 天的 ttft_sum_ms/ttft_requests。
-    key: "fast.history_days",
-    def: "3",
-    kind: "int",
-    label: "首字统计窗口（天）",
-    min: 1,
-    max: 30,
+    // 自动关闭 TTFT 分级的起始时刻（HH:MM，24 小时制）；留空 = 不自动切换。
+    key: "fast.ttft_off_at",
+    def: "01:00",
+    kind: "str",
+    label: "夜间关闭起（HH:MM，留空=不自动）",
+  },
+  {
+    // 自动恢复 TTFT 分级的起始时刻（HH:MM，24 小时制）；留空 = 不自动切换。
+    // 与 off_at 支持跨零点；两者任一留空则不自动切换，始终按阈值分级。
+    key: "fast.ttft_on_at",
+    def: "06:00",
+    kind: "str",
+    label: "夜间恢复止（HH:MM，留空=不自动）",
   },
   {
     // 请求发出后该时限内未收到首个 SSE 帧 → 断开该端点、同请求内换下一端点;
