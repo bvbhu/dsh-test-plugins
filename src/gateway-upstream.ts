@@ -707,6 +707,8 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
         // 文字证据再选路 —— 桥接**不阻断**主请求(失败时原样放行)。
         const bridged = await bridgeImagesIfNeeded(req, sessionId ?? "");
         const tried = new Set<string>();
+        /** 本请求因「首字停滞」中断过几次(上限 1,见下方 canFallback 注释)。 */
+        let stallSkips = 0;
         // ⏱️ TTFT 起点:客户端请求进网关的时刻(`req_t0 = time.monotonic()`
         // 只取一次,不随每档 attempt 重开)。⚠️ 放在 attempt 循环**外**:sensenova
         // 的「429 同号硬等」发生在连接器内部(runWithAccount),那段时间也是
@@ -934,9 +936,19 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             // 没被拦住)。首个 chunk 到达时撤表,finally 仍兜底撤表。
             // 0/负数 = 关闭(设置项 fast.first_token_timeout_ms)。
             const firstTokenLimitMs = runtime.firstTokenTimeoutMs?.() ?? 0;
+            // ⚠️ 只在「还有别的端点可换」时才允许因首字停滞中断(用户 2026-12-11
+            // 「极容易导致请求失败」):上游首帧慢但最终能出(实测 codearts 32s 仍 200),
+            // 若把它掐掉又无档可换,就从一个「慢但成功」变成「彻底失败」。
+            // 同理每请求最多因停滞跳过 1 次,避免多档连环掐断把总耗时叠成必然超时。
+            const canFallback =
+              attempt < maxAttempts &&
+              routerChain.some(
+                (it) => !tried.has(it.endpoint.endpointId) && !preemptedEndpoints.has(it.endpoint.endpointId),
+              );
             let firstTokenTimer: ReturnType<typeof setTimeout> | null = null;
-            if (firstTokenLimitMs > 0) {
+            if (firstTokenLimitMs > 0 && canFallback && stallSkips < 1) {
               firstTokenTimer = setTimeout(() => {
+                stallSkips += 1;
                 console.warn(
                   `[as-one] stream 首字停滞 ${firstTokenLimitMs}ms，跳过 ${item.endpoint.provider}/${item.endpoint.model}`,
                 );

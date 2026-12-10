@@ -157,9 +157,9 @@ export interface PanelRendererApi extends RendererApi {
   /** 刷新昵称（用户 2026-12-02 23:24 定案）：强制回查已知 openid，忽略 TTL。 */
   refreshBotIdentities(): Promise<BotIdentityRefreshResult>;
   /** TTFT 分级当前状态（compact-fix 后端实现；旧宿主没有时前端做容错）。 */
-  ttftOffState?(): Promise<TtftOffState>;
+  ttftOffState(): Promise<TtftOffState>;
   /** 手动开关 TTFT 分级：true=关 / false=开 / null=恢复自动。 */
-  setTtftOffManual?(off: boolean | null): Promise<ApiResult>;
+  setTtftOffManual(off: boolean | null): Promise<ApiResult>;
 }
 
 // ── 数据桥实现(宿主注入) ────────────────────────────────────────────────

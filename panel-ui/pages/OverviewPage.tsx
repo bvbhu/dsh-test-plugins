@@ -3,7 +3,7 @@
  *
  * 页面结构:状态行(标题 + 运行时长 + 就绪/健康计数)→ TTFT 分级手动开关 →
  * 「运行中」在途租约卡片 →「实时日志」表格(顶部固定在途行 + 可折叠分组行,
- * 统一 14 列 grid / 默认折叠 / 展开态记忆)。供应商概览与指标表在原实现里
+ * 统一 11 列 grid / 默认折叠 / 展开态记忆)。供应商概览与指标表在原实现里
  * 已整块删除(2026-10-12),本页同样不放回。
  *
  * 数据契约(见 panel/types.ts):rendererApi.getStatus() → GatewayStatus;
@@ -272,7 +272,7 @@ export default function OverviewPage(): React.JSX.Element {
     return sortRecentGroups(grouped);
   }, [inflight, filterMode, compactMode, groupMode, modelQuery]);
 
-  /** 单条请求行:14 列与表头/组头共用 .ov-logRow 网格,逐列对齐。 */
+  /** 单条请求行:11 列与表头/组头共用 .ov-logRow 网格,逐列对齐。 */
   const renderRecentRow = (r: RecentRequest): React.JSX.Element => {
     const src = sourceLabel(r);
     return (
@@ -299,10 +299,6 @@ export default function OverviewPage(): React.JSX.Element {
         </span>
         <span className="ov-num">{fmtMs(r.latency_ms)}</span>
         <span className="ov-num" title="TTFT 首字延迟（首块口径）">{fmtMs(r.ttft_ms)}</span>
-        <span className="ov-num" title="首字节（非正文）：收到第一个 SSE data 帧">
-          {fmtMs(r.first_byte_ms)}
-        </span>
-        <span className="ov-num" title="派单(进网关→发出)">{fmtMs(r.dispatch_ms)}</span>
         <span className="ov-num ov-dim">
           {fmtCount(r.prompt_tokens)} / {fmtCount(r.completion_tokens)}
         </span>
@@ -312,12 +308,11 @@ export default function OverviewPage(): React.JSX.Element {
             : `${cacheHitRate(r.cached_tokens ?? 0, r.prompt_tokens ?? 0)!.toFixed(1)}%`}
         </span>
         <span className="ov-num">{fmtTps(r.tps)}</span>
-        <span className="ov-num ov-dim">1</span>
       </div>
     );
   };
 
-  /** 折叠态组头:14 列全部填有效信息(不出现只有 #n / 只有模型名的空行)。 */
+  /** 折叠态组头:11 列全部填有效信息(不出现只有 #n / 只有模型名的空行)。 */
   const renderGroupHead = (g: RecentGroup, open: boolean): React.JSX.Element => {
     const nCompact = compactionCount(g.rows);
     const sourceText =
@@ -360,8 +355,6 @@ export default function OverviewPage(): React.JSX.Element {
         <span className="ov-num" title="TTFT p50/max（非流式无样本不算）">
           {fmtRange(g.ttftP50, g.ttftMax)}
         </span>
-        <span className="ov-num ov-dim">—</span>
-        <span className="ov-num ov-dim">—</span>
         <span className="ov-num ov-dim">
           {fmtCount(g.promptSum)} / {fmtCount(g.completionSum)}
         </span>
@@ -371,7 +364,6 @@ export default function OverviewPage(): React.JSX.Element {
             : `${cacheHitRate(g.cachedSum, g.promptSum)!.toFixed(1)}%`}
         </span>
         <span className="ov-num">{fmtTps(g.tpsAvg)}</span>
-        <span className="ov-num">{g.rows.length}</span>
       </div>
     );
   };
@@ -399,9 +391,6 @@ export default function OverviewPage(): React.JSX.Element {
             <span className="ov-dim">—</span>
             <span className="ov-dim">—</span>
             <span className="ov-dim">—</span>
-            <span className="ov-dim">—</span>
-            <span className="ov-dim">—</span>
-            <span className="ov-num">{sub.rows.length}</span>
           </div>
           {open ? sub.rows.map((r) => renderRecentRow(r)) : null}
         </React.Fragment>
@@ -454,19 +443,17 @@ export default function OverviewPage(): React.JSX.Element {
 
       {/* TTFT 分级手动开关(用户要求放总览页;依赖 compact-fix 后端方法,失败只提示)。 */}
       <div className="ov-ttftCtl">
-        <span className="ov-ttftLabel">TTFT 分级：</span>
+        <span className="ov-ttftLabel" title={ttftState ? `当前：${ttftState.off ? "已关闭" : "已开启"}（${ttftSourceText(ttftState.source)}；时间窗或手动，手动后到下一个时间点恢复自动）` : "状态未知"}>TTFT 分级：</span>
         <div className="ov-seg" role="group" aria-label="TTFT 分级开关">
           <button type="button" className="ov-segBtn" disabled={ttftBusy || !ttftState || !ttftState.off} onClick={() => void setTtft(false)}>开</button>
           <button type="button" className="ov-segBtn" disabled={ttftBusy || !ttftState || ttftState.off} onClick={() => void setTtft(true)}>关</button>
-          <button type="button" className="ov-segBtn" disabled={ttftBusy || !ttftState} onClick={() => void setTtft(null)} title="恢复自动（按夜间时段）">自动</button>
         </div>
         <span className="ov-ttftSource" title="状态来源由后端返回">{ttftSourceText(ttftState?.source)}</span>
         {ttftError ? <span className="ov-ttftErr" title={ttftError}>⚠ {truncate(ttftError, 40)}</span> : null}
       </div>
 
-      {inflight ? (
-        <>
-          {/* ── 运行中:此刻哪些逻辑模型在用哪些真实模型(5s 刷新) ── */}
+      {inflight && inflight.in_flight_total > 0 ? (
+        <>{/* ── 运行中:此刻哪些逻辑模型在用哪些真实模型(5s 刷新) ── */}
           <div className="ov-inflight">
             <div className="ov-inflightHead">
               <h2>运行中</h2>
@@ -502,93 +489,104 @@ export default function OverviewPage(): React.JSX.Element {
               </div>
             )}
           </div>
+        </>
+      ) : null}
 
-          {/* ── 实时日志(已结束的请求,固定条数可配置,5s 刷新) ── */}
+      {inflight ? (
+        <>{/* ── 实时日志(已结束的请求,固定条数可配置,5s 刷新) ── */}
           <div className="ov-recentBlock">
             <div className="ov-inflightHead">
               <h2>实时日志</h2>
               <span className="count">{inflight.recent?.length ?? 0} 条</span>
-              <label
-                className="ov-recentLimit"
-                title="实时日志最多显示几条;同时决定后端保留区容量(ui.recent_limit)"
-              >
-                最多
-                <input
-                  type="number"
-                  min={1}
-                  max={500}
-                  step={1}
-                  value={recentLimit}
-                  disabled={recentLimitSaving}
-                  onChange={(e) => setRecentLimit(e.target.value)}
-                  onBlur={() => void saveRecentLimit()}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") void saveRecentLimit();
-                  }}
-                />
-                条
-              </label>
-              {recentLimitError ? <span className="ov-recentLimitErr">{recentLimitError}</span> : null}
             </div>
-            {/* 分组模式 + 过滤(纯前端,模式记 localStorage)。 */}
+            {/* 控制区两行(用户 2026-12-11 定案:9 chip 不再挤一行):
+                 第一行 = 分组模式 + 搜索 + 条数上限;第二行 = 状态过滤 + 来源过滤。
+                 纯前端,模式记 localStorage;窄屏自动换行,不压缩 chip 文字。 */}
             <div className="ov-recentTools">
-              <div className="ov-seg" role="tablist" aria-label="实时日志分组方式">
-                {(["conv", "real_model", "logical_model"] as const).map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    role="tab"
-                    aria-selected={groupMode === m}
-                    className={`ov-segBtn${groupMode === m ? " on" : ""}`}
-                    onClick={() => {
-                      setGroupMode(m);
-                      window.localStorage.setItem(GROUP_MODE_KEY, m);
+              <div className="ov-toolsRow">
+                <span className="ov-toolsLabel">分组：</span>
+                <div className="ov-seg" role="tablist" aria-label="实时日志分组方式">
+                  {(["conv", "real_model", "logical_model"] as const).map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      role="tab"
+                      aria-selected={groupMode === m}
+                      className={`ov-segBtn${groupMode === m ? " on" : ""}`}
+                      onClick={() => {
+                        setGroupMode(m);
+                        window.localStorage.setItem(GROUP_MODE_KEY, m);
+                      }}
+                    >
+                      {m === "conv" ? "按对话" : m === "real_model" ? "按真实模型" : "按逻辑模型"}
+                    </button>
+                  ))}
+                </div>
+                <input
+                  className="input ov-modelQuery"
+                  type="search"
+                  placeholder="搜索模型名/会话"
+                  value={modelQuery}
+                  onChange={(e) => setModelQuery(e.target.value)}
+                />
+                <label
+                  className="ov-recentLimit"
+                  title="实时日志最多显示几条;同时决定后端保留区容量(ui.recent_limit)"
+                >
+                  最多
+                  <input
+                    type="number"
+                    min={1}
+                    max={500}
+                    step={1}
+                    value={recentLimit}
+                    disabled={recentLimitSaving}
+                    onChange={(e) => setRecentLimit(e.target.value)}
+                    onBlur={() => void saveRecentLimit()}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void saveRecentLimit();
                     }}
-                  >
-                    {m === "conv" ? "按对话" : m === "real_model" ? "按真实模型" : "按逻辑模型"}
-                  </button>
-                ))}
+                  />
+                  条
+                </label>
+                {recentLimitError ? <span className="ov-recentLimitErr">{recentLimitError}</span> : null}
               </div>
-              <div className="ov-seg">
-                {(["all", "fail", "stream"] as const).map((f) => (
-                  <button
-                    key={f}
-                    type="button"
-                    className={`ov-segBtn${filterMode === f ? " on" : ""}`}
-                    onClick={() => setFilterMode(f)}
-                  >
-                    {f === "all" ? "全部" : f === "fail" ? "仅失败" : "仅流式"}
-                  </button>
-                ))}
+              <div className="ov-toolsRow">
+                <span className="ov-toolsLabel">状态：</span>
+                <div className="ov-seg">
+                  {(["all", "fail", "stream"] as const).map((f) => (
+                    <button
+                      key={f}
+                      type="button"
+                      className={`ov-segBtn${filterMode === f ? " on" : ""}`}
+                      onClick={() => setFilterMode(f)}
+                    >
+                      {f === "all" ? "全部" : f === "fail" ? "仅失败" : "仅流式"}
+                    </button>
+                  ))}
+                </div>
+                <span className="ov-toolsLabel">来源：</span>
+                <div className="ov-seg" role="group" aria-label="压缩摘要过滤">
+                  {(["all", "compact", "no_compact"] as const).map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      className={`ov-segBtn${compactMode === c ? " on" : ""}`}
+                      onClick={() => setCompactMode(c)}
+                    >
+                      {c === "all" ? "全部来源" : c === "compact" ? "仅压缩摘要" : "排除压缩摘要"}
+                    </button>
+                  ))}
+                </div>
               </div>
-              <div className="ov-seg" role="group" aria-label="压缩摘要过滤">
-                {(["all", "compact", "no_compact"] as const).map((c) => (
-                  <button
-                    key={c}
-                    type="button"
-                    className={`ov-segBtn${compactMode === c ? " on" : ""}`}
-                    onClick={() => setCompactMode(c)}
-                  >
-                    {c === "all" ? "全部来源" : c === "compact" ? "仅压缩摘要" : "排除压缩摘要"}
-                  </button>
-                ))}
-              </div>
-              <input
-                className="input ov-modelQuery"
-                type="search"
-                placeholder="搜索模型名/会话"
-                value={modelQuery}
-                onChange={(e) => setModelQuery(e.target.value)}
-              />
             </div>
 
-            {/* 统一 14 列表头:组头 / 明细 / 在途共用 .ov-logRow 网格,逐列对齐。 */}
+            {/* 统一 11 列表头:组头 / 明细 / 在途共用 .ov-logRow 网格,逐列对齐。 */}
             <div className="ov-logTable">
               <div className="ov-logRow ov-logHead" aria-hidden="true">
                 <span>时间</span><span>逻辑模型</span><span>供应商/真实模型</span><span>来源</span>
                 <span>会话</span><span>状态</span><span>延迟</span><span>TTFT</span>
-                <span>首字节</span><span>派单</span><span>prompt/completion</span><span>缓存</span>
-                <span>tok/s</span><span>条数</span>
+                <span>prompt/completion</span><span>缓存</span><span>tok/s</span>
               </div>
 
               {/* 在途区:固定顶部、不可折叠,只用现有 lease 字段,缺失格 —。 */}
@@ -604,15 +602,17 @@ export default function OverviewPage(): React.JSX.Element {
                       <span className="ov-logStatus"><span className="ov-badge live">进行中{l.stream ? " · 流式" : ""}</span></span>
                       <span className="ov-dim">—</span><span className="ov-dim">—</span>
                       <span className="ov-dim">—</span><span className="ov-dim">—</span>
-                      <span className="ov-dim">—</span><span className="ov-dim">—</span>
-                      <span className="ov-dim">—</span><span className="ov-dim">—</span>
+                      <span className="ov-dim">—</span>
                     </div>
                   ))}
                 </div>
               ) : null}
 
-              {/* 分组行:默认折叠,展开态记忆;组内再按 real_model 二级折叠。 */}
-              {recentGroups.length === 0 ? (
+              {/* 空态区分(用户 2026-12-11 定案):后端没返回任何请求 → 「暂无请求」;
+                  返了但全被过滤掉 → 「没有符合过滤条件的请求。」 */}
+              {(inflight.recent?.length ?? 0) === 0 ? (
+                <p className="hint on">暂无请求</p>
+              ) : recentGroups.length === 0 ? (
                 <p className="hint on">没有符合过滤条件的请求。</p>
               ) : (
                 <div className="ov-logGroups">
