@@ -20,9 +20,9 @@ import { clientDisconnectSignal } from "@as-one/core/src/gateway/sse.js";
 import {
   cacheRoutingKeyOf,
   classifyRequestFields,
-  reasoningEffortOf,
   type RequestFieldReport,
 } from "@as-one/core/src/gateway/request-fields.js";
+import { inboundReasoningEffort } from "@as-one/core/src/gateway/thinking-control.js";
 import { GatewayHttpError, readJsonBody, sendJson } from "@as-one/core/src/gateway/http.js";
 import {
   UpstreamError,
@@ -45,12 +45,12 @@ export function toUpstreamRequest(body: ChatCompletionRequest, stream: boolean):
   // ⚠️ 字段分类(m09081):**能处理就处理,不能处理就丢弃,绝不拒绝请求**。
   // 这里只负责把结果挂到请求上;丢弃清单会一路传到请求明细里。
   const fieldReport = classifyRequestFields(body);
-  // 思考强度:**只原样透传**(`reasoningEffort` 别名归一到 `reasoning_effort`)。
-  // 网关不解释档位值;上游说不支持就丢掉重试(见 gateway-upstream 的
-  // isReasoningEffortRejection)。**未指定时连键都不加**(用户 m09081:
-  // 「其他未指定就不添加,让上游自行决定」)—— 填 undefined 与不填在 bodyFor
-  // 里等价,但内部对象也不该凭空多一个键。
-  const reasoningEffort = reasoningEffortOf(body);
+  // 思考:三种协议的标准写法归一成内部 `reasoning_effort`(用户 m19037)——
+  // `reasoning_effort` / `reasoningEffort` / `thinking:{type}` /
+  // `output_config.effort` / `reasoning:{effort}`,关闭思考归成 `"none"`。
+  // 网关不解释档位值;上游说不支持就丢参重试(见 isReasoningEffortRejection)。
+  // **未指定时连键都不加**(用户 m09081:「其他未指定就不添加,让上游自行决定」)。
+  const reasoningEffort = inboundReasoningEffort(body);
   return {
     model: body.model,
     messages: body.messages ?? [],

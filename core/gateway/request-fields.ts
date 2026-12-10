@@ -49,7 +49,16 @@ export interface RequestFieldSpec {
  * - `session_id`:会话亲和键(DSH 透传)。
  * - `prompt_cache_key`:billion-context 的前缀缓存路由键 → 端点亲和键。
  */
-export const CONSUMED_FIELDS: readonly string[] = ["session_id", "prompt_cache_key"] as const;
+export const CONSUMED_FIELDS: readonly string[] = [
+  "session_id",
+  "prompt_cache_key",
+  // 思考开关/强度的另外两种协议写法(用户 m19037):网关把它们归一成内部的
+  // `reasoning_effort`(见 `core/gateway/thinking-control.ts`),**不原样转发** ——
+  // 把 Anthropic 的 `thinking` 直接丢给 OpenAI 兼容端点会被上游拒。
+  "thinking",
+  "output_config",
+  "reasoning",
+] as const;
 
 /** `prompt_cache_key` 的字段名(billion-context 插件)。 */
 export const CACHE_ROUTING_KEY_FIELD = "prompt_cache_key";
@@ -113,6 +122,9 @@ const FIELD_NOTES: Readonly<Record<string, string>> = {
   tool_choice: "工具选择策略",
   reasoning_effort: "思考强度(只原样透传)",
   reasoningEffort: "reasoning_effort 的 camelCase 别名",
+  thinking: "思考开关(Anthropic/OpenAI 写法)→ 归一成 reasoning_effort",
+  output_config: "思考强度(Anthropic 写法 output_config.effort)→ 归一",
+  reasoning: "思考强度(Responses 写法 reasoning.effort)→ 归一,none=关",
   stream_options: "流式选项(include_usage)",
   user: "调用方标识",
   n: "生成条数",

@@ -44,9 +44,23 @@ describe("classifyRequestFields:三段式", () => {
   it("未知字段进 discarded,且**不抛错**(绝不拒绝请求)", () => {
     expect(() => classifyRequestFields({ some_future_field: 1 })).not.toThrow();
     const r = classifyRequestFields({ some_future_field: 1, thinking: { type: "enabled" } });
-    expect(r.discarded).toEqual(["some_future_field", "thinking"]);
+    // `thinking` 自 m19037 起是**认识的字段**（归一成 reasoning_effort 后转发），
+    // 所以它进 consumed，不再是 discarded。
+    expect(r.discarded).toEqual(["some_future_field"]);
     expect(r.forwarded).toEqual([]);
-    expect(r.consumed).toEqual([]);
+    expect(r.consumed).toEqual(["thinking"]);
+  });
+
+
+  it("三种协议的思考字段都进 consumed（归一后转发，不原样透传）", () => {
+    const r = classifyRequestFields({
+      thinking: { type: "disabled" },
+      output_config: { effort: "high" },
+      reasoning: { effort: "none" },
+    });
+    expect(r.consumed).toEqual(["thinking", "output_config", "reasoning"]);
+    expect(r.forwarded).toEqual([]);
+    expect(r.discarded).toEqual([]);
   });
 
   it("mixed 请求:三类各归各位", () => {

@@ -169,3 +169,32 @@ describe("统一映射:表里存上游拼写,出口就是那行原文(不再有�
     expect(resolveReasoningEffort("minimal", ["minimal", "low", "high"]).value).toBe("minimal");
   });
 });
+
+describe("resolveReasoningEffort:关思考在没有档位表时也要生效(用户 m19037)", () => {
+  it("levels=null 且客户端明确要关 → off(不再退化成 unknown)", () => {
+    const plan = resolveReasoningEffort("none", null);
+    expect(plan.off).toBe(true);
+    expect(plan.value).toBeUndefined();
+    expect(plan.reason).toBe("off");
+  });
+
+  it("levels=null 但上游明说关不掉(allowsOff=false) → 仍不传,不当成关", () => {
+    const plan = resolveReasoningEffort("none", null, false);
+    expect(plan.off).toBe(false);
+    expect(plan.value).toBeUndefined();
+    expect(plan.reason).toBe("unknown");
+  });
+
+  it("levels=null 且客户端没提思考 → unknown(一个字段都不发)", () => {
+    expect(resolveReasoningEffort(undefined, null).reason).toBe("unspecified");
+    expect(resolveReasoningEffort("high", null).reason).toBe("unknown");
+  });
+
+  it("有档位表且允许关 → off;不允许关 → 退到该模型最低档", () => {
+    expect(resolveReasoningEffort("none", ["low", "high"], true).off).toBe(true);
+    const fallback = resolveReasoningEffort("none", ["low", "high"], false);
+    expect(fallback.off).toBe(false);
+    expect(fallback.value).toBe("low");
+    expect(fallback.reason).toBe("off-fallback");
+  });
+});

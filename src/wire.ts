@@ -8,7 +8,7 @@
  */
 
 import { GatewayHttpError } from "@as-one/core/src/gateway/server.js";
-import { reasoningEffortOf } from "@as-one/core/src/gateway/request-fields.js";
+import { inboundReasoningEffort } from "@as-one/core/src/gateway/thinking-control.js";
 import type { UpstreamRequest } from "@as-one/core/src/gateway/types.js";
 import type { AsOneHttpRequest, AsOneHttpResponse } from "./context-types.js";
 
@@ -83,9 +83,11 @@ export function toUpstreamRequest(
   const mtClient =
     (body.max_tokens as number | undefined) ||
     (body.max_completion_tokens as number | undefined);
-  // 思考强度:只原样透传(`reasoningEffort` 别名归一到 `reasoning_effort`);
+  // 思考:三种协议的标准写法(`reasoning_effort` / `thinking` / `output_config` /
+  // `reasoning.effort`)统一归一成内部 `reasoning_effort`(用户 m19037);关闭思考
+  // 归成 `"none"`,由 `offWireValue(protocol)` 决定最终报文取值。
   // 未指定时**连键都不加**,让上游自行决定。
-  const reasoningEffort = reasoningEffortOf(body);
+  const reasoningEffort = inboundReasoningEffort(body);
   return {
     model: String(body.model ?? ""),
     messages: Array.isArray(body.messages) ? (body.messages as UpstreamRequest["messages"]) : [],

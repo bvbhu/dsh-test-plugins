@@ -276,6 +276,13 @@ export function resolveReasoningEffort(
   }
 
   // 三态:没给表 / 明说不支持 —— 两者都「不传」,但原因不同(日志要分清)。
+  // 「关思考」是否定式意图:即使库里**没有档位表**也照关(用户 m19037:
+  // 「我要关思考测试」)—— 关不关得掉由上游说了算,真被拒了会走
+  // `stripReasoningEffort` 丢参重试。若在这里返回 unknown,「关」就变成一次
+  // 永远静默的失败,客户端无从得知。
+  if (req === "off" && (levels === null || levels === undefined) && allowsOff !== false) {
+    return { value: undefined, off: true, clamped: false, reason: "off" };
+  }
   if (levels === null || levels === undefined) {
     return { value: undefined, off: false, clamped: false, reason: "unknown" };
   }

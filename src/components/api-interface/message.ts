@@ -56,6 +56,7 @@ import type {
   WireBlock,
 } from "@as-one/core/src/wire/anthropic.js";
 import { cacheRoutingKeyOf } from "@as-one/core/src/gateway/request-fields.js";
+import { inboundReasoningEffort } from "@as-one/core/src/gateway/thinking-control.js";
 
 import { doneFromError, fireRequestDone, runFailureHook, toUpstreamRequest, usageToTokens } from "./chat.js";
 import { forwardSseStream, sseEventFrame, type SseStreamCodec } from "./stream.js";
@@ -402,6 +403,11 @@ export function fromAnthropicRequest(body: Record<string, unknown>): AnthropicIn
     ...(tools.blocks !== undefined ? { tools: tools.blocks } : {}),
   };
 
+  // 思考:Anthropic 的 `thinking:{type}` 开关与 `output_config.effort` 强度
+  // (以及 OpenAI/Responses 的写法)统一归一成内部 `reasoning_effort`(用户 m19037)。
+  // `thinking.budget_tokens` 只代表「开」,不当作强度档位。
+  const reasoningEffort = inboundReasoningEffort(body);
+
   const chat: ChatCompletionRequest = {
     model: typeof body["model"] === "string" ? body["model"] : "",
     messages: chatMessages,
@@ -412,6 +418,7 @@ export function fromAnthropicRequest(body: Record<string, unknown>): AnthropicIn
     ...(stop !== undefined ? { stop } : {}),
     ...(tools.chat !== undefined ? { tools: tools.chat } : {}),
     ...(toolChoice !== undefined ? { tool_choice: toolChoice } : {}),
+    ...(reasoningEffort === undefined ? {} : { reasoning_effort: reasoningEffort }),
     // `disable_parallel_tool_use` 是 OpenAI `parallel_tool_calls=false` 的同义意图。
     ...(body["tool_choice"] !== null &&
     typeof body["tool_choice"] === "object" &&
