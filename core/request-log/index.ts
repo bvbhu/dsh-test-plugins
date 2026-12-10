@@ -77,6 +77,8 @@ export interface RequestLogRow {
   first_byte_ms?: unknown;
   first_content_ms?: unknown;
   first_reasoning_ms?: unknown;
+  /** 派单延迟（任务卡 Q）：进网关→真正发出；非流式 null。 */
+  dispatch_ms?: unknown;
   requests?: unknown;
   fails?: unknown;
   /** usage{prompt,cached,completion} 语义(或逐 token 字段直接给)。 */
@@ -109,6 +111,8 @@ export interface PreparedRequestLogRow {
   first_byte_ms: number | null;
   first_content_ms: number | null;
   first_reasoning_ms: number | null;
+  /** 派单延迟（任务卡 Q）：进网关→真正发出；非流式 null。 */
+  dispatch_ms: number | null;
   requests: number;
   fails: number;
   prompt_tokens: number;
@@ -179,6 +183,7 @@ export function prepareRow(row: RequestLogRow): PreparedRequestLogRow {
     first_byte_ms: parseOptional(row.first_byte_ms),
     first_content_ms: parseOptional(row.first_content_ms),
     first_reasoning_ms: parseOptional(row.first_reasoning_ms),
+    dispatch_ms: parseOptional(row.dispatch_ms),
     requests: parseMs(row.requests, 1),
     fails: parseMs(row.fails, ok ? 0 : 1),
     prompt_tokens: parseMs(row.prompt_tokens, parseMs(usage.prompt_tokens, 0)),
@@ -298,6 +303,8 @@ export function detail(
     first_byte_ms: item.first_byte_ms === null ? null : Math.round(item.first_byte_ms),
     first_content_ms: item.first_content_ms === null ? null : Math.round(item.first_content_ms),
     first_reasoning_ms: item.first_reasoning_ms === null ? null : Math.round(item.first_reasoning_ms),
+    // 派单延迟（任务卡 Q）：integer ms 或 null；非流式 null。
+    dispatch_ms: item.dispatch_ms === null ? null : Math.round(item.dispatch_ms),
     usage: {
       prompt_tokens: item.prompt_tokens,
       cached_tokens: item.cached_tokens,

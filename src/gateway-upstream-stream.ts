@@ -8,6 +8,7 @@
 
 import { UpstreamError, UpstreamErrorKind, type ChatCompletionChunk } from "@as-one/core/src/gateway/types.js";
 import { anthropicErrorOf, createAnthropicChunkTranslator } from "@as-one/core/src/wire/anthropic.js";
+import { createCodeartsTranslator } from "@as-one/core/src/connectors/codearts-wire.js";
 import { wireFamilyOf } from "@as-one/core/src/wire/index.js";
 import { decodeTraeEvent, TraeChunkBuilder, TraeSseParser } from "@as-one/core/src/connectors/trae-wire.js";
 import {
@@ -192,6 +193,33 @@ export async function* iterUpstreamChunks(
     for (const chunk of builder.finish()) {
       reportChunkKinds(meta, chunk);
       yield chunk;
+    }
+    return;
+  }
+
+  if (protocol === "codearts") {
+    // CodeArts（任务卡 Q §B）：上游帧可能是**累计全文**（`text` 字段每帧全量，
+    // glm-5.3 这类模型）或 OpenAI 增量（`delta.content`）——统一经 translator
+    // 还原成 OpenAI 增量 chunk。翻译器对重复帧幂等、对业务错误帧静默丢弃。
+    // 每个 yield 前同样触发三段计时（此前 codearts 走 openai 通用分支，
+    // 累计帧被 choices 过滤丢掉，first_byte 117/117 全 null）。
+    let firstRawLineReported = false;
+    const tr = createCodeartsTranslator({ model: meta.model });
+    for await (const line of rawLines(body)) {
+      if (!firstRawLineReported && line.trim() !== "" && !isSseDoneLine(line)) {
+        firstRawLineReported = true;
+        meta.onFirstRawLine?.(line.replace(/\s+/g, " ").slice(0, 200));
+      }
+      const obj = sseDataPayload(line);
+      if (obj === null || typeof obj !== "object") continue;
+      for (const chunk of tr.push(obj)) {
+        reportChunkKinds(meta, chunk);
+        yield chunk as unknown as ChatCompletionChunk;
+      }
+    }
+    for (const chunk of tr.finish()) {
+      reportChunkKinds(meta, chunk);
+      yield chunk as unknown as ChatCompletionChunk;
     }
     return;
   }

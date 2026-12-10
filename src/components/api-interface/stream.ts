@@ -94,7 +94,7 @@ export async function forwardSseStream(
   let headSent = false;
   // 三段计时（任务卡 O）：共享对象交给上游 stream 路径原地回写，流结束后读出。
   // 不传就没有计时（纯 mock upstream 的既有用例行为不变）。
-  const streamTiming: StreamTiming = { firstByteMs: null, firstContentMs: null, firstReasoningMs: null };
+  const streamTiming: StreamTiming = { firstByteMs: null, firstContentMs: null, firstReasoningMs: null, dispatchMs: null };
   req.streamTiming = streamTiming;
   const iterator = upstream.stream(req)[Symbol.asyncIterator]();
 

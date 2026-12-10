@@ -681,6 +681,8 @@ export class Router {
       firstByteMs?: number | null;
       firstContentMs?: number | null;
       firstReasoningMs?: number | null;
+      /** 派单延迟（任务卡 Q）—— 可选，缺省=老数据/非流式。 */
+      dispatchMs?: number | null;
       promptTokens?: number;
       completionTokens?: number;
       cachedTokens?: number;
@@ -750,6 +752,8 @@ export class Router {
           firstByteMs: opts.firstByteMs ?? null,
           firstContentMs: opts.firstContentMs ?? null,
           firstReasoningMs: opts.firstReasoningMs ?? null,
+          // 派单延迟（任务卡 Q）：可选，缺省走 null，不参与 counted 判据。
+          dispatchMs: opts.dispatchMs ?? null,
           promptTokens: Math.trunc(promptTokens || 0),
           completionTokens: Math.trunc(completionTokens || 0),
           cachedTokens: Math.trunc(cachedTokens || 0),

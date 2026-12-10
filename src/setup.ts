@@ -816,6 +816,8 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
       first_byte_ms: info.first_byte_ms ?? null,
       first_content_ms: info.first_content_ms ?? null,
       first_reasoning_ms: info.first_reasoning_ms ?? null,
+      // 派单延迟（任务卡 Q）：进网关→真正发出；非流式 null。
+      dispatch_ms: info.dispatch_ms ?? null,
       usage: info.usage ?? undefined,
       request: info.request,
     };

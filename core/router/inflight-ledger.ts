@@ -600,6 +600,8 @@ export class InflightLedger {
         firstByteMs: outcome.firstByteMs ?? null,
         firstContentMs: outcome.firstContentMs ?? null,
         firstReasoningMs: outcome.firstReasoningMs ?? null,
+        // 派单延迟（任务卡 Q）：可选字段，缺省=老数据/非流式。
+        dispatchMs: outcome.dispatchMs ?? null,
         promptTokens: outcome.promptTokens,
         completionTokens: outcome.completionTokens,
         cachedTokens: outcome.cachedTokens,

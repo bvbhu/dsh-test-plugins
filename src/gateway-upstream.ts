@@ -403,10 +403,11 @@ import {
  * 端点协议 → **流解析**协议。
  *
  * qoder 的响应由连接器翻译成 OpenAI chunk 流(`runWithAccount` 合成的本地
- * SSE),所以流解析要按 openai 口径走;其它协议一一对应。
+ * SSE),所以流解析要按 openai 口径走;codearts 有自己的累计帧翻译分支
+ * (gateway-upstream-stream.ts 的 codearts 分支);其它协议一一对应。
  */
 function wireProtocolOf(protocol: string): string {
-  return protocol === "qoder" || protocol === "codearts" ? "openai" : protocol;
+  return protocol === "qoder" ? "openai" : protocol;
 }
 
 /** 工厂:gateway 每次调用(每个请求)都会调 resolveUpstream(model)。 */
@@ -822,6 +823,9 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
           let firstContentMs: number | null = null;
           let firstReasoningMs: number | null = null;
           let timingWarned = false;
+          // 派单延迟（任务卡 Q，用户 2026-12-10 定案）：请求进网关(含排队/租约)
+          // → 上游请求真正发出的耗时。firstByteMs − dispatchMs = 出站到首帧。
+          let dispatchMs: number | null = null;
           // 诊断位(2026-12-01):iterUpstreamChunks 回调的第一条原始行,
           // 仅用于「上游 200 但零 chunk」的错误详情,不进日志 / 数据库。
           let firstRawLine: string | undefined;
@@ -915,6 +919,9 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               if (item.endpoint.protocol === "sensenova") {
                 // sensenova 走连接器账号池调度(选号/429 同号硬等/换号),
                 // 不走 getToken+decorateRequest 的普通路径。
+                // 派单延迟（任务卡 Q）：真正发出在 runSensenova 内部（选号后），
+                // 这里在调用前打点 —— 选号/429 硬等也计入 dispatch。
+                dispatchMs = Math.round(performance.now() - t0);
                 snConnector = connector as unknown as SnConnector;
                 const sn = await runSensenova(peer, body, model, abort.signal);
                 res = sn.res;
@@ -934,6 +941,10 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                 res = q.res;
                 snRuntime = q.runtime;
               } else {
+                // 派单延迟（任务卡 Q）：此刻是「请求真正发出」—— 排队/租约/选路
+                // 已结束，fetch 即将发出。sensenova/qoder 的真正发出在各自
+                // run* 调用处（见上面两个分支）。
+                dispatchMs = Math.round(performance.now() - t0);
                 const sendHeaders =
                   item.endpoint.protocol === "codearts"
                     ? codeartsSignedHeaders(peer, url, body, headers)
@@ -1024,6 +1035,8 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             req.streamTiming.firstByteMs = firstByteMs;
             req.streamTiming.firstContentMs = firstContentMs;
             req.streamTiming.firstReasoningMs = firstReasoningMs;
+            // 派单延迟（任务卡 Q）：进网关→真正发出。
+            req.streamTiming.dispatchMs = dispatchMs;
           }
           router.finish(item, {
             leaseId,
@@ -1035,6 +1048,8 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             firstByteMs,
             firstContentMs,
             firstReasoningMs,
+            // 派单延迟（任务卡 Q）：进账本保留区 → 面板 tooltip 读取。
+            dispatchMs,
             promptTokens: usage?.prompt_tokens,
             completionTokens: usage?.completion_tokens,
             cachedTokens: usage?.prompt_tokens_details?.cached_tokens,

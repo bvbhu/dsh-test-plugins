@@ -78,6 +78,8 @@ export interface RecentRequest {
   first_byte_ms?: number | null;
   first_content_ms?: number | null;
   first_reasoning_ms?: number | null;
+  /** 派单延迟（任务卡 Q）—— 进网关→真正发出；非流式/老数据 null。 */
+  dispatch_ms?: number | null;
   prompt_tokens: number | null;
   completion_tokens: number | null;
   cached_tokens: number | null;

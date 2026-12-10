@@ -551,6 +551,12 @@ export interface RequestOutcome {
   firstByteMs?: number | null;
   firstContentMs?: number | null;
   firstReasoningMs?: number | null;
+  /**
+   * 派单延迟（任务卡 Q，用户 2026-12-10 定案）：请求进网关(含排队/租约)→ 上游
+   * 请求**真正发出**的耗时。可选，缺省=老数据；非流式为 null。
+   * `firstByteMs − dispatchMs` = 发出后到首帧的出站时间（派生，不落库）。
+   */
+  dispatchMs?: number | null;
 }
 
 /**
@@ -574,6 +580,8 @@ export interface CompletedRequest {
   firstByteMs?: number | null;
   firstContentMs?: number | null;
   firstReasoningMs?: number | null;
+  /** 派单延迟（任务卡 Q）—— 可选，缺省=老数据/非流式。 */
+  dispatchMs?: number | null;
 }
 
 // ---------------------------------------------------------------------------

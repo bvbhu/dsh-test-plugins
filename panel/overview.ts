@@ -400,6 +400,8 @@ export function createOverviewDomain(ctx: PanelContext, deps: OverviewDomainDeps
         first_byte_ms: r.firstByteMs ?? null,
         first_content_ms: r.firstContentMs ?? null,
         first_reasoning_ms: r.firstReasoningMs ?? null,
+        // 派单延迟（任务卡 Q）：进网关→真正发出；非流式/老数据 null。
+        dispatch_ms: r.dispatchMs ?? null,
         prompt_tokens: r.promptTokens ?? null,
         completion_tokens: r.completionTokens ?? null,
         cached_tokens: r.cachedTokens ?? null,

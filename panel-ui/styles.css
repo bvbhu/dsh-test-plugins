@@ -1248,6 +1248,84 @@ body {
   background: var(--bg);
   overflow: hidden;
 }
+/* 实时日志工具行:分组模式选择器 + 过滤分段 + 搜索(任务卡S,纯前端)。 */
+.ov-recentTools {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 0 0 6px;
+}
+/* 分段控件:与用量页 .usage-seg 同形态,独立类名避免跨页耦合。 */
+.ov-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface);
+}
+.ov-seg button {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1;
+  padding: 7px 12px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.ov-seg button:hover {
+  background: var(--surface-deep);
+}
+.ov-seg button.on,
+.ov-seg button.on:hover {
+  background: var(--surface-hover);
+}
+.ov-modelQuery {
+  max-width: 220px;
+}
+/* 失败组红色 FAIL×n 徽标(任务卡S §4:有失败的组置顶并醒目)。 */
+.ov-failBadge {
+  color: var(--bad);
+  background: var(--surface-bad);
+  border-radius: 4px;
+  padding: 0 4px;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+/* 组内二级折叠头(按 real_model_id 聚合,任务卡S §2)。 */
+.ov-subGroupHead {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 3px 8px 3px 18px;
+  cursor: pointer;
+  user-select: none;
+  font-size: 11px;
+}
+.ov-subGroupHead:hover {
+  background: var(--surface);
+}
+.ov-subGroupModel {
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ov-provider {
+  color: var(--text-soft);
+}
+/* 有失败的组:边框转红,一眼定位。 */
+.ov-recentConv.hasFail {
+  border-color: var(--bad);
+}
 /* 卡头 / 明细行共用同一套固定字符宽列(grid 列右边缘逐列对齐)。*/
 .ov-recentConvHead,
 .ov-recentConvRow {

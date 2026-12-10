@@ -104,7 +104,7 @@ async function collect(
   const resolve = buildResolveUpstream(runtime);
   vi.stubGlobal("fetch", vi.fn(async () => sseResponse(frames, delays)));
   const finishSpy = vi.spyOn(router, "finish");
-  const timing: StreamTiming = { firstByteMs: null, firstContentMs: null, firstReasoningMs: null };
+  const timing: StreamTiming = { firstByteMs: null, firstContentMs: null, firstReasoningMs: null, dispatchMs: null };
   const req = {
     messages: [{ role: "user" as const, content: "hi" }],
     model: "logical-model",
@@ -182,7 +182,7 @@ describe("流式三段计时 · 四种上游帧形态（任务卡 O §4）", () 
     const { runtime } = makeRuntime();
     const resolve = buildResolveUpstream(runtime);
     vi.stubGlobal("fetch", vi.fn(async () => sseResponse([":\n\n"], [0])));
-    const timing: StreamTiming = { firstByteMs: null, firstContentMs: null, firstReasoningMs: null };
+    const timing: StreamTiming = { firstByteMs: null, firstContentMs: null, firstReasoningMs: null, dispatchMs: null };
     await expect(async () => {
       for await (const _ of resolve("logical-model")!.stream({
         messages: [{ role: "user", content: "hi" }], model: "logical-model", stream: true, streamTiming: timing,
@@ -201,7 +201,7 @@ describe("流式三段计时 · 四种上游帧形态（任务卡 O §4）", () 
       JSON.stringify({ id: "x", object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }], usage: { prompt_tokens: 1, completion_tokens: 1 } }),
       { status: 200, headers: { "content-type": "application/json" } },
     )));
-    const timing: StreamTiming = { firstByteMs: null, firstContentMs: null, firstReasoningMs: null };
+    const timing: StreamTiming = { firstByteMs: null, firstContentMs: null, firstReasoningMs: null, dispatchMs: null };
     await resolve("logical-model")!.complete({
       messages: [{ role: "user", content: "hi" }], model: "logical-model", stream: false, streamTiming: timing,
     });

@@ -403,6 +403,8 @@ export interface StreamTiming {
   firstByteMs: number | null;
   firstContentMs: number | null;
   firstReasoningMs: number | null;
+  /** 派单延迟（任务卡 Q）：进网关(含排队/租约)→上游请求真正发出；非流式 null。 */
+  dispatchMs?: number | null;
 }
 
 /**
@@ -614,6 +616,8 @@ export interface RequestDoneInfo {
   first_content_ms?: number | null;
   /** 首个推理增量耗时 ms（reasoning_content / reasoning 非空；无则 null）。 */
   first_reasoning_ms?: number | null;
+  /** 派单延迟 ms（任务卡 Q）：进网关(含排队/租约)→上游请求真正发出；非流式 null。 */
+  dispatch_ms?: number | null;
   usage?: {
     prompt_tokens?: number;
     cached_tokens?: number;
