@@ -482,12 +482,69 @@ function isSpecialToken(piece: string): boolean {
  * 特殊 token(`<｜User｜>`、`<think>` …)按字面整段算 1 个 —— 官方分词器也是
  * 先摘它们、再对剩下的走 BPE。
  */
+/**
+ * 计数结果缓存（用户 2026-12-10：「同网关大请求抢 CPU」）。
+ *
+ * 为什么必须有：实测 1.6MB 文本（约 60 万 token）单次 BPE 计数 **1.0~1.2 秒**，
+ * 而同规模的 `JSON.parse` / `JSON.stringify` 只要 3~6ms —— 纯 TS 的字节级 BPE
+ * 才是请求路径上真正的 CPU 大头。网关每步都要为**整份上下文**量一次 token，
+ * 而压缩代理每步重发的几乎都是同一批消息：不缓存就等于每步白烧 1 秒，且这 1 秒
+ * 是同步阻塞的，同进程的其他会话 TTFT 会被一起拖高。
+ *
+ * 口径：`Map` 以**文本本身**为键（字符串哈希由 V8 内部缓存，1.6MB 文本查一次是
+ * 微秒级），LRU 淘汰按「总字符预算 + 条目上限」双阈值；真实连续对话里命中率接近
+ * 上限，每步只需要算新增那一条消息。
+ */
+const MEMO_MAX_TOTAL_CHARS = 8_000_000;
+const MEMO_MAX_ENTRIES = 64;
+const memo = new Map<string, number>();
+let memoChars = 0;
+let memoHits = 0;
+let memoMisses = 0;
+
+/** 诊断：缓存命中/未命中与占用（压测与请求日志用，不影响语义）。 */
+export function deepseekTokenCountMemoStats(): {
+  hits: number;
+  misses: number;
+  entries: number;
+  chars: number;
+} {
+  return { hits: memoHits, misses: memoMisses, entries: memo.size, chars: memoChars };
+}
+
+/** 清空缓存（测试/压测用）。 */
+export function resetDeepseekTokenCountMemo(): void {
+  memo.clear();
+  memoChars = 0;
+  memoHits = 0;
+  memoMisses = 0;
+}
+
 export function deepseekTokenCount(text: string): number {
   if (text === "") return 0;
+  const cached = memo.get(text);
+  if (cached !== undefined) {
+    memoHits += 1;
+    // LRU：命中即移到末位（Map 的插入顺序就是最近使用顺序）。
+    memo.delete(text);
+    memo.set(text, cached);
+    return cached;
+  }
+  memoMisses += 1;
   const { pair } = getTable();
   let total = 0;
   for (const atom of atoms(text)) {
     total += isSpecialToken(atom) ? 1 : countPlain(atom, pair);
+  }
+  memo.set(text, total);
+  memoChars += text.length;
+  // 双阈值淘汰：始终从最久未用的一端丢，否则大上下文会把内存顶住。
+  while (memo.size > MEMO_MAX_ENTRIES || memoChars > MEMO_MAX_TOTAL_CHARS) {
+    const oldest = memo.keys().next();
+    if (oldest.done === true) break;
+    const key = oldest.value;
+    memo.delete(key);
+    memoChars -= key.length;
   }
   return total;
 }

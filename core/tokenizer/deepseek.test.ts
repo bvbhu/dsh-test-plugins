@@ -3,7 +3,9 @@ import { describe, expect, it } from "vitest";
 import {
   deepseekMergeCount,
   deepseekTokenCount,
+  deepseekTokenCountMemoStats,
   deepseekTokenTexts,
+  resetDeepseekTokenCountMemo,
 } from "./deepseek.js";
 
 /**
@@ -110,5 +112,50 @@ describe("DeepSeek V4 tokenizer 边界", () => {
     const text = "用户说:把 tokenizer 接上;顺便把 12345 和 <｜User｜> 也算进去。";
     expect(deepseekTokenCount(text)).toBe(deepseekTokenCount(text));
     expect(deepseekTokenTexts(text)).toEqual(deepseekTokenTexts(text));
+  });
+});
+
+describe("deepseekTokenCount 的计数缓存(用户 2026-12-10:大请求抢 CPU)", () => {
+  it("同一文本重复计数命中缓存,结果不变", () => {
+    resetDeepseekTokenCountMemo();
+    const text = "重复计数应当命中缓存,结果必须与首次完全一致。";
+    const first = deepseekTokenCount(text);
+    const second = deepseekTokenCount(text);
+    expect(second).toBe(first);
+    const stats = deepseekTokenCountMemoStats();
+    expect(stats.misses).toBe(1);
+    expect(stats.hits).toBe(1);
+  });
+
+  it("不同文本各自计数,互不污染", () => {
+    resetDeepseekTokenCountMemo();
+    const a = deepseekTokenCount("第一段文本");
+    const b = deepseekTokenCount("第二段完全不同的文本内容");
+    expect(deepseekTokenCount("第一段文本")).toBe(a);
+    expect(deepseekTokenCount("第二段完全不同的文本内容")).toBe(b);
+    expect(deepseekTokenCountMemoStats().misses).toBe(2);
+  });
+
+  it("清空缓存后再算一次仍得到相同结果(不依赖缓存才有正确值)", () => {
+    const text = "清空缓存之后重新计算,结果必须一致。";
+    const before = deepseekTokenCount(text);
+    resetDeepseekTokenCountMemo();
+    expect(deepseekTokenCountMemoStats()).toEqual({ hits: 0, misses: 0, entries: 0, chars: 0 });
+    expect(deepseekTokenCount(text)).toBe(before);
+  });
+
+  it("空串不参与缓存(直接 0)", () => {
+    resetDeepseekTokenCountMemo();
+    expect(deepseekTokenCount("")).toBe(0);
+    expect(deepseekTokenCountMemoStats().entries).toBe(0);
+  });
+
+  it("条目上限生效:超过上限后仍能算对", () => {
+    resetDeepseekTokenCountMemo();
+    // 条目上限 64:塞 80 条不同文本,缓存应被压回上限内,且每条结果都正确。
+    const texts = Array.from({ length: 80 }, (_, i) => `第 ${i} 条互不相同的短文本。`);
+    const first = texts.map((t) => deepseekTokenCount(t));
+    texts.forEach((t, i) => expect(deepseekTokenCount(t)).toBe(first[i]!));
+    expect(deepseekTokenCountMemoStats().entries).toBeLessThanOrEqual(64);
   });
 });
