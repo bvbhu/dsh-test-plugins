@@ -1256,7 +1256,7 @@ body {
     24ch  /* 供应商/真实模型 */
     12ch  /* 来源 */
     14ch  /* 会话 */
-    20ch  /* 状态(OK×n / FAIL×n + 错误) */
+    24ch  /* 状态(OK×n / FAIL×n + 错误) */
     12ch  /* 延迟 */
     12ch  /* TTFT */
     20ch  /* prompt/completion */
@@ -6004,4 +6004,21 @@ body {
   font-size: 12px;
   color: var(--text-soft, #8a93a3);
   overflow-wrap: anywhere;
+}
+
+/* TTFT 分级状态文字（用户 2026-12-11：只有两个按钮看不出当前是开还是关）。
+   三态：on=已开启（绿）/ off=已关闭（灰）/ unknown=读取中。 */
+.ov-ttftState {
+  margin-left: 4px;
+  font-weight: 600;
+}
+.ov-ttftState.on {
+  color: var(--ok, #2f9e44);
+}
+.ov-ttftState.off {
+  color: var(--warn, #b26a00);
+}
+.ov-ttftState.unknown {
+  color: var(--dim, #888);
+  font-weight: 400;
 }

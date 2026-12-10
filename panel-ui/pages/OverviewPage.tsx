@@ -337,6 +337,8 @@ export default function OverviewPage(): React.JSX.Element {
         <span className="ov-num ov-dim" title={open ? "收起明细" : "展开明细"}>
           <span className="ov-groupCaret">{open ? "▾" : "▸"}</span>
           {g.finishedSago}s 前
+          {/* 条数跟着时间走:状态列只有 20ch,塞进「N 条」会把 OK×/FAIL× 挤到下一列(串列)。 */}
+          <span className="ov-recentConvN">{g.rows.length} 条</span>
         </span>
         <span className="ov-mono ov-logLm" title={logicalModelSummary(g.rows)}>
           {logicalModelSummary(g.rows)}
@@ -345,7 +347,6 @@ export default function OverviewPage(): React.JSX.Element {
         <span className="ov-logSource" title={g.firstError || sourceText}>{sourceText}</span>
         <span className="ov-mono" title={sessionCell}>{sessionCell}</span>
         <span className="ov-logStatus">
-          <span className="ov-recentConvN">{g.rows.length} 条</span>
           <span className={`ov-badge${g.failCount ? " bad" : " ok"}`}>OK×{g.okCount}</span>
           {g.hasFail ? (
             <span className="ov-failBadge" title={g.firstError}>FAIL×{g.failCount}</span>
@@ -443,10 +444,34 @@ export default function OverviewPage(): React.JSX.Element {
 
       {/* TTFT 分级手动开关(用户要求放总览页;依赖 compact-fix 后端方法,失败只提示)。 */}
       <div className="ov-ttftCtl">
-        <span className="ov-ttftLabel" title={ttftState ? `当前：${ttftState.off ? "已关闭" : "已开启"}（${ttftSourceText(ttftState.source)}；时间窗或手动，手动后到下一个时间点恢复自动）` : "状态未知"}>TTFT 分级：</span>
+        <span
+          className="ov-ttftLabel"
+          title={ttftState ? `当前：${ttftState.off ? "已关闭" : "已开启"}（${ttftSourceText(ttftState.source)}；时间窗或手动，手动后到下一个时间点恢复自动）` : "状态未知"}
+        >
+          TTFT 分级：
+          {/* 用户 2026-12-11:「无法显示当前状态」—— 之前只有两个按钮、没有任何高亮,
+              也没有文字说明现在到底是开还是关。这里直接把状态写出来,按钮再用 on 类高亮。 */}
+          <strong className={`ov-ttftState${ttftState === null ? " unknown" : ttftState.off ? " off" : " on"}`}>
+            {ttftState === null ? "读取中" : ttftState.off ? "已关闭" : "已开启"}
+          </strong>
+        </span>
         <div className="ov-seg" role="group" aria-label="TTFT 分级开关">
-          <button type="button" className="ov-segBtn" disabled={ttftBusy || !ttftState || !ttftState.off} onClick={() => void setTtft(false)}>开</button>
-          <button type="button" className="ov-segBtn" disabled={ttftBusy || !ttftState || ttftState.off} onClick={() => void setTtft(true)}>关</button>
+          <button
+            type="button"
+            className={`ov-segBtn${ttftState !== null && !ttftState.off ? " on" : ""}`}
+            disabled={ttftBusy || !ttftState || !ttftState.off}
+            onClick={() => void setTtft(false)}
+          >
+            开
+          </button>
+          <button
+            type="button"
+            className={`ov-segBtn${ttftState !== null && ttftState.off ? " on" : ""}`}
+            disabled={ttftBusy || !ttftState || ttftState.off}
+            onClick={() => void setTtft(true)}
+          >
+            关
+          </button>
         </div>
         <span className="ov-ttftSource" title="状态来源由后端返回">{ttftSourceText(ttftState?.source)}</span>
         {ttftError ? <span className="ov-ttftErr" title={ttftError}>⚠ {truncate(ttftError, 40)}</span> : null}
