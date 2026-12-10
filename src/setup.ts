@@ -902,6 +902,9 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
     },
     // 连接超时(秒)= 设置项 `real.wait_budget_s`;0 = 不设超时;坏值回退 60。
     requestTimeoutMs: () => numSetting(db, "real.wait_budget_s", 60),
+    // 首字停滞跳号(毫秒)= 设置项 `fast.first_token_timeout_ms`;0 = 关闭;
+    // 坏值回退 8000。每次现读(用户运行中会来回改阈值,不得启动快照)。
+    firstTokenTimeoutMs: () => numSetting(db, "fast.first_token_timeout_ms", 8000),
     // 重试策略(次数上限 + 退避 + 可重试白名单);一次读齐,请求内前后一致。
     retryPolicy: (abstract: boolean) =>
       RetryPolicy.of(

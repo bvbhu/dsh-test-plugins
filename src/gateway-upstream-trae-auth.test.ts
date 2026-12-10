@@ -68,6 +68,7 @@ function makeRuntime(rows: unknown[], onTraeAuthExpired?: (username: string) => 
     directChain: () => [],
     quotas: () => ({}),
     settings: () => ({}),
+    ttftHistoryOf: () => new Map(),
   });
   const router = new Router(new InMemoryRouterDeps(), {
     clock: { wallNow: () => 0, monoNow: () => 0 },

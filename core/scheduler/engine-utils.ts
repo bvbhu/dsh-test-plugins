@@ -368,6 +368,18 @@ export function isAbstractModel(repo: SchedulerRepo, model: string): boolean {
 // 配置解析(`_valid_rules` / `_legacy_sections_to_rules` / `_read_config`)
 // ---------------------------------------------------------------------------
 
+/** 数值设置现读(缺省/非法 → def)。fast-due-first 每次选号现读用。 */
+export function numSettingOf(
+  repo: { getSetting(key: string): string | null },
+  key: string,
+  def: number,
+): number {
+  const raw = repo.getSetting(key);
+  if (raw === null || raw === undefined) return def;
+  const v = Number.parseFloat(String(raw));
+  return Number.isFinite(v) ? v : def;
+}
+
 export function jsonSetting(raw: string | null, defaultJson: string): unknown {
   if (raw === null || raw === undefined || raw.trim() === "") {
     return JSON.parse(defaultJson);

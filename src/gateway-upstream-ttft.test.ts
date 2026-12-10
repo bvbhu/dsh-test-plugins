@@ -55,6 +55,7 @@ function makeRuntime() {
     directChain: () => [],
     quotas: () => ({}),
     settings: () => ({}),
+    ttftHistoryOf: () => new Map(),
   });
   const router = new Router(new InMemoryRouterDeps(), { clock: { wallNow: () => 0, monoNow: () => 0 }, rng: seededRandom(1) });
   const runtime: UpstreamRuntime = {

@@ -58,7 +58,8 @@ export type StrategyName =
   | "random"
   | "ordered-fallback"
   | "least-busy"
-  | "balanced";
+  | "balanced"
+  | "fast-due-first";
 
 /** 档位层号:T1 免费 < T2 赠送额度 < T3 消耗 < T4 高峰期降级。 */
 export type Tier = 1 | 2 | 3 | 4;
@@ -408,6 +409,15 @@ export interface SchedulerRepo extends SettingsRepo {
   directChain(name: string): RawEndpointRow[];
   /** 全部额度快照,键 "provider/username"。 */
   quotas(): Record<string, QuotaSnapshot>;
+  /**
+   * 历史 TTFT 统计(供 fast-due-first,用户 2026-12-10 定案):按真实模型聚合
+   * 近 `days` 天的 avg ttft。返回键 `provider/model` → { avgMs, samples };
+   * **无样本的键不出现**(调用方视为「待探测」)。不新建表、不加 EWMA。
+   */
+  ttftHistoryOf(
+    pairs: ReadonlyArray<readonly [string, string]>,
+    days: number,
+  ): Map<string, { avgMs: number; samples: number }>;
   /** 全部设置行(播种迁移用)。 */
   settings(): Record<string, string>;
 }

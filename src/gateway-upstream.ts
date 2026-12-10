@@ -158,6 +158,18 @@ export interface UpstreamRuntime {
    */
   requestTimeoutMs?: () => number;
   /**
+   * 首字停滞跳号(用户 2026-12-10 定案,fast-due-first 任务卡 §三)。
+   *
+   * 设置项 `fast.first_token_timeout_ms`(毫秒;0/负数=关闭)。返回值**每次调用现读**
+   * —— 用户在运行中来回改阈值,不得启动快照、不得缓存。
+   *
+   * 语义:请求发出后该时限内未收到首个 SSE 帧 → 断开该端点,**同一请求内**按候选链
+   * 取下一端点重试(复用既有 attempt/failover 循环,不新建路径),用户无感;
+   * 被跳过端点按超时计罚(写历史统计,下次自然降级),日志
+   * `[as-one] stream 首字停滞 Nms，跳过 provider/model`。
+   */
+  firstTokenTimeoutMs?: () => number;
+  /**
    * 「这个 sensenova 账号的 API key 不灵了」的通知(**不阻塞**,fire-and-forget)。
    *
    * 语义:网关在**首块之前**拿到 401/403(凭据类错误)时通知装配层,装配层
@@ -998,11 +1010,39 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
           // iterUpstreamChunks 放行,yield 出来的最后一个 chunk 带着 usage。
           // 以前只给 complete() 传 token 三件套,流式请求的实时日志 token 恒为 0。
           let usage: ChatCompletionChunk["usage"] = null;
-          for await (const chunk of iterUpstreamChunks(res.body, wireProtocolOf(item.endpoint.protocol), chunkMeta, item.endpoint.provider)) {
-            if (chunk.usage) usage = chunk.usage;
-            if (ttftMs === null) ttftMs = performance.now() - t0;
-            firstChunkEmitted = true;
-            yield chunk;
+          // 首字停滞跳号(fast-due-first 任务卡 §三):头 200 之后、首个 SSE
+          // 帧之前的静默 —— 正是「卡在某个模型上」的场景。到时限 abort 本轮,
+          // 既有 catch 按超时换档(用户无感),沿用 attempt 上限不无限循环。
+          // 0/负数 = 关闭(设置项 fast.first_token_timeout_ms)。
+          const firstTokenLimitMs = runtime.firstTokenTimeoutMs?.() ?? 0;
+          let firstTokenTimer: ReturnType<typeof setTimeout> | null = null;
+          if (firstTokenLimitMs > 0) {
+            firstTokenTimer = setTimeout(() => {
+              console.warn(
+                `[as-one] stream 首字停滞 ${firstTokenLimitMs}ms，跳过 ${item.endpoint.provider}/${item.endpoint.model}`,
+              );
+              abort.abort();
+            }, firstTokenLimitMs);
+          }
+          try {
+            for await (const chunk of iterUpstreamChunks(res.body, wireProtocolOf(item.endpoint.protocol), chunkMeta, item.endpoint.provider)) {
+              // 首个 chunk 到达 = 不再停滞:立刻撤表(此后靠 STREAM_IDLE_TIMEOUT_MS)。
+              if (firstTokenTimer !== null) {
+                clearTimeout(firstTokenTimer);
+                firstTokenTimer = null;
+              }
+              if (chunk.usage) usage = chunk.usage;
+              if (ttftMs === null) ttftMs = performance.now() - t0;
+              firstChunkEmitted = true;
+              yield chunk;
+            }
+          } finally {
+            // 正常收尾 / 抛错 / abort 打断都要撤表,否则句柄泄漏 + 换档后
+            // 旧 timer 还会把新一档的 fetch 误杀。
+            if (firstTokenTimer !== null) {
+              clearTimeout(firstTokenTimer);
+              firstTokenTimer = null;
+            }
           }
 
           // ⚠️ **上游 200 但零 chunk**(2026-12-01 用户报 hyperai/deepseek-v4.1-flash

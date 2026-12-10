@@ -86,6 +86,9 @@ export const STRATEGY_LABELS: Record<string, string> = {
   "ordered-fallback": "按序降级链 Ordered fallback",
   "least-busy": "最少在途 Least busy",
   balanced: "平均使用 Balanced",
+  // fast-due-first(用户 2026-12-10 定案):due-first 档序 + 同层内按历史 TTFT
+  // 分级(合格 > 待探测 > 超阈值沉底 > ratio 禁选);阈值见设置页 fast.* 四项。
+  "fast-due-first": "首字优先 Fast due first",
 };
 
 /**
@@ -274,6 +277,44 @@ export const SETTING_FIELDS: SettingFieldSpec[] = [
     label: "会话粘性时长（秒）",
     min: 0,
     max: 86400,
+  },
+  {
+    // fast-due-first 策略(用户 2026-12-10 定案):历史平均 TTFT 阈值。
+    // 极大(如 999999)时与 due-first 完全等价 —— 这是设计意图。
+    key: "fast.ttft_max_ms",
+    def: "8000",
+    kind: "int",
+    label: "首字阈值（毫秒，fast-due-first）",
+    min: 0,
+    max: 600000,
+  },
+  {
+    // 历史平均 TTFT 超过 阈值 × 该倍数 → 禁选(永不探测)。
+    key: "fast.ttft_exclude_ratio",
+    def: "2.0",
+    kind: "float",
+    label: "首字禁选倍数（fast-due-first）",
+    min: 1,
+    max: 10,
+  },
+  {
+    // 统计窗口(天):stats_daily 近 N 天的 ttft_sum_ms/ttft_requests。
+    key: "fast.history_days",
+    def: "3",
+    kind: "int",
+    label: "首字统计窗口（天）",
+    min: 1,
+    max: 30,
+  },
+  {
+    // 请求发出后该时限内未收到首个 SSE 帧 → 断开该端点、同请求内换下一端点;
+    // 0 = 关闭。
+    key: "fast.first_token_timeout_ms",
+    def: "8000",
+    kind: "int",
+    label: "首字停滞跳号（毫秒，0=关）",
+    min: 0,
+    max: 120000,
   },
   {
     key: "retry.base_backoff_s",

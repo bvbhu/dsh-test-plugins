@@ -66,6 +66,7 @@ import {
   legacySectionsToRules,
   memberPair,
   normalizeStrategy,
+  numSettingOf,
   quotaKey,
   round1,
   rowMember,
@@ -796,15 +797,35 @@ export class Scheduler {
       return sinkDegraded(configOrder("平均使用:由选路器按剩余空位加权随机"));
     }
     // due-first(落到这里)
-    //
-    // ⚠️ **到期未知(null)排本层末位**(排序键 Infinity),不是最前 —— 定案 2026-11-08:
-    // 「先到期优先」的语义是**先用快过期的**;把 null 当成「永不过期」而排最前,
-    // 等于让永远不过期的号先被用光、快过期的烂在池里(与用户 m34799「到期取最早值」
-    // 的定案也相反)。`stableBy` 是升序稳定排序,Infinity 天然落尾,并列保持配置序。
+    if (strategy === "due-first") return this._dueFirstOrder(members, logicalName, expiry, now);
+    // fast-due-first(用户 2026-12-10 定案):跨层 due-first 顺序一字不改,
+    // 只在同层内按历史 TTFT 分级重排 —— 见 _fastDueFirstOrder。
+    if (strategy === "fast-due-first") {
+      return this._fastDueFirstOrder(members, logicalName, expiry, now);
+    }
+    // 未知/缺省策略 → due-first 兜底(与既有行为一致)。
+    return this._dueFirstOrder(members, logicalName, expiry, now);
+  }
+
+  /**
+   * due-first 档序(基础序):T1 免费(名单序)→ T2 赠送 → T3 消耗(到期升序,未知排末)
+   * → T4 降级。
+   *
+   * ⚠️ **到期未知(null)排本层末位**(排序键 Infinity),不是最前 —— 定案 2026-11-08:
+   * 「先到期优先」的语义是**先用快过期的**;把 null 当成「永不过期」而排最前,
+   * 等于让永远不过期的号先被用光、快过期的烂在池里(与用户 m34799「到期取最早值」
+   * 的定案也相反)。`stableBy` 是升序稳定排序,Infinity 天然落尾,并列保持配置序。
+   */
+  private _dueFirstOrder(
+    members: Pair[],
+    logicalName: string,
+    expiry: Map<string, number>,
+    now: number,
+  ): { order: number[]; reasons: Map<string, string> } {
     const UNKNOWN_EXPIRY = Number.POSITIVE_INFINITY;
     const keys: number[][] = [];
-    for (let i = 0; i < n; i++) {
-      const mid = midOf(i);
+    for (let i = 0; i < members.length; i++) {
+      const mid = key(members[i]![0], members[i]![1]);
       const hasExpiry = expiry.has(mid);
       if (this._degraded(members[i]!, logicalName, now)) keys.push([DEGRADED_TIER, 0, Infinity]);
       else if (this._isFreeTier(members[i]![0], members[i]![1], now))
@@ -816,7 +837,7 @@ export class Scheduler {
     const order = stableBy(keys);
     const reasons = new Map<string, string>();
     for (const src of order) {
-      const mid = midOf(src);
+      const mid = key(members[src]![0], members[src]![1]);
       if (this._degraded(members[src]!, logicalName, now)) {
         reasons.set(mid, DEGRADED_REASON);
         continue;
@@ -832,6 +853,96 @@ export class Scheduler {
       } else {
         reasons.set(mid, `${TIER_NAMES[tier]} 到期未知(排本层末)`);
       }
+    }
+    return { order, reasons };
+  }
+
+  /**
+   * fast-due-first(用户 2026-12-10 定案):「我要求并非最快,而是 ttft 在阈值内即可」。
+   *
+   * 做法:**先按 due-first 档序出基础序**(跨层顺序一字不改),再只在**同层内**
+   * 按历史 TTFT 分级重排:合格(avg ≤ 阈值) > 待探测(无样本) > 超阈值(未禁选)
+   * > 禁选(avg > 阈值 × ratio)。每档内保持 due-first 原序 —— **禁止**按 TTFT
+   * 升序重排(那会变成「最快优先」,与定案相反)。
+   *
+   * 兜底(与任务卡 §一逐字对齐):
+   *  - 有合格 → 合格(due 序)打头,其余按 待探测 > 超阈值 > 禁选;
+   *  - 无合格 → 待探测(due 序)打头;
+   *  - 无合格无样本 → 非禁选集里选 avg 最小(并列按 due 序);
+   *  - 连待探测都没有 → due-first 原序兜底。
+   *
+   * ⚠️ 四个 fast.* 阈值**每次选号现读**(repo.getSetting),不缓存、不持久化任何
+   * 禁用状态:阈值调大后先前被 ratio 禁选的端点立刻重新参与(用户会运行中来回改)。
+   * 历史取 stats_daily(不新建表、不加 EWMA);无样本 = 待探测。
+   */
+  private _fastDueFirstOrder(
+    members: Pair[],
+    logicalName: string,
+    expiry: Map<string, number>,
+    now: number,
+  ): { order: number[]; reasons: Map<string, string> } {
+    const base = this._dueFirstOrder(members, logicalName, expiry, now);
+    // ① 现读四个 fast.* 阈值(每次选号都读,绝不缓存到 planner 字段)。
+    const maxMs = numSettingOf(this.repo, "fast.ttft_max_ms", 8000);
+    const excludeRatio = numSettingOf(this.repo, "fast.ttft_exclude_ratio", 2.0);
+    const days = Math.max(1, Math.round(numSettingOf(this.repo, "fast.history_days", 3)));
+    // ② 历史 TTFT(无样本的键不出现 → 待探测)。
+    const hist = this.repo.ttftHistoryOf(
+      members.map((m) => [m[0], m[1]] as readonly [string, string]),
+      days,
+    );
+    const eligible: number[] = [];
+    const probeable: number[] = [];
+    const slow: number[] = [];
+    const excluded: number[] = [];
+    const slowAvg = new Map<number, number>();
+    for (const src of base.order) {
+      const mid = key(members[src]![0], members[src]![1]);
+      const h = hist.get(mid);
+      if (h === undefined || h.samples === 0) {
+        probeable.push(src);
+        continue;
+      }
+      if (h.avgMs > maxMs * excludeRatio) {
+        excluded.push(src);
+        continue;
+      }
+      if (h.avgMs <= maxMs) {
+        eligible.push(src);
+        continue;
+      }
+      slow.push(src);
+      slowAvg.set(src, h.avgMs);
+    }
+    let order: number[];
+    if (eligible.length > 0) {
+      order = [...eligible, ...probeable, ...slow, ...excluded];
+    } else if (probeable.length > 0) {
+      order = [...probeable, ...slow, ...excluded];
+    } else if (slow.length > 0) {
+      // 无合格、无样本 → 非禁选集里选 avg 最小(并列按 due-first 原序)。
+      order = [
+        ...slow.toSorted((a, b) => (slowAvg.get(a)! - slowAvg.get(b)!) || a - b),
+        ...excluded,
+      ];
+    } else {
+      // 连待探测都没有(或全被 ratio 禁选)→ due-first 原序兜底。
+      order = base.order;
+    }
+    const reasons = new Map<string, string>();
+    for (const src of order) {
+      const mid = key(members[src]![0], members[src]![1]);
+      const baseReason = base.reasons.get(mid) ?? "";
+      const h = hist.get(mid);
+      const note =
+        h === undefined || h.samples === 0
+          ? "无历史 TTFT(待探测)"
+          : h.avgMs > maxMs * excludeRatio
+            ? `历史 TTFT ${Math.round(h.avgMs)}ms > 阈值×${excludeRatio}(禁选)`
+            : h.avgMs <= maxMs
+              ? `历史 TTFT ${Math.round(h.avgMs)}ms ≤ ${Math.round(maxMs)}ms(合格)`
+              : `历史 TTFT ${Math.round(h.avgMs)}ms > ${Math.round(maxMs)}ms(超阈值沉底)`;
+      reasons.set(mid, baseReason ? `${baseReason}; ${note}` : note);
     }
     return { order, reasons };
   }
@@ -1047,6 +1158,8 @@ export class InMemoryRepo implements SchedulerRepo {
   private _chains = new Map<string, RawEndpointRow[]>();
   private _directs = new Map<string, RawEndpointRow[]>();
   private _quotas = new Map<string, QuotaSnapshot>();
+  /** fast-due-first 历史 TTFT 测试夹具:键 provider/model → { sumMs, samples }。 */
+  private _ttft = new Map<string, { sumMs: number; samples: number }>();
 
   getSetting(key: string): string | null {
     return this._settings.get(key) ?? null;
@@ -1072,6 +1185,17 @@ export class InMemoryRepo implements SchedulerRepo {
   quotas(): Record<string, QuotaSnapshot> {
     return Object.fromEntries(this._quotas);
   }
+  ttftHistoryOf(
+    pairs: ReadonlyArray<readonly [string, string]>,
+    _days: number,
+  ): Map<string, { avgMs: number; samples: number }> {
+    const out = new Map<string, { avgMs: number; samples: number }>();
+    for (const [provider, model] of pairs) {
+      const row = this._ttft.get(`${provider}/${model}`);
+      if (row && row.samples > 0) out.set(`${provider}/${model}`, { avgMs: row.sumMs / row.samples, samples: row.samples });
+    }
+    return out;
+  }
 
   // ---- 测试夹具辅助
   setLogicalModel(name: string, row: Record<string, unknown>): void {
@@ -1091,6 +1215,14 @@ export class InMemoryRepo implements SchedulerRepo {
   }
   dropQuota(qkey: string): void {
     this._quotas.delete(qkey);
+  }
+  /**
+   * fast-due-first 历史 TTFT 测试夹具:键 "provider/model" → { sumMs, samples }。
+   * 入参是**平均** TTFT(avgMs) + 样本数;内部换算成 sumMs = avgMs × samples,
+   * 与真实 stats_daily(sum/样本)同口径。
+   */
+  setTtft(provider: string, model: string, avgMs: number, samples: number): void {
+    this._ttft.set(`${provider}/${model}`, { sumMs: avgMs * samples, samples });
   }
 }
 

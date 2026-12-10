@@ -17,6 +17,9 @@ export const STRATEGIES: readonly StrategyName[] = [
   "ordered-fallback",
   "least-busy",
   "balanced",
+  // fast-due-first:用户 2026-12-10 定案 —— 不要最快,只要 TTFT 在阈值内。
+  // 一层内策略:跨层 due-first 逻辑一字不改,只在同层内按历史 TTFT 分级重排。
+  "fast-due-first",
 ];
 /** 只有 ordered-fallback 把「数组顺序」当档序。 */
 export const ORDER_STRATEGIES: ReadonlySet<string> = new Set([
@@ -34,7 +37,12 @@ export const ORDER_STRATEGIES: ReadonlySet<string> = new Set([
  * T1 免费名单序 → T2 赠送额度 → T3 消耗档（到期升序，**到期未知排本层末**）→ T4 降级。
  */
 export const DEFAULT_STRATEGY: StrategyName = "due-first";
-/** 可被分钟记忆化的策略(random 不缓存)。 */
+/**
+ * 可被分钟记忆化的策略(random 不缓存)。
+ *
+ * ⚠️ fast-due-first **不缓存**:四个 fast.* 阈值每次选号现读(用户 2026-12-10
+ * 强调「运行中来回改阈值要动态生效」),缓存会让改阈值在一个分钟内不生效。
+ */
 export const CACHEABLE_STRATEGIES: ReadonlySet<string> = new Set([
   "due-first",
   "ordered-fallback",
@@ -87,6 +95,11 @@ export const FREE_TIER_ORDER: readonly string[] = FREE_MODEL_PREFIXES;
 export const SETTING_DEFAULTS: Record<string, number> = {
   "abstract.timeout_s": 10.0,
   "real.wait_budget_s": 60.0,
+  // fast-due-first(用户 2026-12-10 定案):历史 TTFT 阈值 / 禁选倍数 / 统计窗口 / 首字停滞。
+  "fast.ttft_max_ms": 8000,
+  "fast.ttft_exclude_ratio": 2.0,
+  "fast.history_days": 3,
+  "fast.first_token_timeout_ms": 8000,
 };
 /** 配置 TTL(秒)。 */
 export const CONFIG_TTL_SECONDS = 5.0;
