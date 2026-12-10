@@ -748,11 +748,28 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).not.toContain("keyCopied");
   });
 
+
+  it("首字优先（fast 段）在设置页有渲染入口（否则四个 fast.* 是死开关）", () => {
+    // 用户 2026-12-10：fast-due-first 的四个阈值必须能在页面里改，
+    // 否则后端认、UI 无入口 = 用户改不了、以为功能没做。
+    expect(panelTs).toContain("fast: {");
+    expect(panelTs).toContain('title: "首字优先（fast-due-first）"');
+    expect(panelTs).toContain('sectionCard("fast")');
+    const constants = readFileSync(join(here, "..", "panel", "constants.ts"), "utf8");
+    for (const key of [
+      "fast.ttft_max_ms",
+      "fast.ttft_exclude_ratio",
+      "fast.history_days",
+      "fast.first_token_timeout_ms",
+    ]) {
+      expect(constants).toContain(`key: "${key}"`);
+    }
+  });
   it("图片压缩（image 段）在设置页有渲染入口且能进 client 产物", () => {
     // panel/constants.ts 早已登记三键，但页面此前完全没有 image 段入口（死开关）。
     expect(panelTs).toContain("image: {");
     expect(panelTs).toContain('title: "图片压缩"');
-    expect(panelTs).toMatch(/section:\s*"gateway" \| "external_refresh" \| "retry" \| "ui" \| "image"/);
+    expect(panelTs).toMatch(/section:\s*"gateway" \| "external_refresh" \| "retry" \| "fast" \| "ui" \| "image"/);
     expect(panelTs).toContain('sectionCard("image")');
     // 三键的段名推导：sectionOf 按键名前缀 → 三键都落进 image 段。
     const constants = readFileSync(join(here, "..", "panel", "constants.ts"), "utf8");

@@ -98,6 +98,11 @@ const SECTION_TITLES: Record<string, { title: string }> = {
   retry: {
     title: "重试策略",
   },
+  // 首字优先（fast-due-first）的四个阈值。用户 2026-12-10 定案：
+  // 「并非最快，而是 TTFT 在阈值内即可」；阈值调到极大即与 due-first 等价。
+  fast: {
+    title: "首字优先（fast-due-first）",
+  },
   ui: {
     title: "界面",
   },
@@ -2529,7 +2534,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
 
   /** 单张设置卡(外部数据刷新 / 重试策略 / 界面 / 图片压缩)。 */
   function sectionCard(
-    section: "gateway" | "external_refresh" | "retry" | "ui" | "image",
+    section: "gateway" | "external_refresh" | "retry" | "fast" | "ui" | "image",
   ): React.JSX.Element | null {
     const specs = specsOf(section);
     if (specs.length === 0) return null;
@@ -2591,6 +2596,20 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
           {specs.map((s) => field(section, s))}
         </div>
       );
+      // 首字优先：这四项只在该逻辑模型的**调度策略**选到 `fast-due-first` 时才起作用，
+      // 所以必须把这层关系写在卡片里，否则用户改了半天没效果会以为是 bug。
+      if (section === "fast") {
+        body = (
+          <div className="setting-groups">
+            {body}
+            <p className="hint">
+              这四项只在逻辑模型的「调度策略」选到 <code>首字优先 Fast due first</code> 时生效；
+              策略在「逻辑模型」页里改。阈值改大即等价于「最先到期」（设计如此），改小则更挑剔。
+              改动**立即生效**，无需重启。
+            </p>
+          </div>
+        );
+      }
     }
     return (
       <section key={section} id={section} className="card setting-card">
@@ -2766,6 +2785,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
             {activeTab === "policy" ? (
               <>
                 {sectionCard("retry")}
+                {sectionCard("fast")}
                 {cooldownCard()}
                 {sectionCard("image")}
               </>
