@@ -2603,9 +2603,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
           <div className="setting-groups">
             {body}
             <p className="hint">
-              这四项只在逻辑模型的「调度策略」选到 <code>首字优先 Fast due first</code> 时生效；
-              策略在「逻辑模型」页里改。阈值改大即等价于「最先到期」（设计如此），改小则更挑剔。
-              改动**立即生效**，无需重启。
+              仅当逻辑模型策略为「首字优先」时生效；改完立即生效，无需重启。
             </p>
           </div>
         );

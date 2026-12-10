@@ -377,7 +377,13 @@ export function createModelsDomain(ctx: PanelContext, deps: ModelsDomainDeps): M
       }
       const existing = ctx.db.logicalModel.get(name);
       const strategyRaw = input?.routing_strategy ?? existing?.strategy ?? "random";
-      const { strategy } = normalizeStrategy(strategyRaw);
+      const { strategy, fellBack } = normalizeStrategy(strategyRaw);
+      // ⚠️ 认不出的策略**必须报错**，不能静默退回 random（用户 2026-12-10 报的
+      // bug 就是这样：一张策略清单漏了 fast-due-first，保存后显示成「随机」，
+      // 谁也不知道是策略没生效）。空值才允许回退默认。
+      if (fellBack && String(strategyRaw ?? "").trim() !== "") {
+        return { ok: false, message: `调度策略不合法：${String(strategyRaw)}` };
+      }
       const membersJson = JSON.stringify(members);
       // 显示名三态(用户 m44638):未给 = 本次不动这一列;空串 = 清成 NULL(回退用 name);
       // 非空 = 写入。updateRow 会跳过 undefined,所以「清空」必须显式给 null。
