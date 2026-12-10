@@ -16,6 +16,8 @@ import {
 import type { ChainItem as RouterChainItem } from "@as-one/core/src/router/types.js";
 import type { CredentialVault } from "@as-one/core/src/config/credentials.js";
 import { getConnector } from "@as-one/core/src/connectors/index.js";
+// 连接复用(任务卡 T):workbuddy 闸门路径也走 keep-alive 的 httpFetch。
+import { httpFetch } from "@as-one/core/src/net/http.js";
 import { resolveChatUrl as resolveTraeChatUrl } from "@as-one/core/src/connectors/trae-wire.js";
 import { resolveWorkbuddyChatUrl } from "@as-one/core/src/connectors/workbuddy-wire.js";
 import { classify_openai_error } from "@as-one/core/src/connectors/openai-compat.js";
@@ -481,7 +483,7 @@ export async function postWorkbuddyWithGate(
    * 为什么要这个口子:这条路径以前没有可测性 —— 「11128 只打一次上游」
    * 正是 2026-11-08 快速止损定案的核心断言,没有注入就只能靠真实上游验证。
    */
-  fetchFn: typeof fetch = fetch,
+  fetchFn: typeof fetch = httpFetch,
 ): Promise<Response> {
   const originalMessages = Array.isArray(body.messages) ? (body.messages as unknown[]) : [];
   const res = await fetchFn(url, {

@@ -38,6 +38,8 @@ import type { Router } from "@as-one/core/src/router/router.js";
 import type { CredentialVault } from "@as-one/core/src/config/credentials.js";
 import { getConnector } from "@as-one/core/src/connectors/index.js";
 import { wireShapeOf } from "@as-one/core/src/wire/index.js";
+// 连接复用(任务卡 T):热路径统一走 undici keep-alive 的 httpFetch,而非每步重建的全局 fetch。
+import { httpFetch } from "@as-one/core/src/net/http.js";
 import type { ProviderRegistry } from "@as-one/core/src/config/providers.js";
 import {
   decodeTraeEvent,
@@ -969,7 +971,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                     // 名字带 workbuddy/wb 但 protocol=openai 的 provider 一律按
                     // 普通 OpenAI 直连,不改它的提示词。
                     await postWorkbuddyWithGate(url, headers, body, abort.signal, connector)
-                  : await fetch(url, {
+                  : await httpFetch(url, {
                       method: "POST",
                       headers: upstreamHeaders(sendHeaders),
                       body: JSON.stringify(body),
@@ -1568,7 +1570,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                   protocol === "codearts" ? codeartsSignedHeaders(peer, url, body, headers) : headers;
                 res = isWorkbuddyWire(protocol)
                   ? await postWorkbuddyWithGate(url, headers, body, abort.signal, connector)
-                  : await fetch(url, {
+                  : await httpFetch(url, {
                       method: "POST",
                       headers: upstreamHeaders(sendHeaders),
                       body: JSON.stringify(body),

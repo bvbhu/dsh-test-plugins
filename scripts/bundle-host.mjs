@@ -92,6 +92,10 @@ const r = await build({
   splitting: true,
   external: [
     "node:*",
+    // undici(任务卡 T,用户 2026-12-10 定案):连接复用用的 npm undici 必须走 external
+    // —— 它是 npm 安装的独立模块(与 Node 内置 undici 副本不是同一个实例),打进
+    // bundle 反而会和宿主/内置冲突且体积暴涨;交给安装态的 node_modules 解析。
+    "undici",
     // schemastery 及其依赖由宿主 profile 的 node_modules 解析（repo 不装实体包）。
     "@deepseek-ai/schemastery",
     "@deepseek-ai/cosmokit",

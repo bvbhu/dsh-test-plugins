@@ -74,6 +74,8 @@ import type {
   UpstreamRawResponse,
 } from "./types.js";
 import { UpstreamError, upstreamRawResponse } from "./types.js";
+// 连接复用(任务卡 T):Qoder 模型请求缺省走 keep-alive 的 httpFetch(测试可注入 options.fetch)。
+import { httpFetch } from "../net/http.js";
 
 // ---------------------------------------------------------------------------
 // JobToken
@@ -199,7 +201,7 @@ export class QoderClient {
   constructor(region: QoderRegion, options: { installSalt?: string; fetch?: typeof fetch; logger?: (m: string) => void } = {}) {
     this.region = region;
     this.config = QODER_REGION_CONFIGS[region];
-    this.fetchImpl = options.fetch ?? fetch;
+    this.fetchImpl = options.fetch ?? httpFetch;
     this.installSalt = options.installSalt;
     this.logger = options.logger ?? (() => {});
   }
