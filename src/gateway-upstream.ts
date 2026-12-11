@@ -748,13 +748,13 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
         // 凭据(`retry.real_max` 默认 10 已覆盖),链长夹一次更准。
         const maxAttempts = directRequest
           ? Math.max(1, Math.min(policy.maxAttempts, MAX_FAILOVER_ATTEMPTS, routerChain.length))
-          : Math.max(
-              1,
-              Math.min(
-                MAX_FAILOVER_ATTEMPTS,
-                Math.max(policy.maxAttempts, routerChain.length),
-              ),
-            );
+          // ⚠️ 逻辑模型**不夹 MAX_FAILOVER_ATTEMPTS**(2026-12-11 用户定案
+          // 「错误换挡时，不把错误传到 DSH」)：这里的每一次尝试都是**另一个成员**
+          // (换上去的端点由 routerChain 决定，`alreadyTried` 保证不重复打同一台)，
+          // 所以上限就该是链长本身。旧实现夹了 10 —— `auto` 有 12 个成员时，
+          // 第 11、12 个永远轮不到，10 台都失败就把错误交给 DSH 了，
+          // 与「只要还有成员可用就不该把错误交回客户端」的定案直接冲突。
+          : Math.max(1, Math.max(policy.maxAttempts, routerChain.length));
         // 最后一次上游错误:换档耗尽后要把它原样交出去(all_cooldown 出口
         // 保留上游原始状态码,而不是压成 502)。
         let lastError: UpstreamError | null = null;
@@ -1438,13 +1438,13 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
         // 少了它,被直连抢占后就没有「切换模型」的预算了。
         const maxAttempts = directRequest
           ? Math.max(1, Math.min(policy.maxAttempts, MAX_FAILOVER_ATTEMPTS, routerChain.length))
-          : Math.max(
-              1,
-              Math.min(
-                MAX_FAILOVER_ATTEMPTS,
-                Math.max(policy.maxAttempts, routerChain.length),
-              ),
-            );
+          // ⚠️ 逻辑模型**不夹 MAX_FAILOVER_ATTEMPTS**(2026-12-11 用户定案
+          // 「错误换挡时，不把错误传到 DSH」)：这里的每一次尝试都是**另一个成员**
+          // (换上去的端点由 routerChain 决定，`alreadyTried` 保证不重复打同一台)，
+          // 所以上限就该是链长本身。旧实现夹了 10 —— `auto` 有 12 个成员时，
+          // 第 11、12 个永远轮不到，10 台都失败就把错误交给 DSH 了，
+          // 与「只要还有成员可用就不该把错误交回客户端」的定案直接冲突。
+          : Math.max(1, Math.max(policy.maxAttempts, routerChain.length));
         // 最后一次上游错误:换档耗尽后原样交出去(all_cooldown 保留原始状态码)。
         let lastError: UpstreamError | null = null;
         let sentPromptTokens = 0;
