@@ -88,7 +88,18 @@ export interface ModelsDomain {
     fetchDeploymentReasoning(deploymentId: string): Promise<ApiResult>;
     setModelExposure(provider: string, model: string, exposed: boolean): Promise<ApiResult>;
     getModelProviders(): Promise<ModelProvider[]>;
-    upsertModelProvider(id: string, baseUrl: string, protocol: string, envPrefix?: string): Promise<ApiResult>;
+    /**
+     * 声明接口（panel.ts 的 dispatch 签名）。实现比这里多一个 `keys` 参数
+     * （凭据池整池写入，2026-12 起前端一直传 5 个参数）—— 声明漏了会让
+     * `methods.upsertModelProvider(a,b,c,d,e)` 直接 TS2554，接线测试写不出来。
+     */
+    upsertModelProvider(
+      id: string,
+      baseUrl: string,
+      protocol: string,
+      envPrefix?: string,
+      keys?: string[] | null,
+    ): Promise<ApiResult>;
     removeModelProvider(id: string): Promise<ApiResult>;
   };
 }
@@ -845,16 +856,6 @@ export function createModelsDomain(ctx: PanelContext, deps: ModelsDomainDeps): M
           await ctx.vault.remove(pid, current[i].username);
           changed.push(`-${pid}/${current[i].username}`);
         }
-        // 凭据变了 → 密钥在场表要刷新,否则调度器仍按旧快照过滤端点。
-        try {
-          const map = await ctx.vault.secretsFor(pid);
-          for (const p of ctx.registry.listAccounts(pid)) {
-            const u = splitRef(p.credentialRef)[1];
-            ctx.secretPresence.set(`${pid}/${u}`, map.has(u));
-          }
-        } catch {
-          /* 探测失败不改行为:下次启动会重新探测 */
-        }
       }
 
       try {
@@ -862,7 +863,28 @@ export function createModelsDomain(ctx: PanelContext, deps: ModelsDomainDeps): M
       } catch {
         /* 忽略 */
       }
+      // ⚠️ **顺序不能反**(2026-12-12 修):必须先重投影,再刷新密钥在场表。
+      //
+      // 旧实现把刷新放在 `syncRegistry()` **之前**,并且遍历
+      // `ctx.registry.listAccounts(pid)` —— 对**新建**的 provider,此刻注册表里
+      // 还没有它的任何账号(重投影还没发生),循环一次都不进,`secretPresence`
+      // 里一条记录都没写。等重投影完成后账号出现了,但「密钥在场」仍是 false,
+      // 该 provider 的端点全被调度器当成「无密钥」过滤掉。
+      //
+      // 症状就用户报的那句:**新建供应商后第一次调用必然「未知模型 404」**,
+      // 再保存一次(此时 registry 已有账号)才恢复正常。
       ctx.syncRegistry();
+      if (Array.isArray(keys)) {
+        try {
+          const map = await ctx.vault.secretsFor(pid);
+          for (const ref of ctx.registry.listAccounts(pid)) {
+            const u = splitRef(ref.credentialRef)[1];
+            ctx.secretPresence.set(`${pid}/${u}`, map.has(u));
+          }
+        } catch {
+          /* 探测失败不改行为:下次启动会重新探测 */
+        }
+      }
       return {
         ok: true,
         message: `已写入供应商 ${pid}(${existing ? "更新" : "新增"})`,
