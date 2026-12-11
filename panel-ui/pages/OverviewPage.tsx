@@ -443,23 +443,16 @@ export default function OverviewPage(): React.JSX.Element {
       ) : null}
 
       {/* TTFT 分级手动开关(用户要求放总览页;依赖 compact-fix 后端方法,失败只提示)。 */}
+      {/* TTFT 分级开关（用户 2026-12-11 定案：只看按钮样式区分状态，不要再写「已开启」「手动」文字）。
+          当前生效的那个按钮高亮(.on)；来源与时间窗说明只放在 title 里，鼠标悬停才看。 */}
       <div className="ov-ttftCtl">
-        <span
-          className="ov-ttftLabel"
-          title={ttftState ? `当前：${ttftState.off ? "已关闭" : "已开启"}（${ttftSourceText(ttftState.source)}；时间窗或手动，手动后到下一个时间点恢复自动）` : "状态未知"}
-        >
-          TTFT 分级：
-          {/* 用户 2026-12-11:「无法显示当前状态」—— 之前只有两个按钮、没有任何高亮,
-              也没有文字说明现在到底是开还是关。这里直接把状态写出来,按钮再用 on 类高亮。 */}
-          <strong className={`ov-ttftState${ttftState === null ? " unknown" : ttftState.off ? " off" : " on"}`}>
-            {ttftState === null ? "读取中" : ttftState.off ? "已关闭" : "已开启"}
-          </strong>
-        </span>
-        <div className="ov-seg" role="group" aria-label="TTFT 分级开关">
+        <span className="ov-ttftLabel">跳过响应较慢的模型</span>
+        <div className="ov-seg" role="group" aria-label="跳过响应较慢的模型开关">
           <button
             type="button"
             className={`ov-segBtn${ttftState !== null && !ttftState.off ? " on" : ""}`}
             disabled={ttftBusy || !ttftState || !ttftState.off}
+            title={ttftState === null ? "读取中…" : `当前已开启（来源：${ttftSourceText(ttftState.source)}）`}
             onClick={() => void setTtft(false)}
           >
             开
@@ -468,12 +461,12 @@ export default function OverviewPage(): React.JSX.Element {
             type="button"
             className={`ov-segBtn${ttftState !== null && ttftState.off ? " on" : ""}`}
             disabled={ttftBusy || !ttftState || ttftState.off}
+            title={ttftState === null ? "读取中…" : `当前已关闭（来源：${ttftSourceText(ttftState.source)}）`}
             onClick={() => void setTtft(true)}
           >
             关
           </button>
         </div>
-        <span className="ov-ttftSource" title="状态来源由后端返回">{ttftSourceText(ttftState?.source)}</span>
         {ttftError ? <span className="ov-ttftErr" title={ttftError}>⚠ {truncate(ttftError, 40)}</span> : null}
       </div>
 
