@@ -1236,102 +1236,100 @@ body {
   color: var(--bad);
 }
 
-/* ── 实时日志表格(用户 2026-12-10「推翻重做」,2026-12-11 二次定案:平铺 + 无滚动)────
-   用户 2026-12-11 定案:移除分组与筛选,只留一张平表;移除横向滚动。
-   统一 9 列 grid:表头 / 明细 / 在途共用 .ov-logRow 一份列定义,按比例铺满容器。
-   列数演进:14 → 11(删首字节/派单/条数) → 9(再删缓存/tok/s,挪进 title)。 */
-/* 平铺列表(无分组):行之间用细分隔线,悬停整行淡高亮,长列表可读性更好。 */
-.ov-logFlat {
-  display: block;
-}
-.ov-logFlat .ov-logRow + .ov-logRow,
-.ov-logInflight + .ov-logFlat .ov-logRow {
-  border-top: 1px solid var(--border-soft, rgba(128, 128, 128, 0.16));
-}
-.ov-logDetail:hover {
-  background: var(--surface-hover);
-}.ov-logTable {
-  /* 用户 2026-12-11 定案「移除滚动」:9 列按比例铺满容器,不再横向滚动。 */
+/* ── 实时日志表格(用户 2026-12-10「推翻重做」,2026-12-11 三次定案)──────────
+   历史坑:先用 14 列/11 列 CSS Grid,每行各自 display:grid,fr 列在**行内**独立
+   计算,内容一变列边界就错开(用户两次反馈「不对齐/串列」)。
+   现在改用真正的 <table> + table-layout:fixed + <colgroup>:列宽由整张表算一次,
+   所有行共用,对齐由浏览器保证。列数 14 → 11 → 9。 */
+.ov-logTable {
+  /* 用户 2026-12-11 定案「移除滚动」:9 列按比例铺满容器(百分比列宽),不横向滚动。 */
   overflow-x: visible;
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--bg);
+  padding: 0 10px;
 }
-/* 列定义只写这一处:组头行与请求行复用,保证列宽完全对齐。 */
-.ov-logRow {
-  display: grid;
-  /* 9 列按比例铺满(用户 2026-12-11:移除滚动,列宽随容器伸缩)。
-     比例按内容宽度估:时间/来源/延迟/TTFT 窄,模型与状态宽。 */
-  grid-template-columns:
-    minmax(70px, 0.9fr)   /* 时间 */
-    minmax(90px, 1.1fr)   /* 逻辑模型 */
-    minmax(150px, 2fr)    /* 供应商/真实模型 */
-    minmax(64px, 0.8fr)   /* 来源 */
-    minmax(70px, 0.9fr)   /* 会话 */
-    minmax(150px, 2fr)    /* 状态 */
-    minmax(64px, 0.8fr)   /* 延迟 */
-    minmax(64px, 0.8fr)   /* TTFT */
-    minmax(110px, 1.2fr); /* prompt/completion */
-  column-gap: 8px;
-  align-items: center;
-  padding: 4px 10px;
+.ov-logTbl {
+  width: 100%;
+  /* fixed = 列宽只听 colgroup 的,不随内容变化 —— 这是对齐的关键。 */
+  table-layout: fixed;
+  border-collapse: collapse;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 11px;
-  white-space: nowrap;
 }
-.ov-logRow > * {
-  min-width: 0;
+/* 9 列比例(合计 100%):时间 8% / 逻辑模型 11% / 真实模型 22% / 来源 8%
+   / 会话 9% / 状态 22% / 延迟 7% / TTFT 7% / tokens 6%。 */
+.ov-logTbl col.c-time { width: 8%; }
+.ov-logTbl col.c-lm { width: 11%; }
+.ov-logTbl col.c-real { width: 22%; }
+.ov-logTbl col.c-source { width: 8%; }
+.ov-logTbl col.c-session { width: 9%; }
+.ov-logTbl col.c-status { width: 22%; }
+.ov-logTbl col.c-lat { width: 7%; }
+.ov-logTbl col.c-ttft { width: 7%; }
+.ov-logTbl col.c-tokens { width: 6%; }
+.ov-logTbl th,
+.ov-logTbl td {
+  padding: 4px 6px;
+  text-align: left;
+  vertical-align: middle;
+  /* 单行 + 省略号:内容再长也不撑列,列宽永远是 colgroup 定的。 */
+  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  line-height: 1.5;
 }
-.ov-logHead {
+.ov-logHead th {
   color: var(--text-soft);
   background: var(--surface-deep);
   font-weight: 600;
   position: sticky;
   top: 0;
   z-index: 1;
+  border-bottom: 1px solid var(--border);
 }
-.ov-logGroup {
-  cursor: pointer;
-  user-select: none;
-  background: var(--surface);
-  border-top: 1px solid var(--border);
+/* 数字列右对齐(tabular-nums 让每列数字竖直对齐)。 */
+.ov-logTbl td.ov-num, .ov-logTbl th.ov-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
-.ov-logGroup:hover,
-.ov-logGroup.open {
+/* 行分隔线与悬停(用户 2026-12-11:一屏 20 条要能顺着看下去)。 */
+.ov-logTbl tbody tr + tr td {
+  border-top: 1px solid var(--border-soft, rgba(128, 128, 128, 0.16));
+}
+.ov-logDetail:hover td {
   background: var(--surface-hover);
 }
-.ov-logGroup.hasFail {
+/* 失败行:左侧红条用 box-shadow(不占列宽,不会像 border 那样把内容挤歪)。 */
+.ov-logDetail.fail td:first-child {
   box-shadow: inset 3px 0 0 var(--bad);
 }
-.ov-groupCaret {
-  display: inline-block;
-  width: 10px;
-  color: var(--ok);
-}
-.ov-logSub {
-  cursor: pointer;
-  user-select: none;
-  padding-left: 22px;
-  color: var(--text-soft);
-  background: var(--bg);
-}
-.ov-logSub:hover {
+.ov-logLive td {
   background: var(--surface-deep);
 }
-.ov-logDetail {
-  background: var(--bg);
-  border-top: 1px solid var(--border);
+.ov-logLive td:first-child {
+  box-shadow: inset 3px 0 0 var(--accent);
 }
-.ov-logDetail.fail {
-  box-shadow: inset 3px 0 0 var(--bad);
+/* 状态列:错误文案 + 状态徽标同一格,徽标不换行,文案占剩余宽度后出省略号。 */
+.ov-logStatus {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
-.ov-logLive {
-  background: var(--surface-deep);
+.ov-logStatus .ov-errText {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  color: var(--bad);
 }
-.ov-logInflight {
-  border-bottom: 2px solid var(--border);
+/* 空态行占满整表。 */
+.ov-logEmpty {
+  text-align: center;
+  color: var(--dim);
+  padding: 14px 0;
 }
 .ov-logLm {
   color: var(--text);
@@ -1348,18 +1346,6 @@ body {
 }
 .ov-logSource.heuristic {
   color: var(--warn, #b8a13c);
-}
-.ov-logStatus {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-  overflow: hidden;
-}
-.ov-logStatus .ov-errText {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 .ov-badge.live {
   color: var(--ok);

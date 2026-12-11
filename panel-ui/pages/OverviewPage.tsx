@@ -3,7 +3,7 @@
  *
  * 页面结构:状态行(标题 + 运行时长 + 就绪/健康计数)→ TTFT 分级手动开关 →
  * 「运行中」在途租约卡片 →「实时日志」表格(顶部固定在途行 + 可折叠分组行,
- * 统一 11 列 grid / 默认折叠 / 展开态记忆)。供应商概览与指标表在原实现里
+ * 统一 9 列表格 / 平铺无分组)。供应商概览与指标表在原实现里
  * 已整块删除(2026-10-12),本页同样不放回。
  *
  * 数据契约(见 panel/types.ts):rendererApi.getStatus() → GatewayStatus;
@@ -211,37 +211,38 @@ export default function OverviewPage(): React.JSX.Element {
   /** 实时日志(用户 2026-12-11 定案:不做分组、不做筛选,按后端「最近结束」顺序平铺)。 */
   const recentRows = React.useMemo<RecentRequest[]>(() => inflight?.recent ?? [], [inflight]);
 
-  /** 单条请求行:9 列与表头/在途行共用 .ov-logRow 网格,逐列对齐。 */
+  /** 单条请求行:9 列 <td>,列宽由 table-layout:fixed 的 colgroup 统一决定。 */
+  /** 单条请求行:9 列 <td>,列宽由 table-layout:fixed 的 colgroup 统一决定。 */
   const renderRecentRow = (r: RecentRequest): React.JSX.Element => {
     const src = sourceLabel(r);
     return (
-      <div key={`req:${r.seq}:${r.endpoint_id}`} className={`ov-logRow ov-logDetail${!r.ok ? " fail" : ""}`}>
-        <span className="ov-num ov-dim" title="距结束时间">
+      <tr key={`req:${r.seq}:${r.endpoint_id}`} className={`ov-logDetail${!r.ok ? " fail" : ""}`}>
+        <td className="ov-num ov-dim" title="距结束时间">
           {r.finished_s_ago == null ? "—" : `${r.finished_s_ago}s 前`}
-        </span>
-        <span className={`ov-mono ov-logLm${!r.logical_model ? " direct" : ""}`} title={r.logical_model || DIRECT_LABEL}>
+        </td>
+        <td className={`ov-mono ov-logLm${!r.logical_model ? " direct" : ""}`} title={r.logical_model || DIRECT_LABEL}>
           {r.logical_model || DIRECT_LABEL}
-        </span>
-        <RealModelCell id={r.real_model_id} />
-        <span className={`ov-logSource${src.heuristic ? " heuristic" : ""}`} title={src.heuristic ? "按文本特征识别" : src.text}>
+        </td>
+        <td><RealModelCell id={r.real_model_id} /></td>
+        <td className={`ov-logSource${src.heuristic ? " heuristic" : ""}`} title={src.heuristic ? "按文本特征识别" : src.text}>
           {src.text}
           {src.heuristic ? "?" : ""}
-        </span>
-        <span className="ov-mono ov-dim" title={sessionLabel(r)}>{sessionLabel(r)}</span>
-        <span className="ov-logStatus">
-          <span className={`ov-badge${r.ok ? " ok" : " bad"}`} title={r.error ?? undefined}>
-            {r.ok ? r.status || "OK" : r.status || "失败"}
-          </span>
+        </td>
+        <td className="ov-mono ov-dim" title={sessionLabel(r)}>{sessionLabel(r)}</td>
+        <td className="ov-logStatus">
           {!r.ok && r.error ? (
             <span className="ov-errText" title={r.error}>{truncate(r.error, 60)}</span>
           ) : null}
-        </span>
-        <span className="ov-num">{fmtMs(r.latency_ms)}</span>
-        <span className="ov-num" title="TTFT 首字延迟（首块口径）">{fmtMs(r.ttft_ms)}</span>
-        <span className="ov-num ov-dim">
+          <span className={`ov-badge${r.ok ? " ok" : " bad"}`} title={r.error ?? undefined}>
+            {r.ok ? r.status || "OK" : r.status || "失败"}
+          </span>
+        </td>
+        <td className="ov-num">{fmtMs(r.latency_ms)}</td>
+        <td className="ov-num" title="TTFT 首字延迟（首块口径）">{fmtMs(r.ttft_ms)}</td>
+        <td className="ov-num ov-dim">
           {fmtCount(r.prompt_tokens)} / {fmtCount(r.completion_tokens)}
-        </span>
-      </div>
+        </td>
+      </tr>
     );
   };
 
@@ -388,41 +389,58 @@ export default function OverviewPage(): React.JSX.Element {
               {recentLimitError ? <span className="ov-recentLimitErr">{recentLimitError}</span> : null}
             </div>
 
-            {/* 平铺表头:在途行与请求行共用 .ov-logRow 一份列定义。 */}
+            {/* 真正的 <table>:用户 2026-12-11「依旧是不对齐」—— 之前每行各自是一个
+                CSS Grid,fr 列在行内独立计算,内容一变列边界就错开。table-layout:fixed
+                由整张表算一次列宽,所有行共用,才可能真正对齐。 */}
             <div className="ov-logTable">
-              <div className="ov-logRow ov-logHead" aria-hidden="true">
-                <span>时间</span><span>逻辑模型</span><span>供应商/真实模型</span>
-                <span>来源</span><span>会话</span><span>状态</span>
-                <span>延迟</span><span>TTFT</span><span>prompt/completion</span>
-              </div>
-
-              {/* 在途区:固定顶部,只用现有 lease 字段,缺失格 —。 */}
-              {inflightRowList.length > 0 ? (
-                <div className="ov-logInflight">
+              <table className="ov-logTbl">
+                <colgroup>
+                  <col className="c-time" />
+                  <col className="c-lm" />
+                  <col className="c-real" />
+                  <col className="c-source" />
+                  <col className="c-session" />
+                  <col className="c-status" />
+                  <col className="c-lat" />
+                  <col className="c-ttft" />
+                  <col className="c-tokens" />
+                </colgroup>
+                <thead>
+                  <tr className="ov-logHead">
+                    <th>时间</th>
+                    <th>逻辑模型</th>
+                    <th>供应商/真实模型</th>
+                    <th>来源</th>
+                    <th>会话</th>
+                    <th>状态</th>
+                    <th>延迟</th>
+                    <th>TTFT</th>
+                    <th>prompt/completion</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {/* 在途区:固定顶部,只用现有 lease 字段,缺失格 —。 */}
                   {inflightRowList.map((l) => (
-                    <div key={l.key} className="ov-logRow ov-logLive">
-                      <span className="ov-num ov-dim">{l.time}</span>
-                      <span className={`ov-mono ov-logLm${l.logicalModel === DIRECT_LABEL ? " direct" : ""}`}>{l.logicalModel}</span>
-                      <RealModelCell id={l.realModel} />
-                      <span className="ov-dim">—</span>
-                      <span className="ov-mono ov-dim">{l.session}</span>
-                      <span className="ov-logStatus"><span className="ov-badge live">进行中{l.stream ? " · 流式" : ""}</span></span>
-                      <span className="ov-dim">—</span>
-                      <span className="ov-dim">—</span>
-                      <span className="ov-dim">—</span>
-                    </div>
+                    <tr key={l.key} className="ov-logLive">
+                      <td className="ov-num ov-dim">{l.time}</td>
+                      <td className={`ov-mono ov-logLm${l.logicalModel === DIRECT_LABEL ? " direct" : ""}`}>{l.logicalModel}</td>
+                      <td><RealModelCell id={l.realModel} /></td>
+                      <td className="ov-dim">—</td>
+                      <td className="ov-mono ov-dim">{l.session}</td>
+                      <td><span className="ov-badge live">进行中{l.stream ? " · 流式" : ""}</span></td>
+                      <td className="ov-dim">—</td>
+                      <td className="ov-dim">—</td>
+                      <td className="ov-dim">—</td>
+                    </tr>
                   ))}
-                </div>
-              ) : null}
-
-              {/* 平铺(用户 2026-12-11 定案:移除分组与筛选,只留一张平表)。 */}
-              {recentRows.length === 0 ? (
-                <p className="hint on">暂无请求</p>
-              ) : (
-                <div className="ov-logFlat">
+                  {recentRows.length === 0 && inflightRowList.length === 0 ? (
+                    <tr>
+                      <td className="ov-logEmpty" colSpan={9}>暂无请求</td>
+                    </tr>
+                  ) : null}
                   {recentRows.map((r) => renderRecentRow(r))}
-                </div>
-              )}
+                </tbody>
+              </table>
             </div>
           </div>
         </>
