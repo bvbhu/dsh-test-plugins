@@ -22,6 +22,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const panelTs = readFileSync(join(here, "..", "panel-ui", "pages", "SettingsPanel.tsx"), "utf8");
 const apiTs = readFileSync(join(here, "..", "panel-ui", "api.ts"), "utf8");
 const css = readFileSync(join(here, "..", "panel-ui", "styles.css"), "utf8");
+const overviewPageTs = readFileSync(join(here, "..", "panel-ui", "pages", "OverviewPage.tsx"), "utf8");
 const popoverTs = readFileSync(join(here, "..", "panel-ui", "components", "PopoverField.tsx"), "utf8");
 const selectTs = readFileSync(join(here, "..", "panel-ui", "components", "SettingsSelect.tsx"), "utf8");
 const botToolsTs = readFileSync(join(here, "..", "panel-ui", "components", "BotBindingTools.tsx"), "utf8");
@@ -1086,5 +1087,23 @@ describe("设置页长标签卡片布局类", () => {
     // 提示行要能折行（长路径）→ 专用 CSS 类。
     expect(css).toContain(".md-font-hint {");
     expect(css).toContain(".md-font-dir {");
+  });
+
+  it("C3：实时日志用真 <table> + 错误一键复制（用户 2026-12-11 三次反馈列不对齐）", () => {
+    // 根因：每行各自 display:grid，fr 列在**行内**独立计算 → 内容一变列边界就错开。
+    // 修法：真表格 + table-layout:fixed + colgroup，列宽由整张表算一次、所有行共用。
+    expect(overviewPageTs).toContain('<table className="ov-logTbl">');
+    expect(overviewPageTs).toContain("<colgroup>");
+    expect(overviewPageTs).toContain("<thead>");
+    expect(css).toContain(".ov-logTbl {");
+    expect(css).toContain("table-layout: fixed;");
+    // 旧 grid 实现必须彻底清掉，否则两套样式互相打架、谁后加载谁生效。
+    expect(css).not.toContain(".ov-logFlat {");
+    expect(css).not.toContain(".ov-logInflight {");
+    // 错误串不再撑宽表格：短截断 + 复制按钮（完整内容在 title 里）。
+    expect(overviewPageTs).toContain("truncate(r.error, 14)");
+    expect(overviewPageTs).toContain('className="ov-copyBtn"');
+    expect(overviewPageTs).toContain("async function copyText(");
+    expect(css).toContain(".ov-logTbl .ov-copyBtn {");
   });
 });

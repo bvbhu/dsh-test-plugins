@@ -1261,10 +1261,10 @@ body {
    / 会话 9% / 状态 22% / 延迟 7% / TTFT 7% / tokens 6%。 */
 .ov-logTbl col.c-time { width: 8%; }
 .ov-logTbl col.c-lm { width: 11%; }
-.ov-logTbl col.c-real { width: 22%; }
+.ov-logTbl col.c-real { width: 26%; }
 .ov-logTbl col.c-source { width: 8%; }
 .ov-logTbl col.c-session { width: 9%; }
-.ov-logTbl col.c-status { width: 22%; }
+.ov-logTbl col.c-status { width: 18%; }
 .ov-logTbl col.c-lat { width: 7%; }
 .ov-logTbl col.c-ttft { width: 7%; }
 .ov-logTbl col.c-tokens { width: 6%; }
@@ -1316,6 +1316,22 @@ body {
   align-items: center;
   gap: 6px;
   min-width: 0;
+}
+/* 错误一键复制(用户 2026-12-11:长错误串不该撑宽表格,只给短截断 + 复制)。 */
+.ov-logTbl .ov-copyBtn {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--text-soft);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  cursor: pointer;
+}
+.ov-logTbl .ov-copyBtn:hover {
+  color: var(--text);
+  background: var(--surface-hover);
 }
 .ov-logStatus .ov-errText {
   min-width: 0;

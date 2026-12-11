@@ -58,6 +58,33 @@ function truncate(text: string, max: number): string {
   const s = String(text || "");
   return s.length > max ? `${s.slice(0, max)}…` : s;
 }
+/**
+ * 复制文本到剪贴板(用户 2026-12-11:错误串太长不该占宽度,改成短截断 + 一键复制)。
+ * 非安全上下文 / 旧内核没有 clipboard 时退化为 textarea + execCommand。
+ */
+async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    /* 落到下面的退化路径 */
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
 
 /** 后端 ttftOffState().source → 状态小字(原样映射,不在前端推断)。 */
 function ttftSourceText(source: TtftOffState["source"] | undefined): string {
@@ -104,6 +131,8 @@ export default function OverviewPage(): React.JSX.Element {
   const [ttftState, setTtftState] = React.useState<TtftOffState | null>(null);
   const [ttftBusy, setTtftBusy] = React.useState(false);
   const [ttftError, setTtftError] = React.useState("");
+  /** 刚复制成功/失败的那一行 key(临时态,1.2s 后自动清空)。 */
+  const [copiedKey, setCopiedKey] = React.useState("");
 
   const load = React.useCallback(async () => {
     //: 独立 try/catch:在途明细失败不该把网关状态一起刷掉。
@@ -212,7 +241,6 @@ export default function OverviewPage(): React.JSX.Element {
   const recentRows = React.useMemo<RecentRequest[]>(() => inflight?.recent ?? [], [inflight]);
 
   /** 单条请求行:9 列 <td>,列宽由 table-layout:fixed 的 colgroup 统一决定。 */
-  /** 单条请求行:9 列 <td>,列宽由 table-layout:fixed 的 colgroup 统一决定。 */
   const renderRecentRow = (r: RecentRequest): React.JSX.Element => {
     const src = sourceLabel(r);
     return (
@@ -231,7 +259,23 @@ export default function OverviewPage(): React.JSX.Element {
         <td className="ov-mono ov-dim" title={sessionLabel(r)}>{sessionLabel(r)}</td>
         <td className="ov-logStatus">
           {!r.ok && r.error ? (
-            <span className="ov-errText" title={r.error}>{truncate(r.error, 60)}</span>
+            <>
+              {/* 只显示 14 字 + 省略号:完整错误串放进 title 与复制按钮,
+                  避免长错误把状态列撑开、进而挤压别的列(用户 2026-12-11)。 */}
+              <span className="ov-errText" title={r.error}>{truncate(r.error, 14)}</span>
+              <button
+                type="button"
+                className="ov-copyBtn"
+                title={`复制完整错误信息\n${r.error}`}
+                onClick={() => copyError(`${r.seq}:${r.endpoint_id}`, r.error ?? "")}
+              >
+                {copiedKey === `${r.seq}:${r.endpoint_id}`
+                  ? "已复制"
+                  : copiedKey === `${r.seq}:${r.endpoint_id}:fail`
+                    ? "失败"
+                    : "复制"}
+              </button>
+            </>
           ) : null}
           <span className={`ov-badge${r.ok ? " ok" : " bad"}`} title={r.error ?? undefined}>
             {r.ok ? r.status || "OK" : r.status || "失败"}
@@ -246,6 +290,16 @@ export default function OverviewPage(): React.JSX.Element {
     );
   };
 
+
+  /** 一键复制错误原文:表格只显示短截断,完整内容靠这个按钮(用户 2026-12-11)。 */
+  const copyError = React.useCallback((key: string, text: string) => {
+    void copyText(text).then((ok) => {
+      setCopiedKey(ok ? key : `${key}:fail`);
+      window.setTimeout(() => {
+        setCopiedKey((cur) => (cur === key || cur === `${key}:fail` ? "" : cur));
+      }, ok ? 1200 : 1800);
+    });
+  }, []);
 
   const inflightRowList = inflightRows(inflight?.leases);
 
