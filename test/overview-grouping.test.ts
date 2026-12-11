@@ -4,9 +4,12 @@ import {
   compactionCount,
   EXPANDED_GROUPS_KEY,
   filterRecentRequests,
+  BILL_SESSION_RE,
   groupRecentRequests,
-  inflightRows,
+  isBillCompaction,
   isCompaction,
+  sessionGroupKey,
+  inflightRows,
   logicalModelSummary,
   median,
   parseExpandedGroups,
@@ -35,6 +38,7 @@ type OriginFields = {
 function req(over: Partial<RecentRequest> & { seq: number }): RecentRequest {
   return {
     conv: null,
+    session_id: null,
     real_model_id: "codearts/model-a",
     logical_model: null,
     endpoint_id: "ep1",
@@ -245,6 +249,7 @@ describe("subGroupsByRealModel", () => {
 function lease(over: Partial<InflightLease> & { seq: number }): InflightLease {
   return {
     conv: null,
+    session_id: null,
     real_model_id: "codearts/a",
     logical_model: "auto",
     endpoint_id: "ep1",
@@ -273,5 +278,70 @@ describe("在途区 + 展开记忆", () => {
     expect(parseExpandedGroups('["conv:7","rm:trae/c"]')).toEqual(new Set(["conv:7", "rm:trae/c"]));
     expect(parseExpandedGroups("not json").size).toBe(0);
     expect(parseExpandedGroups('[1,"conv:8"]')).toEqual(new Set(["conv:8"]));
+  });
+});
+
+/**
+ * 按会话分组 + bill 压缩独立组（用户 2026-12-11 定案）。
+ *
+ * 判据来自真实日志实测：bill 调 free* 逻辑模型时 session_id 形如
+ * `free-200k:lnx-<hash>`；而**换挡重试**也会拼前缀
+ * （`maas/spark-x2.6-4b:lnx-…`），所以绝不能按「带前缀」判 bill。
+ */
+describe("会话分组 + bill 独立组（2026-12-11）", () => {
+  const sid = (session_id: string | null) => req({ seq: 1, session_id });
+
+  it("bill 判据只认 free* 前缀，换挡前缀不算 bill", () => {
+    expect(isBillCompaction(sid("free-200k:lnx-6761ca"))).toBe(true);
+    expect(isBillCompaction(sid("free-1m:lnx-af7b742e"))).toBe(true);
+    expect(isBillCompaction(sid("free:lnx-abc"))).toBe(true);
+    // 换挡重试的前缀 —— 不是 bill
+    expect(isBillCompaction(sid("maas/spark-x2.6-4b:lnx-79bbd4e3"))).toBe(false);
+    expect(isBillCompaction(sid("openrouter/openrouter/free:lnx-765e"))).toBe(false);
+    expect(isBillCompaction(sid("sensenova/sensenova-6.8-flash:lnx-b09b"))).toBe(false);
+    // 真会话 / 无 session
+    expect(isBillCompaction(sid("65051dc6-090b-4ace"))).toBe(false);
+    expect(isBillCompaction(sid(null))).toBe(false);
+  });
+
+  it("BILL_SESSION_RE 不会把 free 开头的真会话误判（必须带冒号）", () => {
+    expect(BILL_SESSION_RE.test("freebird-session-1")).toBe(false);
+    expect(BILL_SESSION_RE.test("free-200k:lnx-1")).toBe(true);
+  });
+
+  it("sessionGroupKey：bill 归同一组，真会话按 session_id，缺 session 回落", () => {
+    expect(sessionGroupKey(sid("free-200k:lnx-1"))).toBe("bill");
+    expect(sessionGroupKey(sid("free-1m:lnx-2"))).toBe("bill");
+    expect(sessionGroupKey(sid("65051dc6-090b"))).toBe("s:65051dc6-090b");
+    expect(sessionGroupKey(req({ seq: 2, session_id: null, conv: "7" }))).toBe("conv:7");
+    expect(sessionGroupKey(req({ seq: 3, session_id: null, conv: null }))).toBe("rm:codearts/model-a");
+  });
+
+  it("session 模式分组：bill 合成一组且标签为「bill 压缩」", () => {
+    const rows = [
+      req({ seq: 1, session_id: "aaa11111-x" }),
+      req({ seq: 2, session_id: "aaa11111-x" }),
+      req({ seq: 3, session_id: "bbb22222-y" }),
+      req({ seq: 4, session_id: "free-200k:lnx-1" }),
+      req({ seq: 5, session_id: "free-1m:lnx-2" }),
+    ];
+    const groups = groupRecentRequests(rows, "session");
+    expect(groups.length).toBe(3);
+    const bill = groups.find((g) => g.id === "bill");
+    expect(bill?.label).toBe("bill 压缩");
+    expect(bill?.rows.length).toBe(2);
+    const a = groups.find((g) => g.id === "s:aaa11111-x");
+    expect(a?.rows.length).toBe(2);
+    // 标签取 session_id 前 8 位（标题由前端另行解析）
+    expect(a?.label).toBe("aaa11111");
+  });
+
+  it("sortRecentGroups：bill 组永远垫底，即使它最新", () => {
+    const rows = [
+      req({ seq: 10, session_id: "free-200k:lnx-1", finished_s_ago: 0 }),
+      req({ seq: 9, session_id: "aaa11111-x", finished_s_ago: 90 }),
+    ];
+    const sorted = sortRecentGroups(groupRecentRequests(rows, "session"));
+    expect(sorted[sorted.length - 1].id).toBe("bill");
   });
 });

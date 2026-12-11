@@ -19,7 +19,7 @@ import type { InflightLease, RecentRequest } from "../panel/types.js";
 export const DIRECT_LABEL = "直连";
 
 /** 实时日志分组模式。 */
-export type RecentGroupMode = "conv" | "real_model" | "logical_model";
+export type RecentGroupMode = "session" | "conv" | "real_model" | "logical_model";
 
 /** 组内二级折叠行（按 real_model_id 聚合；real_model 模式下不产生）。 */
 export interface RecentSubGroup {
@@ -110,6 +110,33 @@ export function sourceLabel(r: RecentRequest): { text: string; heuristic: boolea
   return { text: "直连", heuristic: false };
 }
 
+/**
+ * bill 压缩产生的会话 id（2026-12-11 实测确认）。
+ *
+ * bill(billion-context) 调 `free*` 逻辑模型做外部摘要时，session_id 形如
+ * `free-200k:lnx-6761ca` / `free-1m:lnx-af7b742e` —— 前缀是**逻辑模型名**。
+ *
+ * ⚠️ 不能按「带前缀」判 bill：换挡重试也会拼前缀
+ * （`maas/spark-x2.6-4b:lnx-…`、`openrouter/openrouter/free:lnx-…`），
+ * 当天 329 条带前缀的记录里绝大多数是换挡，不是 bill。只有前缀是 `free*`
+ * 才是 bill —— 这是唯一可靠的判据（`origin`/`purpose` 那五个字段全是 null）。
+ */
+export const BILL_SESSION_RE = /^free[^:]*:/;
+
+/** 该行是不是 bill 压缩调用。 */
+export function isBillCompaction(r: RecentRequest): boolean {
+  return typeof r.session_id === "string" && BILL_SESSION_RE.test(r.session_id);
+}
+
+/** 会话分组键：bill 归一组；其余按 session_id，缺失回落 conv / 真实模型。 */
+export function sessionGroupKey(r: RecentRequest): string {
+  if (isBillCompaction(r)) return "bill";
+  const sid = r.session_id;
+  if (typeof sid === "string" && sid !== "") return `s:${sid}`;
+  const conv = r.conv;
+  if (conv !== null && conv !== "0" && conv !== "") return `conv:${conv}`;
+  return `rm:${r.real_model_id}`;
+}
 /** 会话列文案：优先 conversation（DSH 会话名），其次 conv（#n），都没有 → —。 */
 export function sessionLabel(r: RecentRequest): string {
   const o = originOf(r);
@@ -157,6 +184,7 @@ export function sourceSummary(rows: RecentRequest[]): string {
 
 /** 分组键：conv 模式 conv 为 null/0 时按 real_model_id 归类（用户定案）。 */
 function groupKey(mode: RecentGroupMode, r: RecentRequest): string {
+  if (mode === "session") return sessionGroupKey(r);
   if (mode === "real_model") return `rm:${r.real_model_id}`;
   if (mode === "logical_model") return `lm:${r.logical_model ?? DIRECT_LABEL}`;
   const conv = r.conv;
@@ -165,6 +193,16 @@ function groupKey(mode: RecentGroupMode, r: RecentRequest): string {
 
 /** 组标签：conv → #n；real_model → 真实模型全名；logical_model → 逻辑模型或「直连」。 */
 function groupLabel(mode: RecentGroupMode, rows: RecentRequest[]): string {
+  if (mode === "session") {
+    const first = rows[0];
+    if (first === undefined) return "—";
+    if (isBillCompaction(first)) return "bill 压缩";
+    const sid = first.session_id;
+    if (typeof sid === "string" && sid !== "") return sid.slice(0, 8);
+    const conv = first.conv;
+    if (conv !== null && conv !== "0" && conv !== "") return `#${conv}`;
+    return first.real_model_id;
+  }
   if (mode === "real_model") return rows[0]?.real_model_id ?? "—";
   if (mode === "logical_model") return rows[0]?.logical_model || DIRECT_LABEL;
   const conv = rows[0]?.conv;
@@ -242,12 +280,16 @@ export function groupRecentRequests(rows: RecentRequest[], mode: RecentGroupMode
 
 /** 组排序：有失败的置顶（组内仍按时间倒序）；其余按最近活动；conv 模式无对话组垫底。 */
 export function sortRecentGroups(groups: RecentGroup[]): RecentGroup[] {
-  const noConv = groups.filter((g) => g.id.startsWith("rm:"));
-  const conv = groups.filter((g) => !g.id.startsWith("rm:"));
+  // bill 压缩单独一组、**永远垫底**（2026-12-11 用户「bill 的压缩单独一组」）：
+  // 它是后台噪声 —— 一次对话能触发几十次摘要，混在真会话中间会把它们全挤下去。
+  const bill = groups.filter((g) => g.id === "bill");
+  const others = groups.filter((g) => g.id !== "bill");
+  const noConv = others.filter((g) => g.id.startsWith("rm:"));
+  const conv = others.filter((g) => !g.id.startsWith("rm:"));
   const pinned = conv.filter((g) => g.hasFail);
   const rest = conv.filter((g) => !g.hasFail);
   const byActivity = (a: RecentGroup, b: RecentGroup): number => a.finishedSago - b.finishedSago;
-  return [...pinned.sort(byActivity), ...rest.sort(byActivity), ...noConv.sort(byActivity)];
+  return [...pinned.sort(byActivity), ...rest.sort(byActivity), ...noConv.sort(byActivity), ...bill];
 }
 
 /**
@@ -256,6 +298,8 @@ export function sortRecentGroups(groups: RecentGroup[]): RecentGroup[] {
  */
 export interface InflightRow {
   key: string;
+  /** DSH 会话 id（在途行也可查标题；空 = 客户端没给）。 */
+  sessionId: string | null;
   time: string;
   logicalModel: string;
   realModel: string;
@@ -268,6 +312,7 @@ export interface InflightRow {
 export function inflightRows(leases: InflightLease[] | undefined): InflightRow[] {
   return (leases ?? []).map((l) => ({
     key: `lease:${l.seq}:${l.endpoint_id}`,
+    sessionId: l.session_id ?? null,
     time: `${Math.round(l.elapsed_s)}s`,
     logicalModel: l.logical_model || DIRECT_LABEL,
     realModel: l.real_model_id,

@@ -26,9 +26,13 @@ import type {
 import { fmtCount, fmtDuration } from "../format";
 import {
   DIRECT_LABEL,
+  EXPANDED_GROUPS_KEY,
+  groupRecentRequests,
   inflightRows,
+  isBillCompaction,
+  parseExpandedGroups,
   sessionLabel,
-  sourceLabel,
+  sortRecentGroups,
 } from "../recent-groups";
 
 /** 实时日志条数设置的兜底默认值(与后端 Router._recent_limit 默认一致)。 */
@@ -237,12 +241,41 @@ export default function OverviewPage(): React.JSX.Element {
     [load],
   );
 
-  /** 实时日志(用户 2026-12-11 定案:不做分组、不做筛选,按后端「最近结束」顺序平铺)。 */
+  /** 实时日志原始行(后端「最近结束」顺序)。 */
   const recentRows = React.useMemo<RecentRequest[]>(() => inflight?.recent ?? [], [inflight]);
+
+  /**
+   * 按**会话**分组(2026-12-11 用户定案「按会话分组折叠,bill 的压缩单独一组」)。
+   *
+   * ⚠️ 在途请求**不参与分组**(用户同日追加「在途请求不合进分组,摊开显示」)——
+   * 它们固定平铺在表格顶部;分组只作用于已结束的行。
+   *
+   * 折叠态 = `EXPANDED_GROUPS_KEY` 里的集合(存**展开**的组 id,默认空 = 全折叠)。
+   */
+  const [expanded, setExpanded] = React.useState<Set<string>>(() =>
+    parseExpandedGroups(typeof localStorage === "undefined" ? null : localStorage.getItem(EXPANDED_GROUPS_KEY)),
+  );
+  const toggleGroup = React.useCallback((id: string) => {
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      try {
+        localStorage.setItem(EXPANDED_GROUPS_KEY, JSON.stringify([...next]));
+      } catch {
+        /* 隐私模式下写不了,折叠态退化成仅本次会话有效 */
+      }
+      return next;
+    });
+  }, []);
+
+  const recentGroups = React.useMemo(
+    () => sortRecentGroups(groupRecentRequests(recentRows, "session")),
+    [recentRows],
+  );
 
   /** 单条请求行:9 列 <td>,列宽由 table-layout:fixed 的 colgroup 统一决定。 */
   const renderRecentRow = (r: RecentRequest): React.JSX.Element => {
-    const src = sourceLabel(r);
     return (
       <tr key={`req:${r.seq}:${r.endpoint_id}`} className={`ov-logDetail${!r.ok ? " fail" : ""}`}>
         <td className="ov-num ov-dim" title="距结束时间">
@@ -252,10 +285,6 @@ export default function OverviewPage(): React.JSX.Element {
           {r.logical_model || DIRECT_LABEL}
         </td>
         <td><RealModelCell id={r.real_model_id} /></td>
-        <td className={`ov-logSource${src.heuristic ? " heuristic" : ""}`} title={src.heuristic ? "按文本特征识别" : src.text}>
-          {src.text}
-          {src.heuristic ? "?" : ""}
-        </td>
         <td className="ov-mono ov-dim" title={sessionLabel(r)}>{sessionLabel(r)}</td>
         <td className="ov-logStatus">
           {/* 用户 2026-12-11 定案:表格里**不显示**错误文本,只留状态码徽标。
@@ -282,8 +311,9 @@ export default function OverviewPage(): React.JSX.Element {
         </td>
         <td className="ov-num">{fmtMs(r.latency_ms)}</td>
         <td className="ov-num" title="TTFT 首字延迟（首块口径）">{fmtMs(r.ttft_ms)}</td>
-        <td className="ov-num ov-dim">
-          {fmtCount(r.prompt_tokens)} / {fmtCount(r.completion_tokens)}
+        <td className="ov-num ov-dim" title="生成阶段输出速率 tok/s">{fmtTps(r.tps)}</td>
+        <td className="ov-num ov-dim" title="输入(含缓存) / 输出 / 缓存命中">
+          {fmtCount(r.prompt_tokens)} / {fmtCount(r.completion_tokens)} / {fmtCount(r.cached_tokens)}
         </td>
       </tr>
     );
@@ -451,11 +481,11 @@ export default function OverviewPage(): React.JSX.Element {
                   <col className="c-time" />
                   <col className="c-lm" />
                   <col className="c-real" />
-                  <col className="c-source" />
                   <col className="c-session" />
                   <col className="c-status" />
                   <col className="c-lat" />
                   <col className="c-ttft" />
+                  <col className="c-tps" />
                   <col className="c-tokens" />
                 </colgroup>
                 <thead>
@@ -463,12 +493,12 @@ export default function OverviewPage(): React.JSX.Element {
                     <th>时间</th>
                     <th>逻辑模型</th>
                     <th>供应商/真实模型</th>
-                    <th>来源</th>
                     <th>会话</th>
                     <th>状态</th>
                     <th>延迟</th>
                     <th>TTFT</th>
-                    <th>prompt/completion</th>
+                    <th title="输出速率(生成阶段 tok/s)">TPS</th>
+                    <th title="输入(含缓存) / 输出 / 缓存">token 入/出/缓存</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -478,20 +508,44 @@ export default function OverviewPage(): React.JSX.Element {
                       <td className="ov-num ov-dim">{l.time}</td>
                       <td className={`ov-mono ov-logLm${l.logicalModel === DIRECT_LABEL ? " direct" : ""}`}>{l.logicalModel}</td>
                       <td><RealModelCell id={l.realModel} /></td>
-                      <td className="ov-dim">—</td>
                       <td className="ov-mono ov-dim">{l.session}</td>
                       <td><span className="ov-badge live">进行中{l.stream ? " · 流式" : ""}</span></td>
                       <td className="ov-dim">—</td>
                       <td className="ov-dim">—</td>
                       <td className="ov-dim">—</td>
+                      <td className="ov-dim">—</td>
                     </tr>
                   ))}
-                  {recentRows.length === 0 && inflightRowList.length === 0 ? (
+                  {recentGroups.length === 0 && inflightRowList.length === 0 ? (
                     <tr>
                       <td className="ov-logEmpty" colSpan={9}>暂无请求</td>
                     </tr>
                   ) : null}
-                  {recentRows.map((r) => renderRecentRow(r))}
+                  {/* 已结束的行按**会话**折叠(默认全折叠);在途行不参与分组,固定在顶部。 */}
+                  {recentGroups.map((g) => {
+                    const open = expanded.has(g.id);
+                    const isBill = g.id === "bill";
+                    return (
+                      <React.Fragment key={`grp:${g.id}`}>
+                        <tr
+                          className={`ov-logGroup${g.hasFail ? " fail" : ""}${isBill ? " bill" : ""}`}
+                          onClick={() => toggleGroup(g.id)}
+                          title={open ? "点击折叠" : "点击展开"}
+                        >
+                          <td colSpan={9}>
+                            <span className="ov-logGroupCaret">{open ? "▾" : "▸"}</span>
+                            <span className="ov-logGroupName">{g.label}</span>
+                            <span className="ov-logGroupMeta">
+                              {g.rows.length} 条
+                              {g.failCount > 0 ? ` · 失败 ${g.failCount}` : ""}
+                              {` · 最后 ${g.finishedSago}s 前`}
+                            </span>
+                          </td>
+                        </tr>
+                        {open ? g.rows.map((r) => renderRecentRow(r)) : null}
+                      </React.Fragment>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

@@ -55,6 +55,12 @@ export interface GatewayStatus {
 export interface InflightLease {
   seq: number;
   conv: string | null;
+  /**
+   * DSH 会话 id（2026-12-11）：`conv` 只是启动后自增的序号、重启归零，
+   * 真正能跨重启标识一个会话的只有它。用来按会话分组 + 查会话标题。
+   * null = 客户端没给（直连/探针）。
+   */
+  session_id: string | null;
   real_model_id: string;
   logical_model: string | null;
   endpoint_id: string;
@@ -65,6 +71,8 @@ export interface InflightLease {
 export interface RecentRequest {
   seq: number;
   conv: string | null;
+  /** DSH 会话 id（2026-12-11）：分组与查标题都靠它；null = 客户端没给。 */
+  session_id: string | null;
   real_model_id: string;
   logical_model: string | null;
   endpoint_id: string;
