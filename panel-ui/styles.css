@@ -1236,13 +1236,23 @@ body {
   color: var(--bad);
 }
 
-/* ── 实时日志表格(用户 2026-12-10「推翻重做」定案,2026-12-11 精简列)────
-   统一 11 列 grid:表头 / 组头 / 明细 / 在途共用 .ov-logRow 一份列定义,
-   右边缘逐列对齐;容器 overflow-x:auto,窄屏横向滚动而不是压缩列宽。
-   2026-12-11 删「首字节 / 派单 / 条数」三列:首字节与 TTFT 同口径重复、
-   条数组头已有「N 条」、派单是调试信息用户不看。 */
-.ov-logTable {
-  overflow-x: auto;
+/* ── 实时日志表格(用户 2026-12-10「推翻重做」,2026-12-11 二次定案:平铺 + 无滚动)────
+   用户 2026-12-11 定案:移除分组与筛选,只留一张平表;移除横向滚动。
+   统一 9 列 grid:表头 / 明细 / 在途共用 .ov-logRow 一份列定义,按比例铺满容器。
+   列数演进:14 → 11(删首字节/派单/条数) → 9(再删缓存/tok/s,挪进 title)。 */
+/* 平铺列表(无分组):行之间用细分隔线,悬停整行淡高亮,长列表可读性更好。 */
+.ov-logFlat {
+  display: block;
+}
+.ov-logFlat .ov-logRow + .ov-logRow,
+.ov-logInflight + .ov-logFlat .ov-logRow {
+  border-top: 1px solid var(--border-soft, rgba(128, 128, 128, 0.16));
+}
+.ov-logDetail:hover {
+  background: var(--surface-hover);
+}.ov-logTable {
+  /* 用户 2026-12-11 定案「移除滚动」:9 列按比例铺满容器,不再横向滚动。 */
+  overflow-x: visible;
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--bg);
@@ -1250,22 +1260,21 @@ body {
 /* 列定义只写这一处:组头行与请求行复用,保证列宽完全对齐。 */
 .ov-logRow {
   display: grid;
+  /* 9 列按比例铺满(用户 2026-12-11:移除滚动,列宽随容器伸缩)。
+     比例按内容宽度估:时间/来源/延迟/TTFT 窄,模型与状态宽。 */
   grid-template-columns:
-    11ch  /* 时间 */
-    16ch  /* 逻辑模型 */
-    24ch  /* 供应商/真实模型 */
-    12ch  /* 来源 */
-    14ch  /* 会话 */
-    24ch  /* 状态(OK×n / FAIL×n + 错误) */
-    12ch  /* 延迟 */
-    12ch  /* TTFT */
-    20ch  /* prompt/completion */
-    10ch  /* 缓存命中 */
-    12ch; /* tok/s */
+    minmax(70px, 0.9fr)   /* 时间 */
+    minmax(90px, 1.1fr)   /* 逻辑模型 */
+    minmax(150px, 2fr)    /* 供应商/真实模型 */
+    minmax(64px, 0.8fr)   /* 来源 */
+    minmax(70px, 0.9fr)   /* 会话 */
+    minmax(150px, 2fr)    /* 状态 */
+    minmax(64px, 0.8fr)   /* 延迟 */
+    minmax(64px, 0.8fr)   /* TTFT */
+    minmax(110px, 1.2fr); /* prompt/completion */
   column-gap: 8px;
   align-items: center;
   padding: 4px 10px;
-  min-width: max-content;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 11px;
   white-space: nowrap;
@@ -1433,9 +1442,20 @@ body {
 .ov-seg button:hover {
   background: var(--surface-deep);
 }
+/* 当前生效档(用户 2026-12-11「提高对比度：只靠按钮高亮表示状态」)。
+   之前用 --surface-hover 跟 hover 几乎同色,等于没高亮;改成主色底 + 白字,
+   并加一圈同色描边,在浅色/深色主题下都能一眼分辨。 */
 .ov-seg button.on,
 .ov-seg button.on:hover {
-  background: var(--surface-hover);
+  background: var(--accent, #2563eb);
+  color: #fff;
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px var(--accent, #2563eb);
+}
+.ov-seg button.on:disabled {
+  /* 生效档按钮被禁用时(点自己不会重复触发)仍要保持高亮可辨识。 */
+  opacity: 1;
+  cursor: default;
 }
 .ov-modelQuery {
   max-width: 220px;
