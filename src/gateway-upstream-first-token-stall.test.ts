@@ -13,7 +13,7 @@ import { chainItemFrom, type ChainItem } from "@as-one/core/src/router/types.js"
 import { InMemoryRouterDeps, Router, seededRandom } from "@as-one/core/src/router/router.js";
 import { Scheduler } from "@as-one/core/src/scheduler/engine.js";
 import { CredentialVault } from "@as-one/core/src/config/credentials.js";
-import { buildResolveUpstream, type UpstreamRuntime } from "./gateway-upstream.js";
+import { buildResolveUpstream, firstTokenGateApplies, type UpstreamRuntime } from "./gateway-upstream.js";
 
 /** 假凭据后端:内存表。 */
 function memoryVault(): CredentialVault {
@@ -233,5 +233,21 @@ describe("fast.first_token_timeout_ms 首字停滞跳号(2026-12-10)", () => {
     }
     expect(got.join("")).toBe("hi");
     vi.unstubAllGlobals();
+  });
+});
+
+describe("首字停滞闸不适用于 sensenova(用户 2026-12-11)", () => {
+  // 用户原话:「sensenova专属:可恢复错误都一直在内部重试」。
+  // 连接器内部对 429 做同号硬等(5s→10s),等待期没有字节流动;若被首字闸
+  // 按 15s 掐断,恢复路径就废了 —— 实测 11:34 那批 429 全在 ~15.7s 被中断,
+  // 用户看到的是「额度耗尽」而不是「等一会儿就好」。
+  it("sensenova 端点不挂闸 —— 恢复交给连接器内部重试", () => {
+    expect(firstTokenGateApplies("sensenova")).toBe(false);
+  });
+
+  it("其余协议照旧挂闸(慢端点仍要被跳过)", () => {
+    for (const p of ["openai", "codearts", "qoder", "workbuddy", "anthropic"]) {
+      expect(firstTokenGateApplies(p)).toBe(true);
+    }
   });
 });

@@ -425,6 +425,18 @@ function wireProtocolOf(protocol: string): string {
 }
 
 /** 工厂:gateway 每次调用(每个请求)都会调 resolveUpstream(model)。 */
+/**
+ * 首字停滞闸是否适用于该端点（用户 2026-12-11 定案：「sensenova专属：可恢复错误
+ * 都一直在内部重试」）。
+ *
+ * sensenova 连接器在内部对 429 等可恢复错误做**同号硬等重试**（5s→10s 递增），
+ * 等待期没有任何字节流动。若把这段等待当「首字停滞」掐断，等于废掉它唯一的
+ * 恢复路径 —— 实测 11:34 那批 429 全在 ~15.7s（= 闸的 15000ms + 开销）被中断，
+ * 用户看到的反而是「额度耗尽」。所以 sensenova 端点不挂首字闸，恢复交给连接器。
+ */
+export function firstTokenGateApplies(protocol: string): boolean {
+  return protocol !== "sensenova";
+}
 export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) => Upstream | undefined {
   const { scheduler, router, vault } = runtime;
 
@@ -942,6 +954,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             // 同理每请求最多因停滞跳过 1 次,避免多档连环掐断把总耗时叠成必然超时。
             const canFallback =
               attempt < maxAttempts &&
+              firstTokenGateApplies(item.endpoint.protocol) &&
               routerChain.some(
                 (it) => !tried.has(it.endpoint.endpointId) && !preemptedEndpoints.has(it.endpoint.endpointId),
               );
