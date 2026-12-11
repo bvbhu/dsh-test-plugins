@@ -258,28 +258,27 @@ export default function OverviewPage(): React.JSX.Element {
         </td>
         <td className="ov-mono ov-dim" title={sessionLabel(r)}>{sessionLabel(r)}</td>
         <td className="ov-logStatus">
+          {/* 用户 2026-12-11 定案:表格里**不显示**错误文本,只留状态码徽标。
+              徽标本身就是复制按钮(点击复制完整报错),完整错误串只在 title 里悬浮可见。
+              这样状态列宽度恒等于 colgroup 决定的 18%,任何长错误都撑不宽表格。 */}
           {!r.ok && r.error ? (
-            <>
-              {/* 只显示 14 字 + 省略号:完整错误串放进 title 与复制按钮,
-                  避免长错误把状态列撑开、进而挤压别的列(用户 2026-12-11)。 */}
-              <span className="ov-errText" title={r.error}>{truncate(r.error, 14)}</span>
-              <button
-                type="button"
-                className="ov-copyBtn"
-                title={`复制完整错误信息\n${r.error}`}
-                onClick={() => copyError(`${r.seq}:${r.endpoint_id}`, r.error ?? "")}
-              >
-                {copiedKey === `${r.seq}:${r.endpoint_id}`
-                  ? "已复制"
-                  : copiedKey === `${r.seq}:${r.endpoint_id}:fail`
-                    ? "失败"
-                    : "复制"}
-              </button>
-            </>
-          ) : null}
-          <span className={`ov-badge${r.ok ? " ok" : " bad"}`} title={r.error ?? undefined}>
-            {r.ok ? r.status || "OK" : r.status || "失败"}
-          </span>
+            <button
+              type="button"
+              className="ov-badge bad ov-copyBtn"
+              title={`${r.error}\n\n(点击复制完整错误)`}
+              onClick={() => copyError(`${r.seq}:${r.endpoint_id}`, r.error ?? "")}
+            >
+              {copiedKey === `${r.seq}:${r.endpoint_id}`
+                ? "已复制"
+                : copiedKey === `${r.seq}:${r.endpoint_id}:fail`
+                  ? "复制失败"
+                  : r.status || "失败"}
+            </button>
+          ) : (
+            <span className={`ov-badge${r.ok ? " ok" : " bad"}`} title={r.error ?? undefined}>
+              {r.ok ? r.status || "OK" : r.status || "失败"}
+            </span>
+          )}
         </td>
         <td className="ov-num">{fmtMs(r.latency_ms)}</td>
         <td className="ov-num" title="TTFT 首字延迟（首块口径）">{fmtMs(r.ttft_ms)}</td>

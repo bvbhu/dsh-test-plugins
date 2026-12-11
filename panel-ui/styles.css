@@ -1318,28 +1318,20 @@ body {
   min-width: 0;
 }
 /* 错误一键复制(用户 2026-12-11:长错误串不该撑宽表格,只给短截断 + 复制)。 */
+/* 失败徽标本身就是复制按钮(用户 2026-12-11:点击状态码复制报错,表格里不显示错误文本)。 */
 .ov-logTbl .ov-copyBtn {
-  flex: 0 0 auto;
-  padding: 0 4px;
+  /* 关键:清掉浏览器给 <button> 的默认外观,让它长得跟 .ov-badge 一模一样 ——
+     否则 1px 边框/内边距会和旁边的正常徽标差几个像素,看起来又是「没对齐」。 */
+  border: 0;
+  margin: 0;
+  font: inherit;
   font-size: 10px;
   line-height: 1.5;
-  color: var(--text-soft);
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 3px;
   cursor: pointer;
 }
 .ov-logTbl .ov-copyBtn:hover {
-  color: var(--text);
-  background: var(--surface-hover);
-}
-.ov-logStatus .ov-errText {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 10px;
-  color: var(--bad);
+  /* 悬停加下划线,提示「这玩意儿可以点」而不改变尺寸。 */
+  text-decoration: underline;
 }
 /* 空态行占满整表。 */
 .ov-logEmpty {
@@ -1474,11 +1466,6 @@ body {
 .ov-badge.bad {
   color: var(--bad);
   background: var(--surface-bad);
-}
-.ov-errText {
-  color: var(--text-soft);
-  font-size: 10px;
-  margin-left: 4px;
 }
 
 /* ===========================================================================

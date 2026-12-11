@@ -1100,9 +1100,11 @@ describe("设置页长标签卡片布局类", () => {
     // 旧 grid 实现必须彻底清掉，否则两套样式互相打架、谁后加载谁生效。
     expect(css).not.toContain(".ov-logFlat {");
     expect(css).not.toContain(".ov-logInflight {");
-    // 错误串不再撑宽表格：短截断 + 复制按钮（完整内容在 title 里）。
-    expect(overviewPageTs).toContain("truncate(r.error, 14)");
-    expect(overviewPageTs).toContain('className="ov-copyBtn"');
+    // 用户 2026-12-11 定案：表格里**不显示**错误文本（连截断的也不显示），
+    // 只留状态码徽标，徽标本身即复制按钮（点击复制、title 悬浮看完整错误）。
+    expect(overviewPageTs).not.toContain("truncate(r.error");
+    expect(overviewPageTs).not.toContain("ov-errText");
+    expect(overviewPageTs).toContain('className="ov-badge bad ov-copyBtn"');
     expect(overviewPageTs).toContain("async function copyText(");
     expect(css).toContain(".ov-logTbl .ov-copyBtn {");
   });
