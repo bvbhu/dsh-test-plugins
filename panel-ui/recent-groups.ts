@@ -137,8 +137,17 @@ export function sessionGroupKey(r: RecentRequest): string {
   if (conv !== null && conv !== "0" && conv !== "") return `conv:${conv}`;
   return `rm:${r.real_model_id}`;
 }
-/** 会话列文案：优先 conversation（DSH 会话名），其次 conv（#n），都没有 → —。 */
+/**
+ * 会话列文案（用户 2026-12-11 定案「会话列尝试识别会话标题」）：
+ *
+ * 优先级 = 会话标题 → `conversation`（来源字段）→ `#conv` → —。
+ *
+ * 标题来自 DSH 投影缓存（后端 `session-title.ts` 填 `session_title`）。
+ * 拿不到就退下一档 —— 这一列**只会显示得更具体，不会因此变空**。
+ */
 export function sessionLabel(r: RecentRequest): string {
+  const title = r.session_title;
+  if (typeof title === "string" && title !== "") return title;
   const o = originOf(r);
   if (o.conversation) return o.conversation;
   const conv = r.conv;
@@ -197,6 +206,9 @@ function groupLabel(mode: RecentGroupMode, rows: RecentRequest[]): string {
     const first = rows[0];
     if (first === undefined) return "—";
     if (isBillCompaction(first)) return "bill 压缩";
+    // 有标题用标题(用户要的「识别会话标题」);没标题才退成 id 前 8 位。
+    const title = first.session_title;
+    if (typeof title === "string" && title !== "") return title;
     const sid = first.session_id;
     if (typeof sid === "string" && sid !== "") return sid.slice(0, 8);
     const conv = first.conv;

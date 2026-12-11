@@ -26,6 +26,7 @@ import { fileURLToPath } from "node:url";
 import { buildSigninAccounts, parseSigninLtuids } from "./bot-signin-accounts.js";
 import { deleteSigninAccount, listSigninCandidates } from "./signin-candidates.js";
 import { readChimeAsset } from "./chime-asset.js";
+import { sessionTitlesOf } from "./session-title.js";
 import { mdFontStatus, normalizeFontSettingValue } from "./md-font.js";
 
 import {
@@ -377,8 +378,8 @@ export function createOverviewDomain(ctx: PanelContext, deps: OverviewDomainDeps
     return Number.isFinite(n) ? Math.min(500, Math.max(1, Math.trunc(n))) : 50;
   };
 
-  const toRecentRequests = (limit: number): RecentRequest[] =>
-    ctx.ledger.recentRows(limit).map((r) => {
+  const toRecentRequests = (limit: number): RecentRequest[] => {
+    const rows = ctx.ledger.recentRows(limit).map((r): RecentRequest => {
       // 输出速率 tok/s(recentRows 无 tps 字段,按引擎同款算法现算)。
       // ⚠️ 必须走 core 的 `computeTps`:它会识别「非流式」与「伪流式」
       // 两种 tps 分母不成立的情况,退回端到端吞吐 —— 早先这里直接
@@ -422,8 +423,19 @@ export function createOverviewDomain(ctx: PanelContext, deps: OverviewDomainDeps
         cached_tokens: r.cachedTokens ?? null,
         tps,
         finished_s_ago: Math.round((monotonic() - r.finishedAt) * 10) / 10,
+        // 会话标题(2026-12-11 用户定案「会话列尝试识别会话标题」):
+        // 数据源是 DSH 投影缓存 `record.rows.title`(见 `session-title.ts`),
+        // 拿不到就是 null —— 前端退化成 session_id 短名,绝不因此少一行。
+        session_title: null,
       };
     });
+    // 标题批量补:同一次 getRuntime 只读一遍盘(内部按 mtime 缓存,5s 轮询不会抖)。
+    const titles = sessionTitlesOf(rows.map((r) => r.session_id));
+    for (const row of rows) {
+      if (row.session_id !== null) row.session_title = titles.get(row.session_id) ?? null;
+    }
+    return rows;
+  };
 
   /**
    * 时间范围 → [from, to]。
@@ -871,6 +883,7 @@ function validateSettingWrites(
           // 与 recent 同口径：在途行也要带 session_id，否则「运行中」与「已结束」
           // 两张表没法按同一个会话归到一起（2026-12-11）。
           session_id: l.sessionId === "" ? null : l.sessionId,
+          session_title: l.sessionId === "" ? null : (sessionTitlesOf([l.sessionId]).get(l.sessionId) ?? null),
           real_model_id: l.realModelId,
           logical_model: l.logicalModel || null,
           endpoint_id: l.endpointId,

@@ -61,6 +61,13 @@ export interface InflightLease {
    * null = 客户端没给（直连/探针）。
    */
   session_id: string | null;
+  /**
+   * 会话标题(DSH 投影缓存 `record.rows.title`,2026-12-11):日志分组标签用它。
+   *
+   * null = 读不到(文件还没写/被删/损坏)—— 前端退化成 session_id 短名,
+   * **不是错误**,不要为此报警或重试。
+   */
+  session_title: string | null;
   real_model_id: string;
   logical_model: string | null;
   endpoint_id: string;
@@ -73,6 +80,13 @@ export interface RecentRequest {
   conv: string | null;
   /** DSH 会话 id（2026-12-11）：分组与查标题都靠它；null = 客户端没给。 */
   session_id: string | null;
+  /**
+   * 会话标题(DSH 投影缓存 `record.rows.title`,2026-12-11):日志分组标签用它。
+   *
+   * null = 读不到(文件还没写/被删/损坏)—— 前端退化成 session_id 短名,
+   * **不是错误**,不要为此报警或重试。
+   */
+  session_title: string | null;
   real_model_id: string;
   logical_model: string | null;
   endpoint_id: string;

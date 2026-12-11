@@ -39,6 +39,7 @@ function req(over: Partial<RecentRequest> & { seq: number }): RecentRequest {
   return {
     conv: null,
     session_id: null,
+    session_title: null,
     real_model_id: "codearts/model-a",
     logical_model: null,
     endpoint_id: "ep1",
@@ -250,6 +251,7 @@ function lease(over: Partial<InflightLease> & { seq: number }): InflightLease {
   return {
     conv: null,
     session_id: null,
+    session_title: null,
     real_model_id: "codearts/a",
     logical_model: "auto",
     endpoint_id: "ep1",
