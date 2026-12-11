@@ -728,7 +728,10 @@ export function createModelsDomain(ctx: PanelContext, deps: ModelsDomainDeps): M
         // 一旦合并(旧实现 mergedChannelModels 渠道页口径),「获取可用模型」
         // 就把上游目录全部模型带进列表,保存时全部登记进 real_model
         // (症状:列表里只有一个模型,保存后 /v1/models 下出现所有模型)。
-        const rmap = realModelMapOf(ctx.registry, ctx.db, id);
+        // ⚠️ 第四参 `ctx.isChannelEnabled` 不可省：关闭渠道的模型不该出现在
+        // 供应商页的模型表里（2026-12-11 用户报「渠道子组件未开启，模型仍在
+        // 列表中」）。与 `panel.ts` 的 realModelMap 注入点同一口径。
+        const rmap = realModelMapOf(ctx.registry, ctx.db, id, ctx.isChannelEnabled);
         const models: CatalogModel[] = [...rmap.values()]
           .sort((a, b) => (a.model < b.model ? -1 : a.model > b.model ? 1 : 0))
           .map((mv) => ({

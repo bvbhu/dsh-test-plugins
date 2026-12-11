@@ -127,9 +127,15 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
       .filter((a) => ctx.accountOverlay.get(a.credentialRef) ?? a.enabled)
       .map((a) => ({ username: splitRef(a.credentialRef)[1], credentialRef: a.credentialRef }));
 
-  /** 真实模型视图(注册表为主,db.real_model 行作 overlay)。 */
+  /**
+   * 真实模型视图(注册表为主,db.real_model 行作 overlay)。
+   *
+   * ⚠️ 第四参 `isChannelEnabled` 不可省(2026-12-11 用户报「渠道子组件未开启,
+   * 模型仍在列表中」):db overlay 必须与注册表的渠道屏蔽同口径,否则关闭渠道
+   * 的模型会被 db 行原样加回来。
+   */
   const realModelMap = (pid?: string): Map<string, ModelView> =>
-    realModelMapOf(ctx.registry, ctx.db, pid);
+    realModelMapOf(ctx.registry, ctx.db, pid, ctx.isChannelEnabled);
 
   const modelViewOf = (provider: string, model: string): ModelView | undefined =>
     realModelMap(provider).get(`${provider}/${model}`);

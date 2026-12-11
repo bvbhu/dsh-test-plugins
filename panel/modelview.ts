@@ -97,14 +97,37 @@ export function serializeReasoningEfforts(
   return JSON.stringify(efforts);
 }
 
-/** 真实模型视图(注册表为主,db.real_model 行作 overlay)。 */
+/**
+ * 真实模型视图(注册表为主,db.real_model 行作 overlay)。
+ *
+ * ⚠️ **`channelEnabled` 必须传**(2026-12-11 用户报「渠道子组件未开启，模型仍在列表中」)。
+ *
+ * 根因:本函数合并两路数据,而这两路的渠道开关口径**曾经不一致** ——
+ * - `registry.listRealModels()` 已由 `maskedSnapshot()` 摘掉关闭渠道的行(✅);
+ * - `db.realModel.list()` 无条件把**全部**行覆盖回来(❌)。
+ *
+ * 于是 qoder 子组件关掉后,注册表摘了、db 又加回来,`getDeployments` /
+ * 逻辑模型档位 / `/v1/models` 全都还看得见它,`live` 也照算 `true`
+ * (端点由 `registry.listAccounts()` 推导,而账号本就不受渠道屏蔽)。
+ *
+ * 现在把判据**下沉到这里**,两路同源:关闭渠道的行连 overlay 都不参与。
+ * 不传 `channelEnabled` 时保持旧行为(老调用方/单测不受影响)。
+ */
 export function realModelMapOf(
   registry: ProviderRegistry,
   db: AsOneDatabase,
   pid?: string,
+  channelEnabled?: (provider: string) => boolean,
 ): Map<string, ModelView> {
   const out = new Map<string, ModelView>();
+  // ⚠️ 两路都要过同一道闸。只过滤 db overlay 是不够的 —— 注册表那一路
+  // 虽然**通常**已被 maskedSnapshot 摘过，但那是装配层的行为，面板不该依赖它：
+  // 一旦 maskedSnapshot 的判据漂了（或测试/旧宿主根本没做屏蔽），关闭渠道的
+  // 模型就会从这里漏出来。判据下沉到本函数，两路同源才可验证。
+  const allow = (provider: string): boolean =>
+    channelEnabled === undefined || channelEnabled(provider);
   for (const def of registry.listRealModels(pid)) {
+    if (!allow(def.provider)) continue;
     out.set(`${def.provider}/${def.model}`, {
       provider: def.provider,
       model: def.model,
@@ -122,6 +145,9 @@ export function realModelMapOf(
     });
   }
   for (const row of db.realModel.list().filter((r) => pid === undefined || r.provider === pid)) {
+    // ⚠️ 关闭渠道的行**不参与 overlay**(2026-12-11):否则注册表刚摘掉的行
+    // 会被这里原样加回来 —— 见函数头注释。
+    if (!allow(row.provider)) continue;
     const prev = out.get(`${row.provider}/${row.model}`);
     out.set(`${row.provider}/${row.model}`, {
       provider: row.provider,
