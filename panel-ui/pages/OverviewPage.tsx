@@ -360,12 +360,11 @@ export default function OverviewPage(): React.JSX.Element {
       {inflight ? (
         <>{/* ── 实时日志(已结束的请求,固定条数可配置,5s 刷新) ── */}
           <div className="ov-recentBlock">
+            {/* 条数上限放回标题行(用户 2026-12-11:回退到重做之前的样式 ——
+                之前被塞进独立控制区行,现在与「实时日志 N 条」同一行右对齐)。 */}
             <div className="ov-inflightHead">
               <h2>实时日志</h2>
               <span className="count">{inflight.recent?.length ?? 0} 条</span>
-            </div>
-            {/* 条数上限(用户 2026-12-11 定案:移除分组与筛选,只留这一个输入)。 */}
-            <div className="ov-recentTools">
               <label
                 className="ov-recentLimit"
                 title="实时日志最多显示几条;同时决定后端保留区容量(ui.recent_limit)"

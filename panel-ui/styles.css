@@ -1385,36 +1385,6 @@ body {
   color: var(--bad);
   font-size: 11px;
 }
-/* 实时日志控制区(用户 2026-12-11 定案:9 chip 改两行,不再挤一行)。
- * 第一行:分组模式 + 搜索 + 条数上限;第二行:状态过滤 + 来源过滤。
- * 窄屏自动换行成多行(flex-wrap),不压缩 chip 文字。 */
-.ov-recentTools {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin: 0 0 6px;
-}
-/* 一行内的单元:组前小标签 + 分段控件;组之间 16px。 */
-.ov-toolsRow {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  flex-wrap: wrap;
-}
-/* 组前小标签(灰字):说明这组 chip 的含义,纯说明不参与交互。 */
-.ov-toolsLabel {
-  color: var(--dim);
-  font-size: 12px;
-  white-space: nowrap;
-}
-/* chip 之间 6px(只在控制区内;TTFT 开关那组不受影响)。 */
-.ov-recentTools .ov-seg {
-  gap: 6px;
-}
-/* 第一行:搜索框 + 条数上限推到右侧。 */
-.ov-toolsRow .ov-modelQuery {
-  margin-left: auto;
-}
 /* 分段控件:与用量页 .usage-seg 同形态,独立类名避免跨页耦合。 */
 .ov-seg {
   display: inline-flex;
