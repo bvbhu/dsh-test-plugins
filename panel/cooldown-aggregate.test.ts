@@ -245,3 +245,75 @@ describe("顶部统计冷却:同口径", () => {
     expect(status.cooldown_count).toBe(1);
   });
 });
+
+/**
+ * 2026-12-12 修：头部「可用/冷却」的分母必须与模型总览页同源 = **有密钥**的凭据。
+ *
+ * 旧实现用 `registry.listAccounts()`（该 provider 的全部凭据行）当分母，
+ * 于是只要有一个「没填密钥」的座位，`cooling < accounts.length` 就永远成立，
+ * 这一行永远算「可用」—— 演示实例上头部报「冷却 0」、模型页却有 2 行在冷却。
+ */
+describe("顶部统计：分母只算有密钥的端点（2026-12-12）", () => {
+  /** 三个座位，其中一个没有密钥（hasKey=false）。 */
+  const mixed = () =>
+    ctxWith({
+      provider: "qoder",
+      model: "Qwen3.8-Flash",
+      endpoints: [
+        { username: "158", cooldownS: 60 },
+        { username: "167", cooldownS: 60 },
+        { username: "blank" }, // 没密钥
+      ],
+    });
+
+  it("有密钥的端点全冷却 + 存在没密钥的座位 → 仍算冷却（旧实现会错报可用）", async () => {
+    const ctx = mixed();
+    const ov = createOverviewDomain(ctx, {
+      realModelMap: realModelMapOf("qoder", "Qwen3.8-Flash"),
+      accountsWithKeySync: (pid: string) =>
+        ["158", "167"]
+          .filter(() => pid === "qoder")
+          .map((u) => ({ username: u, hasKey: true }))
+          .concat([{ username: "blank", hasKey: false }]),
+    });
+    const status = await ov.methods.getStatus();
+    expect(status.cooldown_count).toBe(1);
+    expect(status.healthy_count).toBe(0);
+  });
+
+  it("没密钥的座位不得把分母撑大：部分冷却时仍算可用", async () => {
+    const ctx = ctxWith({
+      provider: "qoder",
+      model: "Qwen3.8-Flash",
+      endpoints: [
+        { username: "158", cooldownS: 60 },
+        { username: "167", cooldownS: 0 },
+        { username: "blank" },
+      ],
+    });
+    const ov = createOverviewDomain(ctx, {
+      realModelMap: realModelMapOf("qoder", "Qwen3.8-Flash"),
+      accountsWithKeySync: () => [
+        { username: "158", hasKey: true },
+        { username: "167", hasKey: true },
+        { username: "blank", hasKey: false },
+      ],
+    });
+    const status = await ov.methods.getStatus();
+    expect(status.cooldown_count).toBe(0);
+  });
+
+  it("缺注入 accountsWithKeySync（老宿主/旧单测）→ 回退 registry 全量，行为不变", async () => {
+    const ctx = ctxWith({
+      provider: "qoder",
+      model: "Qwen3.8-Flash",
+      endpoints: [
+        { username: "158", cooldownS: 60 },
+        { username: "167", cooldownS: 60 },
+      ],
+    });
+    const ov = createOverviewDomain(ctx, { realModelMap: realModelMapOf("qoder", "Qwen3.8-Flash") });
+    const status = await ov.methods.getStatus();
+    expect(status.cooldown_count).toBe(1);
+  });
+});

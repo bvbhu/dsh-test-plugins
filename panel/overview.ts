@@ -128,6 +128,17 @@ function readSigninLtuidsFromFile(yunzaiDir: string): string[] | null {
 export interface OverviewDomainDeps {
   /** 注册表投影(provider → Map<"provider/model", ModelView>),两处用到。 */
   realModelMap: (pid?: string) => Map<string, ModelView>;
+  /**
+   * 某 provider 的账户 + **密钥在场**(同步版,渠道域产物)。
+   *
+   * 只给 `getStatus` 的冷却分母用(2026-12-12):头部统计必须与模型总览页
+   * 同源,而模型页的分母是「有密钥的凭据」。旧实现用 `registry.listAccounts`
+   * (全部凭据行)当分母,被没密钥的座位撑大后导致两边口径不一致。
+   *
+   * 缺省(老宿主/部分单测没注入)时退化为 `ctx.registry.listAccounts`,
+   * 即回到修改前的行为 —— 不能让缺注入把「冷却」永久算成 0。
+   */
+  accountsWithKeySync?: (pid: string) => Array<{ username: string; hasKey: boolean }>;
 }
 
 /** 领域产物:15 个总览/设置面板方法。 */
@@ -818,22 +829,40 @@ function validateSettingWrites(
        * 与 models.ts 的模型总览行同口径：**所有端点都在冷却**才算这一行冷却；
        * 只要还有一枚端点能走，调度器就会挑它，面板不该报整行不可用。
        * 端点粒度含凭据（endpointIdOf 带 username），与调度器过滤口径一致。
+       *
+       * ⚠️ 2026-12-12 修口径不一致（用户「头部可用/冷却核对」）：旧实现的分母是
+       * `ctx.registry.listAccounts(provider)` = 该 provider 名下的**全部**凭据行，
+       * 而模型总览页（`models.ts`）的分母是 `withKey.filter(a => a.hasKey)` =
+       * **有密钥的**凭据。两者不同 → 演示实例上头部报「冷却 0」、模型页却有 2 行
+       * 在冷却：因为 `cooling < accounts.length` 被「没密钥的座位」永久撑成真。
+       *
+       * 现在两处同源：分母只算**有密钥**的端点（没密钥的凭据永远不产生端点记录，
+       * 计入分母会让「全部冷却」永不成立 —— 见 models.ts 同款注释）。
+       * 一个 provider 一枚有密钥凭据都没有时，这一模型无从判断，按「不算冷却」处理
+       * （与 models.ts 的 `keyedAccounts.length > 0` 守卫一致）。
        */
       const coolingOf = (realModelKeys: string[]): boolean => {
         for (const rmk of realModelKeys) {
           const slash = rmk.indexOf("/");
           const provider = rmk.slice(0, slash);
           const model = rmk.slice(slash + 1);
-          const accounts = ctx.registry.listAccounts(provider);
-          if (accounts.length === 0) continue; // 无端点 → 不算冷却（由「无凭据」另判）
+          // 只取有密钥的凭据（与模型页同源；`accountsWithKeySync` 是渠道域产物）。
+          const keyed = (deps.accountsWithKeySync !== undefined
+            ? deps.accountsWithKeySync(provider)
+            : ctx.registry.listAccounts(provider).map((acc) => ({
+                username: splitRef(acc.credentialRef)[1],
+                hasKey: true,
+              }))
+          ).filter((a) => a.hasKey);
+          if (keyed.length === 0) continue; // 无有密钥端点 → 不算冷却（由「缺配置」另判）
           let cooling = 0;
-          for (const acc of accounts) {
-            const id = endpointIdOf(provider, model, splitRef(acc.credentialRef)[1]);
+          for (const acc of keyed) {
+            const id = endpointIdOf(provider, model, acc.username);
             const rec = ctx.health.get(id);
             if (rec.cooldownUntil > 0 && rec.cooldownUntil > nowS) cooling += 1;
           }
           // 该模型还有可用端点 → 这一行不算冷却
-          if (cooling < accounts.length) return false;
+          if (cooling < keyed.length) return false;
         }
         // 所有成员的所有端点都在冷却（且至少有一个端点）→ 这一行冷却
         return realModelKeys.length > 0;

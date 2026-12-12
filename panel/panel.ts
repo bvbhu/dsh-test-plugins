@@ -293,7 +293,10 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
     syncSensenovaPool: deps.syncSensenovaPool,
   });
 
-  const od = createOverviewDomain(ctx, { realModelMap });
+  // ⚠️ `accountsWithKeySync` 必须传(2026-12-12):头部「可用/冷却」的分母要与
+  // 模型总览页同源 = **有密钥**的凭据。不传会退回 registry 全量凭据行,
+  // 被没密钥的座位撑大后头部会永远报「冷却 0」。
+  const od = createOverviewDomain(ctx, { realModelMap, accountsWithKeySync: chd.accountsWithKeySync });
 
   // Qoder 域(第七刀):独立管理页的数据面。账号池真源是 vault;账号启停与
   // 模型勾选都进 setting 表(account.enabled / qoder.models),内存只是缓存。
