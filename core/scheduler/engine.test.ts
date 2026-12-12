@@ -1575,3 +1575,87 @@ describe("直连抢占(direct preemption)", () => {
   });
 });
 });
+
+/**
+ * 额度耗尽**直接禁用**(用户 2026-12-12 定案:「直接设为禁用」)。
+ *
+ * 真实故障:codearts 积分耗尽(`remaining = 0`,上游恒回 400 `TM.00001050`),
+ * 但它仍然留在调度链上 —— 每轮换档都会真的打一次,拿回注定失败的 400。
+ * 到期排序只决定「谁先」,不决定「谁能不能用」,所以必须在 `chain()` 里剔除。
+ */
+describe("Scheduler.额度耗尽禁用", () => {
+  /** 两个渠道,到期顺序让 codearts 排在 trae 之前(模拟真实情形)。 */
+  const seed = (repo: InMemoryRepo): void => {
+    repo.setLogicalModel("ex", { members: [["codearts", "ca"], ["trae", "tr"]] });
+    repo.setChain("ex", [
+      endpointRow("codearts", "ca", SEAT["codearts"]!),
+      endpointRow("trae", "tr", SEAT["trae"]!),
+    ]);
+    // codearts 到期更早 → 正常情况下它排第一
+    repo.setQuota("codearts", { expires_at: expiryEpoch("2026-12-17")!, remaining: 100 });
+    repo.setQuota("trae", { expires_at: expiryEpoch("2026-12-21")!, remaining: 100 });
+  };
+
+  it("remaining = 0 → 该端点被整条剔除(不是排到末尾)", () => {
+    const repo = new InMemoryRepo();
+    seed(repo);
+    const sched = new Scheduler(repo);
+    // 先确认它本来在链上(否则下面的断言可能因为别的原因为空)
+    expect(sched.chain("ex", { now: at(23, 0) }).map((c) => c.endpoint.realModelKey)).toEqual([
+      "codearts/ca",
+      "trae/tr",
+    ]);
+    // 积分耗尽
+    repo.setQuota("codearts", { expires_at: expiryEpoch("2026-12-17")!, remaining: 0 });
+    sched.invalidate();
+    const chain = sched.chain("ex", { now: at(23, 0) }).map((c) => c.endpoint.realModelKey);
+    expect(chain).toEqual(["trae/tr"]);
+    // ⚠️ 关键:是**不在链上**,不是「在链上但排最后」——
+    // 排最后仍会被换档打到,那正是要吃 400 的那一次。
+    expect(chain).not.toContain("codearts/ca");
+  });
+
+  it("remaining 为负数(上游超额)同样剔除", () => {
+    const repo = new InMemoryRepo();
+    seed(repo);
+    const sched = new Scheduler(repo);
+    repo.setQuota("codearts", { expires_at: expiryEpoch("2026-12-17")!, remaining: -5 });
+    sched.invalidate();
+    expect(sched.chain("ex", { now: at(23, 0) }).map((c) => c.endpoint.realModelKey)).toEqual([
+      "trae/tr",
+    ]);
+  });
+
+  it("remaining = null(未知)**不**剔除 —— 没有数据 ≠ 0", () => {
+    const repo = new InMemoryRepo();
+    seed(repo);
+    const sched = new Scheduler(repo);
+    // 只给到期、不给余量:余量未知,必须照常参与(否则一次探针失败就锁死渠道)
+    repo.setQuota("codearts", { expires_at: expiryEpoch("2026-12-17")! });
+    sched.invalidate();
+    expect(sched.chain("ex", { now: at(23, 0) }).map((c) => c.endpoint.realModelKey)).toEqual([
+      "codearts/ca",
+      "trae/tr",
+    ]);
+  });
+
+  it("完全没有额度行 → 不剔除(fail-open)", () => {
+    const repo = new InMemoryRepo();
+    repo.setLogicalModel("ex2", { members: [["codearts", "ca"]] });
+    repo.setChain("ex2", [endpointRow("codearts", "ca", SEAT["codearts"]!)]);
+    const sched = new Scheduler(repo);
+    expect(sched.chain("ex2", { now: at(23, 0) }).map((c) => c.endpoint.realModelKey)).toEqual([
+      "codearts/ca",
+    ]);
+  });
+
+  it("全部耗尽 → 链为空(交给上层判 all_busy,而不是硬打一个注定失败的)", () => {
+    const repo = new InMemoryRepo();
+    seed(repo);
+    const sched = new Scheduler(repo);
+    repo.setQuota("codearts", { expires_at: expiryEpoch("2026-12-17")!, remaining: 0 });
+    repo.setQuota("trae", { expires_at: expiryEpoch("2026-12-21")!, remaining: 0 });
+    sched.invalidate();
+    expect(sched.chain("ex", { now: at(23, 0) })).toEqual([]);
+  });
+});

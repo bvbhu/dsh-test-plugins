@@ -467,6 +467,30 @@ export class Scheduler {
   }
 
   /**
+   * 该端点是否**额度已耗尽**(用户 2026-12-12 定案:「积分耗尽时不要被路由」)。
+   *
+   * 判据:`remaining` 是**明确的数字且 <= 0**。
+   *
+   * ⚠️ **`null` 不算耗尽**:`null` 的语义是「未知」(没采到/上游没给),不是 0。
+   * 把未知当成耗尽会把「探针失败一次」变成「整条渠道不可用」—— 那正是用户
+   * 反复强调过的「没有数据 ≠ 0」。
+   *
+   * 数据源与到期排序**同一份**(`_quotaMap` 的投影),所以不会出现「排序看到
+   * 有额度、排除看到没额度」这种两个真源打架的情况。
+   */
+  private _exhausted(provider: string, model: string, quotas: Record<string, QuotaSnapshot>): boolean {
+    // 凭据级优先(多账号时逐号判断);没有凭据级读数才退 provider 聚合。
+    const keys = [`${provider}/${model}`, provider];
+    for (const k of keys) {
+      const snap = quotas[k];
+      if (snap === undefined || snap === null || typeof snap !== "object") continue;
+      const rem = (snap as Record<string, unknown>).remaining;
+      if (typeof rem === "number" && rem <= 0) return true;
+    }
+    return false;
+  }
+
+  /**
    * 命中该 provider/model 的静态档位规则(静态 P0 禁用于 chain()、静态 P4 用于降级)。
    *
    * 只带 `weekdays` 的规则按星期过滤;只带 `times` 的规则走 `timeWindows`(不在此表)。
@@ -968,6 +992,15 @@ export class Scheduler {
         this._staticRulesFor(pair[0], pair[1], now).some((r) => r.mode === "exclude")
       )
         continue;
+      // 🚫 **额度耗尽直接禁用**(用户 2026-12-12 定案:「直接设为禁用」)。
+      //
+      // 与上面的降级/闸门不同,这里**整条剔除**而不是排到末尾:那个号真的没有
+      // 余额了,选它只会换来一次注定失败的往返(实测 codearts 积分耗尽后每次
+      // 都吃 400 TM.00001050)。
+      //
+      // ⚠️ 判据只认**明确的** `remaining <= 0`;`null`(未知)一律放行 ——
+      // 「没有数据 ≠ 0」,把未知当耗尽会让一次探针失败变成整条渠道不可用。
+      if (this._exhausted(pair[0], pair[1], this._quotas)) continue;
       const windows: BlackoutWindow[] = rules.map((r) => ({
         weekdays: r.weekdays,
         times: r.times,
