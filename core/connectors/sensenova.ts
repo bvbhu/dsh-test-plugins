@@ -230,6 +230,38 @@ export class SensenovaAdapter implements AuthConnector {
    */
   private quotaResetHint: ((username: string) => number | null) | null = null;
 
+  /**
+   * 账号**是否还有额度**的查询钩子(装配层注入,`username → boolean`)。
+   *
+   * 为什么需要它(2026-12-12 补):只靠「收到 entitlement 错误后才禁」是不够的 ——
+   * 额度快照**本来就知道**那个号 5h 余量是 0,选号时却照样选它,非要先吃一次
+   * 429 才学会。实测 `buhhuv` 5h 余 0、两个健康号闲着,请求仍被送到它上面。
+   *
+   * 返回值语义:
+   * - `true`  = 明确有余量 → 可选;
+   * - `false` = 明确没余量 → **跳过**;
+   * - `null`  = 未知(没快照/没注入)→ 放行(fail-open,别因探针没采到就锁死)。
+   */
+  private quotaAvailable: ((username: string) => boolean | null) | null = null;
+
+  /** 装配层注入「账号还有没有额度」查询(2026-12-12)。 */
+  setQuotaAvailable(fn: ((username: string) => boolean | null) | null): void {
+    this.quotaAvailable = fn;
+  }
+
+  /**
+   * 该账号是否**明确没额度**(快照说 5h 或周窗口见底)。
+   *
+   * 未知一律按「有」处理(fail-open):探针失败不该让整池缩水。
+   */
+  private isQuotaEmpty(name: string): boolean {
+    try {
+      return this.quotaAvailable?.(name) === false;
+    } catch {
+      return false;
+    }
+  }
+
   /** 装配层注入窗口重置点查询(2026-12-12)。 */
   setQuotaResetHint(fn: ((username: string) => number | null) | null): void {
     this.quotaResetHint = fn;
@@ -334,7 +366,19 @@ export class SensenovaAdapter implements AuthConnector {
     if (apiKey) {
       const name = this.pool.nameByKey(apiKey);
       // 池外 key 也按单账号处理(不建池内运行态,避免日志/快照留明文)。
-      return name === null ? this.adhocRuntime(apiKey) : this.pool.runtime(name);
+      if (name === null) return this.adhocRuntime(apiKey);
+      const rt = this.pool.runtime(name);
+      // 🚫 **钉死的 key 若已没额度,改为从池里另挑一个**(2026-12-12 用户报
+      // 「重试 3/5 次仍打同一个号」的真根因:网关粘性 pin 把 apiKey 钉在某个号上,
+      // 每次重试都从这里进来、原样返回它,根本不走 pickIdle 的检查)。
+      //
+      // 语义边界:这只改变**起点**,不改变身份 —— 池内换号本来就是既有行为
+      // (用户 2026-11-01 定案:缓存跨账号共享,粘性绑真实模型级)。
+      // 若整池都没额度/都忙,pickIdle 会抛 POOL_EXHAUSTED(可重试),那是对的。
+      if (this.isQuotaEmpty(rt.name) || rt.isQuotaExhausted(Date.now())) {
+        return this.pickIdle();
+      }
+      return rt;
     }
     return this.pickIdle();
   }
@@ -364,7 +408,10 @@ export class SensenovaAdapter implements AuthConnector {
           // 🚫 额度耗尽的号**不参与选号**(用户 2026-12-12 定案「不要把请求送到
           // 没额度的账号」)。它要等 5h/周窗口重置才恢复 —— 选它只会换来一次
           // `token plan entitlement exhausted`。
-          !rt.isQuotaExhausted(now),
+          !rt.isQuotaExhausted(now) &&
+          // 🚫 **快照说没额度就直接跳过**(2026-12-12):不必等吃一次 429 才学会。
+          // 未知(fail-open)按「有」处理。
+          !this.isQuotaEmpty(rt.name),
       );
     if (idle.length === 0) {
       throw new UpstreamError(
@@ -404,7 +451,10 @@ export class SensenovaAdapter implements AuthConnector {
           !rt.isAccountCooling(now) &&
           !tried.has(rt.name) &&
           // 换号时同样不能换到没额度的号(同上)。
-          !rt.isQuotaExhausted(now),
+          !rt.isQuotaExhausted(now) &&
+          // 🚫 **快照说没额度就直接跳过**(2026-12-12):不必等吃一次 429 才学会。
+          // 未知(fail-open)按「有」处理。
+          !this.isQuotaEmpty(rt.name),
       );
     if (idle.length === 0) return null;
     return idle[Math.floor(Math.random() * idle.length)]!;

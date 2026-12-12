@@ -71,6 +71,14 @@ export interface PanelDeps {
    * 未提供 → 连接器回落 5h 保守值(能工作,只是可能多禁一会儿)。
    */
   onSensenovaResetHint?: (fn: (username: string) => number | null) => void;
+  /**
+   * 回填「账号还有没有额度」查询给连接器(2026-12-12)。
+   *
+   * 连接器选号阶段用它跳过快照已见底的号 —— 只靠「收到 entitlement 错误后才禁」
+   * 太晚:实测 `buhhuv` 5h 余 0,请求仍被送过去。
+   * 未提供 → 连接器不看额度(fail-open)。
+   */
+  onSensenovaQuotaAvailable?: (fn: (username: string) => boolean | null) => void;
 }
 
 /** `createPanel` 的产物:方法表 + sensenova key 自愈入口(网关 401 时用)。 */
@@ -314,6 +322,7 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
   // 后要把该号标成「额度耗尽」并跳过后续选号,而「何时恢复」只有本域快照知道。
   // 经 deps 注入(不跨行 import setup);未注入 → 连接器回落 5h 保守值。
   deps.onSensenovaResetHint?.(snn.poolResetHintOf);
+  deps.onSensenovaQuotaAvailable?.(snn.poolAvailableOf);
 
   // ⚠️ `accountsWithKeySync` 必须传(2026-12-12):头部「可用/冷却」的分母要与
   // 模型总览页同源 = **有密钥**的凭据。不传会退回 registry 全量凭据行,

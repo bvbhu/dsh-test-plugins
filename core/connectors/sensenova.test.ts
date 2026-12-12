@@ -1428,3 +1428,49 @@ describe("SensenovaAccountRuntime.额度耗尽", () => {
     expect(rt.isQuotaExhausted(now)).toBe(false);
   });
 });
+
+/**
+ * 钉死 key 的额度检查(2026-12-12 用户报「重试 3/5 次仍打同一个耗尽的号」)。
+ *
+ * 真根因:`accountFor` 的分支 3(「web 注入的 apiKey 属池 → 从它开始」)**无条件**
+ * 返回那个号,根本不经过 `pickIdle` 的额度检查。网关粘性 pin 把某个 key 钉住后,
+ * 每次重试都走这条分支 → 即使该号 5h 余额已是 0、别的号全闲着,也照样打它,
+ * 于是 DSH 层看到的是「重试了 3 次仍然 entitlement exhausted」。
+ */
+describe("accountFor:钉死 key 的额度检查", () => {
+  const makeAdapter = (quotaByUser: Record<string, boolean | null>) => {
+    const keys: Record<string, string> = { a: "key-a", b: "key-b", c: "key-c" };
+    const ad = new SensenovaAdapter(
+      Object.entries(keys).map(([username, api_key]) => ({ username, api_key, enabled: true })),
+    );
+    ad.setQuotaAvailable((u) => quotaByUser[u] ?? null);
+    return ad;
+  };
+
+  /** 取本轮起点账号名(`runtimeFor` 会 acquire/inflight+1,只读名字不影响断言)。 */
+  const startNameOf = (ad: SensenovaAdapter, apiKey: string): string => {
+    return ad.runtimeFor({ apiKey } as never).name;
+  };
+
+  it("钉死的号还有额度 → 原样用它(保持粘性)", () => {
+    const ad = makeAdapter({ a: true, b: true, c: true });
+    expect(startNameOf(ad, "key-a")).toBe("a");
+  });
+
+  it("钉死的号没额度 → 改挑别的号(不再原样返回它)", () => {
+    const ad = makeAdapter({ a: false, b: true, c: true });
+    const picked = startNameOf(ad, "key-a");
+    expect(picked).not.toBe("a");
+    expect(["b", "c"]).toContain(picked);
+  });
+
+  it("钉死的号额度未知(null)→ fail-open 原样用它", () => {
+    const ad = makeAdapter({ a: null, b: true, c: true });
+    expect(startNameOf(ad, "key-a")).toBe("a");
+  });
+
+  it("整池都没额度 → 抛可重试的池空(不是硬打一个注定失败的)", () => {
+    const ad = makeAdapter({ a: false, b: false, c: false });
+    expect(() => ad.runtimeFor({ apiKey: "key-a" } as never)).toThrow(/没有空闲账号/);
+  });
+});

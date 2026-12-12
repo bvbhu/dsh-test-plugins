@@ -266,6 +266,18 @@ export interface AsOneRuntime {
  */
 let snPoolResetHint: (username: string) => number | null = () => null;
 
+/**
+ * 「该账号还有没有额度」查询的可变槽(面板 host 回填)。
+ *
+ * `true`=有余量 / `false`=明确没余量(选号跳过)/ `null`=未知(fail-open 放行)。
+ */
+let snPoolAvailable: (username: string) => boolean | null = () => null;
+
+/** 面板 host 建好后回填(见 `panel/sensenova.ts` 的 `poolAvailableOf`)。 */
+export function setSnPoolAvailable(fn: (username: string) => boolean | null): void {
+  snPoolAvailable = fn;
+}
+
 /** 面板 host 建好后回填(见 `panel/sensenova.ts` 的 `poolResetHintOf`)。 */
 export function setSnPoolResetHint(fn: (username: string) => number | null): void {
   snPoolResetHint = fn;
@@ -277,6 +289,10 @@ const sensenovaPoolConnector = new SensenovaAdapter();
 // (`w5_reset_at` / `w7_reset_at`)。连接器是纯逻辑层,不依赖面板 —— 所以从这里
 // 惰性间接注入:面板 host 在首次请求时由 `core-row.ts` 建好并写进 `snPoolResetHint`。
 sensenovaPoolConnector.setQuotaResetHint((username) => snPoolResetHint(username));
+// 🚫 账户**还有没有额度**的查询(2026-12-12):选号阶段就跳过快照说没额度的号,
+// 不必等吃一次 429 才学会 —— 实测 `buhhuv` 5h 余 0、两个健康号闲置,请求仍被
+// 送过去。未知(fail-open)按「有」处理:探针失败不该让整池缩水。
+sensenovaPoolConnector.setQuotaAvailable((username) => snPoolAvailable(username));
 registerConnector(sensenovaPoolConnector);
 
 /**

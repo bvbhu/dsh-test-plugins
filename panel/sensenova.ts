@@ -98,6 +98,14 @@ export interface SensenovaDomain {
    * 这个口子回答(5h/周重置里较近的那个)。只读缓存,不打上游。
    */
   poolResetHintOf: (username: string) => number | null;
+  /**
+   * `username → 还有没有额度`;`true` 有 / `false` 没有 / `null` 未知。
+   *
+   * 用户 2026-12-12 定案:「sensenova 会把请求送到没额度的账号」不允许。
+   * 连接器选号阶段就用它跳过已见底的号,不必等吃一次 429 才学会。
+   * 未知一律 fail-open(探针失败不该让整池缩水)。
+   */
+  poolAvailableOf: (username: string) => boolean | null;
   methods: {
     getSensenovaAccounts(): Promise<{ accounts: SensenovaAccountRow[]; count: number }>;
     getSensenovaStatus(): Promise<SensenovaStatus>;
@@ -1344,6 +1352,28 @@ const snLogin = async (
  *
  * ⚠️ 只读缓存,**不打上游** —— 这个函数会在错误处理路径上被调用。
  */
+/**
+ * 账号**是否还有额度**(供连接器选号跳过,2026-12-12)。
+ *
+ * 判据与调度侧 `schedule_expiry_of` 完全一致:`min(5h余, 周余) > 0`。
+ * 两个窗口都得有余量才真能继续跑 —— 任一窗口见底就卡住。
+ *
+ * 三态:`true` 有余量 / `false` 明确没余量(选号跳过) / `null` 未知(fail-open)。
+ *
+ * ⚠️ 「未知」绝不能当成「没额度」:一次探针失败会让整池缩水,比偶尔吃一次 429 更糟。
+ */
+const poolAvailableOf = (username: string): boolean | null => {
+  const quota = snQuotaCache.get(username)?.quota;
+  if (!quota) return null;
+  const general = quota.pools.find((p) => p.pool_type === "default");
+  if (!general) return null;
+  const rem5 = general.w5_remaining;
+  const rem7 = general.w7_remaining;
+  if (rem5 === null && rem7 === null) return null;
+  const minRem = rem5 !== null && rem7 !== null ? Math.min(rem5, rem7) : (rem5 ?? rem7)!;
+  return minRem > 0;
+};
+
 const poolResetHintOf = (username: string): number | null => {
   const cached = snQuotaCache.get(username);
   const quota = cached?.quota;
@@ -1370,5 +1400,5 @@ const poolResetHintOf = (username: string): number | null => {
   return fallback.length > 0 ? Math.min(...fallback) : null;
 };
 
-  return { snRepairKey, probeQuota, poolResetHintOf, methods };
+  return { snRepairKey, probeQuota, poolResetHintOf, poolAvailableOf, methods };
 }

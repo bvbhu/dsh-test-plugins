@@ -23,7 +23,7 @@ import type { Panel, PanelBundle } from "@as-one/panel/src/panel.js";
 import { projectGatewayMenu, projectGatewayPanels, type RawGatewayMenuRead } from "@as-one/panel/src/menu-read.js";
 import type { CommandPanelReadOk } from "@as-one/panel/src/types.js";
 
-import { syncSensenovaPool, setSnPoolResetHint } from "./setup.js";
+import { syncSensenovaPool, setSnPoolResetHint, setSnPoolAvailable } from "./setup.js";
 import type { AsOneRuntime } from "./setup.js";
 import {
   BINDINGS_TEMPLATE,
@@ -546,6 +546,9 @@ export function createPanelHost(rt: AsOneRuntime, options: PanelHostOptions = {}
     // 🔌 额度重置点查询回填(2026-12-12):连接器捕获 `token plan entitlement
     // exhausted` 后要禁掉该号,禁到何时由面板额度快照回答。
     onSensenovaResetHint: (fn) => setSnPoolResetHint(fn),
+    // 🚫 「还有没有额度」查询(2026-12-12):连接器选号阶段跳过已见底的号,
+    // 不必等吃一次 429 才学会。
+    onSensenovaQuotaAvailable: (fn) => setSnPoolAvailable(fn),
   });
   // 网关 401/403 时 fire-and-forget 调它(见 setup.ts 的 'onSensenovaKeyInvalid'
   // 注入点):自愈实现只能活在 createPanel 闭包里(要跑登录 + 建 key + 换池),
