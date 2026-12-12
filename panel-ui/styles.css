@@ -1240,14 +1240,22 @@ body {
    历史坑:先用 14 列/11 列 CSS Grid,每行各自 display:grid,fr 列在**行内**独立
    计算,内容一变列边界就错开(用户两次反馈「不对齐/串列」)。
    现在改用真正的 <table> + table-layout:fixed + <colgroup>:列宽由整张表算一次,
-   所有行共用,对齐由浏览器保证。列数 14 → 11 → 9 → 8(2026-12-12 删会话列)。 */
+   所有行共用,对齐由浏览器保证。列数 14 → 11 → 9 → 8(2026-12-12 删会话列)。
+   2026-12-12 用户反馈「壁纸下数字读不清」:原来底色用 --bg(= --dsw-alias-bg-base),
+   开壁纸时宿主把它写成 transparent → 表格等于没底,正文直接压在图上看不清。
+   改为面板层双层叠加(见 .ov-logTable 的 background),并按主题 --glass 叠毛玻璃。 */
 .ov-logTable {
   /* 用户 2026-12-11 定案「移除滚动」:8 列铺满容器,不横向滚动。
      2026-12-12 起:窄列用固定 px、拟合列用百分比,见下方 colgroup 注释。 */
   overflow-x: visible;
   border: 1px solid var(--border);
   border-radius: 6px;
-  background: var(--bg);
+  /* 不给壁纸透上来的机会:面板层叠两层(--surface 叠 --surface-deep)。
+     单层 --surface 在亮壁纸下仍然偏透(主题的 surfaceAlpha 会被宿主烘焙进 alpha,
+     不可控);两层同色相叠加把合成不透明度抬到 1-(1-a)²,深浅主题都跟着令牌走,
+     不写死任何颜色。毛玻璃仍跟随主题 --glass(用户关玻璃时是 none)。 */
+  background: linear-gradient(var(--surface), var(--surface)), var(--surface-deep);
+  backdrop-filter: var(--glass);
   padding: 0 10px;
 }
 .ov-logTbl {
@@ -1286,7 +1294,8 @@ body {
   line-height: 1.5;
 }
 .ov-logHead th {
-  color: var(--text-soft);
+  /* 表头是信息不是说明:提到主字色(--text),不再用次级灰。 */
+  color: var(--text);
   background: var(--surface-deep);
   font-weight: 600;
   position: sticky;
@@ -1303,20 +1312,23 @@ body {
 /* 会话分组头（2026-12-11）：整行可点，折叠/展开。 */
 .ov-logTbl tr.ov-logGroup {
   cursor: pointer;
-  background: rgba(255, 255, 255, 0.03);
+  /* 分组头是「行标题」:给一层实的面板色,和明细行拉开层次(白 3% 在浅色主题下等于没有)。 */
+  background: var(--surface-deep);
 }
-.ov-logTbl tr.ov-logGroup:hover { background: rgba(255, 255, 255, 0.07); }
+.ov-logTbl tr.ov-logGroup:hover { background: var(--surface-hover); }
 .ov-logTbl tr.ov-logGroup.fail td { box-shadow: inset 3px 0 0 var(--ov-bad, #e5534b); }
-.ov-logTbl tr.ov-logGroup.bill td { opacity: 0.72; }
+/* bill 压缩组只是「降权」,别压到看不清:0.72 → 0.88。 */
+.ov-logTbl tr.ov-logGroup.bill td { opacity: 0.88; }
 .ov-logTbl .ov-logGroupCaret {
   display: inline-block;
   width: 1.1em;
-  opacity: 0.7;
+  opacity: 0.9;
 }
 .ov-logTbl .ov-logGroupName { font-weight: 600; }
 .ov-logTbl .ov-logGroupMeta {
   margin-left: 0.6em;
-  opacity: 0.6;
+  /* 元信息(条数/失败数/最后时间)是信息:弱化到 0.9,别 0.6 糊掉。 */
+  opacity: 0.9;
   font-size: 0.92em;
 }
 
@@ -1362,7 +1374,7 @@ body {
 /* 空态行占满整表。 */
 .ov-logEmpty {
   text-align: center;
-  color: var(--dim);
+  color: var(--text-soft);
   padding: 14px 0;
 }
 .ov-logLm {
