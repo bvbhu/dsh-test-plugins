@@ -97,6 +97,23 @@ import { offWireValue } from "@as-one/core/src/gateway/reasoning-wire.js";
 export interface UpstreamRuntime {
   scheduler: Scheduler;
   router: Router;
+  /**
+   * **额度就绪门**(2026-12-12 修):`router.plan()` 之前先等一次额度刷新。
+   *
+   * 为什么必须在这里:调度读的是 `repo.quotas()`(进程内存快照),进程刚起来
+   * 时它是**空的** —— 于是 `due-first` 的到期键全并列,排序退化成「按 members
+   * 数组序」,策略等于失效。实测:重启后第一条请求选中 codearts(配置序第 8),
+   * 而不是到期最近的 sensenova。
+   *
+   * ⚠️ 这个门本来就有(`src/warmup-gate.ts`),但此前**只有面板 API 调它**
+   * (`panel-host.ts` 的 `awaitQuota`),请求路径从不调用 —— 于是它保护的只是
+   * 「面板诊断看到的排序」,真实请求照旧用空快照排。那个门里写的注释
+   * 「路由在真正 resolveUpstream 之前 await gate.wait()」是**未兑现的设计意图**。
+   *
+   * 幂等:门内部共享同一个 Promise,并发进来的 N 个请求只触发一次刷新。
+   * 缺省 → 不等待(测试/无面板环境保持旧行为)。
+   */
+  awaitQuota?: () => Promise<void>;
   /** 见 {@link UpstreamRuntime} 说明:请求路径不读它。 */
   registry: ProviderRegistry;
   vault: CredentialVault;
@@ -761,6 +778,22 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
         // 上游报相关错误则丢弃」)。置位后本轮及后续尝试都不带这个字段 —— 网关
         // 不解释档位值,上游说不支持就绕开,而不是把 400 交回客户端。
         let stripReasoningEffort = false;
+        // ⚠️ **额度就绪门**(2026-12-12 修):在**第一次**选路之前等额度刷新完成。
+        //
+        // 为什么必须在循环外:刷新是全渠道的,重试换档不该重刷;而且门本身
+        // 幂等(内部共享 Promise),放在这里也只会真正刷一次。
+        //
+        // 为什么必须等:调度读的是进程内存快照,重启后它是空的 —— 到期键全并列,
+        // `due-first` 退化成「按 members 数组序」。实测重启后第一条请求选中
+        // codearts(配置序第 8、且积分已耗尽返回 400),而不是到期最近的 sensenova。
+        //
+        // ⚠️ 门内部**已经**处理了所有失败路径(刷新抛错 → 记降级日志后放行),
+        // 这里再兜一层 try/catch,绝不让「额度刷新失败」升级成「请求失败」。
+        try {
+          await runtime.awaitQuota?.();
+        } catch {
+          /* 门内部已兜底:额度刷新失败绝不影响请求本身 */
+        }
         for (let attempt = 1; ; attempt += 1) {
           if (attempt > 1 && sessionId) internalSwitch.noteInternalSwitch(String(sessionId));
           const plan = router.plan({

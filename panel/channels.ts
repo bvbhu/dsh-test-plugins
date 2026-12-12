@@ -152,6 +152,16 @@ export interface ChannelsDomain {
   chCatalogCache: Map<string, { fetchedAtMs: number; result: CatalogResult }>;
   /** 额度内存快照(credentialKey → {fetchedAtMs, snapshot});渠道页卡头聚合读它。 */
   chQuotaCache: QuotaHub;
+  /**
+   * 回填 sensenova 的额度探针(2026-12-12)。
+   *
+   * 必须在 `createSensenovaDomain` 之后调用一次:sensenova 的探针(控制台
+   * pool-usage + JWT 续期)实现就在那个域里,而它在渠道域之后创建。
+   * 不回填 → `chQuotaFetch("sensenova", ...)` 恒返回 null,`syncAllQuota`
+   * 刷不到它,重启后 due-first 把 sensenova 沉底(实测第一条请求打到积分
+   * 已耗尽的 codearts 吃 400)。
+   */
+  setSensenovaQuotaProbe: (fn: (username: string) => Promise<QuotaSnapshot | null>) => void;
   /** 目录冷却闸门(账号 → 上次拉取时刻)。 */
   chCatalogGate: Map<string, number>;
   /** 拉上游模型目录(带冷却/单飞)。 */
@@ -305,7 +315,25 @@ export function createChannelsDomain(
   let lastTraeAdoptScanMs = 0;
 
   // 同步域(第十二刀):额度/目录/客户端路径探针 → assembly-channels-sync.ts
-  const chSync = createChannelsSyncDomain(ctx, { chQuotaCache, chQuotaGate, chQuotaInflight });
+  //
+  // ⚠️ `probeSensenovaQuota` 用**可变槽**回填(2026-12-12):sensenova 的探针在
+  // `createSensenovaDomain` 里,而那个域在**本域之后**创建(它要用本域的目录缓存),
+  // 直接传会拿到 undefined。所以先给一个转发的空壳,建好 snn 之后由
+  // `setSensenovaQuotaProbe()` 填进来 —— 每次调用现读,不是捕获当时的值。
+  let sensenovaQuotaProbe: ((username: string) => Promise<QuotaSnapshot | null>) | null = null;
+  const chSync = createChannelsSyncDomain(ctx, {
+    chQuotaCache,
+    chQuotaGate,
+    chQuotaInflight,
+    probeSensenovaQuota: async (username: string) => {
+      if (sensenovaQuotaProbe === null) return null;
+      return sensenovaQuotaProbe(username);
+    },
+  });
+  /** 由 `createPanel` 在 sensenova 域建好之后回填(见上)。 */
+  const setSensenovaQuotaProbe = (fn: (username: string) => Promise<QuotaSnapshot | null>): void => {
+    sensenovaQuotaProbe = fn;
+  };
   const {
     chQuotaCooldownMs,
     chQuotaFetch,
@@ -1310,6 +1338,7 @@ export function createChannelsDomain(
     mergedChannelModels,
     chCatalogCache,
     chQuotaCache,
+    setSensenovaQuotaProbe,
     chCatalogGate,
     chAwaitCatalog,
     mergeCatalog,

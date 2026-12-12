@@ -293,6 +293,12 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
     syncSensenovaPool: deps.syncSensenovaPool,
   });
 
+  // ⚠️ **回填 sensenova 额度探针**(2026-12-12):渠道域的 `chQuotaFetch` 用它,
+  // 而渠道域比本域先创建(它要给本域提供目录缓存),所以只能在这里补。
+  // 不回填 → `syncAllQuota` 的 warmup 门刷不到 sensenova → 重启后它的到期恒 null
+  // → due-first 把它沉到末位,第一条请求打到积分已耗尽的 codearts 吃 400。
+  chd.setSensenovaQuotaProbe((username) => snn.probeQuota(username));
+
   // ⚠️ `accountsWithKeySync` 必须传(2026-12-12):头部「可用/冷却」的分母要与
   // 模型总览页同源 = **有密钥**的凭据。不传会退回 registry 全量凭据行,
   // 被没密钥的座位撑大后头部会永远报「冷却 0」。

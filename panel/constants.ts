@@ -57,7 +57,21 @@ export const KIND_BY_PROTOCOL: Record<string, "channel" | "endpoint"> = {
  * 于是 `syncAllQuota` 的循环从来没碰过它,`chQuotaTableForScheduler()` 里也就没有
  * 它的额度/到期 —— 用户定案「非 openai 供应商必须全部读到数据」正是针对这类漏网。
  */
-export const CH_QUOTA_PROVIDERS = new Set(["trae", "workbuddy", "minimax", "codearts"]);
+/**
+ * 有额度探针的渠道。
+ *
+ * ⚠️ 2026-12-12 补入 `sensenova`:它有独立的 pool-usage 探针(`panel/sensenova.ts`
+ * 的 `snQuotaFetch`),但**不在这个集合里** —— 于是 `runQuotaSegment` 一进门就
+ * 判「该渠道无额度协议」直接返回,sensenova 的额度/到期从来没被 `syncAllQuota`
+ * 刷过。后果:重启后 warmup 门刷不到 sensenova → 它的到期恒为 null → due-first
+ * 把它沉到末位,而 codearts(到期 12-17)排最前,实测第一条请求就打到积分已耗尽
+ * 的 codearts 上吃 400。
+ *
+ * 这个集合是「**有额度协议**」的声明,不是「探针写在本文件里」的声明 ——
+ * sensenova 的探针实现由装配层注入(`ChannelsSyncDeps.probeSensenovaQuota`),
+ * 避免 panel/sensenova.ts 与本文件循环 import。
+ */
+export const CH_QUOTA_PROVIDERS = new Set(["trae", "workbuddy", "minimax", "codearts", "sensenova"]);
 /**
  * 有模型目录采集的渠道(与 core catalog.ts `CATALOG_PROVIDERS` 一致)。
  *

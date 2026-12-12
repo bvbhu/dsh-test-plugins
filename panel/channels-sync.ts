@@ -64,6 +64,17 @@ export interface ChannelsSyncDeps {
   chQuotaGate: Map<string, number>;
   /** 额度单飞(账号 → 进行中的探测)。 */
   chQuotaInflight: Map<string, Promise<QuotaSnapshot | null>>;
+  /**
+   * sensenova 的额度探针(装配层注入,避免 `panel/sensenova.ts` 与本文件循环 import)。
+   *
+   * 为什么需要单独注入:sensenova 的额度走控制台 pool-usage(`SensenovaAuthFlow`),
+   * 与 trae/workbuddy/minimax/codearts 的探针形态完全不同(它要先拿 JWT、还要
+   * 处理过期续期),塞进本文件的 `chQuotaFetch` 会把登录态逻辑也拖进来。
+   *
+   * 缺省 → `chQuotaFetch("sensenova", ...)` 返回 null(调用方按「没读到」处理,
+   * 不伪造成功),与未注入前的行为一致。
+   */
+  probeSensenovaQuota?: (username: string) => Promise<QuotaSnapshot | null>;
 }
 /** 同步域产物:额度探针 + 目录探针 + 客户端路径探测(22 个符号)。 */
 export interface ChannelsSyncDomain {
@@ -172,6 +183,31 @@ export function createChannelsSyncDomain(
   const chQuotaFetch = async (pid: string, username: string): Promise<QuotaSnapshot | null> => {
     const key = credentialKey(pid, username);
     if (!CH_QUOTA_PROVIDERS.has(pid)) return null;
+    // ⚠️ sensenova 走**装配层注入的探针**(2026-12-12):它的额度是控制台
+    // pool-usage,需要 JWT + 过期续期,形态与本文件其它探针完全不同。
+    // 不注入 → 返回 null(如实「没读到」,不伪造成功)。
+    if (pid === "sensenova") {
+      const probe = deps.probeSensenovaQuota;
+      if (typeof probe !== "function") return null;
+      try {
+        const snap = await probe(username);
+        if (snap !== null) chQuotaCache.set(key, { fetchedAtMs: Date.now(), snapshot: snap });
+        return snap;
+      } catch (err) {
+        // 探针抛错不升级成「额度不可用」:返回带 error 的快照,让页面能看见原因。
+        const failed: QuotaSnapshot = {
+          credentialKey: key,
+          remaining: null,
+          limit: null,
+          expires_at: null,
+          fetched_at: Math.floor(Date.now() / 1000),
+          packs: [],
+          error: err instanceof Error ? err.message : String(err),
+        };
+        chQuotaCache.set(key, { fetchedAtMs: Date.now(), snapshot: failed });
+        return failed;
+      }
+    }
     const cred = await ctx.vault.get(pid, username);
     const token = cred?.secret ?? null;
     if (!token || !cred) return null; // 没有密钥 → 不出现在额度里(leftover 语义)

@@ -28,6 +28,7 @@ import {
   type SensenovaPoolUsageParsed,
 } from "@as-one/core/src/connectors/sensenova.js";
 import { UpstreamError } from "@as-one/core/src/connectors/types.js";
+import type { QuotaSnapshot } from "@as-one/core/src/collector/quota.js";
 import type { CatalogEntry, CatalogResult } from "@as-one/core/src/collector/catalog.js";
 import { fpOf, round1 } from "./utils.js";
 import { strOf } from "./refresh.js";
@@ -77,6 +78,18 @@ export interface SnKeyRepairReport {
 /** 领域产物:10 个面板方法 + 自愈入口(snRepairKey 挂模块级钩子用)。 */
 export interface SensenovaDomain {
   snRepairKey: (username: string, reason: string) => Promise<SnKeyRepairReport>;
+  /**
+   * 单账号额度探针,供 `syncAllQuota` 的 warmup 门使用(2026-12-12)。
+   *
+   * 为什么必须暴露:`runQuotaSegment` 只认 `CH_QUOTA_PROVIDERS` 里的渠道,
+   * sensenova 原先不在其中 —— 于是重启后 warmup 门刷不到它,到期恒 null,
+   * `due-first` 把它沉到末位,第一条请求打到积分已耗尽的 codearts 吃 400。
+   *
+   * 与 `sensenovaQuotaCached()` 的区别:那个只读缓存、不打上游;这个会**真的
+   * 去拉**(走 `snQuotaFetch` 的登录/续期路径),返回调度器要的快照形状。
+   * 失败返回带 `error` 的快照而不是抛错 —— 额度探针失败不该升级成请求失败。
+   */
+  probeQuota: (username: string) => Promise<QuotaSnapshot | null>;
   methods: {
     getSensenovaAccounts(): Promise<{ accounts: SensenovaAccountRow[]; count: number }>;
     getSensenovaStatus(): Promise<SensenovaStatus>;
@@ -1270,5 +1283,44 @@ const snLogin = async (
     },
   };
 
-  return { snRepairKey, methods };
+  /**
+   * 单账号额度探针(2026-12-12):给 `syncAllQuota` 的 warmup 门用。
+   *
+   * 为什么必须暴露:`runQuotaSegment` 只认 `CH_QUOTA_PROVIDERS` 里的渠道,
+   * sensenova 原先不在其中 —— 重启后 warmup 门刷不到它,到期恒 null,
+   * `due-first` 把它沉到末位(实测第一条请求打到积分已耗尽的 codearts 吃 400)。
+   *
+   * 与 `sensenovaQuotaCached()` 的区别:那个只读缓存不打上游;这个**真的去拉**
+   * (走 `snQuotaFetch`,含 JWT 过期自动续期)。失败返回带 error 的快照而不抛错 ——
+   * 额度探针失败不该升级成请求失败。
+   */
+  const probeQuota = async (username: string): Promise<QuotaSnapshot | null> => {
+    const quota = await snQuotaFetch(username);
+    if (quota === null) {
+      const err = snQuotaError.get(username) ?? "额度未知";
+      return {
+        credentialKey: `sensenova/${username}`,
+        remaining: null,
+        limit: null,
+        expires_at: null,
+        fetched_at: Math.floor(Date.now() / 1000),
+        packs: [],
+        error: err,
+      };
+    }
+    // `quotaHub.set()` 已在 `fetchPoolWith` 里写过(带 remaining/limit);
+    // 这里返回同一份数据供 `runQuotaSegment` 判「有没有到期」。
+    const general = quota.pools.find((p) => p.pool_type === "default");
+    return {
+      credentialKey: `sensenova/${username}`,
+      remaining: quota.remaining,
+      limit: general?.w7_limit ?? null,
+      expires_at: quota.expires_at,
+      fetched_at: Math.floor((quota.fetched_at ?? Date.now()) / 1000),
+      packs: [],
+      error: null,
+    };
+  };
+
+  return { snRepairKey, probeQuota, methods };
 }

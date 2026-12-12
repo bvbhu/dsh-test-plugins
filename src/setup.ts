@@ -880,6 +880,17 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
     router,
     registry,
     vault,
+    // ⚠️ **额度就绪门**(2026-12-12 修):请求路径必须在 `router.plan()` 之前等
+    // 额度刷新完成,否则重启后的第一次调度用的是**空快照** —— 到期键全并列,
+    // `due-first` 退化成「按 members 数组序」。实测重启后第一条请求选中 codearts
+    // (配置序第 8、积分已耗尽返回 400),而不是到期最近的 sensenova。
+    //
+    // 为什么用惰性间接:这个门由插件入口在造好之后经 `attachQuotaGate` 注入
+    // (`runtime.awaitQuota`),而 `resolveUpstream` 在这里就构造完了 —— 直接捕获
+    // 当时的值会永远是 undefined。所以每次请求现读一次 `runtime.awaitQuota`。
+    awaitQuota: async () => {
+      await runtime.awaitQuota?.();
+    },
     pluginHooksOf: (provider) => pluginHost.hooksOf(provider),
     pluginAccountOf: (provider, secret) => pluginHost.accountOf(provider, secret),
     pluginModelMapOf: (provider) => pluginHost.modelMapOf(provider),

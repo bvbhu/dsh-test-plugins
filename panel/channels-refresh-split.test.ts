@@ -244,7 +244,18 @@ describe("syncAllQuota:打开渠道页则对每个额度渠道各刷一次", () 
 });
 
 describe("syncChannel:兼容壳仍三段全跑", () => {
-  it("sensenova:目录能拉、额度缺项、无签到能力 → missing 组装不变", async () => {
+  /**
+   * sensenova 的额度**不再是「缺项」**(2026-12-12)。
+   *
+   * 旧断言 `r.quota.status === "missing"` 锁的是「sensenova 没有额度协议」这个
+   * 事实错误 —— 它明明有控制台 pool-usage 探针,只是没进 `CH_QUOTA_PROVIDERS`。
+   * 后果不是少显示一个数字,而是:重启后 warmup 门刷不到它 → 到期恒 null →
+   * `due-first` 把它沉到末位,第一条请求打到积分已耗尽的 codearts 吃 400。
+   *
+   * 现在它入集合、探针由装配层注入;本测试的 deps 不注入探针,所以走的是
+   * 「有协议但拿不到数据」分支 —— 这正是要验的:它**不该再被判成无协议**。
+   */
+  it("sensenova:目录能拉、额度有协议(未注入探针→无数据)、无签到能力", async () => {
     const chAwaitCatalog = vi.fn(async () => catalogResult(5));
     const mergeCatalog = vi.fn(() => 5);
     const refreshAccountsOf = vi.fn(async () => [fakeAccount("u1")]);
@@ -256,9 +267,33 @@ describe("syncChannel:兼容壳仍三段全跑", () => {
     const r = await methods.syncChannel("sensenova");
 
     expect(chAwaitCatalog).toHaveBeenCalledTimes(1);
-    expect(r.missing).toEqual(["quota", "checkin"]);
+    // quota 不再是 missing(它有协议);checkin 仍然缺项(它确实没有签到)。
+    expect(r.missing).toEqual(["checkin"]);
     expect(r.catalog).toMatchObject({ status: "ok", count: 5, source: "api" });
     expect(r.checkin).toMatchObject({ supported: false });
-    expect(r.quota).toMatchObject({ status: "missing" });
+    expect((r.quota as { status: string }).status).not.toBe("missing");
+  });
+});
+
+/**
+ * 回归(2026-12-12):**sensenova 必须在额度渠道集合里**。
+ *
+ * 真实故障:它不在 `CH_QUOTA_PROVIDERS`,`runQuotaSegment` 一进门就判
+ * 「该渠道无额度协议」直接返回 —— `syncAllQuota` 从来没刷过它的额度。
+ * 于是重启后 warmup 门刷不到 → 到期恒 null → `due-first` 把它沉到末位,
+ * 第一条请求打到积分已耗尽的 codearts 上吃 400。
+ *
+ * 这条断言故意写死名字而不是遍历:漏掉哪个渠道是**具体**的错误,
+ * 不是「集合大小不对」。
+ */
+describe("CH_QUOTA_PROVIDERS 覆盖(2026-12-12)", () => {
+  it("含 sensenova —— 它有控制台 pool-usage 探针", () => {
+    expect(CH_QUOTA_PROVIDERS.has("sensenova")).toBe(true);
+  });
+
+  it("含原有的 trae / workbuddy / minimax / codearts(不能被改回去)", () => {
+    for (const pid of ["trae", "workbuddy", "minimax", "codearts"]) {
+      expect(CH_QUOTA_PROVIDERS.has(pid)).toBe(true);
+    }
   });
 });
