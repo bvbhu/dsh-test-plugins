@@ -585,6 +585,33 @@ function workbuddyErrorDetail(body: unknown): { code: number | null; text: strin
  * 重置时刻已过 → `0`(上游说「已重置」,不用再等)。
  */
 function workbuddyResetAfter(body: unknown): number | undefined {
+  // ⚠️ **优先用 `resetAt`**(2026-12-12 补):上游在错误体里同时给了
+  // `resetAt: <epoch 秒>` 和 msg 里的「将在 <时刻> 重置」—— 前者是**结构化字段**,
+  // 不依赖文案格式;后者一旦上游改措辞(实测已从「频率限制」变成别的说法)就解析不出。
+  //
+  // 实测报文:
+  //   {"code":6004,"msg":"您的使用量已超出频率限制，将在 2026-12-13 01:01:40
+  //    UTC+8 重置，您也可以切换其他模型继续使用。","resetAt":1797094900}
+  if (body && typeof body === "object" && !Array.isArray(body)) {
+    const b = body as Record<string, unknown>;
+    const raw = b["resetAt"] ?? (b["extra"] as Record<string, unknown> | undefined)?.["resetAt"];
+    const n = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw.trim()) : NaN;
+    // 判据用 **1e9 作为「秒数 vs 绝对时刻」的分界**:
+    // - `>= 1e9` 视为 epoch 秒(2001-09-09 之后;实际上游给的都是近期时刻);
+    // - `< 1e9` 视为「多少秒后」(30 秒 / 3600 秒这种)。
+    //
+    // ⚠️ 边界必须是 `>=` 而不是 `>`:测试里 `1_000_000_000` 恰好等于 1e9,
+    // 用 `>` 会让它漏进「相对秒数」分支,返回 10 亿秒而不是「已过期」。
+    const EPOCH_THRESHOLD_S = 1e9;
+    if (Number.isFinite(n) && n > 0) {
+      if (n >= EPOCH_THRESHOLD_S) {
+        const delta = Math.ceil(n - Date.now() / 1000);
+        return delta >= 0 ? delta : 0;
+      }
+      return Math.ceil(n);
+    }
+  }
+  // 回落:从 msg 文案里解析「将在 <时刻> 重置」(保留既有能力)。
   const detail = workbuddyErrorDetail(body);
   if (detail.text === "") return undefined;
   const m = /将在\s*(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})\s*(UTC([+-]\d{1,2})(?::(\d{2}))?)?\s*重置/.exec(detail.text);

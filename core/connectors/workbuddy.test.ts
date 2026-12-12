@@ -385,6 +385,60 @@ describe("classify_workbuddy_error", () => {
     expect(err.retryAfter).toBe(0);
   });
 
+  /**
+   * `resetAt` 结构化字段优先(2026-12-12 补)。
+   *
+   * 实测报文(2026-12-12 20:20:57 workbuddy/hy4flash-free):
+   *   {"code":6004,"msg":"您的使用量已超出频率限制，将在 2026-12-13 01:01:40
+   *    UTC+8 重置，您也可以切换其他模型继续使用。","resetAt":1797094900}
+   *
+   * 上游同时给了**结构化字段**和文案。字段不依赖措辞,文案会变 —— 所以字段优先。
+   */
+  it("429 + resetAt(epoch 秒)→ 直接用它,不依赖 msg 文案", () => {
+    const target = Math.floor(Date.now() / 1000) + 3600; // 1 小时后
+    const err = classify_workbuddy_error(429, {
+      code: 6004,
+      // ⚠️ 故意给一段**不含**「将在 … 重置」的文案:证明走的是 resetAt 而不是文本解析。
+      msg: "您的使用量已超出频率限制，您也可以切换其他模型继续使用。",
+      resetAt: target,
+    });
+    expect(err.kind).toBe("rate_limit");
+    expect(err.retryAfter).toBeDefined();
+    expect(err.retryAfter!).toBeGreaterThan(3500);
+    expect(err.retryAfter!).toBeLessThanOrEqual(3600);
+  });
+
+  it("resetAt 在 extra 里也能读到(实测报文有这层嵌套)", () => {
+    const target = Math.floor(Date.now() / 1000) + 1800;
+    const err = classify_workbuddy_error(429, {
+      code: 6004,
+      msg: "超出频率限制",
+      extra: { resetAt: target },
+    });
+    expect(err.retryAfter).toBeDefined();
+    expect(err.retryAfter!).toBeGreaterThan(1700);
+  });
+
+  it("resetAt 是过去的时刻 → retryAfter 为 0(上游说已重置)", () => {
+    const err = classify_workbuddy_error(429, {
+      code: 6004,
+      msg: "超出频率限制",
+      resetAt: 1_000_000_000, // 2001 年
+    });
+    expect(err.retryAfter).toBe(0);
+  });
+
+  it("resetAt 与 msg 同时存在 → 以 resetAt 为准", () => {
+    const target = Math.floor(Date.now() / 1000) + 7200; // 2 小时后
+    const err = classify_workbuddy_error(429, {
+      code: 6004,
+      // 文案里写 1 小时后(与实际字段不一致,证明优先用了字段)
+      msg: "将在 2020-01-01 00:00:00 UTC+8 重置",
+      resetAt: target,
+    });
+    expect(err.retryAfter!).toBeGreaterThan(7000); // 接近 7200,而不是 0
+  });
+
   it("429 + 无重置时间文本 → retryAfter 缺失(走固定冷却)", () => {
     const err = classify_workbuddy_error(429, { code: 6004, msg: "请求过于频繁" });
     expect(err.kind).toBe("rate_limit");
