@@ -87,6 +87,16 @@ export interface SensenovaApiKey {
  * - `cooldown`:按 (账号, 模型) 分格的冷却表 —— 模型格只作展示;账号格
  *   (键 `""`)才是**新会话选号**时跳过的判据(`isAccountCooling`)。
  */
+/**
+ * 额度耗尽后的**保守恢复时限**(5 小时,ms)。
+ *
+ * 用在「拿不到真实窗口重置点」时:宁可多跳过一个 5h 窗口,也不要因为不知道
+ * 何时恢复而把这个号永久误禁(那会让池子凭空少一个健康账号)。
+ *
+ * 5h 而非 24h:sensenova 的通用池按 5h 窗口滚动,周窗口只是它的累计上限。
+ */
+export const DEFAULT_QUOTA_EXHAUST_MS = 5 * 3600 * 1000;
+
 export class SensenovaAccountRuntime {
   /** 60s 窗口内的 `(ts, billable)` 序列。 */
   private readonly spend: Array<{ t: number; n: number }> = [];
@@ -100,6 +110,44 @@ export class SensenovaAccountRuntime {
   private readonly cooldownReason = new Map<string, string>();
   /** 单账号单并发:当前在途请求数(连接器内部,不经 router 账本)。 */
   inflight = 0;
+
+  /**
+   * 该账号的**额度耗尽**时刻(epoch ms);null = 未标耗尽。
+   *
+   * 用户 2026-12-12 定案:「sensenova 会把请求送到没额度的账号」是不允许的。
+   *
+   * 触发来源:上游 429 `token plan entitlement exhausted`(只有这一种,别的都不算)。
+   * 此时该号真的没有余额了,选号必须**跳过它** —— 否则一轮换档仍会打到它上面,
+   * 白白换来一次注定失败的往返。
+   *
+   * 自愈:到期时刻由 {@link markQuotaExhausted} 按「5h/周窗口重置点里较近的那个」
+   * 算出(与调度侧的到期口径一致);读不到重置点则用一个保守上限(见调用处)。
+   * 重置点一到,`isQuotaExhausted` 自动返回 false,号重新可被选中。
+   */
+  quotaExhaustedUntil = 0;
+
+  /**
+   * 标记额度耗尽(直到 `untilMs`)。
+   *
+   * ⚠️ 只应由「上游明确说 entitlement exhausted」调用 —— 限流(tpm/rpm)不是
+   * 额度耗尽,标错会把健康账号踢出轮换。
+   */
+  markQuotaExhausted(untilMs: number, reason: string, now: number): void {
+    if (!Number.isFinite(untilMs) || untilMs <= now) return;
+    if (untilMs <= this.quotaExhaustedUntil) return; // 已有更晚的标记,别缩短
+    this.quotaExhaustedUntil = untilMs;
+    this.quotaExhaustedReason = reason;
+    // 同步记一笔冷却原因,面板上能看见「为什么跳过这个号」。
+    this.cooldownReason.set("", reason);
+  }
+
+  /** 最近一次额度耗尽的原文(面板展示用;`null` = 没有过)。 */
+  quotaExhaustedReason: string | null = null;
+
+  /** 该账号当前是否处于「额度耗尽」状态(过了重置点自动解除)。 */
+  isQuotaExhausted(now: number): boolean {
+    return this.quotaExhaustedUntil > 0 && now < this.quotaExhaustedUntil;
+  }
 
   /** 账号名(池内;池外 adhoc 为 key 摘要)。**不进 snapshot**。 */
   name = "";

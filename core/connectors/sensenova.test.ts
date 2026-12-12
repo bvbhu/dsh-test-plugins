@@ -34,7 +34,7 @@ import {
   APIKEYS_URL,
 } from "./sensenova.js";
 import { UpstreamError } from "./types.js";
-import type { SensenovaAccountRuntime } from "./sensenova.js";
+import { SensenovaAccountRuntime } from "./sensenova.js";
 
 /** 造一个能过 jwt_expiry_epoch_s 的假三段 JWT(exp 可注入)。 */
 function fakeJwt(payload: Record<string, unknown>): string {
@@ -1389,5 +1389,42 @@ describe("schedule_expiry_of(生产实测数据回归)", () => {
         w7: { remaining: 837868.431728, reset_at: T7 },
       }),
     ).toBe(T5);
+  });
+});
+
+/**
+ * 额度耗尽后**跳过选号**(用户 2026-12-12 定案:「sensenova 会把请求送到没额度的
+ * 账号」不允许)。
+ *
+ * 真实故障:实测 `buhhuv` 的通用池 5h 余额 = 0(周余还有 73 万),但连接器选号只
+ * 看「在途数 + 冷却」,完全不看额度 —— 于是请求持续打到它身上,一轮换档仍吃
+ * `token plan entitlement exhausted`,而 `hubhuv`/`huvhub` 两个健康号在旁边闲着。
+ */
+describe("SensenovaAccountRuntime.额度耗尽", () => {
+  it("markQuotaExhausted 之后 isQuotaExhausted 为真,且过了时刻自动解除", () => {
+    const rt = new SensenovaAccountRuntime();
+    const now = 1_800_000_000_000;
+    expect(rt.isQuotaExhausted(now)).toBe(false);
+    rt.markQuotaExhausted(now + 60_000, "token plan entitlement exhausted", now);
+    expect(rt.isQuotaExhausted(now)).toBe(true);
+    // 到期自动解除 —— 不能永久误禁(那会让池子凭空少一个号)。
+    expect(rt.isQuotaExhausted(now + 60_001)).toBe(false);
+  });
+
+  it("已有的更晚标记不会被更早的缩短", () => {
+    const rt = new SensenovaAccountRuntime();
+    const now = 1_800_000_000_000;
+    rt.markQuotaExhausted(now + 3_600_000, "first", now);
+    rt.markQuotaExhausted(now + 60_000, "second", now);
+    expect(rt.isQuotaExhausted(now + 120_000)).toBe(true); // 仍按较晚的那个禁
+  });
+
+  it("过去的时刻 / 非法值不生效(不能让标记反向激活)", () => {
+    const rt = new SensenovaAccountRuntime();
+    const now = 1_800_000_000_000;
+    rt.markQuotaExhausted(now - 1000, "past", now);
+    expect(rt.isQuotaExhausted(now)).toBe(false);
+    rt.markQuotaExhausted(Number.NaN, "nan", now);
+    expect(rt.isQuotaExhausted(now)).toBe(false);
   });
 });

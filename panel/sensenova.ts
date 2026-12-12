@@ -90,6 +90,14 @@ export interface SensenovaDomain {
    * 失败返回带 `error` 的快照而不是抛错 —— 额度探针失败不该升级成请求失败。
    */
   probeQuota: (username: string) => Promise<QuotaSnapshot | null>;
+  /**
+   * `username → 下一个窗口重置点(epoch ms)`;`null` = 没有快照。
+   *
+   * 用户 2026-12-12 定案:「sensenova 会把请求送到没额度的账号」不允许。
+   * 连接器捕获 `token plan entitlement exhausted` 后要禁掉该号,禁到何时由
+   * 这个口子回答(5h/周重置里较近的那个)。只读缓存,不打上游。
+   */
+  poolResetHintOf: (username: string) => number | null;
   methods: {
     getSensenovaAccounts(): Promise<{ accounts: SensenovaAccountRow[]; count: number }>;
     getSensenovaStatus(): Promise<SensenovaStatus>;
@@ -540,6 +548,8 @@ const snQuotaCooldownMs = (): number => {
 
 /** 积分池缓存:每账号 {fetchedAtMs, quota},冷却时长见 {@link snQuotaCooldownMs}。 */
 const snQuotaCache = new Map<string, { fetchedAtMs: number; quota: SensenovaQuota }>();
+
+
 const snQuotaGate = new Map<string, number>(); // 上次尝试拉取时刻(冷却闸门)
 const snQuotaInflight = new Map<string, Promise<SensenovaQuota | null>>();
 /** 上次拉取失败的原因(账号 → 文案)。snQuotaFetch 吞异常返回 null,页面要看得见原因。 */
@@ -1322,5 +1332,43 @@ const snLogin = async (
     };
   };
 
-  return { snRepairKey, probeQuota, methods };
+/**
+ * `username → 下一个窗口重置点(epoch ms)` —— 供连接器标记「额度耗尽」用。
+ *
+ * 用户 2026-12-12 定案:「sensenova 会把请求送到没额度的账号」不允许。连接器捕获
+ * `token plan entitlement exhausted` 后要把该号禁到**恢复时刻**,而恢复时刻就是
+ * 5h/周窗口重置点里较近的那个(与调度侧 `schedule_expiry_of` 同一口径)。
+ *
+ * 数据源:`snQuotaCache`(面板刷新额度时写入的同一份)。没有快照 → `null`,
+ * 由连接器回落到 5h 保守值。
+ *
+ * ⚠️ 只读缓存,**不打上游** —— 这个函数会在错误处理路径上被调用。
+ */
+const poolResetHintOf = (username: string): number | null => {
+  const cached = snQuotaCache.get(username);
+  const quota = cached?.quota;
+  if (!quota) return null;
+  const general = quota.pools.find((p) => p.pool_type === "default");
+  if (!general) return null;
+  // 有额度的那一侧才有意义:5h 用光时恢复点是 5h 重置,周用光时是周重置。
+  // 两侧余量都未知 → 无法判断,交给连接器兜底。
+  const cands: number[] = [];
+  const rem5 = general.w5_remaining;
+  const rem7 = general.w7_remaining;
+  if (typeof general.w5_reset_at === "number" && general.w5_reset_at > 0 && (rem5 === null || rem5 <= 0)) {
+    cands.push(general.w5_reset_at * 1000);
+  }
+  if (typeof general.w7_reset_at === "number" && general.w7_reset_at > 0 && (rem7 === null || rem7 <= 0)) {
+    cands.push(general.w7_reset_at * 1000);
+  }
+  // 只有一侧用光 → 用那一侧的重置点;两侧都用光 → 取较近的(先恢复的那个)。
+  if (cands.length > 0) return Math.min(...cands);
+  // 余量读不到但知道重置点:保守用较近的那个。
+  const fallback: number[] = [];
+  if (typeof general.w5_reset_at === "number" && general.w5_reset_at > 0) fallback.push(general.w5_reset_at * 1000);
+  if (typeof general.w7_reset_at === "number" && general.w7_reset_at > 0) fallback.push(general.w7_reset_at * 1000);
+  return fallback.length > 0 ? Math.min(...fallback) : null;
+};
+
+  return { snRepairKey, probeQuota, poolResetHintOf, methods };
 }

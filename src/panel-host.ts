@@ -23,7 +23,7 @@ import type { Panel, PanelBundle } from "@as-one/panel/src/panel.js";
 import { projectGatewayMenu, projectGatewayPanels, type RawGatewayMenuRead } from "@as-one/panel/src/menu-read.js";
 import type { CommandPanelReadOk } from "@as-one/panel/src/types.js";
 
-import { syncSensenovaPool } from "./setup.js";
+import { syncSensenovaPool, setSnPoolResetHint } from "./setup.js";
 import type { AsOneRuntime } from "./setup.js";
 import {
   BINDINGS_TEMPLATE,
@@ -541,7 +541,12 @@ export function createPanelHost(rt: AsOneRuntime, options: PanelHostOptions = {}
       : {}),
   };
 
-  const bundle = createPanel(ctx, { syncSensenovaPool });
+  const bundle = createPanel(ctx, {
+    syncSensenovaPool,
+    // 🔌 额度重置点查询回填(2026-12-12):连接器捕获 `token plan entitlement
+    // exhausted` 后要禁掉该号,禁到何时由面板额度快照回答。
+    onSensenovaResetHint: (fn) => setSnPoolResetHint(fn),
+  });
   // 网关 401/403 时 fire-and-forget 调它(见 setup.ts 的 'onSensenovaKeyInvalid'
   // 注入点):自愈实现只能活在 createPanel 闭包里(要跑登录 + 建 key + 换池),
   // 而网关注入点在那之前就构造好了 —— 用这个注册口搭桥,与 electron

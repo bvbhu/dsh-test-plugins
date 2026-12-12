@@ -51,6 +51,7 @@ import {
 import {
   BILLABLE_WINDOW_S,
   COOLDOWN_ON_HOLD,
+  DEFAULT_QUOTA_EXHAUST_MS,
   MAX_HOLD_DELAY_S,
   SensenovaAccountPool,
   SensenovaAccountRuntime,
@@ -220,6 +221,38 @@ export class SensenovaAdapter implements AuthConnector {
    */
   private poolVersion = 0;
 
+  /**
+   * 窗口重置点查询钩子(装配层注入,`username → resetAtMs | null`)。
+   *
+   * 为什么由装配层注入:重置点来自面板的额度快照(`quotaHub` 的
+   * `w5_reset_at`/`w7_reset_at`),而连接器层是纯逻辑、不依赖面板。
+   * 拿不到(没注入 / 没有快照)时回落 {@link DEFAULT_QUOTA_EXHAUST_MS}。
+   */
+  private quotaResetHint: ((username: string) => number | null) | null = null;
+
+  /** 装配层注入窗口重置点查询(2026-12-12)。 */
+  setQuotaResetHint(fn: ((username: string) => number | null) | null): void {
+    this.quotaResetHint = fn;
+  }
+
+  /**
+   * 额度耗尽后**何时可能恢复**(epoch ms)。
+   *
+   * 优先用注入的真实 5h/周重置点(较近那个);拿不到就保守取
+   * {@link DEFAULT_QUOTA_EXHAUST_MS}(5h)—— 宁可多跳过一个窗口,
+   * 也不要因为「不知道什么时候恢复」而把这个号永久误禁。
+   */
+  private quotaResetHintOf(name: string, _model: string): number {
+    const now = Date.now();
+    try {
+      const hint = this.quotaResetHint?.(name) ?? null;
+      if (typeof hint === "number" && hint > now) return hint;
+    } catch {
+      /* 钩子抛错不影响主流程:回落到保守值 */
+    }
+    return now + DEFAULT_QUOTA_EXHAUST_MS;
+  }
+
   constructor(
     private accounts: SensenovaAccount[] = [],
     private readonly fetchFn: typeof fetch = fetch,
@@ -324,7 +357,15 @@ export class SensenovaAdapter implements AuthConnector {
     const idle = this.pool
       .names()
       .map((n) => this.pool.runtime(n))
-      .filter((rt) => rt.inflight === 0 && !rt.isAccountCooling(now));
+      .filter(
+        (rt) =>
+          rt.inflight === 0 &&
+          !rt.isAccountCooling(now) &&
+          // 🚫 额度耗尽的号**不参与选号**(用户 2026-12-12 定案「不要把请求送到
+          // 没额度的账号」)。它要等 5h/周窗口重置才恢复 —— 选它只会换来一次
+          // `token plan entitlement exhausted`。
+          !rt.isQuotaExhausted(now),
+      );
     if (idle.length === 0) {
       throw new UpstreamError(
         POOL_EXHAUSTED,
@@ -357,7 +398,14 @@ export class SensenovaAdapter implements AuthConnector {
     const idle = this.pool
       .names()
       .map((n) => this.pool.runtime(n))
-      .filter((rt) => rt.inflight === 0 && !rt.isAccountCooling(now) && !tried.has(rt.name));
+      .filter(
+        (rt) =>
+          rt.inflight === 0 &&
+          !rt.isAccountCooling(now) &&
+          !tried.has(rt.name) &&
+          // 换号时同样不能换到没额度的号(同上)。
+          !rt.isQuotaExhausted(now),
+      );
     if (idle.length === 0) return null;
     return idle[Math.floor(Math.random() * idle.length)]!;
   }
@@ -512,6 +560,15 @@ export class SensenovaAdapter implements AuthConnector {
         // 抛出后网关看到 kind=quota_exhausted(不是 rate_limit),会绕过粘性规则
         // 换下一个账号 —— 另一把 key 可能是另一个套餐。
         if (classify_rate_limit(text || "") === ATTR_ENTITLEMENT) {
+          // 🚫 **把这个号标成额度耗尽**,让后续选号跳过它(用户 2026-12-12 定案
+          // 「sensenova 会把请求送到没额度的账号」—— 那正是这里漏了标记)。
+          //
+          // 到期时刻 = 5h/周窗口重置点里较近的那个(与调度侧 `schedule_expiry_of`
+          // 同一口径)。读不到就用保守上限,避免账号被永久误禁:
+          // 面板的额度快照就在 `quotaHub`,这里拿不到 —— 交给装配层经
+          // `noteQuotaExhausted` 回填;此处先用 5h(最常见的窗口)兜底。
+          const resetAt = this.quotaResetHintOf(rt.name, model);
+          rt.markQuotaExhausted(resetAt, sensenovaSnippet(text), Date.now());
           throw err;
         }
 

@@ -60,6 +60,17 @@ import type {
 export interface PanelDeps {
   /** 用库里 sensenova 凭据重灌连接器账号池(整池替换,保留同名运行态)。 */
   syncSensenovaPool: (vault: CredentialVault) => Promise<void>;
+  /**
+   * 回填「额度重置点查询」给连接器(2026-12-12)。
+   *
+   * 连接器捕获 `token plan entitlement exhausted` 后要把该号标成额度耗尽并跳过
+   * 后续选号 —— 用户定案「sensenova 会把请求送到没额度的账号」不允许。而「禁到
+   * 何时」只有面板的额度快照知道(5h/周重置点),连接器是纯逻辑层拿不到。
+   *
+   * 经 deps 注入而不是跨行 import `setup.ts`(R1 行隔离)。
+   * 未提供 → 连接器回落 5h 保守值(能工作,只是可能多禁一会儿)。
+   */
+  onSensenovaResetHint?: (fn: (username: string) => number | null) => void;
 }
 
 /** `createPanel` 的产物:方法表 + sensenova key 自愈入口(网关 401 时用)。 */
@@ -298,6 +309,11 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
   // 不回填 → `syncAllQuota` 的 warmup 门刷不到 sensenova → 重启后它的到期恒 null
   // → due-first 把它沉到末位,第一条请求打到积分已耗尽的 codearts 吃 400。
   chd.setSensenovaQuotaProbe((username) => snn.probeQuota(username));
+
+  // 🔌 **额度重置点查询**(2026-12-12):连接器捕获 `token plan entitlement exhausted`
+  // 后要把该号标成「额度耗尽」并跳过后续选号,而「何时恢复」只有本域快照知道。
+  // 经 deps 注入(不跨行 import setup);未注入 → 连接器回落 5h 保守值。
+  deps.onSensenovaResetHint?.(snn.poolResetHintOf);
 
   // ⚠️ `accountsWithKeySync` 必须传(2026-12-12):头部「可用/冷却」的分母要与
   // 模型总览页同源 = **有密钥**的凭据。不传会退回 registry 全量凭据行,

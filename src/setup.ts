@@ -258,7 +258,25 @@ export interface AsOneRuntime {
  * ⚠️ 池是运行态(冷却/健康/滚动记账)不可序列化,必须进程内唯一 —— 所以放模块级。
  * 注册表按 vendorId 覆盖:这个带账号池的实例替掉 defaultConnectors 里的无参实例。
  */
+/**
+ * 窗口重置点查询的可变槽(由面板 host 在 `createPanel` 时回填)。
+ *
+ * 放模块级是因为连接器在这里就构造完了,而面板 host 要到首个请求才惰性创建
+ * (`core-row.ts`)。每次调用现读,不捕获当时的 null。
+ */
+let snPoolResetHint: (username: string) => number | null = () => null;
+
+/** 面板 host 建好后回填(见 `panel/sensenova.ts` 的 `poolResetHintOf`)。 */
+export function setSnPoolResetHint(fn: (username: string) => number | null): void {
+  snPoolResetHint = fn;
+}
+
 const sensenovaPoolConnector = new SensenovaAdapter();
+// 🔌 注入窗口重置点查询(2026-12-12):连接器捕获 `token plan entitlement exhausted`
+// 后要把该号标成「额度耗尽」并跳过,而「何时恢复」只有面板的额度快照知道
+// (`w5_reset_at` / `w7_reset_at`)。连接器是纯逻辑层,不依赖面板 —— 所以从这里
+// 惰性间接注入:面板 host 在首次请求时由 `core-row.ts` 建好并写进 `snPoolResetHint`。
+sensenovaPoolConnector.setQuotaResetHint((username) => snPoolResetHint(username));
 registerConnector(sensenovaPoolConnector);
 
 /**

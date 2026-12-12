@@ -108,14 +108,15 @@
 - 为了「通用化」而改动这个自用插件的既有行为或引入复杂度。
 - 在 `src/` 的行文件之间直接 import（用 `asOneCore` / 宿主事件）。
 - 把面板渲染层（`panel-ui/`）直接接到 DSH 宿主服务上，绕过 `panel/` 数据层。
-- 在 as-one 里自动停止/重启 DSH、SnowLuma、Yunzai、Redis；运行目录迁移只由用户手动运行脚本（脚本本身也不 stop/kill）。
+- 在 as-one 里自动**停止/重启/procfs** DSH、SnowLuma、Yunzai、Redis —— 包括 `Stop-Process`/`taskkill`/`app.relaunch` 一类杀进程手段；运行目录迁移只由用户手动运行脚本（脚本本身也不 stop/kill）。
+  **例外（2026-12-12 用户定案）**：允许「触发 DSH 自带的 HMR 活体重载」——它**不重启进程**，只是让 DSH 自己 `reconcileProfile()` 原地替换变过的插件行（见下条）。
 - 提交 `*.db`、`*.db-wal`、日志、本地数据目录。
 
 ## 常见任务速查
 
 | 任务 | 入口 |
 |---|---|
-| 更新安装态（手工） | `scripts/update-as-one.mjs`（构建 → 推送核对 → 备份 → 直接替换安装态 → 自检；仅 client 半变更时刷新浏览器即可，host 半变更需重启 DSH） |
+| 更新安装态（手工） | `scripts/update-as-one.mjs`（构建 → 推送核对 → 备份 → 直接替换安装态 → 自检 → **自动触发 HMR 热载**）；仅 client 半变更刷新浏览器即可，host 半变更由脚本自动写 home patch 触发 DSH `reconcileProfile()` 活体重载，**无需手动重启**（2026-12-12 起；HMR 失败才需要兜底重启） |
 | 签到 + 免费模型扫描 | `scripts/checkin-free-scan.mjs`（签到 → 6 渠道目录刷新 → 筛免费模型；需 DSH 在运行） |
 | 改 QQ 绑定 / 一键建会话 / 两段提示词 / 文件库 | `~/.as-one/bot-bindings.json`、`src/bot-bindings.ts`、`src/bot-assets.ts`、`src/bot-session-host.ts`、`src/panel-host.ts` |
 | 迁移 SnowLuma / Yunzai 运行目录 | 已完成（2026-11-30 → `~/.as-one/runtimes/`），一次性事件记录在 `docs/runtimes-migration.md`（内部文档） |
