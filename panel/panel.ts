@@ -1257,10 +1257,8 @@ export function dispatchPanel(panel: Panel, method: string, args: unknown[]): Pr
       return panel.setAccountEnabled(String(a[0] ?? ""), Number(a[1]), Boolean(a[2]));
     case "getRecentRequests":
       return panel.getRecentRequests(a[0] === undefined ? undefined : Number(a[0]));
-    case "ttftOffState": return panel.ttftOffState();
-    case "setTtftOffManual":
-      // null/true/false 三态透传;undefined 只可能是旧调用点,按「取消手动」处理。
-      return panel.setTtftOffManual(a[0] === undefined ? null : (a[0] as boolean | null));
+    // (case "ttftOffState" / "setTtftOffManual" 已随 fast-due-first 策略于
+    //  2026-12-12 移除;旧调用点会落到 default 的「未知面板方法」。)
     case "getSessionCurrentRoute":
       return panel.getSessionCurrentRoute(String(a[0] ?? ""), a[1] === undefined ? undefined : String(a[1]));
     case "getRequestLogStatus": return panel.getRequestLogStatus();

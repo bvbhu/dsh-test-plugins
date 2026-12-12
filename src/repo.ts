@@ -125,15 +125,17 @@ export class AppSchedulerRepo implements SchedulerRepo {
   }
 
   /**
-   * fast-due-first 历史 TTFT(用户 2026-12-10 定案):按**真实模型**,口径与
-   * 模型总览页 `panel/models.ts:modelDayStats()` **逐字同源** —— 从最近一天
-   * 倒序找第一个「latency_sum_ms>0 && ttft_sum_ms>0 && ttft_requests>0」的
-   * 日子,只用那天的 ttft_sum_ms / ttft_requests。
+   * 历史 TTFT 统计(2026-12-10 定案口径,现供 balanced / least-busy 的 TTFT
+   * 加权用;原 fast-due-first 策略已于 2026-12-12 移除,本接口保留):
+   * 按**真实模型**,口径与模型总览页 `panel/models.ts:modelDayStats()`
+   * **逐字同源** —— 从最近一天倒序找第一个
+   * 「latency_sum_ms>0 && ttft_sum_ms>0 && ttft_requests>0」的日子,
+   * 只用那天的 ttft_sum_ms / ttft_requests。
    *
    * ⚠️ 不新建表、不加 EWMA,也不按近 N 天合并 —— 「面板显示多少、调度就按
-   * 多少分级」是唯一口径。改这里要同时改 modelDayStats()。无样本的
-   * (provider/model) 不出现在返回 Map 里,调用方视为「待探测」。查询失败返回
-   * 空 Map(诚实降级:退化为 due-first 兜底序,不阻断调度)。
+   * 多少加权」是唯一口径。改这里要同时改 modelDayStats()。无样本的
+   * (provider/model) 不出现在返回 Map 里,调用方按「无历史」处理。查询失败返回
+   * 空 Map(诚实降级:退化为不加权,不阻断调度)。
    */
   ttftHistoryOf(
     pairs: ReadonlyArray<readonly [string, string]>,

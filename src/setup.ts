@@ -169,10 +169,6 @@ export interface AsOneRuntime {
    * ⚠️ 面板的「用量统计」只读 `stats_daily`;不调这里,统计页永远是空的。
    */
   onRequestDone(info: RequestDoneInfo): void;
-  /** 总览页 TTFT 分级手动开关(纯内存,过时段边界自动失效;null=回到自动)。 */
-  setTtftOffManual(value: boolean | null): void;
-  /** 总览页 TTFT 分级状态(自动窗口/手动/白天)。 */
-  ttftOffState(): { effective_off: boolean; source: "auto_off_window" | "auto_day" | "manual" };
   /** 密钥在场表:repo 的 hasSecret 需同步读,装配时一次性探测(不碰明文)。 */
   secretPresence: Map<string, boolean>;
   /**
@@ -923,9 +919,8 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
     },
     // 连接超时(秒)= 设置项 `real.wait_budget_s`;0 = 不设超时;坏值回退 60。
     requestTimeoutMs: () => numSetting(db, "real.wait_budget_s", 60),
-    // 首字停滞跳号(毫秒)= 设置项 `fast.first_token_timeout_ms`;0 = 关闭;
-    // 坏值回退 8000。每次现读(用户运行中会来回改阈值,不得启动快照)。
-    firstTokenTimeoutMs: () => numSetting(db, "fast.first_token_timeout_ms", 8000),
+    // (fast.first_token_timeout_ms 首字停滞跳号注入已随 fast-due-first 于
+    //  2026-12-12 一并移除;用户定案「first_token_timeout_ms 也删除」。)
     // 重试策略(次数上限 + 退避 + 可重试白名单);一次读齐,请求内前后一致。
     retryPolicy: (abstract: boolean) =>
       RetryPolicy.of(
@@ -1076,12 +1071,6 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
      */
     resolveModelEntry: (id: string) => resolveModelEntry(registry, db, id),
     onRequestDone,
-    setTtftOffManual(value: boolean | null) {
-      scheduler.setTtftOffManual(value);
-    },
-    ttftOffState() {
-      return scheduler.ttftOffState();
-    },
     startedAtMs,
     setSensenovaKeyRepair(fn) {
       sensenovaKeyRepair = fn;

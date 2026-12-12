@@ -25,9 +25,6 @@ export const STRATEGY_KEYS = [
   "ordered-fallback",
   "least-busy",
   "balanced",
-  // fast-due-first(用户 2026-12-10 定案):due-first 档序 + 同层内按历史 TTFT
-  // 分级(合格 > 待探测 > 超阈值沉底 > ratio 禁选),阈值见设置页 fast.* 四项。
-  "fast-due-first",
 ] as const;
 
 export type StrategyKey = (typeof STRATEGY_KEYS)[number];
@@ -38,7 +35,6 @@ export const STRATEGY_LABELS: Record<StrategyKey, string> = {
   "ordered-fallback": "按序降级链 Ordered fallback",
   "least-busy": "最少在途 Least busy",
   balanced: "平均使用 Balanced",
-  "fast-due-first": "首字优先 Fast due first",
 };
 
 /** 一条档链成员:数组顺序即优先级。 */

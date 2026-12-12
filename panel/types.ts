@@ -1677,14 +1677,7 @@ export interface RendererApi {
     }>;
     quota_keys: string[];
   }>;
-  /**
-   * TTFT 分级当前生效态(总览页「TTFT 分级:开/关/自动」展示)。
-   *
-   * 手动覆盖优先于夜间自动;source 说明当前值来自哪条规则,便于界面解释「为什么突然关了」。
-   */
-  ttftOffState(): Promise<{ off: boolean; source: "auto_off_window" | "auto_day" | "manual" }>;
-  /** 手动覆盖 TTFT 分级开关;null = 取消手动,交回自动时段。 */
-  setTtftOffManual(off: boolean | null): Promise<ApiResult>;
+  // (ttftOffState / setTtftOffManual 已随 fast-due-first 策略于 2026-12-12 移除。)
   refreshStatus(provider: string): Promise<ChannelRefreshStatus>;
   refreshRun(provider: string, confirm: boolean, index?: number): Promise<ApiResult>;
   syncChannel(provider: string, force?: boolean): Promise<ApiResult>;

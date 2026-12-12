@@ -17,9 +17,8 @@ export const STRATEGIES: readonly StrategyName[] = [
   "ordered-fallback",
   "least-busy",
   "balanced",
-  // fast-due-first:用户 2026-12-10 定案 —— 不要最快,只要 TTFT 在阈值内。
-  // 一层内策略:跨层 due-first 逻辑一字不改,只在同层内按历史 TTFT 分级重排。
-  "fast-due-first",
+  // ⚠️ fast-due-first(2026-12-10 引入)已于 2026-12-12 移除:用户实测它从未
+  // 真正拦截慢模型(只重排、不剔除),且真正的剔除只认 chain() 的调度规则。
 ];
 /** 只有 ordered-fallback 把「数组顺序」当档序。 */
 export const ORDER_STRATEGIES: ReadonlySet<string> = new Set([
@@ -40,8 +39,8 @@ export const DEFAULT_STRATEGY: StrategyName = "due-first";
 /**
  * 可被分钟记忆化的策略(random 不缓存)。
  *
- * ⚠️ fast-due-first **不缓存**:四个 fast.* 阈值每次选号现读(用户 2026-12-10
- * 强调「运行中来回改阈值要动态生效」),缓存会让改阈值在一个分钟内不生效。
+ * ⚠️ 现无任何策略被排除在缓存外(原 fast-due-first 的「不缓存」豁免已随策略
+ * 于 2026-12-12 移除)。
  */
 export const CACHEABLE_STRATEGIES: ReadonlySet<string> = new Set([
   "due-first",
@@ -56,7 +55,7 @@ export const CACHEABLE_STRATEGIES: ReadonlySet<string> = new Set([
  * balanced / least-busy 原本只看「并发空位」—— 对慢渠道池是反效率的:
  * 三台都慢但慢得不一样,均匀轮换会把请求打到最慢那台,平均耗时被它拖住。
  * 现在按历史 TTFT 加权:快端点更容易被选中;慢端点降权但**不禁选**
- * (抽奖池语义,硬禁选交给 fast-due-first 的分级与冷却)。
+ * (抽奖池语义,硬禁选交给调度规则与冷却)。
  *
  * 数据源 = repo.ttftHistoryOf,与面板 modelDayStats 同源(types.ts 的 ⚠️ 注释:
  * 改口径要两边一起改,避免「面板显示」与「调度加权」两真源)。
@@ -113,22 +112,17 @@ export const FREE_TIER_ORDER: readonly string[] = FREE_MODEL_PREFIXES;
 export const SETTING_DEFAULTS: Record<string, number> = {
   "abstract.timeout_s": 10.0,
   "real.wait_budget_s": 60.0,
-  // fast-due-first(用户 2026-12-10 定案):TTFT 阈值 / 禁选倍数 / 首字停滞。
-  // TTFT 窗口口径改为「模型总览页最近有计时数据的一天」,不再有 history_days。
-  "fast.ttft_max_ms": 8000,
-  "fast.ttft_exclude_ratio": 2.0,
-  "fast.first_token_timeout_ms": 8000,
+  // ⚠️ fast-due-first 的三个数值阈值(fast.ttft_max_ms / fast.ttft_exclude_ratio /
+  // fast.first_token_timeout_ms)随策略一起于 2026-12-12 移除;库里残留的键
+  // 读不到缺省表条目,等价于不存在(无害)。
 };
 
 /**
- * 字符串设置缺省(数值表塞不下 HH:MM)。fast-due-first 自动关闭时段:
- * `fast.ttft_off_at` / `fast.ttft_on_at`,本地时区;任一为空/非法/两者相等 =
- * 不做自动关闭。
+ * 字符串设置缺省(数值表塞不下 HH:MM 之类形态)。当前为空表 —— fast-due-first
+ * 的 fast.ttft_off_at / fast.ttft_on_at 已随策略移除(2026-12-12),机制保留
+ * (stringSettingOf 仍读它,后续若有字符串设置项直接补条目)。
  */
-export const STRING_SETTING_DEFAULTS: Record<string, string> = {
-  "fast.ttft_off_at": "01:00",
-  "fast.ttft_on_at": "06:00",
-};
+export const STRING_SETTING_DEFAULTS: Record<string, string> = {};
 /** 配置 TTL(秒)。 */
 export const CONFIG_TTL_SECONDS = 5.0;
 /** Planner 冷却覆盖表的 TTL(秒)。 */

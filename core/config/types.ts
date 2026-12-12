@@ -78,10 +78,10 @@ export const SCHEDULER_STRATEGIES = [
   "least-busy",
   "balanced",
   // ⚠️ 必须与 `core/scheduler/engine-constants.ts` 的 `STRATEGIES` **保持一致**
-  // (用户 2026-12-10 报的 bug:调度器加了 fast-due-first、这张表没加,于是面板
-  // 保存时 `normalizeStrategy` 认不出 → 静默退回 `random`,页面显示成「随机」)。
+  // (用户 2026-12-10 报的 bug:调度器加了策略、这张表没加,于是面板保存时
+  // `normalizeStrategy` 认不出 → 静默退回 `random`,页面显示成「随机」)。
   // 两条清单的一致性由 `core/config/strategy-lists.test.ts` 钉死。
-  "fast-due-first",
+  // fast-due-first 已于 2026-12-12 移除(从未真正拦截慢模型)。
 ] as const;
 
 export type SchedulerStrategy = (typeof SCHEDULER_STRATEGIES)[number];
@@ -112,9 +112,6 @@ export const STRATEGY_ALIASES: Readonly<Record<string, SchedulerStrategy>> = {
   "cost-based-routing": "least-busy",
   "provider-budget-routing": "due-first",
   "平均使用": "balanced",
-  "首字优先": "fast-due-first",
-  "fast due first": "fast-due-first",
-  "fast-due": "fast-due-first",
 };
 
 /**

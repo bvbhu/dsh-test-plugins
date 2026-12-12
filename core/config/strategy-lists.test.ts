@@ -6,9 +6,10 @@
  * - `core/config/types.ts` 的 `SCHEDULER_STRATEGIES`：配置/面板写入时用来校验的集合。
  *
  * 面板保存逻辑模型走的是**后者**（`panel/models.ts` 从 `config/types.js` 引
- * `normalizeStrategy`）。task R 只把 `fast-due-first` 加进了前者，于是：
+ * `normalizeStrategy`）。task R 当年只把 `fast-due-first` 加进了前者，于是：
  * 用户在下拉里选中「首字优先」→ 保存时 `normalizeStrategy` 认不出 →
  * `DEFAULT_SCHEDULER_STRATEGY`（`random`）→ 库里落成 `random` → 页面显示「随机」。
+ * （fast-due-first 本身已于 2026-12-12 移除，这条护栏继续为其余策略生效。）
  *
  * 这条测试把「漂移」变成红灯，而不是让用户去猜为什么策略没生效。
  */
@@ -30,9 +31,9 @@ describe("策略清单一致性（config / scheduler）", () => {
     }
   });
 
-  it("fast-due-first：机器键与中文别名都能归一，未知值才回退 random", () => {
-    expect(normalizeStrategy("fast-due-first")).toEqual({ strategy: "fast-due-first", fellBack: false });
-    expect(normalizeStrategy("首字优先")).toEqual({ strategy: "fast-due-first", fellBack: false });
+  it("已移除的 fast-due-first 及其别名不再被接受，未知值才回退 random", () => {
+    expect(normalizeStrategy("fast-due-first").fellBack).toBe(true);
+    expect(normalizeStrategy("首字优先").fellBack).toBe(true);
     expect(normalizeStrategy("完全没这个策略")).toEqual({ strategy: "random", fellBack: true });
   });
 });

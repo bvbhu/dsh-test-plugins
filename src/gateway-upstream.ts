@@ -163,17 +163,9 @@ export interface UpstreamRuntime {
    */
   requestTimeoutMs?: () => number;
   /**
-   * 首字停滞跳号(用户 2026-12-10 定案,fast-due-first 任务卡 §三)。
-   *
-   * 设置项 `fast.first_token_timeout_ms`(毫秒;0/负数=关闭)。返回值**每次调用现读**
-   * —— 用户在运行中来回改阈值,不得启动快照、不得缓存。
-   *
-   * 语义:请求发出后该时限内未收到首个 SSE 帧 → 断开该端点,**同一请求内**按候选链
-   * 取下一端点重试(复用既有 attempt/failover 循环,不新建路径),用户无感;
-   * 被跳过端点按超时计罚(写历史统计,下次自然降级),日志
-   * `[as-one] stream 首字停滞 Nms，跳过 provider/model`。
+   * (firstTokenTimeoutMs 首字停滞跳号声明已随 fast-due-first 策略于 2026-12-12
+   *  移除;用户定案「first_token_timeout_ms 也是本策略一起带来的,也删除」。)
    */
-  firstTokenTimeoutMs?: () => number;
   /**
    * magpie / OpenCode 插件桥：按 provider 取已加载的插件钩子（用户 m02230 定案「都做」）。
    * 没有返回钩子的 provider 走原路径；返回了钩子的 plugin provider 把请求委托给
@@ -439,18 +431,7 @@ function wireProtocolOf(protocol: string): string {
 }
 
 /** 工厂:gateway 每次调用(每个请求)都会调 resolveUpstream(model)。 */
-/**
- * 首字停滞闸是否适用于该端点（用户 2026-12-11 定案：「sensenova专属：可恢复错误
- * 都一直在内部重试」）。
- *
- * sensenova 连接器在内部对 429 等可恢复错误做**同号硬等重试**（5s→10s 递增），
- * 等待期没有任何字节流动。若把这段等待当「首字停滞」掐断，等于废掉它唯一的
- * 恢复路径 —— 实测 11:34 那批 429 全在 ~15.7s（= 闸的 15000ms + 开销）被中断，
- * 用户看到的反而是「额度耗尽」。所以 sensenova 端点不挂首字闸，恢复交给连接器。
- */
-export function firstTokenGateApplies(protocol: string): boolean {
-  return protocol !== "sensenova";
-}
+// (firstTokenGateApplies 首字停滞闸判定已随 fast-due-first 策略于 2026-12-12 移除。)
 export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) => Upstream | undefined {
   const { scheduler, router, vault } = runtime;
 
@@ -733,8 +714,6 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
         // 文字证据再选路 —— 桥接**不阻断**主请求(失败时原样放行)。
         const bridged = await bridgeImagesIfNeeded(req, sessionId ?? "");
         const tried = new Set<string>();
-        /** 本请求因「首字停滞」中断过几次(上限 1,见下方 canFallback 注释)。 */
-        let stallSkips = 0;
         // ⏱️ TTFT 起点:客户端请求进网关的时刻(`req_t0 = time.monotonic()`
         // 只取一次,不随每档 attempt 重开)。⚠️ 放在 attempt 循环**外**:sensenova
         // 的「429 同号硬等」发生在连接器内部(runWithAccount),那段时间也是
@@ -956,32 +935,8 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             // ⚠️ 时长来自设置项「请求超时时间(秒)」(`real.wait_budget_s`),
             // 0 = 不设超时 → `armConnectTimeout` 返回 null(没有句柄可清)。
             const timer = armConnectTimeout(abort, remainingBudgetS(t0));
-            // 首字停滞跳号(fast-due-first 任务卡 §三):计时起点必须是「请求真正
-            // 发出」之前 —— 上游迟迟不吐响应头也属于首字停滞;旧实现在拿到 res
-            // 后才 arm,20s 才回头的请求完全不受 15s 闸控制(用户实测 34.6s TTFT
-            // 没被拦住)。首个 chunk 到达时撤表,finally 仍兜底撤表。
-            // 0/负数 = 关闭(设置项 fast.first_token_timeout_ms)。
-            const firstTokenLimitMs = runtime.firstTokenTimeoutMs?.() ?? 0;
-            // ⚠️ 只在「还有别的端点可换」时才允许因首字停滞中断(用户 2026-12-11
-            // 「极容易导致请求失败」):上游首帧慢但最终能出(实测 codearts 32s 仍 200),
-            // 若把它掐掉又无档可换,就从一个「慢但成功」变成「彻底失败」。
-            // 同理每请求最多因停滞跳过 1 次,避免多档连环掐断把总耗时叠成必然超时。
-            const canFallback =
-              attempt < maxAttempts &&
-              firstTokenGateApplies(item.endpoint.protocol) &&
-              routerChain.some(
-                (it) => !tried.has(it.endpoint.endpointId) && !preemptedEndpoints.has(it.endpoint.endpointId),
-              );
-            let firstTokenTimer: ReturnType<typeof setTimeout> | null = null;
-            if (firstTokenLimitMs > 0 && canFallback && stallSkips < 1) {
-              firstTokenTimer = setTimeout(() => {
-                stallSkips += 1;
-                console.warn(
-                  `[as-one] stream 首字停滞 ${firstTokenLimitMs}ms，跳过 ${item.endpoint.provider}/${item.endpoint.model}`,
-                );
-                abort.abort();
-              }, firstTokenLimitMs);
-            }
+            // (首字停滞跳号 timer 已随 fast-due-first 策略于 2026-12-12 移除;
+            //  用户定案「first_token_timeout_ms 也是本策略一起带来的,也删除」。)
             let res: Response;
             try {
               if (item.endpoint.protocol === "sensenova") {
@@ -1095,26 +1050,11 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
           // iterUpstreamChunks 放行,yield 出来的最后一个 chunk 带着 usage。
           // 以前只给 complete() 传 token 三件套,流式请求的实时日志 token 恒为 0。
           let usage: ChatCompletionChunk["usage"] = null;
-          // 首字停滞 timer 已在 fetch 发出前 arm(见上),首个 SSE 帧到达才撤表。
-          try {
-            for await (const chunk of iterUpstreamChunks(res.body, wireProtocolOf(item.endpoint.protocol), chunkMeta, item.endpoint.provider)) {
-              // 首个 chunk 到达 = 不再停滞:立刻撤表(此后靠 STREAM_IDLE_TIMEOUT_MS)。
-              if (firstTokenTimer !== null) {
-                clearTimeout(firstTokenTimer);
-                firstTokenTimer = null;
-              }
-              if (chunk.usage) usage = chunk.usage;
-              if (ttftMs === null) ttftMs = performance.now() - t0;
-              firstChunkEmitted = true;
-              yield chunk;
-            }
-          } finally {
-            // 正常收尾 / 抛错 / abort 打断都要撤表,否则句柄泄漏 + 换档后
-            // 旧 timer 还会把新一档的 fetch 误杀。
-            if (firstTokenTimer !== null) {
-              clearTimeout(firstTokenTimer);
-              firstTokenTimer = null;
-            }
+          for await (const chunk of iterUpstreamChunks(res.body, wireProtocolOf(item.endpoint.protocol), chunkMeta, item.endpoint.provider)) {
+            if (chunk.usage) usage = chunk.usage;
+            if (ttftMs === null) ttftMs = performance.now() - t0;
+            firstChunkEmitted = true;
+            yield chunk;
           }
 
           // ⚠️ **上游 200 但零 chunk**(2026-12-01 用户报 hyperai/deepseek-v4.1-flash

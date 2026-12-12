@@ -1,10 +1,11 @@
 /**
  * 总览频道。
  *
- * 页面结构:状态行(标题 + 运行时长 + 就绪/健康计数)→ TTFT 分级手动开关 →
- * 「运行中」在途租约卡片 →「实时日志」表格(顶部固定在途行 + 可折叠分组行,
- * 统一 8 列表格 / 平铺无分组)。供应商概览与指标表在原实现里
- * 已整块删除(2026-10-12),本页同样不放回。
+ * 页面结构:状态行(标题 + 运行时长 + 就绪/健康计数) →「运行中」在途租约卡片
+ * →「实时日志」表格(顶部固定在途行 + 可折叠分组行,统一 8 列表格 / 平铺无分组)。
+ * 供应商概览与指标表在原实现里已整块删除(2026-10-12),本页同样不放回。
+ * (原总览页的「跳过响应较慢的模型」TTFT 分级开关已随 fast-due-first 策略于
+ *  2026-12-12 移除。)
  *
  * 数据契约(见 panel/types.ts):rendererApi.getStatus() → GatewayStatus;
  * rendererApi.getRuntime() → RuntimeSnapshot(含 in_flight_total / leases /
@@ -21,7 +22,6 @@ import type {
   InflightLogicalGroup,
   RecentRequest,
   RuntimeSnapshot,
-  TtftOffState,
 } from "../api";
 import { fmtCount, fmtDuration } from "../format";
 import {
@@ -68,11 +68,6 @@ function fmtRange(p50: number | null, max: number | null): string {
   return `${fmtMs(p50)}/${fmtMs(max)}`;
 }
 
-/** 错误串截断:表格放不下,完整内容在 title 属性里。 */
-function truncate(text: string, max: number): string {
-  const s = String(text || "");
-  return s.length > max ? `${s.slice(0, max)}…` : s;
-}
 /**
  * 复制文本到剪贴板(用户 2026-12-11:错误串太长不该占宽度,改成短截断 + 一键复制)。
  * 非安全上下文 / 旧内核没有 clipboard 时退化为 textarea + execCommand。
@@ -99,14 +94,6 @@ async function copyText(text: string): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-/** 后端 ttftOffState().source → 状态小字(原样映射,不在前端推断)。 */
-function ttftSourceText(source: TtftOffState["source"] | undefined): string {
-  if (source === "auto_off_window") return "自动（夜间关闭时段）";
-  if (source === "auto_day") return "自动（白天）";
-  if (source === "manual") return "手动";
-  return "—";
 }
 
 /** 「运行中」卡片里的真实模型 → 在途条数行(条数自同卡 leases 前端计数)。 */
@@ -142,10 +129,6 @@ export default function OverviewPage(): React.JSX.Element {
   const [recentLimitSaved, setRecentLimitSaved] = React.useState(DEFAULT_LIMIT);
   const [recentLimitSaving, setRecentLimitSaving] = React.useState(false);
   const [recentLimitError, setRecentLimitError] = React.useState("");
-  /** TTFT 分级手动开关状态(依赖 compact-fix 的后端方法,缺失只提示不崩)。 */
-  const [ttftState, setTtftState] = React.useState<TtftOffState | null>(null);
-  const [ttftBusy, setTtftBusy] = React.useState(false);
-  const [ttftError, setTtftError] = React.useState("");
   /** 刚复制成功/失败的那一行 key(临时态,1.2s 后自动清空)。 */
   const [copiedKey, setCopiedKey] = React.useState("");
 
@@ -161,14 +144,6 @@ export default function OverviewPage(): React.JSX.Element {
       setInflight(await rendererApi.getRuntime());
     } catch {
       setInflight(null);
-    }
-    // TTFT 分级状态:旧宿主没有该方法时静默留空(不崩页面)。
-    if (rendererApi.ttftOffState) {
-      try {
-        setTtftState(await rendererApi.ttftOffState());
-      } catch {
-        setTtftState(null);
-      }
     }
   }, []);
 
@@ -229,28 +204,6 @@ export default function OverviewPage(): React.JSX.Element {
       setRecentLimitSaving(false);
     }
   }, [recentLimit, recentLimitSaved, load]);
-
-
-  /** TTFT 分级开关:off=true 关 / false 开 / null 恢复自动;点击后立即刷新。 */
-  const setTtft = React.useCallback(
-    async (off: boolean | null) => {
-      if (!rendererApi.setTtftOffManual) {
-        setTtftError("当前宿主不支持 TTFT 分级开关（依赖 compact-fix 后端方法）");
-        return;
-      }
-      setTtftBusy(true);
-      setTtftError("");
-      try {
-        await rendererApi.setTtftOffManual(off);
-        await load();
-      } catch (e) {
-        setTtftError(`切换失败:${e instanceof Error ? e.message : String(e)}`);
-      } finally {
-        setTtftBusy(false);
-      }
-    },
-    [load],
-  );
 
   /** 实时日志原始行(后端「最近结束」顺序)。 */
   const recentRows = React.useMemo<RecentRequest[]>(() => inflight?.recent ?? [], [inflight]);
@@ -383,33 +336,8 @@ export default function OverviewPage(): React.JSX.Element {
         </div>
       ) : null}
 
-      {/* TTFT 分级手动开关(用户要求放总览页;依赖 compact-fix 后端方法,失败只提示)。 */}
-      {/* TTFT 分级开关（用户 2026-12-11 定案：只看按钮样式区分状态，不要再写「已开启」「手动」文字）。
-          当前生效的那个按钮高亮(.on)；来源与时间窗说明只放在 title 里，鼠标悬停才看。 */}
-      <div className="ov-ttftCtl">
-        <span className="ov-ttftLabel">跳过响应较慢的模型</span>
-        <div className="ov-seg" role="group" aria-label="跳过响应较慢的模型开关">
-          <button
-            type="button"
-            className={`ov-segBtn${ttftState !== null && !ttftState.off ? " on" : ""}`}
-            disabled={ttftBusy || !ttftState || !ttftState.off}
-            title={ttftState === null ? "读取中…" : `当前已开启（来源：${ttftSourceText(ttftState.source)}）`}
-            onClick={() => void setTtft(false)}
-          >
-            开
-          </button>
-          <button
-            type="button"
-            className={`ov-segBtn${ttftState !== null && ttftState.off ? " on" : ""}`}
-            disabled={ttftBusy || !ttftState || ttftState.off}
-            title={ttftState === null ? "读取中…" : `当前已关闭（来源：${ttftSourceText(ttftState.source)}）`}
-            onClick={() => void setTtft(true)}
-          >
-            关
-          </button>
-        </div>
-        {ttftError ? <span className="ov-ttftErr" title={ttftError}>⚠ {truncate(ttftError, 40)}</span> : null}
-      </div>
+      {/* TTFT 分级开关(原总览页「跳过响应较慢的模型」)已随 fast-due-first 策略
+          于 2026-12-12 整体移除。 */}
 
       {inflight && inflight.in_flight_total > 0 ? (
         <>{/* ── 运行中:此刻哪些逻辑模型在用哪些真实模型(5s 刷新) ── */}

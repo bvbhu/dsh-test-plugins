@@ -1397,68 +1397,8 @@ body {
   color: var(--ok);
   background: var(--surface-ok, var(--surface));
 }
-/* TTFT 分级手动开关(总览页)。 */
-.ov-ttftCtl {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  margin: 8px 0;
-  font-size: 12px;
-}
-.ov-ttftLabel {
-  color: var(--text);
-}
-.ov-ttftSource {
-  color: var(--text-soft);
-  font-size: 11px;
-}
-.ov-ttftErr {
-  color: var(--bad);
-  font-size: 11px;
-}
-/* 分段控件:与用量页 .usage-seg 同形态,独立类名避免跨页耦合。 */
-.ov-seg {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 3px;
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  background: var(--surface);
-}
-.ov-seg button {
-  appearance: none;
-  border: 0;
-  background: transparent;
-  color: var(--text);
-  font: inherit;
-  font-size: 12px;
-  line-height: 1;
-  padding: 7px 12px;
-  border-radius: 7px;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background 0.12s ease, color 0.12s ease;
-}
-.ov-seg button:hover {
-  background: var(--surface-deep);
-}
-/* 当前生效档(用户 2026-12-11「提高对比度：只靠按钮高亮表示状态」)。
-   之前用 --surface-hover 跟 hover 几乎同色,等于没高亮;改成主色底 + 白字,
-   并加一圈同色描边,在浅色/深色主题下都能一眼分辨。 */
-.ov-seg button.on,
-.ov-seg button.on:hover {
-  background: var(--accent, #2563eb);
-  color: #fff;
-  font-weight: 600;
-  box-shadow: inset 0 0 0 1px var(--accent, #2563eb);
-}
-.ov-seg button.on:disabled {
-  /* 生效档按钮被禁用时(点自己不会重复触发)仍要保持高亮可辨识。 */
-  opacity: 1;
-  cursor: default;
-}
+/* (TTFT 分级手动开关 .ov-ttftCtl/.ov-ttftLabel/.ov-ttftSource/.ov-ttftErr 与
+   分段控件 .ov-seg 的样式已随 fast-due-first 策略于 2026-12-12 移除。) */
 .ov-modelQuery {
   max-width: 220px;
 }
@@ -3685,15 +3625,23 @@ body {
   line-height: 18px;
 }
 
-/* 模型总览多列卡片(m14922 定案:不再分组折叠,每部署一行弹性列宽+ 整组居中。   ⚠️ 列宽 minmax(360px, 480px):1920 窗口(content 1680,内容区 1640)下能放 3 列   (3×480 + 2×12 = 1464 ≈1640);窗口更窄时auto-fill 自动降为 2 列 / 1 列。   避免 hyperai/deepseek-v4.1-flash-fastest 这类长模型名把卡片内容挤成三行。*/
+/* 模型总览多列卡片(m14922 定案:不再分组折叠,每部署一行弹性列宽 + 整组居中。
+   ⚠️ auto-fill 的列数按**确定的最大列宽**算(CSS Grid §7.2.3.1):上限就是双列门槛,
+   2×max + gap 必须装得下内容区。2026-12-12 用户要求「默认宽度双列」:旧的
+   max 480px 需要 972px 内容区才排两列,约 992px 窗口(内容区 952px)只剩单列,
+   卡片还被撑到 480px 居中 —— 这就是「模型列表只显示一列」的根因。
+   现收到 max 440px(2×440 + 12 = 892):内容区 ≥892px(窗口约 932px 起)即双列,
+   992px 窗口稳稳两列;1400px 内容区放 3 列(3×440 + 24 = 1344),与旧 1920 三列
+   观感一致。min 300px 保证更窄窗口优雅降为单列,而不是把内容挤坏。
+   ⚠️ 长模型名(hyperai/deepseek-v4.1-flash-fastest)仍靠 .depCode 省略号截断,不换行。*/
 .dep-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(360px, 480px));
+  grid-template-columns: repeat(auto-fill, minmax(300px, 440px));
   justify-content: center;
   gap: 12px;
   flex: 1 1 auto;
   min-width: 0;
-  width: min(1464px, 100%);
+  width: min(1400px, 100%);
   margin-inline: auto;
 }
 

@@ -241,10 +241,6 @@ export interface OverviewDomain {
     getRequestLog(): Promise<RequestLogStatus>;
     setRequestLog(patch: { enabled?: boolean; content_mode?: RequestLogContentMode }): Promise<ApiResult>;
     getDataDir(): Promise<DataDirInfo>;
-    /** TTFT 分级当前生效态(总览页开关展示:开/关/自动 + 来源)。 */
-    ttftOffState(): Promise<{ off: boolean; source: "auto_off_window" | "auto_day" | "manual" }>;
-    /** 手动覆盖 TTFT 分级开关;null=取消手动,交回自动时段。 */
-    setTtftOffManual(off: boolean | null): Promise<ApiResult>;
   };
 }
 
@@ -1392,20 +1388,8 @@ function validateSettingWrites(
       return toRecentRequests(n);
     },
 
-    /** TTFT 分级当前生效态:手动有效用手动值,否则按夜间时段自动判定。 */
-    async ttftOffState(): Promise<{ off: boolean; source: "auto_off_window" | "auto_day" | "manual" }> {
-      // 面板契约字段名是 off；scheduler 内部用 effective_off（夜间窗与手动归一后的
-      // 结果）。只在此处改名映射，不去动 scheduler 的返回形状（那边有既有调用方）。
-      const st = ctx.scheduler.ttftOffState();
-      return { off: st.effective_off, source: st.source };
-    },
-
-    /** 手动覆盖 TTFT 分级;成功后清链缓存,下一次选号按新状态重算。 */
-    async setTtftOffManual(off: boolean | null): Promise<ApiResult> {
-      ctx.scheduler.setTtftOffManual(off);
-      ctx.scheduler.invalidate();
-      return { ok: true, message: off === null ? "已取消手动覆盖,回到自动时段" : off ? "TTFT 分级已手动关闭" : "TTFT 分级已手动开启" };
-    },
+    // (ttftOffState / setTtftOffManual 两个方法已随 fast-due-first 策略于
+    //  2026-12-12 移除 —— 用户定案删策略即删开关。)
 
     /**
      * 某 DSH 会话**当前请求**的真实模型(输入框内徽标用)。

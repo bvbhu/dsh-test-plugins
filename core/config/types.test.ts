@@ -118,15 +118,15 @@ describe("常量导出", () => {
       "ordered-fallback",
       "least-busy",
       "balanced",
-      // fast-due-first（用户 2026-12-10）：必须与 scheduler 的 STRATEGIES 一致，
+      // fast-due-first 已于 2026-12-12 移除；与 scheduler 的 STRATEGIES 保持一致，
       // 漏一个就会在面板保存时被静默回退成 random。
-      "fast-due-first",
     ]);
     expect(DEFAULT_SCHEDULER_STRATEGY).toBe("random");
   });
 
   it("别名表条目固定", () => {
-    // 20 = 17 原有 + fast-due-first 的三条别名（首字优先 / fast due first / fast-due）`r`n    expect(Object.keys(STRATEGY_ALIASES)).toHaveLength(20);
+    // 17 = fast-due-first 移除后的剩余条目（三条 fast-due-first 别名已删）。
+    expect(Object.keys(STRATEGY_ALIASES)).toHaveLength(17);
   });
 
   it("retry 缺省 7 键齐全,logical_cooldown 单位是分钟(值 15)", () => {

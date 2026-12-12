@@ -143,23 +143,12 @@ export interface BotFileText {
 }
 
 /** task-18 后迁移执行入口已下沉到手动脚本；面板契约不再暴露复制方法。 */
-/** TTFT 分级开关当前状态来源（紧凑修复契约：source 由后端判定，前端不猜）。 */
-export interface TtftOffState {
-  /** true=分级当前关闭；false=分级生效。 */
-  off: boolean;
-  /** auto_off_window=自动夜间关闭时段 / auto_day=自动白天 / manual=手动。 */
-  source: "auto_off_window" | "auto_day" | "manual";
-}
 
 export interface PanelRendererApi extends RendererApi {
   /** 会话已创建但绑定失败时，只重试当前 route 的绑定（不重建会话）。 */
   bindBotSession(a: { sessionId: string; binding: unknown; route?: string }): Promise<ApiResult>;
   /** 刷新昵称（用户 2026-12-02 23:24 定案）：强制回查已知 openid，忽略 TTL。 */
   refreshBotIdentities(): Promise<BotIdentityRefreshResult>;
-  /** TTFT 分级当前状态（compact-fix 后端实现；旧宿主没有时前端做容错）。 */
-  ttftOffState(): Promise<TtftOffState>;
-  /** 手动开关 TTFT 分级：true=关 / false=开 / null=恢复自动。 */
-  setTtftOffManual(off: boolean | null): Promise<ApiResult>;
 }
 
 // ── 数据桥实现(宿主注入) ────────────────────────────────────────────────
@@ -180,12 +169,6 @@ export function createPanelApi(): PanelRendererApi {
     },
     async getRuntime() {
       return call<RuntimeSnapshot>("getRuntime");
-    },
-    async ttftOffState() {
-      return call<TtftOffState>("ttftOffState");
-    },
-    async setTtftOffManual(off: boolean | null) {
-      return call<ApiResult>("setTtftOffManual", off);
     },
     async getSessionCurrentRoute(sessionId: string, model?: string) {
       return call<SessionCurrentRoute | null>(

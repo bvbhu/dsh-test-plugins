@@ -42,7 +42,8 @@ import type {
   RealModelDefinition,
   SchedulerRule,
 } from "../config/types.js";
-import { PROVIDER_PROTOCOLS } from "../config/types.js";
+import { PROVIDER_PROTOCOLS, SCHEDULER_STRATEGIES } from "../config/types.js";
+import type { SchedulerStrategy } from "../config/types.js";
 import { RULES_PRIORITY_KEYS, rulesKeyOf, validRules } from "../scheduler/engine.js";
 
 /** 把任意字符串收敛成已知协议;未知 → ``openai``(与 loadProviderConfig 一致)。 */
@@ -156,9 +157,22 @@ function toRealModel(row: RealModelRow): RealModelDefinition {
   };
 }
 
-/** 逻辑模型行 → 定义。 */
+/**
+ * 逻辑模型行 → 定义。
+ *
+ * ⚠️ 2026-12-12 修复:此前这里写死 `row.strategy === "random" ? "random" : "due-first"`,
+ * 把 balanced / least-busy / ordered-fallback **全部塌缩成 due-first** ——
+ * 于是用户选「平均使用」后,调度器拿到的是 due-first,TTFT 加权永远不执行
+ * (用户报「策略换成 balanced 也不生效」的根因)。现在按 config 层那份**唯一**
+ * 策略清单(SCHEDULER_STRATEGIES)原样保留;不在清单里的(历史脏值、已删除的
+ * fast-due-first 等)才回退 due-first —— 回退值刻意与调度器 DEFAULT_STRATEGY 一致,
+ * 不用 DEFAULT_SCHEDULER_STRATEGY(random),避免旧行被静默改成随机。
+ */
 function toLogicalModel(row: LogicalModelRow): LogicalModelDefinition {
-  const strategy = row.strategy === "random" ? "random" : "due-first";
+  const raw = String(row.strategy ?? "").trim();
+  const strategy: SchedulerStrategy = (SCHEDULER_STRATEGIES as readonly string[]).includes(raw)
+    ? (raw as SchedulerStrategy)
+    : "due-first";
   return {
     name: row.name,
     strategy,
