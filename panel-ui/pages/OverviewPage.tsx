@@ -3,7 +3,7 @@
  *
  * 页面结构:状态行(标题 + 运行时长 + 就绪/健康计数)→ TTFT 分级手动开关 →
  * 「运行中」在途租约卡片 →「实时日志」表格(顶部固定在途行 + 可折叠分组行,
- * 统一 9 列表格 / 平铺无分组)。供应商概览与指标表在原实现里
+ * 统一 8 列表格 / 平铺无分组)。供应商概览与指标表在原实现里
  * 已整块删除(2026-10-12),本页同样不放回。
  *
  * 数据契约(见 panel/types.ts):rendererApi.getStatus() → GatewayStatus;
@@ -31,7 +31,6 @@ import {
   inflightRows,
   isBillCompaction,
   parseExpandedGroups,
-  sessionLabel,
   sortRecentGroups,
 } from "../recent-groups";
 
@@ -49,6 +48,18 @@ function fmtMs(ms: number | null | undefined): string {
 function fmtTps(tps: number | null | undefined): string {
   if (tps == null) return "—";
   return `${Number(tps).toFixed(1)} tok/s`;
+}
+
+/**
+ * 距结束秒数 → 结束时刻 hh:mm:ss(本机时区)。
+ * 契约只给 finished_s_ago、没有绝对时间戳,这里用「当前时间 - 距结束秒数」反推;
+ * 5s 轮询下误差不超过一个轮询周期,日志列表够用。空值给「—」。
+ */
+function fmtFinishedClock(sAgo: number | null | undefined): string {
+  if (sAgo == null || !Number.isFinite(sAgo)) return "—";
+  const d = new Date(Date.now() - sAgo * 1000);
+  const p = (n: number): string => String(n).padStart(2, "0");
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
 /** p50/max 同格:两侧都空给「—」。 */
@@ -274,18 +285,17 @@ export default function OverviewPage(): React.JSX.Element {
     [recentRows],
   );
 
-  /** 单条请求行:9 列 <td>,列宽由 table-layout:fixed 的 colgroup 统一决定。 */
+  /** 单条请求行:8 列 <td>,列宽由 table-layout:fixed 的 colgroup 统一决定。 */
   const renderRecentRow = (r: RecentRequest): React.JSX.Element => {
     return (
       <tr key={`req:${r.seq}:${r.endpoint_id}`} className={`ov-logDetail${!r.ok ? " fail" : ""}`}>
-        <td className="ov-num ov-dim" title="距结束时间">
-          {r.finished_s_ago == null ? "—" : `${r.finished_s_ago}s 前`}
+        <td className="ov-num ov-dim" title="结束时间">
+          {fmtFinishedClock(r.finished_s_ago)}
         </td>
         <td className={`ov-mono ov-logLm${!r.logical_model ? " direct" : ""}`} title={r.logical_model || DIRECT_LABEL}>
           {r.logical_model || DIRECT_LABEL}
         </td>
         <td><RealModelCell id={r.real_model_id} /></td>
-        <td className="ov-mono ov-dim" title={sessionLabel(r)}>{sessionLabel(r)}</td>
         <td className="ov-logStatus">
           {/* 用户 2026-12-11 定案:表格里**不显示**错误文本,只留状态码徽标。
               徽标本身就是复制按钮(点击复制完整报错),完整错误串只在 title 里悬浮可见。
@@ -309,8 +319,8 @@ export default function OverviewPage(): React.JSX.Element {
             </span>
           )}
         </td>
-        <td className="ov-num">{fmtMs(r.latency_ms)}</td>
         <td className="ov-num" title="TTFT 首字延迟（首块口径）">{fmtMs(r.ttft_ms)}</td>
+        <td className="ov-num" title="耗时(端到端)">{fmtMs(r.latency_ms)}</td>
         <td className="ov-num ov-dim" title="生成阶段输出速率 tok/s">{fmtTps(r.tps)}</td>
         <td className="ov-num ov-dim" title="输入(含缓存) / 输出 / 缓存命中">
           {fmtCount(r.prompt_tokens)} / {fmtCount(r.completion_tokens)} / {fmtCount(r.cached_tokens)}
@@ -481,10 +491,9 @@ export default function OverviewPage(): React.JSX.Element {
                   <col className="c-time" />
                   <col className="c-lm" />
                   <col className="c-real" />
-                  <col className="c-session" />
                   <col className="c-status" />
-                  <col className="c-lat" />
                   <col className="c-ttft" />
+                  <col className="c-lat" />
                   <col className="c-tps" />
                   <col className="c-tokens" />
                 </colgroup>
@@ -493,10 +502,9 @@ export default function OverviewPage(): React.JSX.Element {
                     <th>时间</th>
                     <th>逻辑模型</th>
                     <th>供应商/真实模型</th>
-                    <th>会话</th>
                     <th>状态</th>
-                    <th>延迟</th>
-                    <th>TTFT</th>
+                    <th title="TTFT 首字延迟（首块口径）">TTFT</th>
+                    <th title="耗时(端到端)">耗时</th>
                     <th title="输出速率(生成阶段 tok/s)">TPS</th>
                     <th title="输入(含缓存) / 输出 / 缓存">token 入/出/缓存</th>
                   </tr>
@@ -505,10 +513,9 @@ export default function OverviewPage(): React.JSX.Element {
                   {/* 在途区:固定顶部,只用现有 lease 字段,缺失格 —。 */}
                   {inflightRowList.map((l) => (
                     <tr key={l.key} className="ov-logLive">
-                      <td className="ov-num ov-dim">{l.time}</td>
+                      <td className="ov-num ov-dim" title="开始时间">{fmtFinishedClock(l.elapsedS)}</td>
                       <td className={`ov-mono ov-logLm${l.logicalModel === DIRECT_LABEL ? " direct" : ""}`}>{l.logicalModel}</td>
                       <td><RealModelCell id={l.realModel} /></td>
-                      <td className="ov-mono ov-dim">{l.session}</td>
                       <td><span className="ov-badge live">进行中{l.stream ? " · 流式" : ""}</span></td>
                       <td className="ov-dim">—</td>
                       <td className="ov-dim">—</td>
@@ -518,7 +525,7 @@ export default function OverviewPage(): React.JSX.Element {
                   ))}
                   {recentGroups.length === 0 && inflightRowList.length === 0 ? (
                     <tr>
-                      <td className="ov-logEmpty" colSpan={9}>暂无请求</td>
+                      <td className="ov-logEmpty" colSpan={8}>暂无请求</td>
                     </tr>
                   ) : null}
                   {/* 已结束的行按**会话**折叠(默认全折叠);在途行不参与分组,固定在顶部。 */}
@@ -532,13 +539,13 @@ export default function OverviewPage(): React.JSX.Element {
                           onClick={() => toggleGroup(g.id)}
                           title={open ? "点击折叠" : "点击展开"}
                         >
-                          <td colSpan={9}>
+                          <td colSpan={8}>
                             <span className="ov-logGroupCaret">{open ? "▾" : "▸"}</span>
                             <span className="ov-logGroupName">{g.label}</span>
                             <span className="ov-logGroupMeta">
                               {g.rows.length} 条
                               {g.failCount > 0 ? ` · 失败 ${g.failCount}` : ""}
-                              {` · 最后 ${g.finishedSago}s 前`}
+                              {` · 最后 ${fmtFinishedClock(g.finishedSago)}`}
                             </span>
                           </td>
                         </tr>

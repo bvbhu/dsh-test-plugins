@@ -1240,9 +1240,10 @@ body {
    历史坑:先用 14 列/11 列 CSS Grid,每行各自 display:grid,fr 列在**行内**独立
    计算,内容一变列边界就错开(用户两次反馈「不对齐/串列」)。
    现在改用真正的 <table> + table-layout:fixed + <colgroup>:列宽由整张表算一次,
-   所有行共用,对齐由浏览器保证。列数 14 → 11 → 9。 */
+   所有行共用,对齐由浏览器保证。列数 14 → 11 → 9 → 8(2026-12-12 删会话列)。 */
 .ov-logTable {
-  /* 用户 2026-12-11 定案「移除滚动」:9 列按比例铺满容器(百分比列宽),不横向滚动。 */
+  /* 用户 2026-12-11 定案「移除滚动」:8 列铺满容器,不横向滚动。
+     2026-12-12 起:窄列用固定 px、拟合列用百分比,见下方 colgroup 注释。 */
   overflow-x: visible;
   border: 1px solid var(--border);
   border-radius: 6px;
@@ -1257,19 +1258,22 @@ body {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 11px;
 }
-/* 9 列比例(合计 100%):时间 8% / 逻辑模型 11% / 真实模型 22% / 来源 8%
-   / 会话 9% / 状态 22% / 延迟 7% / TTFT 7% / tokens 6%。 */
-/* 2026-12-11 重新定列（用户定案 8 列 + TPS）：来源列删除、新增 TPS、token 拆入/出/缓存。
-   合计必须 = 100%。 */
-.ov-logTbl col.c-time { width: 9%; }
+/* 8 列(2026-12-12 用户定案):删会话列,状态 / TTFT / 耗时 / TPS 收窄成固定 px。
+   ⚠️ 固定 px 列 + 百分比列在窄窗口会把合计撑过 100%、整表横向溢出(2026-12-11 用户
+   已否掉横向滚动),所以只给三个「能伸缩」的列中的两个百分比,剩下的宽度**全部**
+   交给「供应商/真实模型」列(不写 width = 自动吸收剩余):它本来就是最长内容的列,
+   宽屏多出的空间放这里不像数值列那样难看,窄屏也能随窗口压缩而不溢出。
+   列顺序:时间 / 逻辑模型 / 真实模型 / 状态 / TTFT / 耗时 / TPS / tokens。 */
+.ov-logTbl col.c-time { width: 68px; }
 .ov-logTbl col.c-lm { width: 11%; }
-.ov-logTbl col.c-real { width: 25%; }
-.ov-logTbl col.c-session { width: 14%; }
-.ov-logTbl col.c-status { width: 10%; }
-.ov-logTbl col.c-lat { width: 8%; }
-.ov-logTbl col.c-ttft { width: 8%; }
-.ov-logTbl col.c-tps { width: 7%; }
-.ov-logTbl col.c-tokens { width: 8%; }
+/* c-real 故意不写宽度:固定布局下它独占剩余宽度。 */
+/* 88px = 「进行中 · 流式」徽标(10px 字 + 4px 内边距)一行放得下的最小宽度。 */
+.ov-logTbl col.c-status { width: 88px; }
+/* 60px = 最长的「1234.5s」这种四位数耗时也放得下(11px 等宽 + 单元格 12px 内边距)。 */
+.ov-logTbl col.c-ttft { width: 60px; }
+.ov-logTbl col.c-lat { width: 60px; }
+.ov-logTbl col.c-tps { width: 86px; }
+.ov-logTbl col.c-tokens { width: 16%; }
 .ov-logTbl th,
 .ov-logTbl td {
   padding: 4px 6px;
