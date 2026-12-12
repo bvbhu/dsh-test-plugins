@@ -10,7 +10,9 @@
 export const GATEWAY_HOST = "127.0.0.1";
 export const DEFAULT_GATEWAY_PORT = 4000;
 
-export const KNOWN_PROTOCOLS = ["openai", "anthropic", "workbuddy", "trae", "sensenova", "qoder", "minimax", "codearts"] as const;
+// magpie / OpenCode 插件桥也作为 provider 协议登记（用户 m02230 定案「都做」）：
+// 只是多一种请求出口，模型/凭据/调度仍按 endpoint 管理。
+export const KNOWN_PROTOCOLS = ["openai", "anthropic", "workbuddy", "trae", "sensenova", "qoder", "minimax", "codearts", "plugin"] as const;
 
 /**
  * 请求日志记录档位 —— 逐字对齐既有中文说明。
@@ -44,6 +46,7 @@ export const KIND_BY_PROTOCOL: Record<string, "channel" | "endpoint"> = {
   // CodeArts 是 AK/SK 账号池(一个 AK 一条凭据 + 每账号并发上限 3),
   // 归 "channel";推理走 `snap-access` 的签名网关,签到走 `/v1/ops/*`。
   codearts: "channel",
+  plugin: "endpoint",
 };
 
 /**
@@ -515,6 +518,17 @@ export const SETTING_FIELDS: SettingFieldSpec[] = [
       { value: "quilt", label: "分块-合并" },
     ],
     section: "compaction",
+  },
+  {
+    // magpie / OpenCode 插件桥（用户 m02230 定案「都做」）：provider id → 插件
+    // 配置。spec 是插件目录或入口文件（相对路径按 as-one dataDir 解析），其余
+    // 字段可选。改完需要重启 DSH —— 宿主在 setup 阶段预载插件并缓存 hooks。
+    // 空 {} = 不加载任何插件，plugin 协议 provider 会明确报「未加载插件钩子」。
+    key: "plugin.providers",
+    def: "{}",
+    kind: "json",
+    label: "magpie 插件桥配置（provider → spec/modelMap）",
+    section: "plugin",
   },
 ];
 

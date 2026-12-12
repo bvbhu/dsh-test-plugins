@@ -60,6 +60,9 @@ import { AppSchedulerRepo } from "./repo.js";
 import { buildResolveUpstream } from "./upstream.js";
 import { rerouteSettingsFrom } from "./reroute.js";
 import { listModelEntries, providersWithCredentials, resolveModelEntry } from "./models.js";
+// magpie / OpenCode 插件宿主（用户 m02230 定案「都做」）：读 setting 表 → 动态
+// import 插件 → 解析 hooks，给网关注入同步 getter；无配置时不加载任何插件。
+import { createPluginHost } from "./plugin-host.js";
 // trae 凭据的一次性自动续期(2026-12-06 用户定案)—— 实现在共享逻辑层,
 // 装配层只负责「接到网关钩子 + 成功后解冻账号」。这里能直接调,是因为续期
 // 只需要 vault(装配层已持有),不像 sensenova 自愈要建 key + 换池。
@@ -871,11 +874,19 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
    */
   const workbuddySelfCheck = createWorkbuddySelfCheck({ vault });
 
+  // magpie 插件宿主（用户 m02230 定案「都做」）：setupAsOne 是 async，先 await
+  // 预载全部插件，再给网关注入同步 getter（UpstreamRuntime 钩子是同步签名）。
+  // 配置在 setting 表 `plugin.providers`，没有配置就是空宿主、零开销。
+  const pluginHost = await createPluginHost(db, { baseDir: dataDir });
+
   const resolveUpstream = buildResolveUpstream({
     scheduler,
     router,
     registry,
     vault,
+    pluginHooksOf: (provider) => pluginHost.hooksOf(provider),
+    pluginAccountOf: (provider, secret) => pluginHost.accountOf(provider, secret),
+    pluginModelMapOf: (provider) => pluginHost.modelMapOf(provider),
     routes: () => rerouteSettingsFrom((key) => settingOf(db, key)),
     // 逻辑模型级输出上限(成员链最小值)—— `max_tokens` 钳制要用。
     // 唯一真源 = db(不读 registry:面板删掉的模型不该还参与钳制)。

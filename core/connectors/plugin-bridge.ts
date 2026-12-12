@@ -91,20 +91,39 @@ export interface PluginUpstreamDeps {
  * 从插件模块导出中提取钩子。兼容：
  * - `export default async () => ({...})`
  * - `module.exports = async () => ({...})`
+ * - 具名导出的每个函数都是插件（magpie 规范：别导出辅助函数）
  * - `export const auth = ...`（少数插件直接把 auth 作为命名导出）
+ *
+ * `options` 是 plugins.json 里该项的 options（OpenCode/magpie 插件工厂第二参）。
+ * 只接受「调用后带 auth」的结果，避免把中间件插件误当 provider。
  */
-export async function resolveHooks(mod: unknown): Promise<PluginBridgeHooks> {
+export async function resolveHooks(
+  mod: unknown,
+  options: Record<string, unknown> = {},
+): Promise<PluginBridgeHooks> {
+  const input = {}; // 宿主层可传 client/project/directory；当前 loader 一般不依赖。
+  const call = async (factory: (...args: unknown[]) => unknown): Promise<PluginBridgeHooks | null> => {
+    const hooks = await factory(input, options);
+    return hooks && typeof hooks === "object" && "auth" in (hooks as object)
+      ? (hooks as PluginBridgeHooks)
+      : null;
+  };
   if (typeof mod === "function") {
-    return (await mod()) as PluginBridgeHooks;
+    // JS 忽略多传的参数：无参工厂也能安全接 (input, options)。
+    const hooks = await call(mod as (...args: unknown[]) => unknown);
+    if (hooks) return hooks;
+    throw new Error("[plugin-bridge] 插件工厂没有返回 auth 钩子");
   }
   if (mod && typeof mod === "object") {
     const o = mod as Record<string, unknown>;
-    const candidate = o.default ?? o;
-    if (typeof candidate === "function") {
-      return (await candidate()) as PluginBridgeHooks;
-    }
-    if (o.auth && typeof o.auth === "object") {
-      return o as PluginBridgeHooks;
+    const candidates: unknown[] = [o.default, o.server];
+    candidates.push(...Object.values(o).filter((v) => typeof v === "function"));
+    // 顶层导出对象里已有 auth（极少数插件）→ 直接当 hooks。
+    if (o.auth && typeof o.auth === "object") return o as PluginBridgeHooks;
+    for (const candidate of candidates) {
+      if (typeof candidate !== "function") continue;
+      const hooks = await call(candidate as (...args: unknown[]) => unknown);
+      if (hooks) return hooks;
     }
   }
   throw new Error("[plugin-bridge] 插件导出既不是函数也不是带 auth 的对象");
@@ -297,27 +316,31 @@ function completionOf(value: unknown, meta: ChunkMeta): ChatCompletion | null {
   };
 }
 
-/**
- * 创建一个把请求委托给插件 fetch 的 Upstream。
- *
- * 注意：这是可注入的核心实现，**不含网关接线**。要真正以
- * `protocol: "plugin"` 被调度，还需宿主层把 provider 配置（插件路径、账号、
- * 模型映射）投影进注册表并在此处构造实例——那一步留给 lead 拍板。
- */
-export function createPluginUpstream(deps: PluginUpstreamDeps): Upstream {
-  const { hooks, account, provider = {}, modelMap, models } = deps;
-  const metaBase: ChunkMeta = {
-    id: `chatcmpl-plugin-${Date.now().toString(36)}`,
-    created: Math.floor(Date.now() / 1000),
-    model: "",
-  };
+function headerValue(headers: HeadersInit | undefined, name: string): string | undefined {
+  if (!headers) return undefined;
+  if (headers instanceof Headers) return headers.get(name) ?? undefined;
+  if (Array.isArray(headers)) {
+    const hit = headers.find(([k]) => k.toLowerCase() === name.toLowerCase());
+    return hit?.[1];
+  }
+  const hit = Object.entries(headers).find(([k]) => k.toLowerCase() === name.toLowerCase());
+  return hit?.[1];
+}
 
+/**
+ * 造一个可被网关注入的 fetch：调用方仍按标准 `fetch(input, init)` 调，桥把
+ * `init.body` 重建成插件请求并委托给插件 loader 的 fetch 签名。
+ *
+ * 为什么单独暴露：网关的 stream/complete 两条路都已经围绕 `Response` 建好，
+ * 注入 fetch 比在网关里塞一个 Upstream 分支侵入小得多（用户 m02230 定案「都做」）。
+ */
+export function createPluginFetch(deps: PluginUpstreamDeps): PluginFetch {
+  const { hooks, account, provider = {}, modelMap } = deps;
   let cached: Promise<{ baseURL: string; headers: Record<string, string>; fetchFn: PluginFetch }> | null = null;
   const resolved = (): Promise<{ baseURL: string; headers: Record<string, string>; fetchFn: PluginFetch }> => {
     cached ??= loadPluginAuth(hooks, account, provider).then((opts) => {
       const headers: Record<string, string> = {
         "Content-Type": "application/json",
-        "Accept": "application/json",
         ...(deps.defaultHeaders ?? {}),
         ...(opts.headers ?? {}),
       };
@@ -334,33 +357,64 @@ export function createPluginUpstream(deps: PluginUpstreamDeps): Upstream {
     return cached;
   };
 
-  const send = async (req: UpstreamRequest): Promise<Response> => {
+  return async (_input, init) => {
     const r = await resolved();
-    const body = pluginRequestBody(req, modelMap);
-    // 不能改缓存里的 headers：同一实例先 stream 再 complete 时 Accept 会残留。
+    // ⚠️ 网关注入路径：调用方（src/gateway-upstream.ts）已经用 bodyForProtocol
+    // 做过白名单、钳 max_tokens、装 stream_options；这里再重建一次只会丢字段
+    // （response_format / parallel_tool_calls / modalities …），所以 raw body
+    // 原样透传，只在显式给了 modelMap 时改写 model id。
+    const rawBody = typeof init?.body === "string" ? init.body : "{}";
+    const payload = JSON.parse(rawBody) as Record<string, unknown>;
+    if (modelMap) {
+      const mapped = typeof modelMap === "function" ? modelMap(String(payload.model ?? "")) : modelMap[String(payload.model ?? "")];
+      if (mapped) payload.model = mapped;
+    }
     const headers: Record<string, string> = {
       ...r.headers,
-      Accept: req.stream ? "text/event-stream" : "application/json",
+      ...(headerValue(init?.headers, "accept") ? { Accept: headerValue(init?.headers, "accept") as string } : {}),
     };
-    const init: RequestInit = {
+    const response = await r.fetchFn(pluginChatUrl(r.baseURL), {
       method: "POST",
       headers,
-      body: JSON.stringify(body),
-      ...(req.clientSignal ? { signal: req.clientSignal } : {}),
-    };
-    const response = await r.fetchFn(pluginChatUrl(r.baseURL), init);
+      body: JSON.stringify(payload),
+      ...(init?.signal ? { signal: init.signal } : {}),
+    });
     if (!response.ok) throw await errorOf(response);
     return response;
+  };
+}
+
+/**
+ * 创建一个把请求委托给插件 fetch 的 Upstream（给不经过网关的调用方用）。
+ */
+export function createPluginUpstream(deps: PluginUpstreamDeps): Upstream {
+  const { models } = deps;
+  const fetchFn = createPluginFetch(deps);
+  const metaBase: ChunkMeta = {
+    id: `chatcmpl-plugin-${Date.now().toString(36)}`,
+    created: Math.floor(Date.now() / 1000),
+    model: "",
   };
 
   return {
     async *stream(req) {
-      const response = await send({ ...req, stream: true });
+      // 非网关注入路径：这里先用白名单裁掉内部字段，再交给 createPluginFetch 透传。
+      const response = await fetchFn("", {
+        method: "POST",
+        headers: { Accept: "text/event-stream" },
+        body: JSON.stringify(pluginRequestBody({ ...req, stream: true })),
+        signal: req.clientSignal,
+      });
       const meta: ChunkMeta = { ...metaBase, model: req.model };
       yield* pluginChunks(response, meta);
     },
     async complete(req) {
-      const response = await send({ ...req, stream: false });
+      const response = await fetchFn("", {
+        method: "POST",
+        headers: { Accept: "application/json" },
+        body: JSON.stringify(pluginRequestBody({ ...req, stream: false })),
+        signal: req.clientSignal,
+      });
       const meta: ChunkMeta = { ...metaBase, model: req.model };
       const text = await response.text();
       const payload = parseJson(text);

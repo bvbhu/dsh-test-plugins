@@ -721,11 +721,13 @@ export function createModelsDomain(ctx: PanelContext, deps: ModelsDomainDeps): M
     },
     async getModelProviders(): Promise<ModelProvider[]> {
       const provIds = new Set<string>();
+      // plugin 也是 OpenAI 兼容出口（magpie 插件桥，用户 m02230 定案「都做」）：
+      // 不列出来用户就没法在供应商页登记插件 provider 的模型。
       for (const p of ctx.registry.listProviders()) {
-        if (p.protocol === "openai") provIds.add(p.id);
+        if (p.protocol === "openai" || p.protocol === "plugin") provIds.add(p.id);
       }
       for (const row of ctx.db.provider.list()) {
-        if (row.protocol === "openai") provIds.add(row.id);
+        if (row.protocol === "openai" || row.protocol === "plugin") provIds.add(row.id);
       }
       const out: ModelProvider[] = [];
       for (const id of [...provIds].sort()) {

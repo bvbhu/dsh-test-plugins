@@ -34,6 +34,9 @@
  *
  * `codearts` 是第七种(华为云 CodeArts 码道):请求体是 OpenAI 形状,但每个请求
  * 都要 `SDK-HMAC-SHA256` 签名(签名覆盖 URL + body 哈希),所以必须走连接器分叉。
+ *
+ * `plugin` 是第八种(magpie / OpenCode 插件桥,用户 m02230 定案「都做」):
+ * 请求委托给插件 `auth.loader().fetch` 签名,不在 as-one 侧重写渠道签名逻辑。
  * ⚠️ 加进这个白名单是**硬要求**:`toProtocol()` 会把不在表里的协议静默降级成
  * `openai`,于是 `preparePeer` 拼出 `"" + "/chat/completions"`(没有 host),
  * 客户端看到的是 `Failed to parse URL from /chat/completions`。
@@ -47,6 +50,7 @@ export const PROVIDER_PROTOCOLS = [
   "qoder",
   "minimax",
   "codearts",
+  "plugin",
 ] as const;
 
 export type ProviderProtocol = (typeof PROVIDER_PROTOCOLS)[number];

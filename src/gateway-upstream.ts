@@ -58,6 +58,10 @@ import {
   XmlToolCallCopyFilter,
 } from "@as-one/core/src/connectors/workbuddy-wire.js";
 import { aggregateCompletion } from "@as-one/core/src/connectors/stream-aggregate.js";
+import {
+  createPluginFetch,
+  type PluginBridgeHooks,
+} from "@as-one/core/src/connectors/plugin-bridge.js";
 import { DEFAULT_FACTOR, RetryPolicy } from "@as-one/core/src/scheduler/backoff.js";
 import { internalSwitch } from "./compact-trigger.js";
 import type { RerouteSettings } from "./reroute.js";
@@ -72,7 +76,6 @@ import {
   type BridgeMessage,
   type ContentPart,
 } from "@as-one/core/src/gateway/image-bridge.js";
-import { classify_openai_error } from "@as-one/core/src/connectors/openai-compat.js";
 import { DEFAULT_BASE_URL as SENSENOVA_DEFAULT_BASE_URL } from "@as-one/core/src/connectors/sensenova.js";
 import {
   isWorkbuddyWire,
@@ -171,6 +174,16 @@ export interface UpstreamRuntime {
    * `[as-one] stream 首字停滞 Nms，跳过 provider/model`。
    */
   firstTokenTimeoutMs?: () => number;
+  /**
+   * magpie / OpenCode 插件桥：按 provider 取已加载的插件钩子（用户 m02230 定案「都做」）。
+   * 没有返回钩子的 provider 走原路径；返回了钩子的 plugin provider 把请求委托给
+   * `hooks.auth.loader().fetch`，不在 as-one 侧重写签名逻辑。
+   */
+  pluginHooksOf?: (provider: string) => PluginBridgeHooks | undefined;
+  /** 插件 loader 用的账号快照（默认用凭据 secret 造 api 型账号）。 */
+  pluginAccountOf?: (provider: string, secret: string | null) => Record<string, unknown> | undefined;
+  /** 插件模型 id 改写表（避免把 as-one 的 provider/ 前缀发给上游）。 */
+  pluginModelMapOf?: (provider: string) => Record<string, string> | ((model: string) => string | undefined) | undefined;
   /**
    * 「这个 sensenova 账号的 API key 不灵了」的通知(**不阻塞**,fire-and-forget)。
    *
@@ -421,7 +434,8 @@ import {
  * (gateway-upstream-stream.ts 的 codearts 分支);其它协议一一对应。
  */
 function wireProtocolOf(protocol: string): string {
-  return protocol === "qoder" ? "openai" : protocol;
+  // magpie/OpenCode 插件桥返回标准 OpenAI SSE（与 qoder 的本地合成流同口径）。
+  return protocol === "qoder" || protocol === "plugin" ? "openai" : protocol;
 }
 
 /** 工厂:gateway 每次调用(每个请求)都会调 resolveUpstream(model)。 */
@@ -994,6 +1008,35 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                 const q = await runQoder(peer, body, item.endpoint.model, abort.signal);
                 res = q.res;
                 snRuntime = q.runtime;
+              } else if (item.endpoint.protocol === "plugin") {
+                // magpie / OpenCode 插件桥（用户 m02230 定案「都做」）：
+                // 签名完全交给插件 auth.loader().fetch；as-one 仍保留选路/并发/
+                // 冷却/上下文裁剪，所以只替换「真正发出去」那一步。
+                const hooks = runtime.pluginHooksOf?.(item.endpoint.provider);
+                if (!hooks) {
+                  throw new UpstreamError(
+                    UpstreamErrorKind.BadRequest,
+                    `[plugin] provider ${item.endpoint.provider} 未加载插件钩子`,
+                  );
+                }
+                const secret = creds.apiKey;
+                const account = runtime.pluginAccountOf?.(item.endpoint.provider, typeof secret === "string" ? secret : null) ?? {
+                  type: "api",
+                  key: typeof secret === "string" ? secret : undefined,
+                };
+                dispatchMs = Math.round(performance.now() - t0);
+                res = await createPluginFetch({
+                  hooks,
+                  account,
+                  provider: creds,
+                  baseURL: item.endpoint.baseUrl ?? undefined,
+                  modelMap: runtime.pluginModelMapOf?.(item.endpoint.provider),
+                })(url, {
+                  method: "POST",
+                  headers: upstreamHeaders(headers),
+                  body: JSON.stringify(body),
+                  signal: abort.signal,
+                });
               } else {
                 // 派单延迟（任务卡 Q）：此刻是「请求真正发出」—— 排队/租约/选路
                 // 已结束，fetch 即将发出。sensenova/qoder 的真正发出在各自
@@ -1603,6 +1646,32 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                 const q = await runQoder(peer, body, item.endpoint.model, abort.signal);
                 res = q.res;
                 snRuntime = q.runtime;
+              } else if (protocol === "plugin") {
+                // 非流式同 stream 分支：只替换请求出口，响应仍走下游 OpenAI 直读。
+                const hooks = runtime.pluginHooksOf?.(item.endpoint.provider);
+                if (!hooks) {
+                  throw new UpstreamError(
+                    UpstreamErrorKind.BadRequest,
+                    `[plugin] provider ${item.endpoint.provider} 未加载插件钩子`,
+                  );
+                }
+                const secret = creds.apiKey;
+                const account = runtime.pluginAccountOf?.(item.endpoint.provider, typeof secret === "string" ? secret : null) ?? {
+                  type: "api",
+                  key: typeof secret === "string" ? secret : undefined,
+                };
+                res = await createPluginFetch({
+                  hooks,
+                  account,
+                  provider: creds,
+                  baseURL: item.endpoint.baseUrl ?? undefined,
+                  modelMap: runtime.pluginModelMapOf?.(item.endpoint.provider),
+                })(url, {
+                  method: "POST",
+                  headers: upstreamHeaders(headers),
+                  body: JSON.stringify(body),
+                  signal: abort.signal,
+                });
               } else {
                 const sendHeaders =
                   protocol === "codearts" ? codeartsSignedHeaders(peer, url, body, headers) : headers;
@@ -1624,7 +1693,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             }
 
             let data: ChatCompletion;
-            if ((protocol === "openai" || protocol === "codearts") && !req.stream) {
+            if ((protocol === "openai" || protocol === "codearts" || protocol === "plugin") && !req.stream) {
               // OpenAI 兼容:非流式直接读 JSON。
               // ⚠️ 能走到这里的 workbuddy 只有 `protocol === "workbuddy"`,
               // 它在请求体构造阶段就被置了 `stream: true`(buildWorkbuddyBody),
