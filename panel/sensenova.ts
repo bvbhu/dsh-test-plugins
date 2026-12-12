@@ -646,6 +646,28 @@ const snQuotaFetch = async (username: string): Promise<SensenovaQuota | null> =>
       expires_at: snScheduleExpiryOf(parsed),
     };
       snQuotaCache.set(username, { fetchedAtMs: Date.now(), quota });
+      // ⚠️ **必须把快照写进 quotaHub.store**,否则调度器永远看不到这个号的到期
+      // (2026-12-12 修)。此前这里只写 `setPoolRatios`,于是:
+      //   - `table()` 里没有 `sensenova/<账号>` 这一行 → 逐账号 expires_at 丢失;
+      //   - `quotaRollupOf()` 收不到 sensenova 的快照 → 连裸 `sensenova` 聚合行
+      //     都不生成(对比 codearts/minimax/trae/workbuddy 都有裸键)。
+      // 结果是 due-first 一律显示「到期未知(排本层末)」,改 `expires_at` 的计算
+      // 完全不生效 —— 值算对了,但没进调度器的表。
+      //
+      // 键形状与 `quotaKey(row)` 同构(`provider/username`),`remaining`/`limit`
+      // 直接沿用 pool-usage 的解析结果(它是通用池周窗口口径,与面板显示一致)。
+      quotaHub.set(`sensenova/${username}`, {
+        fetchedAtMs: Date.now(),
+        snapshot: {
+          credentialKey: `sensenova/${username}`,
+          remaining: quota.remaining,
+          limit: parsed.limit,
+          expires_at: quota.expires_at,
+          fetched_at: Math.floor(Date.now() / 1000),
+          packs: [],
+          error: null,
+        },
+      });
       // 顺手把**通用池窗口比例**写进模块级表(供 chQuotaTableForScheduler 读):
       // 调度器的高消耗模型闸门按它决定要不要跳过 glm/kimi 端点。
       // ⚠️ 只在拿到 quota 时写 —— 拉取失败不动旧值(它代表「上次已知的比例」)。

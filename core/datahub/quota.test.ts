@@ -75,6 +75,55 @@ describe("QuotaHub", () => {
     expect(t["sensenova/u1"]?.w7_ratio).toBe(0.25);
   });
 
+  /**
+   * 回归(2026-12-12):**只写比例、不写快照 → 调度器看不到这个号的到期**。
+   *
+   * 真实故障:`panel/sensenova.ts` 的 `fetchPoolWith` 曾经只调 `setPoolRatios`,
+   * 于是 `table()` 里既没有 `sensenova/<账号>` 行,`quotaRollupOf()` 也收不到
+   * 快照 → 连裸 `sensenova` 聚合行都不生成(due-first 一律「到期未知」)。
+   * 当时改了 `expires_at` 的计算却完全不生效 —— 值算对了,但没进表。
+   */
+  it("只写比例不写快照 → 没有逐账号行、也没有 provider 聚合行(必须同时写快照)", () => {
+    hub.setPoolRatios("u1", { w5: 0.5, w7: 0.5 });
+    hub.setPoolRatios("u2", { w5: 0.5, w7: 0.5 });
+    const t = hub.table();
+    // 逐账号行只有比例字段,没有 expires_at
+    expect(t["sensenova/u1"]?.expires_at).toBeUndefined();
+    expect(t["sensenova/u2"]?.expires_at).toBeUndefined();
+    // ⚠️ 关键:没有裸 provider 聚合行 —— 这正是「到期未知」的根因
+    expect(t["sensenova"]).toBeUndefined();
+  });
+
+  it("写了快照之后 → 逐账号行有 expires_at,且生成 provider 聚合行", () => {
+    hub.set("sensenova/u1", {
+      fetchedAtMs: 1000,
+      snapshot: snap({ credentialKey: "sensenova/u1", remaining: 100, expires_at: 3000 }),
+    });
+    hub.set("sensenova/u2", {
+      fetchedAtMs: 1000,
+      snapshot: snap({ credentialKey: "sensenova/u2", remaining: 50, expires_at: 2000 }),
+    });
+    hub.setPoolRatios("u1", { w5: 0.5, w7: 0.5 });
+    const t = hub.table();
+    expect(t["sensenova/u1"]?.expires_at).toBe(3000);
+    expect(t["sensenova/u2"]?.expires_at).toBe(2000);
+    // 聚合行存在,到期取最早
+    expect(t["sensenova"]?.expires_at).toBe(2000);
+    // 比例仍与快照合并在同一行,互不覆盖
+    expect(t["sensenova/u1"]?.w5_ratio).toBe(0.5);
+    expect(t["sensenova/u1"]?.remaining).toBe(100);
+  });
+
+  it("expires_at 为 null 的快照 → 不写该字段(不能变成 0)", () => {
+    // 额度用光的号给 null 表示「沉底」;写成 0 会被 due-first 当成「立刻到期」置顶。
+    hub.set("sensenova/u1", {
+      fetchedAtMs: 1000,
+      snapshot: snap({ credentialKey: "sensenova/u1", remaining: 0, expires_at: null }),
+    });
+    const t = hub.table();
+    expect(t["sensenova/u1"]?.expires_at).toBeUndefined();
+  });
+
   it("snapshotsForFreshness / summary 读的是同一份存储", () => {
     hub.set("workbuddy/a", {
       fetchedAtMs: 1000,
