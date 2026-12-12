@@ -39,6 +39,7 @@ import {
   type CodeartsCredentials,
 } from "@as-one/core/src/connectors/codearts.js";
 import { signCodeartsRequest } from "@as-one/core/src/connectors/codearts-sign.js";
+import { ASTUDIO_MODEL_BASE, ASTUDIO_RESPONSES_PATH } from "@as-one/core/src/connectors/astudio.js";
 import {
   channelRejectMessage,
   isChannelRejectDetail,
@@ -95,6 +96,13 @@ export async function connectorExtra(
     // 拿不到 secretKey,直接抛「凭据不完整：需要 accessKey + secretKey」。
     // 这三个字段只有 codearts 凭据会有,对其它渠道多传无害。
     for (const key of ["accessKey", "secretKey", "securityToken", "domainId"]) {
+      const v = raw[key];
+      if (typeof v === "string" && v.trim() !== "") out[key] = v.trim();
+    }
+    // AStudio 的 Cookie 三件套也在 raw_json（secret 只放模型 Bearer token）；探针
+    // 要从 creds.extras 读到它，对其它渠道多传无害。cookie_token 是 Cookie 里的
+    // SSO token，与 secret 列的 modelBearerToken 不是一回事；token 键是历史兜底。
+    for (const key of ["ssoSessionId", "accountId", "cookie_token", "token"]) {
       const v = raw[key];
       if (typeof v === "string" && v.trim() !== "") out[key] = v.trim();
     }
@@ -316,6 +324,11 @@ export async function preparePeer(
     // PROVIDER_PROTOCOLS 白名单 → 被降级成 openai」时最先暴露的症状。
     const base = (baseUrl || CODEARTS_BASE_CN).replace(/\/+$/, "");
     url = `${base}${CODEARTS_CHAT_PATH}`;
+  } else if (protocol === "astudio") {
+    // AStudio 只有 Responses 端点；base_url 为空必须兜底，否则 fetch 拿到相对路径会报
+    // `Failed to parse URL from /model-gateway/v1/responses`（同 codearts 的历史事故）。
+    const base = (baseUrl || ASTUDIO_MODEL_BASE).replace(/\/+$/, "");
+    url = `${base}${ASTUDIO_RESPONSES_PATH}`;
   } else {
     // openai 兼容与未知协议:base_url 已含 /v1,直接拼 /chat/completions。
     url = `${baseUrl || ""}/chat/completions`;

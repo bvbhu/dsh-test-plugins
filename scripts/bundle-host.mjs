@@ -79,6 +79,7 @@ const entries = [
   { entry: "src/channel-minimax-row.ts", out: "channel-minimax.js" },
   { entry: "src/channel-qoder-row.ts", out: "channel-qoder.js" },
   { entry: "src/channel-codearts-row.ts", out: "channel-codearts.js" },
+  { entry: "src/channel-astudio-row.ts", out: "channel-astudio.js" },
 ];
 
 const r = await build({

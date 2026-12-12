@@ -2,6 +2,9 @@
  * 渠道模型目录采集。
  *
  * 支持渠道({@link CATALOG_PROVIDERS}):
+ *   - astudio   `GET /api/v1/model-manager/models`(Bearer + 风控头),
+ *               `slug`/`display_name`/`context_window`/`supported_in_api`/`visibility`/
+ *               `input_modalities`;`base_instructions` 太大(18k×9)且无消费方,不入库。
  *   - trae      wire(`POST /api/ide/v1/get_detail_param`,chat 端点真正认的名单)
  *               ∪ remote(`GET /models`,面向用户的目录骨架);
  *   - workbuddy `GET /v3/config`(两区域首选;CN 失败回退
@@ -51,6 +54,11 @@ import {
   codeartsIdentityHeaders,
 } from "../connectors/codearts.js";
 import { signCodeartsRequest } from "../connectors/codearts-sign.js";
+import {
+  ASTUDIO_MODEL_BASE,
+  ASTUDIO_MODELS_PATH,
+  build_astudio_model_headers,
+} from "../connectors/astudio.js";
 
 // ---------------------------------------------------------------------------
 // 错误类型
@@ -185,7 +193,7 @@ function is_list(value: unknown): unknown[] {
 }
 
 /** 有上游目录通路的渠道。其余渠道的清单来自 real_model(登记),无可拉目录。 */
-export const CATALOG_PROVIDERS = ["trae", "workbuddy", "sensenova", "minimax", "qoder", "codearts"] as const;
+export const CATALOG_PROVIDERS = ["trae", "workbuddy", "sensenova", "minimax", "qoder", "codearts", "astudio"] as const;
 
 /** 目录请求超时。比额度采集**更紧**:目录只影响页面展示,不值得让「刷新」等 15 秒。 */
 export const CATALOG_TIMEOUT_MS = 8_000;
@@ -1157,6 +1165,138 @@ export async function fetch_codearts_catalog(
   };
 }
 
+// ---------------------------------------------------------------------------
+// astudio（AStudio 模型目录：GET /api/v1/model-manager/models）
+// ---------------------------------------------------------------------------
+
+/**
+ * AStudio 目录行 → CatalogEntry（纯函数）。
+ *
+ * 实测字段：`slug`/`display_name`/`context_window`/`max_output_tokens`/
+ * `supported_in_api`/`visibility`/`input_modalities`/`base_instructions`。
+ * `base_instructions` 单行 18k×9 太大且没有消费方，**刻意不存**（用户 2026-12-12 定案）。
+ * `supported_in_api` + `visibility` 双门槛决定 callable：目录里能看到但 API 不可调的行
+ * 照样展示、标记不可调（与 codearts 同口径）。
+ *
+ * 2026-12-12 lead 真机目录实测（9 个模型，值得留档）：
+ * - 全部 `supported_in_api: true` + `visibility: "list"`；
+ * - `input_modalities` **只有 `xdeepseek-flash-in` 是 `["text","image"]`**，其余 8 个
+ *   只有 `["text"]` → AStudio 侧只有一个模型能吃图片；
+ * - `context_window`：多数 1048576，`astronclaw-auto` 是 262144；
+ * - `max_output_tokens`：多数 100000，`spark-x2.6-4b` 是 110000。
+ */
+export function parse_astudio_model(value: unknown): CatalogEntry | null {
+  const raw = record(value);
+  const id = nonempty_str(raw["slug"]);
+  if (id === "") return null;
+  const modalities = is_list(raw["input_modalities"])
+    .map((m) => String(m ?? "").toLowerCase());
+  // visibility 实测值是 "list"；"hidden"（大小写不敏感）视为目录里能看到但不可调。
+  const visibility = nonempty_str(raw["visibility"]).toLowerCase();
+  return {
+    id,
+    name: nonempty_str(raw["display_name"]) || id,
+    vision: modalities.some((m) => m.includes("image")),
+    context_window: positive_int(raw["context_window"]),
+    max_output: positive_int(raw["max_output_tokens"]),
+    rate: null,
+    origin: "remote",
+    callable: raw["supported_in_api"] === true && visibility !== "hidden",
+    // 上游目录不思考档位/可否关思考字段 → 未知(null),网关不拦。
+    reasoning_efforts: null,
+    reasoning_allows_off: null,
+  };
+}
+
+/**
+ * 从 AStudio 目录响应里提取模型行数组（逐层往下找 `models`）。
+ *
+ * 实测成功形状是**两层** `data.models`（2026-12-12 lead 真机抓包：
+ * `{code:0, message:"success", data:{models:[…]}}`）；同时兼容历史/防御口径的
+ * 顶层 `models` 数组与 `data` 直接是数组。三个位置都找，全空返回空数组 ——
+ * 「上游答了但一条没有」由 fetch 层报错，不在提取层猜。
+ */
+export function astudio_model_rows(payload: unknown): unknown[] {
+  const root = record(payload);
+  const data = root["data"];
+  return [
+    ...is_list(root["models"]),
+    ...is_list(data),
+    ...is_list(record(data)["models"]),
+  ];
+}
+
+/** AStudio 模型目录 = `GET /api/v1/model-manager/models`（Bearer modelBearerToken + 风控头）。 */
+export async function fetch_astudio_catalog(
+  account: CatalogAccountInput,
+  opts: { baseUrl?: string; fetchFn?: typeof fetch; timeoutMs?: number } = {},
+): Promise<CatalogResult> {
+  const token = nonempty_str(account.token);
+  if (token === "") throw new CatalogError("astudio 账号缺少 modelBearerToken,拉不了模型目录");
+  const base = (opts.baseUrl || account.baseUrl || ASTUDIO_MODEL_BASE).replace(/\/+$/, "");
+  const url = `${base}${ASTUDIO_MODELS_PATH}`;
+  const controller = new AbortController();
+  const timeoutMs = opts.timeoutMs ?? CATALOG_TIMEOUT_MS;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let resp: Response;
+  try {
+    resp = await (opts.fetchFn ?? fetch)(url, {
+      method: "GET",
+      headers: build_astudio_model_headers(token, false),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    throw new CatalogError(
+      controller.signal.aborted
+        ? `astudio 模型目录超时(${timeoutMs}ms)`
+        : `astudio 模型目录连接失败:${err instanceof Error ? err.message : String(err)}`,
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+  const text = await resp.text();
+  if (resp.status >= 400) throw new CatalogError(`astudio ${ASTUDIO_MODELS_PATH} HTTP ${resp.status}: ${text.slice(0, 300)}`);
+  let payload: unknown;
+  try {
+    payload = JSON.parse(text);
+  } catch {
+    throw new CatalogError("astudio 模型目录响应不是 JSON");
+  }
+  const root = record(payload);
+  // AStudio 的业务错误形态是 HTTP 200 + 顶层 code 非 0（实测成功恒为 code:0）；
+  // 不查它会把上游拒绝当成「目录为空」，面板只能看到兜底错误而不是真实原因。
+  const code = number_of(root["code"]);
+  if (code !== null && code !== 0) {
+    const message = nonempty_str(root["message"]);
+    throw new CatalogError(
+      `astudio ${ASTUDIO_MODELS_PATH} 业务失败 code=${code}${message !== "" ? `: ${message.slice(0, 300)}` : ""}`,
+    );
+  }
+  const rows = astudio_model_rows(payload);
+  const entries: CatalogEntry[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    const entry = parse_astudio_model(row);
+    if (entry === null) continue;
+    // 三个取数位置同时命中（理论形状）或上游重复列同一模型时，按 id 去重 ——
+    // 一个模型只能登记一行，否则面板会看到两行同 id。
+    if (seen.has(entry.id)) continue;
+    seen.add(entry.id);
+    entries.push(entry);
+  }
+  if (entries.length === 0) {
+    throw new CatalogError(`astudio ${ASTUDIO_MODELS_PATH} 没有返回可用模型`);
+  }
+  entries.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return {
+    provider: "astudio",
+    entries,
+    source: "api",
+    fetched_at: Math.floor(Date.now() / 1000),
+    warnings: [],
+  };
+}
+
 /** 按渠道拉目录;不支持的渠道抛 {@link CatalogError}(调用方按能力分流)。 */
 export async function fetch_catalog(
   provider_id: string,
@@ -1170,6 +1310,8 @@ export async function fetch_catalog(
   if (provider === "qoder") return fetch_qoder_catalog(account, opts);
   // codearts B 族(AK/SK 签名网关):/v1/model/builtin + Agent-Type: PromptCenter。
   if (provider === "codearts") return fetch_codearts_catalog(account, opts);
+  // astudio 模型网关目录：Bearer modelBearerToken + 风控头。
+  if (provider === "astudio") return fetch_astudio_catalog(account, opts);
   // minimax 没有上游目录 API:内置固定名单(origin=router),不打上游。
   if (provider === "minimax") return Promise.resolve(fetch_minimax_catalog(account, opts));
   throw new CatalogError(`${provider} 没有可拉取的上游模型目录`);

@@ -106,8 +106,8 @@ describe("defineChannelRow(渠道子组件行工厂)", () => {
     expect(purgeChannelCatalog).not.toHaveBeenCalled();
   });
 
-  it("六个渠道行名与 patch 行一致(改名会静默丢掉开关)", () => {
-    for (const provider of ["trae", "workbuddy", "sensenova", "minimax", "qoder", "codearts"]) {
+  it("渠道行名与 patch 行一致(改名会静默丢掉开关)", () => {
+    for (const provider of ["trae", "workbuddy", "sensenova", "minimax", "qoder", "codearts", "astudio"]) {
       expect(defineChannelRow(provider, provider).name).toBe(`@bvbhu/as-one/channel-${provider}`);
     }
   });

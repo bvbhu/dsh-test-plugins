@@ -16,6 +16,8 @@
       name: '@bvbhu/as-one/channel-qoder'
     - id: as-one-channel-codearts
       name: '@bvbhu/as-one/channel-codearts'
+    - id: as-one-channel-astudio
+      name: '@bvbhu/as-one/channel-astudio'
     - id: as-one-gateway
       name: '@bvbhu/as-one'
     - id: as-one-subagent

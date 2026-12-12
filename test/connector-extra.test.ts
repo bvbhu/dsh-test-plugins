@@ -41,6 +41,24 @@ describe("connectorExtra：凭据字段透传", () => {
     expect(extra.domainId).toBe("bv_bhu");
   });
 
+  it("AStudio 的 Cookie 三件套必须透传（secret 列只放模型 Bearer token）", async () => {
+    const extra = await connectorExtra(
+      vaultOf({
+        ssoSessionId: "sso-1",
+        accountId: "acct-1",
+        token: "cookie-token",
+        cookie_token: "cookie-token",
+      }) as never,
+      "astudio",
+      "acct-1",
+    );
+    expect(extra.ssoSessionId).toBe("sso-1");
+    expect(extra.accountId).toBe("acct-1");
+    // adopt 会把 raw.token 跳过，真正的 Cookie token 落在 cookie_token 上。
+    expect(extra.cookie_token).toBe("cookie-token");
+    expect(extra.token).toBe("cookie-token");
+  });
+
   it("expiresAtMs 是数字，必须按数字透传（不能当字符串 trim）", async () => {
     const extra = await connectorExtra(
       vaultOf({ accessKey: "AK", secretKey: "SK", expiresAtMs: 1_800_000_000_000 }) as never,

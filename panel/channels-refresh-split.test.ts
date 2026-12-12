@@ -296,4 +296,8 @@ describe("CH_QUOTA_PROVIDERS 覆盖(2026-12-12)", () => {
       expect(CH_QUOTA_PROVIDERS.has(pid)).toBe(true);
     }
   });
+
+  it("含 astudio —— 每日积分需要随 syncAllQuota 刷新", () => {
+    expect(CH_QUOTA_PROVIDERS.has("astudio")).toBe(true);
+  });
 });

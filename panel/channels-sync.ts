@@ -38,6 +38,7 @@ import type {
   QuotaSnapshot,
 } from "@as-one/core/src/collector/quota.js";
 import { credentialKey } from "@as-one/core/src/config/credentials.js";
+import { astudioProbeQuota } from "@as-one/core/src/connectors/astudio-usage.js";
 import { parseModelEntries } from "@as-one/core/src/gateway/model-catalog.js";
 import { wallNow } from "@as-one/core/src/scheduler/engine.js";
 import {
@@ -238,7 +239,11 @@ export function createChannelsSyncDomain(
           // (`/snap-manager/v1/package/overview`,2026-11-16 实测 200)。
           : pid === "codearts"
             ? await probe_codearts_quota(account)
-            : await probe_workbuddy_quota(account);
+            // AStudio 积分余额走 agent 站 Cookie 三件套，credential 表只放
+            // modelBearerToken；extras 就是 raw_json，探针自己从里面取 Cookie。
+            : pid === "astudio"
+              ? await astudioProbeQuota(account)
+              : await probe_workbuddy_quota(account);
     } catch (err) {
       snapshot = {
         credentialKey: key,

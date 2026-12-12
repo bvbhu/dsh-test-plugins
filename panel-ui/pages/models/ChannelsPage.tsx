@@ -1,9 +1,10 @@
 /**
- * 「渠道」合并页:Trae / WorkBuddy / MiniMax / Qoder / SenseNova / CodeArts 折叠卡
+ * 「渠道」合并页:Trae / WorkBuddy / MiniMax / Qoder / SenseNova / CodeArts / AStudio 折叠卡
  * (2026-11-08 用户定案:WorkBuddy **重新显性化**)。
  *
  * 卡序:**恢复隐藏前的原顺序** —— Trae → WorkBuddy → MiniMax → Qoder → SenseNova,
- * 2026-11-16 追加 CodeArts(接在最后,不动老渠道的肌肉记忆位置)。
+ * 2026-11-16 追加 CodeArts(接在最后,不动老渠道的肌肉记忆位置);
+ * 2026-12-12 尾部追加 AStudio(同为新渠道,沿用「尾部追加」惯例,不打乱老渠道位置)。
  * 为什么不把 WorkBuddy 挪到最后(风险最高的一档):这个顺序是渠道接入历史
  * (Trae 最早、其后 WorkBuddy),也是用户肌肉记忆的位置;而「风险」已经由
  * 卡头 title + 展开处的短提示 + 总览签到行的 title 三处显式告知 ——
@@ -41,7 +42,7 @@ import { isChannelCardVisible } from "./channel-card-visibility";
 /* Qoder 独立页已移除(2026-11-15):五个渠道统一走 ChannelPage。 */
 import SenseNovaPage from "./SenseNovaPage";
 
-/** 卡序(2026-11-08 恢复):Trae → WorkBuddy → MiniMax → Qoder → SenseNova → CodeArts。 */
+/** 卡序(2026-11-08 恢复):Trae → WorkBuddy → MiniMax → Qoder → SenseNova → CodeArts → AStudio。 */
 const CARDS = [
   { provider: "trae", label: "Trae" },
   { provider: "workbuddy", label: "WorkBuddy" },
@@ -49,6 +50,8 @@ const CARDS = [
   { provider: "qoder", label: "Qoder" },
   { provider: "sensenova", label: "SenseNova" },
   { provider: "codearts", label: "CodeArts" },
+  // ⚠️ 2026-12-12:尾部追加 AStudio,沿用新渠道不打乱老渠道肌肉记忆的惯例。
+  { provider: "astudio", label: "AStudio" },
 ] as const;
 
 /**
@@ -64,8 +67,12 @@ const CARDS = [
  * `CHECKIN_PROVIDERS`,首页概览和「全部签到」都显示/执行它;渠道页这里漏配
  * 导致「首页有 CodeArts 签到、渠道页没有」。qoder 仍保留在 chip 白名单:
  * 手动签到入口保留,只是自动签到不再触发(见 panel/panel.ts 用户定案)。
+ *
+ * ⚠️ 2026-12-12:补入 `astudio` —— 后端 `core/connectors/checkin.ts` 的
+ * `CHECKIN_PROVIDERS` 已含 astudio(每日签到实测可领 100 积分),渠道页这里漏配
+ * 就会重演「首页有、渠道页没有」的老 bug。
  */
-const CHECKIN_PROVIDERS = new Set(["trae", "workbuddy", "minimax", "qoder", "codearts"]);
+const CHECKIN_PROVIDERS = new Set(["trae", "workbuddy", "minimax", "qoder", "codearts", "astudio"]);
 
 /** Qoder 的区域键(只接国内版;积分接口按区域取账号池)。 */
 const QODER_REGION = "qoder";

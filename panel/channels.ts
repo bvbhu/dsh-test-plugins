@@ -61,6 +61,8 @@ import {
   codeartsIdeCheckin,
 } from "@as-one/core/src/connectors/codearts-ide.js";
 import { markCodeartsCheckin } from "@as-one/core/src/connectors/codearts-checkin-store.js";
+import { astudioCheckin } from "@as-one/core/src/connectors/astudio-usage.js";
+import { markAstudioCheckin } from "@as-one/core/src/connectors/astudio-checkin-store.js";
 import { panelClaimedToday, panelTodayPoints } from "@as-one/core/src/connectors/minimax-wire.js";
 import { discoverTraeAccounts } from "@as-one/core/src/connectors/discover.js";
 import {
@@ -789,6 +791,72 @@ export function createChannelsDomain(
         };
       } catch (err) {
         return { ...baseRow, status: "failed", message: checkinErrText(err) };
+      }
+    }
+    if (protocol === "astudio") {
+      // AStudio 的 Cookie 三件套在凭据 raw_json（secret 只放 modelBearerToken），
+      // 这里直接把 raw 透给 core 的签到实现；缺件由 core 抛 CheckinCredentialError。
+      const raw = (acc.extra ?? {}) as Record<string, unknown>;
+      const cookieOf = (key: string): string => {
+        const v = raw[key];
+        return typeof v === "string" && v.trim() !== "" ? v.trim() : "";
+      };
+      // adopt 的 SKIP_RAW_KEYS 会跳过 extra.token（modelBearerToken 走 secret 列），
+      // 所以 Cookie 里的 SSO token 用 cookie_token 落库；token 键仅兼容历史手填行。
+      const cookies = {
+        ssoSessionId: cookieOf("ssoSessionId"),
+        accountId: cookieOf("accountId"),
+        token: cookieOf("cookie_token") || cookieOf("token"),
+      };
+      if (!cookies.ssoSessionId || !cookies.accountId || !cookies.token) {
+        return { ...baseRow, status: "failed", message: "该账号缺少 ssoSessionId/accountId/token，无法签到" };
+      }
+      try {
+        const res = await astudioCheckin(
+          {
+            index: acc.index,
+            username: acc.username,
+            ...cookies,
+            extras: raw,
+          },
+          { ...(base ? { baseUrl: base } : {}), confirm },
+        );
+        const status: CheckinClaimRow["status"] = res.claimed
+          ? "claimed"
+          : res.already
+            ? "already"
+            : res.would_claim
+              ? "dry_run"
+              : "failed";
+        // 同 codearts：积分已入账就不能因记账失败把签到判成 failed，只把原因透到面板。
+        let persistWarning: string | undefined;
+        if (confirm && (status === "claimed" || status === "already")) {
+          try {
+            markAstudioCheckin(ctx.db, acc.username, {
+              claimedAtMs: Date.now(),
+              credit: res.credit,
+              day: res.day,
+              already: status === "already",
+            });
+          } catch (err) {
+            const reason = err instanceof Error ? err.message : String(err);
+            console.error(`[as-one] astudio 签到时间落库失败(${acc.username}): ${reason}`);
+            persistWarning = reason;
+          }
+        }
+        return {
+          ...baseRow,
+          status,
+          message: res.message,
+          ...(res.credit > 0 ? { credit: res.credit } : {}),
+          ...(persistWarning === undefined ? {} : { persist_warning: persistWarning }),
+        };
+      } catch (err) {
+        return {
+          ...baseRow,
+          status: "failed",
+          message: checkinErrText(err),
+        };
       }
     }
     if (protocol === "minimax") {

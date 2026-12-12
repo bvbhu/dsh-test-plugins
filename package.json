@@ -26,6 +26,7 @@
     "./channel-minimax": "./lib/channel-minimax.js",
     "./channel-qoder": "./lib/channel-qoder.js",
     "./channel-codearts": "./lib/channel-codearts.js",
+    "./channel-astudio": "./lib/channel-astudio.js",
     "./client": "./lib/client.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json",

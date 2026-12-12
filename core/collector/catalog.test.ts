@@ -9,9 +9,11 @@
 
 import { describe, expect, it, vi } from "vitest";
 import {
+  astudio_model_rows,
   CATALOG_PROVIDERS,
   CatalogError,
   catalog_supported,
+  fetch_astudio_catalog,
   fetch_catalog,
   fetch_codearts_catalog,
   fetch_minimax_catalog,
@@ -20,6 +22,7 @@ import {
   fetch_workbuddy_catalog,
   merge_trae,
   NATIVE_MODALITY_BY_MODEL_ID,
+  parse_astudio_model,
   parse_codearts_model,
   parse_sensenova_model,
   parse_trae_remote_model,
@@ -73,12 +76,13 @@ const ACCOUNT = {
 // ---------------------------------------------------------------------------
 
 describe("catalog_supported", () => {
-  it("列六个渠道(minimax 是本地内置名单,也算可拉目录;qoder 有 model/list;codearts 走 B 族签名网关)", () => {
-    expect(CATALOG_PROVIDERS).toEqual(["trae", "workbuddy", "sensenova", "minimax", "qoder", "codearts"]);
+  it("列七个渠道(minimax 是本地内置名单,也算可拉目录;qoder 有 model/list;codearts 走 B 族签名网关;astudio 走模型网关目录)", () => {
+    expect(CATALOG_PROVIDERS).toEqual(["trae", "workbuddy", "sensenova", "minimax", "qoder", "codearts", "astudio"]);
   });
   it("大小写/空白不敏感", () => {
     expect(catalog_supported(" Trae ")).toBe(true);
     expect(catalog_supported(" CodeArts ")).toBe(true);
+    expect(catalog_supported(" AStudio ")).toBe(true);
     expect(catalog_supported("openai")).toBe(false);
   });
 });
@@ -119,6 +123,168 @@ describe("fetch_minimax_catalog(内置固定名单)", () => {
 describe("fetch_catalog", () => {
   it("不支持的渠道抛 CatalogError", async () => {
     await expect(fetch_catalog("openai", ACCOUNT)).rejects.toThrow(CatalogError);
+  });
+  it("astudio 走模型网关目录（fetchFn 注入，零真实网络）", async () => {
+    const fn = fakeJson({
+      models: [
+        {
+          slug: "spark-x2.6",
+          display_name: "Spark X2.6",
+          context_window: 262144,
+          supported_in_api: true,
+          visibility: "public",
+          input_modalities: ["text", "image_url"],
+          base_instructions: "x".repeat(18000),
+        },
+        {
+          slug: "auto",
+          display_name: "Auto",
+          supported_in_api: true,
+          visibility: "hidden",
+          input_modalities: ["text"],
+        },
+      ],
+    });
+    const res = await fetch_catalog("astudio", { ...ACCOUNT, provider: "astudio" }, { fetchFn: fn as never });
+    expect(res.provider).toBe("astudio");
+    expect(res.source).toBe("api");
+    expect(res.entries).toHaveLength(2);
+    const spark = res.entries.find((e) => e.id === "spark-x2.6")!;
+    expect(spark.name).toBe("Spark X2.6");
+    expect(spark.vision).toBe(true);
+    expect(spark.context_window).toBe(262144);
+    expect(spark.callable).toBe(true);
+    expect(spark.origin).toBe("remote");
+    // 18k base_instructions 不入库：CatalogEntry 上根本没有这个字段。
+    expect("base_instructions" in spark).toBe(false);
+    expect(res.entries.find((e) => e.id === "auto")!.callable).toBe(false);
+    const [url, init] = fn.mock.calls[0]! as [string, RequestInit];
+    expect(url).toContain("/api/v1/model-manager/models");
+    const headers = init.headers as Record<string, string>;
+    expect(headers.Authorization).toBe("Bearer tok");
+    expect(headers.clientType).toBe("21");
+  });
+
+  // 2026-12-12 lead 真机抓包:目录数组在 **data.models(两层)**,成功恒 code:0。
+  it("astudio data.models 两层形状 → 9 个模型;带斜杠 slug 原样保留;只有 1 个吃图", async () => {
+    const m = (slug: string, over: Record<string, unknown> = {}) => ({
+      slug,
+      display_name: slug,
+      context_window: 1_048_576,
+      max_output_tokens: 100_000,
+      supported_in_api: true,
+      visibility: "list",
+      input_modalities: ["text"],
+      ...over,
+    });
+    const fn = fakeJson({
+      code: 0,
+      message: "success",
+      traceId: "trace-1",
+      data: {
+        models: [
+          m("xopglm52"),
+          m("astronclaw-auto", { context_window: 262_144 }),
+          m("xopdsv4flash0731in"),
+          m("xopdeepseekv4pro0813"),
+          m("spark-x2.6"),
+          m("spark-x2.6-4b", { max_output_tokens: 110_000 }),
+          m("zhipu/glm-5.3"),
+          m("zhipu/glm-5.3-flash"),
+          m("xdeepseek-flash-in", { input_modalities: ["text", "image"] }),
+        ],
+      },
+    });
+    const res = await fetch_catalog("astudio", { ...ACCOUNT, provider: "astudio" }, { fetchFn: fn as never });
+    expect(res.entries).toHaveLength(9);
+    // 带斜杠的 slug 必须原样保留:splitModelId 按第一个 `/` 切,astudio/zhipu/glm-5.3
+    // → provider=astudio、model=zhipu/glm-5.3,目录 id 不能在这里被改写。
+    expect(res.entries.find((e) => e.id === "zhipu/glm-5.3")).toBeDefined();
+    expect(res.entries.find((e) => e.id === "zhipu/glm-5.3-flash")).toBeDefined();
+    // 实测只有 xdeepseek-flash-in 一个模型能吃图片。
+    expect(res.entries.filter((e) => e.vision).map((e) => e.id)).toEqual(["xdeepseek-flash-in"]);
+    expect(res.entries.find((e) => e.id === "astronclaw-auto")!.context_window).toBe(262_144);
+    expect(res.entries.find((e) => e.id === "spark-x2.6-4b")!.max_output).toBe(110_000);
+    expect(res.entries.find((e) => e.id === "xopglm52")!.max_output).toBe(100_000);
+    // 实测 9 个模型全部 supported_in_api:true + visibility:"list" → 全部可调。
+    for (const e of res.entries) expect(e.callable).toBe(true);
+  });
+
+  it("astudio data 直接是数组的单层兼容形状仍可用", async () => {
+    const fn = fakeJson({
+      data: [
+        { slug: "xdeepseek-flash-in", display_name: "XDeepSeek Flash", supported_in_api: true, visibility: "list", input_modalities: ["text"] },
+      ],
+    });
+    const res = await fetch_astudio_catalog({ ...ACCOUNT, provider: "astudio" }, { fetchFn: fn as never });
+    expect(res.entries).toHaveLength(1);
+    expect(res.entries[0]!.id).toBe("xdeepseek-flash-in");
+  });
+
+  it("astudio HTTP 200 + 顶层 code 非 0 → 业务失败(带 code 与 message,不当成空目录)", async () => {
+    const fn = fakeJson({ code: 12345, message: "no permission for this tenant", data: { models: [] } });
+    await expect(
+      fetch_astudio_catalog({ ...ACCOUNT, provider: "astudio" }, { fetchFn: fn as never }),
+    ).rejects.toThrow(/code=12345.*no permission for this tenant/);
+  });
+
+  it("astudio 取数位置同时命中时按 id 去重,同一模型不重复登记", async () => {
+    const row = { slug: "m", display_name: "M", supported_in_api: true, visibility: "list" };
+    const fn = fakeJson({ models: [row], data: { models: [row] } });
+    const res = await fetch_astudio_catalog({ ...ACCOUNT, provider: "astudio" }, { fetchFn: fn as never });
+    expect(res.entries).toHaveLength(1);
+  });
+});
+
+describe("parse_astudio_model", () => {
+  it("slug/display_name/context_window/supported_in_api+visibility/input_modalities → CatalogEntry", () => {
+    const entry = parse_astudio_model({
+      slug: "m",
+      display_name: "显示名",
+      context_window: 1_000_000,
+      supported_in_api: true,
+      visibility: "public",
+      input_modalities: ["text"],
+      base_instructions: "ignored",
+    })!;
+    expect(entry.id).toBe("m");
+    expect(entry.name).toBe("显示名");
+    expect(entry.vision).toBe(false);
+    expect(entry.context_window).toBe(1_000_000);
+    expect(entry.rate).toBeNull();
+    expect(entry.origin).toBe("remote");
+    expect(entry.callable).toBe(true);
+    expect(entry.reasoning_efforts).toBeNull();
+    expect(entry.reasoning_allows_off).toBeNull();
+    expect("base_instructions" in entry).toBe(false);
+  });
+  it("max_output_tokens(实测字段) → max_output;非法/非正数 → null", () => {
+    expect(parse_astudio_model({ slug: "m", max_output_tokens: 110_000 })!.max_output).toBe(110_000);
+    expect(parse_astudio_model({ slug: "m", max_output_tokens: "100000" })!.max_output).toBe(100_000);
+    expect(parse_astudio_model({ slug: "m", max_output_tokens: 0 })!.max_output).toBeNull();
+    expect(parse_astudio_model({ slug: "m" })!.max_output).toBeNull();
+  });
+  it("缺 slug → null；supported_in_api=false → callable=false；image modality → vision", () => {
+    expect(parse_astudio_model({ display_name: "x" })).toBeNull();
+    expect(parse_astudio_model({ slug: "m", supported_in_api: false })!.callable).toBe(false);
+    // visibility 实测值是 "list";hidden(大小写不敏感)视为不可调。
+    expect(parse_astudio_model({ slug: "m", visibility: "list", supported_in_api: true })!.callable).toBe(true);
+    expect(parse_astudio_model({ slug: "m", visibility: "hidden" })!.callable).toBe(false);
+    expect(parse_astudio_model({ slug: "m", visibility: "HIDDEN" })!.callable).toBe(false);
+    expect(parse_astudio_model({ slug: "m", input_modalities: ["image"] })!.vision).toBe(true);
+    expect(parse_astudio_model({ slug: "m", context_window: 0 })!.context_window).toBeNull();
+  });
+});
+
+describe("astudio_model_rows(逐层找 models 数组)", () => {
+  it("顶层 models / data 数组 / data.models 三种形状都命中;全空 → 空数组", () => {
+    const row = { slug: "m" };
+    expect(astudio_model_rows({ models: [row] })).toEqual([row]);
+    expect(astudio_model_rows({ data: [row] })).toEqual([row]);
+    // 实测主形状:HTTP 200 + code:0 + data.models 两层嵌套。
+    expect(astudio_model_rows({ code: 0, message: "success", data: { models: [row] } })).toEqual([row]);
+    expect(astudio_model_rows({ code: 0 })).toEqual([]);
+    expect(astudio_model_rows(null)).toEqual([]);
   });
 });
 

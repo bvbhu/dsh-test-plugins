@@ -36,11 +36,14 @@ import {
 import { invalidateCheckinCache } from "./checkin-cache.js";
 import { claimTargetsOf, pickRepresentativeAccount } from "./checkin-select.js";
 import { codeartsIdeCheckin } from "@as-one/core/src/connectors/codearts-ide.js";
+import { astudioCheckin } from "@as-one/core/src/connectors/astudio-usage.js";
+import { readAstudioCheckin } from "@as-one/core/src/connectors/astudio-checkin-store.js";
 import { minimaxSigninStatus } from "@as-one/core/src/connectors/minimax-signin.js";
 import { minimaxAccountFor } from "./minimax-renew.js";
 import { panelClaimedToday, panelTodayPoints } from "@as-one/core/src/connectors/minimax-wire.js";
 import { discoverTraeAccounts } from "@as-one/core/src/connectors/discover.js";
 import { WorkbuddyAtRestError, discoverWorkbuddyDesktopAccounts } from "@as-one/core/src/connectors/workbuddy-at-rest.js";
+import { AstudioAtRestError, discoverAstudioDesktopAccounts } from "@as-one/core/src/connectors/astudio-at-rest.js";
 import { credentialKey } from "@as-one/core/src/config/credentials.js";
 import type { Credential } from "@as-one/core/src/config/types.js";
 import { wallNow } from "@as-one/core/src/scheduler/engine.js";
@@ -1197,6 +1200,53 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
             reason: res.already ? res.message : null,
           });
         }
+        if (protocol === "astudio") {
+          // AStudio 签到状态走 agent 站 Cookie 三件套干跑（零写），和模型 Bearer token 是两回事。
+          // 本地 store 的今日记录优先：上游弹窗消失后仍能如实显示「今天已签」。
+          const raw = (acc.extra ?? {}) as Record<string, unknown>;
+          const local = readAstudioCheckin(raw);
+          const today = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+          const cookieOf = (key: string): string => {
+            const v = raw[key];
+            return typeof v === "string" && v.trim() !== "" ? v.trim() : "";
+          };
+          // cookie_token 是 Cookie 三件套里的 SSO token（36 字符），与 secret 列的
+          // modelBearerToken 不是同一个凭据；adopt 会跳过 extra.token，所以优先读
+          // cookie_token，token 只作历史手填行的兜底。
+          const cookies = {
+            ssoSessionId: cookieOf("ssoSessionId"),
+            accountId: cookieOf("accountId"),
+            token: cookieOf("cookie_token") || cookieOf("token"),
+          };
+          if (!cookies.ssoSessionId || !cookies.accountId || !cookies.token) {
+            return flat({ supported: true, reason: "该账号缺少 ssoSessionId/accountId/token，无法查询签到" });
+          }
+          try {
+            const res = await astudioCheckin(
+              { index: acc.index, username: acc.username, ...cookies, extras: raw },
+              { ...(checkinBaseOf(pdef) ? { baseUrl: checkinBaseOf(pdef)! } : {}), confirm: false },
+            );
+            const checkedIn = res.already || (local !== null && local.day === today);
+            return flat({
+              supported: true,
+              active: res.enabled,
+              checked_in: checkedIn,
+              daily_credit: res.credit > 0 ? res.credit : local?.credit ?? null,
+              today_credit: res.credit > 0 ? res.credit : local?.credit ?? null,
+              reason: res.message || null,
+            });
+          } catch (err) {
+            return flat({
+              supported: true,
+              active: true,
+              checked_in: local !== null && local.day === today,
+              daily_credit: local?.credit ?? null,
+              reason: err instanceof CheckinCredentialError
+                ? err.message
+                : (err instanceof Error ? err.message : String(err)).slice(0, 300),
+            });
+          }
+        }
         if (protocol === "minimax") {
           // 走 minimaxAccountFor:401 时自动 refresh 续期并重试。
           const bound = await minimaxAccountFor(ctx.vault, pid, acc.username);
@@ -1775,6 +1825,74 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
               found: false,
               accounts: [],
               message: `扫描 WorkBuddy 登录态失败:${err instanceof Error ? err.message : String(err)}`,
+            };
+          }
+        }
+        case "astudio": {
+          // AStudio 桌面 session 是明文 JSON（注册表 DataRoot 指向的数据根下），
+          // 实测比浏览器登录态额度高得多；自动发现就是为了免去手抄 155 字符
+          // modelBearerToken。这里只取身份/到期字段传给 adopt，绝不把 Cookie 打日志。
+          try {
+            const sessions = await discoverAstudioDesktopAccounts();
+            // JWT 的 exp 是秒；adopt 要的是毫秒（adopt-fields 再折算成秒写 vault）。
+            // 解析不出来就给 null，不要猜一个到期时间导致提前刷新或永不刷新。
+            const jwtExpMs = (jwt: string): number | null => {
+              try {
+                const part = jwt.split(".")[1];
+                if (!part) return null;
+                const payload = JSON.parse(Buffer.from(part, "base64url").toString("utf8")) as Record<string, unknown>;
+                const exp = payload["exp"];
+                return typeof exp === "number" && Number.isFinite(exp) && exp > 0 ? Math.round(exp * 1000) : null;
+              } catch {
+                return null;
+              }
+            };
+            const accounts = sessions.flatMap((a) => {
+              const username = a.uid?.trim() || a.accountId.trim();
+              if (!username) return [];
+              return [{
+                username,
+                region: "cn",
+                hint: `来源:AStudio 桌面登录态; session=${a.sessionPath ?? "未知"}`,
+                token: a.modelBearerToken,
+                source: "astudio-desktop",
+                token_expires_at_ms: jwtExpMs(a.modelBearerToken),
+                extra: {
+                  ssoSessionId: a.ssoSessionId,
+                  // account_id 是 AStudio 会话里的字段名；accountId 是 connectorExtra
+                  // 实际读取的键，两个都写，避免发现与消费口径错位。
+                  account_id: a.accountId,
+                  accountId: a.accountId,
+                  // adopt-fields 的 SKIP_RAW_KEYS 会丢掉 extra.token；cookie_token
+                  // 用另一个键名绕过这个通用约定，确保 Cookie 三件套能落进 raw_json。
+                  token: a.token,
+                  cookie_token: a.token,
+                  uid: a.uid ?? null,
+                  source: "astudio-desktop",
+                },
+              }];
+            });
+            return {
+              ok: true,
+              provider: pid,
+              found: accounts.length > 0,
+              accounts,
+              message: accounts.length > 0
+                ? `发现 ${accounts.length} 个 AStudio 本机登录态(桌面 session)`
+                : "AStudio 桌面 session 缺少可用账号标识(uid/accountId)",
+            };
+          } catch (err) {
+            if (err instanceof AstudioAtRestError) {
+              // 没装客户端/没登录/文件坏都按「没发现」返回，消息本身说明下一步怎么做；
+              // 抛成 500 只会让前端看到一句 internal_error（与 WorkBuddy 同口径）。
+              return { ok: true, provider: pid, found: false, accounts: [], message: err.message };
+            }
+            return {
+              ok: true,
+              provider: pid,
+              found: false,
+              accounts: [],
+              message: `扫描 AStudio 登录态失败:${err instanceof Error ? err.message : String(err)}`,
             };
           }
         }

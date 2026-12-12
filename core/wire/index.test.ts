@@ -21,6 +21,10 @@ describe("wireFamilyOf", () => {
     expect(wireFamilyOf("anthropic")).toBe("anthropic");
   });
 
+  it("AStudio：Responses 线族", () => {
+    expect(wireFamilyOf("astudio")).toBe("responses");
+  });
+
   it("其余（含未知）一律 chat —— 与 toProtocol 的兜底口径一致", () => {
     for (const p of ["openai", "trae", "workbuddy", "sensenova", "qoder", "codearts", "unknown"]) {
       expect(wireFamilyOf(p)).toBe("chat");
@@ -75,6 +79,21 @@ describe("wireCodecFor", () => {
     expect((messages[1]["content"] as Array<Record<string, unknown>>)[0]).toMatchObject({ type: "thinking" });
   });
 
+  it("astudio：Responses 族编 body（system→instructions、stream 恒 true）", () => {
+    const codec = wireCodecFor("astudio")!;
+    expect(codec.family).toBe("responses");
+    const out = codec.encodeBody(
+      { messages: [{ role: "system", content: "S" }, { role: "user", content: "hi" }], max_tokens: 32, stop: ["END"] },
+      "zhipu/glm-5.3",
+    );
+    expect(out["model"]).toBe("zhipu/glm-5.3");
+    expect(out["instructions"]).toBe("S");
+    expect(out["max_output_tokens"]).toBe(32);
+    expect(out["stream"]).toBe(true);
+    expect(out["stop"]).toBeUndefined();
+    expect(out["input"]).toEqual([{ role: "user", content: [{ type: "input_text", text: "hi" }] }]);
+  });
+
   it("模型串原样使用（本地 id → 上游串由调用方映射）", () => {
     const codec = wireCodecFor("anthropic")!;
     expect(codec.encodeBody({ messages: MESSAGES }, "claude-3-5-sonnet")["model"]).toBe("claude-3-5-sonnet");
@@ -105,7 +124,7 @@ describe("wireCodecFor", () => {
 });
 
 describe("wireShapeOf:禁止回切(INV-1/2/3)", () => {
-  const PROTOCOLS = ["openai", "trae", "workbuddy", "sensenova", "qoder", "codearts", "minimax", "anthropic", "unknown"];
+  const PROTOCOLS = ["openai", "trae", "workbuddy", "sensenova", "qoder", "codearts", "minimax", "anthropic", "astudio", "unknown"];
 
   it("遍历全部协议:块投影走 anthropic 族时不算跨族(同族直给)", () => {
     for (const protocol of PROTOCOLS) {
@@ -117,9 +136,10 @@ describe("wireShapeOf:禁止回切(INV-1/2/3)", () => {
     }
   });
 
-  it("只有「chat 体 → anthropic 族」才算跨族,且仅一次", () => {
+  it("只有「chat 体 → 非 chat 族」才算跨族,且仅一次", () => {
     expect(wireShapeOf("minimax", false)).toEqual({ family: "anthropic", source: "chat", crossed: true });
     expect(wireShapeOf("anthropic", false)).toEqual({ family: "anthropic", source: "chat", crossed: true });
+    expect(wireShapeOf("astudio", false)).toEqual({ family: "responses", source: "chat", crossed: true });
     // chat 族上游:形状本来就一致 → 不跨族(无论有没有块投影)。
     for (const protocol of ["openai", "trae", "workbuddy", "sensenova", "qoder", "codearts", "unknown"]) {
       expect(wireShapeOf(protocol, false).crossed).toBe(false);
@@ -127,14 +147,16 @@ describe("wireShapeOf:禁止回切(INV-1/2/3)", () => {
     }
   });
 
-  it("不存在「messages → chat → messages」:anthropic 族只接受两种源形状,且都不回切", () => {
-    for (const protocol of ["minimax", "anthropic"]) {
+  it("不存在「messages → chat → messages」:非 chat 族只接受两种源形状,且都不回切", () => {
+    for (const [protocol, family] of [["minimax", "anthropic"], ["anthropic", "anthropic"], ["astudio", "responses"]] as const) {
       const sources = [true, false].map((hasBlocks) => wireShapeOf(protocol, hasBlocks));
-      expect(sources.every((s) => s.family === "anthropic")).toBe(true);
+      expect(sources.every((s) => s.family === family)).toBe(true);
       // 源的取值只可能是 blocks 或 chat;没有第三种「先从 messages 转成 chat」的入口。
       expect(sources.map((s) => s.source).sort()).toEqual(["blocks", "chat"]);
       // 有块投影时绝不跨族 = 不可能出现「先转 chat 再转回 messages」。
       expect(sources.find((s) => s.source === "blocks")!.crossed).toBe(false);
+      // chat 体喂非 chat 族 = 一次跨族转换。
+      expect(sources.find((s) => s.source === "chat")!.crossed).toBe(true);
     }
   });
 });

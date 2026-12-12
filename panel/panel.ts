@@ -800,6 +800,21 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
       });
     }
 
+    // AStudio:凭据 secret 列放 modelBearerToken（推理用），raw_json 放 Cookie
+    // 三件套（ssoSessionId/accountId/token，签到+额度用）；两族凭据不能混用。
+    // 额度走 chQuotaCache，行为与 trae/workbuddy 一致：有凭据就出卡，未采集显示未知。
+    {
+      const accounts = await accountsOfProvider("astudio");
+      cards.push({
+        provider: "astudio",
+        label: checkinLabelOf("astudio"),
+        enabled: ctx.isChannelEnabled("astudio"),
+        signedIn: accounts.length > 0,
+        accounts,
+        note: null,
+      });
+    }
+
     // Qoder:qoderCredits 的运行期缓存(账号行里读到的那份)
     {
       const cached = qd.methods.qoderCreditsCached();

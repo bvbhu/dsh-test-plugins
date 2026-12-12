@@ -88,13 +88,15 @@ const wbAccount = (over: Record<string, unknown> = {}) => ({
 });
 
 describe("checkinSupported / CHECKIN_PROVIDERS", () => {
-  it("认 trae / workbuddy / minimax / codearts", () => {
+  it("认 trae / workbuddy / minimax / codearts / astudio", () => {
     // 2026-11-16 补入 codearts：B 族 AK/SK 实测可完整走通 delivery→claim→confirm。
-    expect([...CHECKIN_PROVIDERS]).toEqual(["trae", "workbuddy", "minimax", "codearts"]);
+    // 2026-12-12 补入 astudio：弹窗签到三步（details 短路→pending→complete）。
+    expect([...CHECKIN_PROVIDERS]).toEqual(["trae", "workbuddy", "minimax", "codearts", "astudio"]);
     expect(checkinSupported("trae")).toBe(true);
     expect(checkinSupported("workbuddy")).toBe(true);
     expect(checkinSupported("minimax")).toBe(true);
     expect(checkinSupported("codearts")).toBe(true);
+    expect(checkinSupported("astudio")).toBe(true);
     expect(checkinSupported("sensenova")).toBe(false);
     expect(checkinSupported("")).toBe(false);
     expect(checkinSupported(null)).toBe(false);

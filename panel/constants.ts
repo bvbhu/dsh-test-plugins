@@ -12,7 +12,7 @@ export const DEFAULT_GATEWAY_PORT = 4000;
 
 // magpie / OpenCode 插件桥也作为 provider 协议登记（用户 m02230 定案「都做」）：
 // 只是多一种请求出口，模型/凭据/调度仍按 endpoint 管理。
-export const KNOWN_PROTOCOLS = ["openai", "anthropic", "workbuddy", "trae", "sensenova", "qoder", "minimax", "codearts", "plugin"] as const;
+export const KNOWN_PROTOCOLS = ["openai", "anthropic", "workbuddy", "trae", "sensenova", "qoder", "minimax", "codearts", "astudio", "plugin"] as const;
 
 /**
  * 请求日志记录档位 —— 逐字对齐既有中文说明。
@@ -46,6 +46,9 @@ export const KIND_BY_PROTOCOL: Record<string, "channel" | "endpoint"> = {
   // CodeArts 是 AK/SK 账号池(一个 AK 一条凭据 + 每账号并发上限 3),
   // 归 "channel";推理走 `snap-access` 的签名网关,签到走 `/v1/ops/*`。
   codearts: "channel",
+  // AStudio 有桌面登录态发现、签到和积分池，和 codearts 一样属于账号池渠道；
+  // 不登记会被概览当成 endpoint，渠道卡的账号/签到入口都出不来。
+  astudio: "channel",
   plugin: "endpoint",
 };
 
@@ -71,7 +74,7 @@ export const KIND_BY_PROTOCOL: Record<string, "channel" | "endpoint"> = {
  * sensenova 的探针实现由装配层注入(`ChannelsSyncDeps.probeSensenovaQuota`),
  * 避免 panel/sensenova.ts 与本文件循环 import。
  */
-export const CH_QUOTA_PROVIDERS = new Set(["trae", "workbuddy", "minimax", "codearts", "sensenova"]);
+export const CH_QUOTA_PROVIDERS = new Set(["trae", "workbuddy", "minimax", "codearts", "sensenova", "astudio"]);
 /**
  * 有模型目录采集的渠道(与 core catalog.ts `CATALOG_PROVIDERS` 一致)。
  *
@@ -87,7 +90,7 @@ export const CH_QUOTA_PROVIDERS = new Set(["trae", "workbuddy", "minimax", "code
  * 实测 200 / 12 个模型)。以前它不在这个集合里,`runCatalogSegment` 直接判
  * 「该渠道没有 upstream_catalog 的能力声明」返回,渠道页一直挂红条。
  */
-export const CH_CATALOG_PROVIDERS = new Set(["trae", "workbuddy", "sensenova", "minimax", "qoder", "codearts"]);
+export const CH_CATALOG_PROVIDERS = new Set(["trae", "workbuddy", "sensenova", "minimax", "qoder", "codearts", "astudio"]);
 
 /**
  * 策略机器键 → 显示名 —— 逐字对齐既有的 `_STRATEGY_LABELS`。

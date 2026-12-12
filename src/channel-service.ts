@@ -1,8 +1,8 @@
 /**
- * 渠道子组件服务形状 —— 六个渠道行各自 provide、网关核心按名取用的**唯一跨行通道**。
+ * 渠道子组件服务形状 —— 各渠道行各自 provide、网关核心按名取用的**唯一跨行通道**。
  *
  * 单独成模块而不是放进某个行文件:行与行之间禁止互相 import(R1 规则,
- * 见 docs/plugin-bundle-plan.md),而网关核心行与六个渠道行都要按类型取用
+ * 见 docs/plugin-bundle-plan.md),而网关核心行与各渠道行都要按类型取用
  * 这个服务。类型模块不是行,`import type` 在构建期即被擦除。
  *
  * 语义(2026-11-27 用户 m11109 定案:每个渠道注册成子组件,可单独关闭;
@@ -15,9 +15,9 @@
  *   表镜像」这层(旧的 `channel.enabled.<provider>` 镜像已废弃,不读不写)。
  */
 
-/** 单个渠道的总开关服务(六个渠道各一个,名见 {@link channelServiceName})。 */
+/** 单个渠道的总开关服务(每个渠道各一个,名见 {@link channelServiceName})。 */
 export interface AsOneChannelService {
-  /** provider 主键(trae / workbuddy / sensenova / minimax / qoder / codearts)。 */
+  /** provider 主键(trae / workbuddy / sensenova / minimax / qoder / codearts / astudio)。 */
   readonly provider: string;
   /** 展示名(设置页与日志用)。 */
   readonly label: string;
@@ -29,7 +29,7 @@ export interface AsOneChannelService {
   readonly enabled: boolean;
 }
 
-/** 六个渠道的 patch 行名 → 服务名(`asOneChannelTrae` …)。 */
+/** 各渠道的 patch 行名 → 服务名(`asOneChannelTrae` …)。 */
 export const CHANNEL_ROWS: ReadonlyArray<{
   provider: string;
   label: string;
@@ -41,6 +41,7 @@ export const CHANNEL_ROWS: ReadonlyArray<{
   { provider: "minimax", label: "MiniMax", serviceName: "asOneChannelMinimax" },
   { provider: "qoder", label: "Qoder", serviceName: "asOneChannelQoder" },
   { provider: "codearts", label: "CodeArts", serviceName: "asOneChannelCodearts" },
+  { provider: "astudio", label: "AStudio", serviceName: "asOneChannelAstudio" },
 ];
 
 /** provider → 服务名(未知 provider 返回 undefined,调用方按「行缺席」处理)。 */

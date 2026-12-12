@@ -34,9 +34,10 @@ import {
 } from "./anthropic.js";
 import { MINIMAX_QUIRKS } from "../connectors/minimax-llm.js";
 import { ANTHROPIC_QUIRKS, anthropicQuirksFrom } from "../connectors/anthropic.js";
+import { responsesQuirksFrom, toResponsesRequest } from "./responses.js";
 
 /** 线族：决定请求怎么组、流怎么解。 */
-export type WireFamily = "chat" | "anthropic";
+export type WireFamily = "chat" | "anthropic" | "responses";
 
 /** 编解码器组体时的可选上下文（都是可选：HTTP 路径没有块投影）。 */
 export interface WireEncodeExtra {
@@ -98,10 +99,30 @@ const ANTHROPIC_CODEC: WireCodec = {
   },
 };
 
+/**
+ * AStudio：Responses 线族。
+ *
+ * AStudio 的 `ASTUDIO_QUIRKS` 在另一个子代理负责的连接器里，这里直接取本层的
+ * 默认值（= 实测形态：instructions / sendTools / string image / reasoning.effort），
+ * 避免注册表反向 import 连接器造成环。
+ *
+ * ⚠️ 但**凭据里的 quirks 仍要能覆盖**（与 anthropic 族同款口径）：否则
+ * 「system 走 input 而不是 instructions」这类变种在协议层就没法调。
+ * 覆盖只认本层 `responsesQuirksFrom` 认识的值，未知键绝不进请求体。
+ */
+const ASTUDIO_CODEC: WireCodec = {
+  family: "responses",
+  encodeBody(body, model, effort, creds) {
+    const quirks = responsesQuirksFrom(creds?.["quirks"]);
+    return toResponsesRequest(body, model, effort, quirks);
+  },
+};
+
 /** 协议 → 编解码器。未注册的协议返回 `undefined`（调用方按 chat 族兜底）。 */
 export function wireCodecFor(protocol: string): WireCodec | undefined {
   if (protocol === "minimax") return MINIMAX_CODEC;
   if (protocol === "anthropic") return ANTHROPIC_CODEC;
+  if (protocol === "astudio") return ASTUDIO_CODEC;
   return undefined;
 }
 
@@ -137,8 +158,8 @@ export interface WireShape {
 export function wireShapeOf(protocol: string, hasBlocks: boolean): WireShape {
   const family = wireFamilyOf(protocol);
   const source: "blocks" | "chat" = hasBlocks ? "blocks" : "chat";
-  // 跨族 = 源形状与上游族不一致。块投影对 anthropic 族是同族直给，
-  // 所以只有「用 chat 体去喂 anthropic 族」才算跨族。
-  const crossed = family === "anthropic" && source === "chat";
+  // 跨族 = 源形状与上游族不一致。块投影对非 chat 族是同族直给，
+  // 所以只有「用 chat 体去喂非 chat 族」才算跨族（responses 族同款）。
+  const crossed = family !== "chat" && source === "chat";
   return { family, source, crossed };
 }

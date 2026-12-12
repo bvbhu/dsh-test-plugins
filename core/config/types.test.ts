@@ -95,6 +95,7 @@ describe("常量导出", () => {
     // 第六个 minimax 目前只承载签到 + 额度,聊天转发尚未接入;
     // 第七个 codearts 是华为云码道(B 族 SDK-HMAC-SHA256 签名网关)。
     // 第八个 plugin 是 magpie / OpenCode 插件桥(用户 m02230 定案「都做」)。
+    // 第九个 astudio 是讯飞星辰 AStudio(线族是 responses,不是 chat)。
     // ⚠️ 这份列表是**白名单**:漏了哪个协议,toProtocol() 就会把它静默降级成
     // openai,症状是 fetch 报 `Failed to parse URL from /chat/completions`。
     expect(PROVIDER_PROTOCOLS).toEqual([
@@ -106,6 +107,7 @@ describe("常量导出", () => {
       "qoder",
       "minimax",
       "codearts",
+      "astudio",
       "plugin",
     ]);
     expect(DEFAULT_PROVIDER_PROTOCOL).toBe("openai");

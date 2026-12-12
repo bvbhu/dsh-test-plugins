@@ -41,32 +41,43 @@ describe("getConnector", () => {
     expect(c?.vendorId).toBe("codearts");
   });
 
+  it("astudio", () => {
+    const c = getConnector("astudio");
+    expect(c).toBeDefined();
+    expect(c?.vendorId).toBe("astudio");
+  });
+
   it("未知 vendor → undefined", () => {
     expect(getConnector("unknown")).toBeUndefined();
   });
 });
 
 describe("getAllConnectors", () => {
-  it("返回 8 个连接器", () => {
+  it("返回 9 个连接器", () => {
     const connectors = getAllConnectors();
     // openai_compat / trae / workbuddy / sensenova + Qoder（只接国内版）
     // + MiniMax（2026-11-08 接通聊天转发：Anthropic Messages 直连端点）
     // + CodeArts（2026-11-16 接通 B 族签名网关：SDK-HMAC-SHA256）
-    // + Anthropic（2026-11-21 自建 Messages 渠道：base URL + key）。
-    expect(connectors.length).toBe(8);
+    // + Anthropic（2026-11-21 自建 Messages 渠道：base URL + key）
+    // + AStudio（2026-12-12 模型网关：Responses 协议 + Bearer modelBearerToken）。
+    expect(connectors.length).toBe(9);
   });
 
-  it("包含所有 vendor", () => {
+  it("包含所有 vendor(精确列表,防漏注册/多注册)", () => {
     const vendors = getAllConnectors().map((c) => c.vendorId);
-    expect(vendors).toContain("openai_compat");
-    expect(vendors).toContain("trae");
-    expect(vendors).toContain("workbuddy");
-    expect(vendors).toContain("sensenova");
-    expect(vendors).toContain("minimax");
-    expect(vendors).toContain("qoder");
-    expect(vendors).toContain("codearts");
-    expect(vendors).toContain("anthropic");
-    expect(vendors).not.toContain("qoder-global");
+    // 用 toEqual 而不是逐个 toContain:以后新增/漏删连接器都会让这条失败,
+    // 逼着改动者同步这里 —— 只数长度看不出「谁多了谁少了」。
+    expect(vendors).toEqual([
+      "openai_compat",
+      "trae",
+      "workbuddy",
+      "sensenova",
+      "minimax",
+      "anthropic",
+      "qoder",
+      "codearts",
+      "astudio",
+    ]);
   });
 });
 

@@ -11,6 +11,7 @@ import { MinimaxAdapter } from "./minimax.js";
 import { AnthropicAdapter } from "./anthropic.js";
 import { QODER_ADAPTERS } from "./qoder.js";
 import { CODEARTS_ADAPTER } from "./codearts.js";
+import { AstudioAdapter } from "./astudio.js";
 
 /** 默认连接器实例 */
 const defaultConnectors: AuthConnector[] = [
@@ -22,6 +23,7 @@ const defaultConnectors: AuthConnector[] = [
   new AnthropicAdapter(),
   ...QODER_ADAPTERS,
   CODEARTS_ADAPTER as unknown as AuthConnector,
+  new AstudioAdapter(),
 ];
 
 /** 按 vendor id 查找连接器 */
@@ -84,6 +86,28 @@ export {
   statusFromCode,
 } from "./codearts.js";
 export { signCodeartsRequest, buildCanonicalRequest, sdkDateOf } from "./codearts-sign.js";
+export {
+  AstudioAdapter as AstudioConnector,
+  ASTUDIO_MODEL_BASE,
+  ASTUDIO_RESPONSES_PATH,
+  ASTUDIO_MODELS_PATH,
+  ASTUDIO_AGENT_BASE,
+  ASTUDIO_POINTS_BALANCE_PATH,
+  ASTUDIO_MEMBERSHIP_PATH,
+  ASTUDIO_POPUPS_PENDING_PATH,
+  ASTUDIO_POPUPS_COMPLETE_PATH,
+  ASTUDIO_POINTS_DETAILS_PATH,
+  ASTUDIO_BEARER_TOKEN_PATH,
+  ASTUDIO_CLIENT_TYPE,
+  ASTUDIO_STUDIO_VERSION,
+  ASTUDIO_USER_AGENT,
+  ASTUDIO_QUIRKS,
+  build_astudio_model_headers,
+  build_astudio_agent_headers,
+  build_astudio_agent_cookies,
+  classify_astudio_error,
+  exchange_astudio_bearer_token,
+} from "./astudio.js";
 export {
   parseCodeartsModels,
   isCodeartsStreamOnlyModel,

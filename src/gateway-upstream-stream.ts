@@ -8,6 +8,7 @@
 
 import { UpstreamError, UpstreamErrorKind, type ChatCompletionChunk } from "@as-one/core/src/gateway/types.js";
 import { anthropicErrorOf, createAnthropicChunkTranslator } from "@as-one/core/src/wire/anthropic.js";
+import { createResponsesChunkTranslator, parseResponsesSseEvent, responsesErrorOf } from "@as-one/core/src/wire/responses.js";
 import { createCodeartsTranslator } from "@as-one/core/src/connectors/codearts-wire.js";
 import { wireFamilyOf } from "@as-one/core/src/wire/index.js";
 import { decodeTraeEvent, TraeChunkBuilder, TraeSseParser } from "@as-one/core/src/connectors/trae-wire.js";
@@ -247,6 +248,32 @@ export async function* iterUpstreamChunks(
         reportChunkKinds(meta, chunk);
         yield chunk as unknown as ChatCompletionChunk;
       }
+      if (tr.finished) return;
+    }
+    return;
+  }
+
+  if (wireFamilyOf(protocol) === "responses") {
+    // Responses 方言：data JSON 自带 type，parseResponsesSseEvent 只负责兼容
+    // event: 行变体；流中 error/failed 不是 HTTP 错误，必须在这里抛断，
+    // 否则客户端会收到半截回答且 HTTP 200（与 anthropic 分支同因）。
+    const tr = createResponsesChunkTranslator(meta);
+    const state = {};
+    for await (const line of rawLines(body)) {
+      if (isSseDoneLine(line)) return;
+      const ev = parseResponsesSseEvent(line, state);
+      if (ev === null) continue;
+      const upstreamError = responsesErrorOf(ev);
+      if (upstreamError !== null) {
+        throw new UpstreamError(UpstreamErrorKind.Upstream, `[${providerId || protocol}] 流中错误:${upstreamError}`, {
+          statusCode: 502,
+        });
+      }
+      for (const chunk of tr.handle(ev)) {
+        reportChunkKinds(meta, chunk);
+        yield chunk as unknown as ChatCompletionChunk;
+      }
+      // tr.handle 内部遇 error 帧会抛 UpstreamError；这里只认正常 completed/incomplete。
       if (tr.finished) return;
     }
     return;

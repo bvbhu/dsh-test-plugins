@@ -37,6 +37,11 @@
  *
  * `plugin` 是第八种(magpie / OpenCode 插件桥,用户 m02230 定案「都做」):
  * 请求委托给插件 `auth.loader().fetch` 签名,不在 as-one 侧重写渠道签名逻辑。
+ *
+ * `astudio` 是讯飞星辰 AStudio(2026-12-12 接入;列表里放在 `codearts` 之后、
+ * `plugin` 之前):请求体走 **OpenAI Responses 方言**
+ * (`/model-gateway/v1/responses`,`chat/completions` 是 404),所以它的线族是
+ * `responses` 而不是 chat 族。
  * ⚠️ 加进这个白名单是**硬要求**:`toProtocol()` 会把不在表里的协议静默降级成
  * `openai`,于是 `preparePeer` 拼出 `"" + "/chat/completions"`(没有 host),
  * 客户端看到的是 `Failed to parse URL from /chat/completions`。
@@ -50,6 +55,7 @@ export const PROVIDER_PROTOCOLS = [
   "qoder",
   "minimax",
   "codearts",
+  "astudio",
   "plugin",
 ] as const;
 

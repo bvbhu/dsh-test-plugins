@@ -37,6 +37,7 @@ const ROWS = [
   "channel-minimax-row.ts",
   "channel-qoder-row.ts",
   "channel-codearts-row.ts",
+  "channel-astudio-row.ts",
 ] as const;
 
 /** 从源码文本里抓 import / export … from 的模块说明符(含动态 import())。 */
