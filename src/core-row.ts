@@ -88,6 +88,12 @@ function createQuotaWarmup(
       if (res !== null && res !== undefined && res.ok === false) {
         incomplete = res.message ?? `额度刷新不完整(${res.written ?? 0}/${res.probed ?? 0} 个账号读到)`;
       }
+      // [DIAG] 预热结果明细
+      console.warn(`[as-one][DIAG] warmup refresh: ok=${res?.ok} written=${res?.written} probed=${res?.probed} msg=${res?.message}`);
+      const rows = (res as { rows?: Array<{ provider?: string; quota?: { status?: string }; written?: number }> })?.rows ?? [];
+      for (const row of rows) {
+        console.warn(`[as-one][DIAG]   ${row.provider}: written=${row.written} status=${row.quota?.status}`);
+      }
     } catch (err) {
       incomplete = err instanceof Error ? err.message : String(err);
     } finally {
