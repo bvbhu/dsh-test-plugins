@@ -188,6 +188,7 @@ export function createChannelsSyncDomain(
     // 不注入 → 返回 null(如实「没读到」,不伪造成功)。
     if (pid === "sensenova") {
       const probe = deps.probeSensenovaQuota;
+      console.warn(`[as-one][DIAG] chQuotaFetch(sensenova, ${username}) probe=${typeof probe}`);
       if (typeof probe !== "function") return null;
       try {
         const snap = await probe(username);
