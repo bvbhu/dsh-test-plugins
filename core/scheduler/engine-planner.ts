@@ -6,6 +6,9 @@ import {
   DEFAULT_PIN_SECONDS,
   LOAD_AWARE_STRATEGIES,
   RULES_TTL_SECONDS,
+  TTFT_WEIGHT_MAX,
+  TTFT_WEIGHT_MIN,
+  TTFT_WEIGHT_REF_MS,
 } from "./engine-constants.js";
 import { HealthRegistry, InflightLedger, SessionPinTable } from "./engine-health.js";
 import type {
@@ -269,19 +272,67 @@ export class Planner {
     const preferred = roomy.filter((b) => b.item.degraded !== true);
     const candidates = preferred.length > 0 ? preferred : roomy;
 
+    // 2026-12-12 用户定案:负载感知策略按**历史 TTFT**加权 ——「没有耗时那就按
+    // ttft 算,统一用模型列表显示的值」。数据源 = repo.ttftHistoryOf(与面板
+    // modelDayStats 同源);无样本 → 权重 1(待探测,不歧视新端点)。
+    // 改动只发生在 balanced / least-busy 两个分支内,其余策略一字不动。
+    const ttftW = this._ttftWeightsOf(
+      new Set(candidates.map((b) => `${b.item.endpoint.provider}/${b.item.endpoint.model}`)),
+    );
+    const wOf = (b: (typeof candidates)[number]): number =>
+      ttftW.get(`${b.item.endpoint.provider}/${b.item.endpoint.model}`) ?? 1;
+
     if (strategy === "least-busy") {
-      candidates.sort((a, b) => a.used - b.used || a.item.priority - b.item.priority);
+      // 在途少者优先;并列时 **TTFT 快者先**(总耗时目标);再并列按 priority。
+      candidates.sort(
+        (a, b) => a.used - b.used || wOf(b) - wOf(a) || a.item.priority - b.item.priority,
+      );
       return new Plan(candidates[0]!.item, "least_busy");
     }
 
-    // balanced:按剩余空位加权随机 —— 每个空位等概率被选中
-    const total = candidates.reduce((s, b) => s + b.room, 0);
+    // balanced:按「剩余空位 × TTFT 权重」加权随机 —— 快端点的每个空位
+    // 更容易被选中,慢端点仍有 0.25× 保底(抽奖池语义:降权不禁选)。
+    const total = candidates.reduce((s, b) => s + b.room * wOf(b), 0);
     let pick = this._rng.random() * total;
     for (const b of candidates) {
-      pick -= b.room;
+      pick -= b.room * wOf(b);
       if (pick <= 0) return new Plan(b.item, "balanced");
     }
     return new Plan(candidates[candidates.length - 1]!.item, "balanced");
+  }
+
+  /**
+   * TTFT 权重表(2026-12-12,负载感知策略专用)。
+   *
+   * 输入是真实模型键集合(`provider/model`),同一真实模型的多把凭据共享同一
+   * 条历史 —— TTFT 是模型(渠道)属性,不是凭据属性。
+   *
+   * ⚠️ 运行期守卫:老宿主/最小测试夹具的 repo 可能没有 `ttftHistoryOf`
+   * (它是后来加进 SchedulerRepo 的)。缺了就**整表权重 1**,行为回到
+   * 修改前的「纯空位加权」—— 宁可退回旧行为,不可在选号路径上抛错。
+   */
+  private _ttftWeightsOf(reals: ReadonlySet<string>): Map<string, number> {
+    const canRead =
+      typeof (this.repo as { ttftHistoryOf?: unknown }).ttftHistoryOf === "function";
+    const hist = canRead
+      ? this.repo.ttftHistoryOf(
+          [...reals].map((k) => {
+            const i = k.indexOf("/");
+            return [k.slice(0, i), k.slice(i + 1)] as readonly [string, string];
+          }),
+        )
+      : new Map<string, { avgMs: number; samples: number }>();
+    const out = new Map<string, number>();
+    for (const k of reals) {
+      const h = hist.get(k);
+      out.set(
+        k,
+        h !== undefined && h.samples > 0 && Number.isFinite(h.avgMs) && h.avgMs > 0
+          ? Math.min(TTFT_WEIGHT_MAX, Math.max(TTFT_WEIGHT_MIN, TTFT_WEIGHT_REF_MS / h.avgMs))
+          : 1,
+      );
+    }
+    return out;
   }
 
   /**

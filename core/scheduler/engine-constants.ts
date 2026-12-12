@@ -50,6 +50,24 @@ export const CACHEABLE_STRATEGIES: ReadonlySet<string> = new Set([
   "balanced",
 ]);
 
+/**
+ * TTFT 加权(2026-12-12 用户定案「没有耗时那就按 ttft 算,统一用模型列表显示的值」)。
+ *
+ * balanced / least-busy 原本只看「并发空位」—— 对慢渠道池是反效率的:
+ * 三台都慢但慢得不一样,均匀轮换会把请求打到最慢那台,平均耗时被它拖住。
+ * 现在按历史 TTFT 加权:快端点更容易被选中;慢端点降权但**不禁选**
+ * (抽奖池语义,硬禁选交给 fast-due-first 的分级与冷却)。
+ *
+ * 数据源 = repo.ttftHistoryOf,与面板 modelDayStats 同源(types.ts 的 ⚠️ 注释:
+ * 改口径要两边一起改,避免「面板显示」与「调度加权」两真源)。
+ */
+/** TTFT 权重基准(ms):TTFT 等于它的端点权重 1,更快 >1,更慢 <1。 */
+export const TTFT_WEIGHT_REF_MS = 5000;
+/** TTFT 权重上限:再快也别独占(4× = 基准 4 倍快封顶)。 */
+export const TTFT_WEIGHT_MAX = 4;
+/** TTFT 权重下限:再慢也别饿死(0.25× = 至少保留 1/4 中性权重)。 */
+export const TTFT_WEIGHT_MIN = 0.25;
+
 /** 负载感知策略:真实选择在 Planner.plan,调度器只给静态档链。 */
 export const LOAD_AWARE_STRATEGIES: ReadonlySet<string> = new Set([
   "least-busy",
