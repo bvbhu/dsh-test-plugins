@@ -44,7 +44,13 @@ const VERBOSE = has("--verbose") || has("-v");
 const EXPLICIT_URL = valueOf("--url") ?? process.env.DSH_WEB_URL;
 
 // 与 core/collector/catalog.ts 的 CATALOG_PROVIDERS 保持同口径。
-const CATALOG_PROVIDERS = ["trae", "workbuddy", "sensenova", "minimax", "qoder", "codearts"];
+//
+// ⚠️ 2026-12-13（daily-banwatch 巡检发现）：这里曾写死 6 个，漏了新增的
+// `astudio` —— 而 core 侧早已含它，于是脚本输出的「渠道 × 免费模型」表会
+// **系统性漏掉第 7 渠道**，且不报错（只是少一行）。加渠道时必须两处一起改，
+// 否则事实层与真源不一致。当前 7 个：trae/workbuddy/sensenova/minimax/
+// qoder/codearts/astudio。
+const CATALOG_PROVIDERS = ["trae", "workbuddy", "sensenova", "minimax", "qoder", "codearts", "astudio"];
 
 const say = (msg) => {
   if (!AS_JSON) process.stdout.write(`${msg}\n`);
