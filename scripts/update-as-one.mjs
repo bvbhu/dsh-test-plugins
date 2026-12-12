@@ -15,7 +15,11 @@
  *   - client 半（lib/client.js，面板 UI 全在里面）由 web GUI 按页面加载 ——
  *     只改 client.js 时替换文件 + 刷新浏览器页面即可生效，**无需重启 DSH**。
  *   - host 半（行 bundle、core、panel 数据层）跑在 DSH 进程内存里 ——
- *     改动必须重启 DSH 桌面版。判定：除 lib/client.js(+map) 外还有别的 lib/ 变更。
+ *     改动必须触发一次 profile 重组（HMR 活体重载，脚本已自动做）或重启 DSH 桌面版。
+ *     原理：DSH 自带 `@deepseek-ai/dsh-hmr`，`reconcileProfile()` 会对比磁盘与已加载
+ *     模块，把 node_modules 安装态里变过的插件行原地替换。历史上「必须重启」只是
+ *     因为没人触发 HMR，不是能力缺失（2026-12-12 核实）。
+ *     判定：除 lib/client.js(+map) 外还有别的 lib/ 变更。
  *
  * lockfile 同步（2026-11-29 补）：直接替换绕过了 pnpm，profile 的
  * pnpm-lock.yaml 停留在旧 commit —— 之后任何 pnpm install/update 会按
@@ -36,6 +40,7 @@
 
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -425,15 +430,56 @@ async function main() {
   scratchResidueCheck(INSTALLED);
   markerCheck();
 
+  // host 半有变更时触发 HMR 活体重载（无需手动重启 DSH）。
+  // client-only 场景不需要：刷新浏览器即可。
+  if (scope !== "client-only") await triggerHmr();
+
   say("");
   if (scope === "client-only") {
     say("✓ 更新完成：仅 client 半变更 —— **刷新浏览器页面即可生效，无需重启 DSH**。");
   } else if (scope === "restart-required") {
-    say("✓ 更新完成：host 半有变更 —— **重启 DSH 桌面版**后生效（运行中的进程仍是旧内存实例）。");
+    say("✓ 更新完成：host 半有变更 —— **已触发 DSH HMR 活体重载**，无需手动重启。");
+    say("  若某行在面板里显示 failed（重组失败），再做一次重组或重启 DSH 即可。");
   } else {
-    say("✓ 更新完成：无法比对安装态 commit（lockfile 未解析），建议照常重启 DSH 桌面版。");
+    say("✓ 更新完成：无法比对安装态 commit（lockfile 未解析），已尝试触发 HMR 热载；若未生效请重启 DSH 桌面版。");
   }
   say("注意：lockfile 已同步到新 commit，profile 里 pnpm install/update 不会再把安装态装回旧版。");
+}
+
+/**
+ * 触发 DSH 桌面版 host 侧热重载（2026-12-12）。
+ *
+ * DSH 自带 `@deepseek-ai/dsh-hmr`（desktop profile 已 active）。它默认只监听
+ * 「配置」变化（profile patch / home patch / package.json），一旦被触发就会
+ * `reconcileProfile()`：对比磁盘与已加载模块，把 profile 目录下（含
+ * node_modules 安装态包）变过的插件行**原地替换并重启该行**，全程不重启进程。
+ *
+ * 纯改插件文件不会触发任何东西 —— 这就是历史上「改完必须手动重启」的真相。
+ * 这里往 home patch（`~/.dsh/cordis.patch.yml`）写一行轮转时间戳注释：
+ * - 选 home patch 而非 profile patch：后者是手工维护的装载配置正文，不想让脚本碰；
+ *   home patch 注释-only 是合法空层，组合语义零变化。
+ * - 内容每次都变（时间戳）才会被 chokidar 判为 change。
+ * - 写后等 3s 过 chokidar 的 awaitWriteFinish 稳定窗口（默认 2s）。
+ *
+ * 失败不阻断安装（最坏情况仍需手动重启），只告警。
+ */
+async function triggerHmr() {
+  const homePatch = path.join(os.homedir(), ".dsh", "cordis.patch.yml");
+  try {
+    let lines = ["[]"];
+    if (fs.existsSync(homePatch)) {
+      const kept = fs.readFileSync(homePatch, "utf8")
+        .split(/\r?\n/)
+        .filter((l) => l && !l.startsWith("# dev-reload "));
+      if (kept.length) lines = kept;
+    }
+    lines.push(`# dev-reload ${new Date().toISOString()}`);
+    fs.writeFileSync(homePatch, lines.join("\n") + "\n", "utf8");
+    say("  已写入 home patch 触发标记 → DSH HMR 将在 ~2s 内活体重载 host 半");
+    await new Promise((r) => setTimeout(r, 3000));
+  } catch (err) {
+    say(`  ⚠️ HMR 触发失败（最坏情况仍需手动重启 DSH）：${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
