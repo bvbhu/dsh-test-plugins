@@ -468,10 +468,17 @@ async function triggerHmr() {
   try {
     let lines = ["[]"];
     if (fs.existsSync(homePatch)) {
-      const kept = fs.readFileSync(homePatch, "utf8")
+      const kept = fs
+        .readFileSync(homePatch, "utf8")
         .split(/\r?\n/)
+        // ⚠️ 先剥掉可能粘在行尾的标记（早期手工写过 `[]# dev-reload …`，
+        // 不剥离会让 `[]` 带着注释一起留下、越积越多）。
+        .map((l) => l.replace(/\s*# dev-reload .*$/, "").trimEnd())
         .filter((l) => l && !l.startsWith("# dev-reload "));
-      if (kept.length) lines = kept;
+      if (kept.length) {
+        // 去重：`[]` 只留一次，其余真实内容原样保留。
+        lines = [...new Set(kept)];
+      }
     }
     lines.push(`# dev-reload ${new Date().toISOString()}`);
     fs.writeFileSync(homePatch, lines.join("\n") + "\n", "utf8");
