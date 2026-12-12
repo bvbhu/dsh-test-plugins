@@ -40,6 +40,7 @@ import {
   upstreamRawResponse,
 } from "./types.js";
 import {
+  ATTR_ENTITLEMENT,
   ATTR_RPM,
   ATTR_SHARED,
   POOL_EXHAUSTED,
@@ -60,6 +61,7 @@ import {
 } from "./sensenova-pool.js";
 import type { SensenovaAccount } from "./sensenova-pool.js";
 export {
+  ATTR_ENTITLEMENT,
   ATTR_RPM,
   ATTR_SHARED,
   ATTR_UNKNOWN,
@@ -501,6 +503,15 @@ export class SensenovaAdapter implements AuthConnector {
 
         if (res.status !== 429) throw err; // 非限流:401/403/普通 400 是凭据/请求问题,换号也无用
 
+        // ⚠️ **额度耗尽必须立刻抛出,不能进下面的同号硬等**(用户 2026-12-12):
+        // 它与限流同为 429,但「等」对它是纯浪费 —— 这个账号的 token plan 已经
+        // 用完,等到预算耗尽(默认 600s)再报错,等于把 10 分钟白扔进去。
+        // 抛出后网关看到 kind=quota_exhausted(不是 rate_limit),会绕过粘性规则
+        // 换下一个账号 —— 另一把 key 可能是另一个套餐。
+        if (classify_rate_limit(text || "") === ATTR_ENTITLEMENT) {
+          throw err;
+        }
+
         const now = Date.now();
         // 记住这次真实错误 —— 总预算耗尽时优先交还它（用户定案：
         // 「返回上一次的报错信息，没有才返回超时」）。
@@ -639,11 +650,25 @@ export class SensenovaAdapter implements AuthConnector {
     if (httpStatus === 429) {
       const bodyStr = typeof body === "string" ? body : JSON.stringify(body ?? "");
       const attribution = classify_rate_limit(bodyStr);
+      // ⚠️ **额度耗尽必须先判**(用户 2026-12-12):它与限流同为 429/code=8,
+      // 但处置相反 —— 限流同号硬等是对的,额度耗尽硬等只是白等。
+      // 走独立 kind 是为了绕过粘性供应商的「rate_limit 不换档」规则,
+      // 让调度器换下一个账号(key 可能是另一个套餐)。
+      if (attribution === ATTR_ENTITLEMENT) {
+        return new UpstreamError(
+          "quota_exhausted",
+          withRaw("token plan 额度耗尽(该账号已无额度,需换账号)"),
+          true,
+          429,
+          undefined,
+          original,
+        );
+      }
       if (attribution === ATTR_SHARED) {
         return new UpstreamError(POOL_SATURATED, withRaw("整个池子都满"), false, 429, undefined, original);
       }
       if (attribution === ATTR_RPM) {
-        return new UpstreamError(POOL_EXHAUSTED, withRaw("账号额度耗尽"), true, 429, undefined, original);
+        return new UpstreamError(POOL_EXHAUSTED, withRaw("账号限流(窗口内 tpm/rpm 用尽)"), true, 429, undefined, original);
       }
       return new UpstreamError("rate_limit", withRaw("上游限流"), true, 429, undefined, original);
     }

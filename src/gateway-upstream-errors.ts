@@ -34,6 +34,9 @@ export const CONNECTOR_KIND_TO_GATEWAY: Record<string, import("@as-one/core/src/
   connection: UpstreamErrorKind.Connection,
   pool_saturated: UpstreamErrorKind.RateLimit,
   pool_exhausted: UpstreamErrorKind.RateLimit,
+  // 额度耗尽**不能**映射成 RateLimit:粘性供应商(sensenova)对 RateLimit 的规则是
+  // 「同号有界硬等、不换档」,而额度耗尽必须换账号才有意义。
+  quota_exhausted: UpstreamErrorKind.QuotaExhausted,
 };
 
 /**

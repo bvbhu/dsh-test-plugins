@@ -3719,6 +3719,9 @@ body {
   border-radius: 9px;
   padding: 1px 6px 1px 8px;
   line-height: 16px;
+  /* 双列后卡片最窄 300px:允许收缩,避免下拉把卡片顶宽撑出网格列。 */
+  min-width: 0;
+  max-width: 100%;
 }
 
 .chipLabel {
@@ -3755,8 +3758,10 @@ body {
   font-size: 12px;
   padding: 1px 4px;
   /* 闭合态显示的是**数据库原始文本**(如 ["low","medium","high","max"]),
-     比原来的枚举标签长得多,宽度放宽;超长时省略号截断,全文在 title 里。 */
-  max-width: 320px;
+     比原来的枚举标签长得多,宽度放宽;超长时省略号截断,全文在 title 里。
+     ⚠️ 再宽也不许超过卡片内宽:双列后卡片只有 440px,写死 320px 会把卡片顶出去。 */
+  max-width: min(320px, 100%);
+  min-width: 0;
   text-overflow: ellipsis;
 }
 .chipSelect:disabled {

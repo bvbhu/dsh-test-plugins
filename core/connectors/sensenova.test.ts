@@ -15,6 +15,7 @@ import {
   classify_rate_limit,
   billable_tokens,
   sensenova_username,
+  ATTR_ENTITLEMENT,
   ATTR_RPM,
   ATTR_SHARED,
   ATTR_UNKNOWN,
@@ -1156,5 +1157,60 @@ describe("isTransientInvalidParameter（2026-11-28 伪 400）", () => {
       adapter.runWithAccount("https://x/v1/chat/completions", {}, "m1", { apiKey: "ka" }, undefined, 0.01),
     ).rejects.toMatchObject({ kind: "bad_request" });
     expect(calls).toBe(1);
+  });
+});
+
+/**
+ * 额度耗尽 vs 限流的区分(用户 2026-12-12 定案)。
+ *
+ * 上游两类报文**同为 HTTP 429 + `code:"8"` + `type:"quota_exceeded_error"`**,
+ * 只有 message 能区分,而处置相反:
+ * - `resource pool [instance] tpm|rpm exhausted` = **限流** → 同号硬等是对的;
+ * - `token plan entitlement exhausted` = **额度耗尽** → 等多久都不会变好,必须换账号。
+ *
+ * 判错的代价:把额度耗尽当限流,会白等满 `real.wait_budget_s`(默认 600s)。
+ */
+describe("额度耗尽与限流的区分(2026-12-12)", () => {
+  it("token plan entitlement exhausted → ATTR_ENTITLEMENT(不是限流)", () => {
+    const body = '{"error":{"message":"token plan entitlement exhausted","type":"quota_exceeded_error","code":"8"}}';
+    expect(classify_rate_limit(body)).toBe(ATTR_ENTITLEMENT);
+  });
+
+  it("三种真实的限流报文仍归 ATTR_RPM / ATTR_SHARED(不能被额度耗尽判据抢走)", () => {
+    // 实测取自 12-11 日志的原文
+    expect(
+      classify_rate_limit('{"error":{"message":"resource pool instance tpm exhausted","type":"quota_exceeded_error","code":"8"}}'),
+    ).toBe(ATTR_RPM);
+    expect(
+      classify_rate_limit('{"error":{"message":"resource pool instance rpm exhausted","type":"quota_exceeded_error","code":"8"}}'),
+    ).toBe(ATTR_RPM);
+    expect(
+      classify_rate_limit('{"error":{"message":"resource pool tpm exhausted","type":"quota_exceeded_error","code":"8"}}'),
+    ).toBe(ATTR_RPM);
+    expect(classify_rate_limit('{"code":429003,"message":"tpm/rpm limit"}')).toBe(ATTR_SHARED);
+  });
+
+  it("判据只认完整短语:单独出现 entitlement / token plan 都不算额度耗尽", () => {
+    // 这条是防误伤 —— 判错会把健康账号踢出轮换。
+    expect(classify_rate_limit('{"error":{"message":"entitlement check passed"}}')).not.toBe(ATTR_ENTITLEMENT);
+    expect(classify_rate_limit('{"error":{"message":"token plan renewed"}}')).not.toBe(ATTR_ENTITLEMENT);
+    expect(classify_rate_limit("")).toBe(ATTR_UNKNOWN);
+  });
+
+  it("大小写与空白不影响判定", () => {
+    expect(
+      classify_rate_limit('{"error":{"message":"Token  Plan  Entitlement  Exhausted"}}'),
+    ).toBe(ATTR_ENTITLEMENT);
+  });
+
+  it("额度耗尽不进「窗口型退避」:holdDelaySeconds 走瞬时型短间隔", () => {
+    // 窗口型(tpm/rpm)按 [5,10]s 递增;额度耗尽不该享受那个节奏 ——
+    // 它会在连接器里被直接抛出,根本走不到 sleep。
+    const ent = '{"error":{"message":"token plan entitlement exhausted"}}';
+    expect(holdDelaySeconds(ent, 600, 0)).toBe(holdDelaySeconds("{}", 600, 0));
+    // 而真限流是递增的
+    expect(holdDelaySeconds('{"error":{"message":"resource pool instance rpm exhausted"}}', 600, 1)).toBeGreaterThan(
+      holdDelaySeconds('{"error":{"message":"resource pool instance rpm exhausted"}}', 600, 0),
+    );
   });
 });

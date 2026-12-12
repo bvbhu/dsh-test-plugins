@@ -17,8 +17,23 @@ export const POOL_USAGE_URL = `${PLATFORM_BASE}/lite/console/v1/tokenplan/pool-u
 // 429 归因
 // ---------------------------------------------------------------------------
 
-/** 账号级限流（code=8） */
+/**
+ * 账号级**限流**(code=8,`resource pool [instance] tpm|rpm exhausted`)。
+ *
+ * ⚠️ 与下面的 {@link ATTR_ENTITLEMENT} 同为 code=8/`quota_exceeded_error`,
+ * 但语义完全不同 —— 必须**先判额度耗尽**再判限流(见 classify_rate_limit)。
+ */
 export const ATTR_RPM = "rpm_exhausted";
+/**
+ * 账号**额度耗尽**(code=8,`token plan entitlement exhausted`)。
+ *
+ * 用户 2026-12-12 定案:**只认这个字符串**,其它 message 一律不算额度耗尽。
+ *
+ * 与限流的区别(处置完全不同):
+ * - 限流(tpm/rpm)= 窗口滑走就恢复 → 同号有界硬等是对的;
+ * - 额度耗尽 = 等多久都不会变好 → **必须轮换账号**,硬等只是浪费。
+ */
+export const ATTR_ENTITLEMENT = "entitlement_exhausted";
 /** 池级限流（code=429003） */
 export const ATTR_SHARED = "shared_or_transient";
 /** 未知归因 */
@@ -29,16 +44,32 @@ export const POOL_SATURATED = "pool_saturated";
 export const POOL_EXHAUSTED = "pool_exhausted";
 /** 共享码正则 */
 export const CODE_SHARED_RE = /429003|tpm\/rpm\s+limit/i;
+/**
+ * 额度耗尽正则 —— **只认 `token plan entitlement exhausted`**(用户 2026-12-12 定案)。
+ *
+ * 刻意不写成宽松的 `/entitlement/i`:上游别处也可能出现 entitlement 字样,
+ * 而这条判据决定「是否放弃当前账号」,误判会把健康账号踢出轮换。
+ */
+export const CODE_ENTITLEMENT_RE = /token\s+plan\s+entitlement\s+exhausted/i;
 /** 账号级码正则 */
 export const CODE_RPM_RE = /code["\s:=]+8\b|rpm\s+exhausted/i;
 /**
  * 429 报文 → 归因类别。
  *
- * ⚠️ **共享码必须先判**：`429003` 的报文里同时会出现 `tpm/rpm limit` 与数字码，
- * 顺序反了会把「池满」误判成「这个号没额度」。
+ * ⚠️ **判定顺序**(三条都踩过坑,别调换):
+ * 1. 额度耗尽 `token plan entitlement exhausted` —— 最具体,先判;
+ * 2. 池级共享码 `429003` —— 报文里同时出现 `tpm/rpm limit` 与数字码,
+ *    顺序反了会把「池满」误判成「这个号没额度」;
+ * 3. 账号级限流 `code=8` / `rpm exhausted` —— 最宽,最后判。
+ *
+ * 把 1 放最前是因为 1 与 3 同为 code=8 + `quota_exceeded_error`,
+ * 只有 message 能区分;而两者的处置相反(轮换账号 vs 同号硬等)。
  */
 export function classify_rate_limit(body: string): string {
   const text = body || "";
+  if (CODE_ENTITLEMENT_RE.test(text)) {
+    return ATTR_ENTITLEMENT;
+  }
   if (CODE_SHARED_RE.test(text)) {
     return ATTR_SHARED;
   }

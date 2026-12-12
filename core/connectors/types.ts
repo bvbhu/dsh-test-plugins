@@ -38,7 +38,13 @@ export type UpstreamErrorKind =
   | "timeout"
   | "connection"
   | "pool_saturated"
-  | "pool_exhausted";
+  | "pool_exhausted"
+  /**
+   * **额度耗尽**(不是限流,用户 2026-12-12 定案):该账号套餐/token plan 用完,
+   * 等多久都不会变好。与 `pool_exhausted`(窗口内限流,等一会就恢复)区分开,
+   * 因为粘性供应商对限流的处置是「同号硬等」—— 那对额度耗尽等于白等。
+   */
+  | "quota_exhausted";
 
 /**
  * 上游错误 —— 携带分类、可重试性、HTTP 状态码与 Retry-After。

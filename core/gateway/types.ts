@@ -281,6 +281,16 @@ export const UpstreamErrorKind = {
   Timeout: "timeout",
   Connection: "connection",
   AlreadyStreaming: "already_streaming",
+  /**
+   * **额度耗尽**(不是限流):这个账号的套餐/token plan 用完了,等多久都不会变好。
+   *
+   * 用户 2026-12-12 定案:只有上游明确说 `token plan entitlement exhausted` 才算。
+   *
+   * 为什么必须与 `rate_limit` 分开:粘性供应商(sensenova)对 `rate_limit` 的处置是
+   * 「同号有界硬等」—— 对额度耗尽用那套等于白等满 600 秒预算才报错。额度耗尽
+   * 的正确处置是**换账号**(本账号已无额度,另一把 key 可能是另一个套餐)。
+   */
+  QuotaExhausted: "quota_exhausted",
 } as const;
 
 export type UpstreamErrorKindName =
@@ -298,6 +308,9 @@ export const KIND_SPEC: Readonly<
   timeout: [504, true],
   connection: [502, true],
   already_streaming: [502, false],
+  // 额度耗尽:对外仍是 429(与限流同形,客户端按退避处理即可),
+  // retryable=true 让调度器**换下一个候选**(而不是原地重试同一账号)。
+  quota_exhausted: [429, true],
 };
 
 /**
