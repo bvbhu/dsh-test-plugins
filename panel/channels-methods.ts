@@ -264,6 +264,36 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
   } = deps;
 
   /**
+   * 完整模型 id(`provider/model`)→ `{ owner, bare }` —— 渠道面板三处拆分的统一口径。
+   *
+   * ⚠️ 按**第一个** `/` 切,不是最后一个。裸模型名**允许含斜杠**:AStudio
+   * (2026-12-12 接入)的上游 slug 就有 `zhipu/glm-5.3`、`zhipu/glm-5.3-flash`,
+   * 目录层拼出的完整 id 是 `astudio/zhipu/glm-5.3`(**两个**斜杠);而 provider
+   * 名本身不含斜杠(`astudio` / `sensenova` / `workbuddy` …),所以第一个斜杠
+   * 唯一确定 provider 边界。这与仓库既有真源 `core/config/providers.ts` 的
+   * `splitModelId`(注释原文「按**第一个** `/` 切(模型名可含斜杠)」)以及
+   * `core/scheduler/engine-utils.ts` 同款。
+   *
+   * 历史教训:这里曾各写一份 `lastIndexOf("/")`,把 `astudio/zhipu/glm-5.3`
+   * 拆成 owner=`astudio/zhipu`、bare=`glm-5.3` —— owner ≠ pid 导致该行在
+   * `setChannelModels` / `setChannelModel` 里被**静默 continue 丢弃**(用户勾选
+   * 保存后模型根本进不了库,且无任何报错),`checkModel` 也拿裸名 `glm-5.3`
+   * 去查而误报「未登记的模型」。三处必须共用这一份,避免再各自漂移出 lastIndexOf。
+   *
+   * 无 `/` → owner 落到 `fallbackProvider`(提交体只给裸名时归目标渠道,保持
+   * 既有行为),bare = 原文。
+   */
+  function splitChannelModelId(
+    full: string,
+    fallbackProvider: string,
+  ): { owner: string; bare: string } {
+    const slash = full.indexOf("/");
+    return slash >= 0
+      ? { owner: full.slice(0, slash), bare: full.slice(slash + 1) }
+      : { owner: fallbackProvider, bare: full };
+  }
+
+  /**
    * 单行 upsert 的真实写库逻辑(`setChannelModels` 与 `setChannelModel` 共用)。
    *
    * 抽出来的原因:实时保存(2026-10-31)必须与整批保存**逐字段同口径** —— 两个
@@ -722,9 +752,9 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
       const wanted = new Map<string, ChannelModelSpec>();
       for (const raw of list) {
         const full = String(raw?.id ?? "").trim();
-        const slash = full.lastIndexOf("/");
-        const owner = slash >= 0 ? full.slice(0, slash) : pid;
-        const bare = slash >= 0 ? full.slice(slash + 1) : full;
+        // 按第一个斜杠切:AStudio 的 zhipu/glm-5.3 这类带斜杠裸名才不会被
+        // 误拆成 owner=`astudio/zhipu`(≠ pid → 整行被静默丢弃)。见 splitChannelModelId。
+        const { owner, bare } = splitChannelModelId(full, pid);
         if (bare === "") return { ok: false, message: `模型 id 为空:${full || "(空)"}` };
         if (owner !== pid) continue; // 别家的行静默忽略(同款)
         wanted.set(bare, raw);
@@ -783,9 +813,8 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
       if (!pid) return { ok: false, message: "provider 不能为空" };
       const full = String(patch?.id ?? "").trim();
       if (full === "") return { ok: false, message: "模型 id 为空" };
-      const slash = full.lastIndexOf("/");
-      const owner = slash >= 0 ? full.slice(0, slash) : pid;
-      const bare = slash >= 0 ? full.slice(slash + 1) : full;
+      // 与整批保存同一口径(第一个斜杠),带斜杠裸名(zhipu/glm-5.3)不再被误拆。
+      const { owner, bare } = splitChannelModelId(full, pid);
       if (bare === "") return { ok: false, message: `模型 id 为空:${full}` };
       // 别家的行静默忽略(与整批保存同款:客户端顺手带上整张目录表时不该报错)。
       if (owner !== pid) {
@@ -864,7 +893,9 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
       const pid = String(provider ?? "").trim();
       const mid = String(model ?? "").trim();
       if (!pid || !mid) return { ok: false, message: "provider 与 model 都不能为空" };
-      const bare = mid.includes("/") ? mid.slice(mid.lastIndexOf("/") + 1) : mid;
+      // 完整 id 去前缀:按第一个斜杠切,否则 astudio/zhipu/glm-5.3 会被剥成
+      // 裸名 glm-5.3(库里那行是 zhipu/glm-5.3)→ 误报「未登记的模型」。
+      const bare = splitChannelModelId(mid, pid).bare;
       const mv = deps.modelViewOf(pid, bare);
       if (!mv) return { ok: false, message: `未登记的模型:${pid}/${bare}` };
       const withKey = await accountsWithKey(pid);
@@ -2001,7 +2032,29 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
         expiresAt: fields.expiresAt,
         raw,
       });
-      ctx.syncRegistry(); // 新凭据 = 新账户行,索引要跟上
+      // 新凭据 = 新账户行,索引要跟上。
+      // ⚠️ 2026-12-13:顺序不能反 —— 必须先 syncRegistry(),再读
+      // registry.listAccounts(pid)。新建账号在重投影之前注册表里根本看不到
+      // (models.ts:868-877 记录过同一个坑),先读就是空循环、一条都不刷新。
+      ctx.syncRegistry();
+      // 2026-12-13 修复「自动发现 → 采纳」的账号进不了调度链:
+      // `src/setup.ts:742-748` 在装配期**一次性**扫 vault 建 `secretPresence` 表,
+      // `src/repo.ts:212` 的 `hasSecret` 读的就是这份快照 —— 采纳时只写库不刷新
+      // 快照 → repo.#rowsFor 把新账号整行跳过 → 调度链 accounts=0 → 对话请求
+      // 404「未知模型」(而 getQuota/签到走 vault 直读,看起来一切正常)。
+      // 照 `panel/models.ts:880-888` 的口径**重探测**:以 vault 真源为准逐账号
+      // set,这样「只有 refreshSecret 没有 secret」的账号也不会被错误置 true；
+      // 写库抛错的采纳根本走不到这里,自然也不会留下错误标记。
+      // 顺序必须在 syncRegistry() 之后(见上方注释)。
+      try {
+        const map = await ctx.vault.secretsFor(pid);
+        for (const ref of ctx.registry.listAccounts(pid)) {
+          const u = splitRef(ref.credentialRef)[1];
+          ctx.secretPresence.set(`${pid}/${u}`, map.has(u));
+        }
+      } catch {
+        /* 探测失败不改行为:下次启动/下次写库会重新探测 */
+      }
       return {
         ok: true,
         provider: pid,

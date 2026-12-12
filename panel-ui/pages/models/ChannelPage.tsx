@@ -66,9 +66,15 @@ export interface ChannelPageProps {
   provider: "trae" | "workbuddy" | "minimax" | "qoder" | "codearts" | "astudio";
 }
 
-/** 完整 id(`provider/模型`)→ 裸模型名(表格行键 + 提交用)。 */
-function bare(id: string): string {
-  const i = id.lastIndexOf("/");
+/** 完整 id(`provider/模型`)→ 裸模型名(表格行键 + 提交用)。
+ *
+ * ⚠️ 按**第一个** `/` 切(与 `core/config/providers.ts` 的 `splitModelId` 同口径):
+ * provider 名本身不含斜杠,第一个斜杠就是 provider 边界;裸模型名**允许含斜杠**
+ * (AStudio 实例:完整 id `astudio/zhipu/glm-5.3` → 裸名 `zhipu/glm-5.3`)。
+ * 原来用 lastIndexOf 会把显示值错拆成 `glm-5.3`,丢掉 `zhipu/` 前缀 ——
+ * 表格行键与「模型」列一起失真。导出仅为单测(纯函数,不碰组件状态)。 */
+export function bare(id: string): string {
+  const i = id.indexOf("/");
   return i >= 0 ? id.slice(i + 1) : id;
 }
 

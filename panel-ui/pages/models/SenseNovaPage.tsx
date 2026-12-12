@@ -81,9 +81,13 @@ function fmtDuration(v: number | null | undefined): string {
   return `${sec}s`;
 }
 
-/** 完整 id(`sensenova/xxx`)→ 裸模型名。 */
-function bare(id: string): string {
-  const i = id.lastIndexOf("/");
+/** 完整 id(`sensenova/xxx`)→ 裸模型名。
+ *
+ * 与 ChannelPage 的 bare 同口径:按**第一个** `/` 切(provider 边界,裸名允许含
+ * 斜杠)。SenseNova 的模型名不含斜杠,两种拆法结果一致 —— 这里纯属口径统一,
+ * 免得两页各留一份不同的拆分逻辑、哪天又漂移回 lastIndexOf。导出仅为单测。 */
+export function bare(id: string): string {
+  const i = id.indexOf("/");
   return i >= 0 ? id.slice(i + 1) : id;
 }
 
