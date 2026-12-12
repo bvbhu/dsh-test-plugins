@@ -19,6 +19,7 @@
  */
 
 import { homedir } from "node:os";
+import { appendFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { setupAsOne, type AsOneRuntime } from "./setup.js";
@@ -88,11 +89,16 @@ function createQuotaWarmup(
       if (res !== null && res !== undefined && res.ok === false) {
         incomplete = res.message ?? `额度刷新不完整(${res.written ?? 0}/${res.probed ?? 0} 个账号读到)`;
       }
-      // [DIAG] 预热结果明细
-      console.warn(`[as-one][DIAG] warmup refresh: ok=${res?.ok} written=${res?.written} probed=${res?.probed} msg=${res?.message}`);
+      // [DIAG] 预热结果明细(写文件,便于无 console 环境读取)
+      const diagLine = `[${new Date().toISOString()}] warmup ok=${res?.ok} written=${res?.written} probed=${res?.probed} msg=${res?.message}\n`;
+      try {
+        appendFileSync(join(homedir(), ".as-one", "warmup-diag.log"), diagLine);
+      } catch { /* 诊断失败不影响请求 */ }
       const rows = (res as { rows?: Array<{ provider?: string; quota?: { status?: string }; written?: number }> })?.rows ?? [];
       for (const row of rows) {
-        console.warn(`[as-one][DIAG]   ${row.provider}: written=${row.written} status=${row.quota?.status}`);
+        try {
+          appendFileSync(join(homedir(), ".as-one", "warmup-diag.log"), `  ${row.provider}: written=${row.written} status=${row.quota?.status}\n`);
+        } catch { /* 诊断失败不影响请求 */ }
       }
     } catch (err) {
       incomplete = err instanceof Error ? err.message : String(err);
