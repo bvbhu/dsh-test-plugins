@@ -23,7 +23,9 @@ import {
   SensenovaAuthFlow,
   sensenova_username,
   parse_pool_usage,
+  schedule_expiry_of,
   jwt_expiry_epoch_s,
+  type SensenovaPoolUsageParsed,
 } from "@as-one/core/src/connectors/sensenova.js";
 import { UpstreamError } from "@as-one/core/src/connectors/types.js";
 import type { CatalogEntry, CatalogResult } from "@as-one/core/src/collector/catalog.js";
@@ -128,6 +130,23 @@ function ratiosOfQuota(quota: SensenovaQuota): { w5: number | null; w7: number |
     w5: ratioOf(general.w5_remaining, general.w5_limit),
     w7: ratioOf(general.w7_remaining, general.w7_limit),
   };
+}
+
+/**
+ * `parse_pool_usage` 的解析结果 → 调度排序用的「到期时刻」(用户 2026-12-12 定案)。
+ *
+ * 只取**通用池**(`pool_type === "default"`)的两个窗口:专属池的额度绑模型白名单,
+ * 与「这个账号还能不能跑」无关(同 {@link ratiosOfQuota} 的口径)。
+ *
+ * 返回 null = 排本层末位(额度未知/已用光/没有重置点),绝不用 0 冒充。
+ */
+function snScheduleExpiryOf(parsed: SensenovaPoolUsageParsed): number | null {
+  const general = parsed.pools.find((p) => p.pool_type === "default");
+  if (general === undefined) return null;
+  return schedule_expiry_of({
+    w5: general.w5 ? { remaining: general.w5.remaining, reset_at: general.w5.reset_at } : null,
+    w7: general.w7 ? { remaining: general.w7.remaining, reset_at: general.w7.reset_at } : null,
+  });
 }
 
 /**
@@ -597,7 +616,6 @@ const snQuotaFetch = async (username: string): Promise<SensenovaQuota | null> =>
     try {
     const raw = await f.fetch_pool_usage(account, token);
     const parsed = parse_pool_usage(raw);
-    const sessionMs = 3 * 3600 * 1000; // 控制台 JWT 有效期约 3h
     const quota: SensenovaQuota = {
       account: username,
       pools: parsed.pools.map((p) => ({
@@ -619,7 +637,13 @@ const snQuotaFetch = async (username: string): Promise<SensenovaQuota | null> =>
       plan: parsed.plan_name,
       fetched_at: Date.now(),
       remaining: parsed.remaining,
-      expires_at: Date.now() + sessionMs, // 过期为 JWT 换新需求,不是额度到期
+      // 调度用的「到期时刻」= 通用池窗口的重置点(用户 2026-12-12 定案):
+      // 还有额度(min(5h余,周余) > 0)时取 5h/周 重置里**较近**的那个;
+      // 没额度给 null(沉到本层末位)。
+      //
+      // ⚠️ 旧值恒为 `Date.now() + 3h`(控制台 JWT 的换新时刻),与额度无关 ——
+      // 三个 sensenova 账号因此到期值完全并列,due-first 排序退化成配置序。
+      expires_at: snScheduleExpiryOf(parsed),
     };
       snQuotaCache.set(username, { fetchedAtMs: Date.now(), quota });
       // 顺手把**通用池窗口比例**写进模块级表(供 chQuotaTableForScheduler 读):

@@ -16,6 +16,7 @@ import {
   billable_tokens,
   sensenova_username,
   ATTR_ENTITLEMENT,
+  schedule_expiry_of,
   ATTR_RPM,
   ATTR_SHARED,
   ATTR_UNKNOWN,
@@ -1212,5 +1213,181 @@ describe("额度耗尽与限流的区分(2026-12-12)", () => {
     expect(holdDelaySeconds('{"error":{"message":"resource pool instance rpm exhausted"}}', 600, 1)).toBeGreaterThan(
       holdDelaySeconds('{"error":{"message":"resource pool instance rpm exhausted"}}', 600, 0),
     );
+  });
+});
+
+/**
+ * 调度用到期时刻(用户 2026-12-12 定案)。
+ *
+ * > 按剩余额度(5h 和周额度取较小值)> 0 的账号的 5h 重置/周重置中较近的值。
+ *
+ * 旧实现恒返回 `Date.now() + 3h`(控制台 JWT 换新时刻),与额度无关 ——
+ * 三个 sensenova 账号因此到期值完全并列,due-first 排序退化成配置序。
+ */
+describe("schedule_expiry_of(调度用到期时刻)", () => {
+  const T5 = 1_800_000_000; // 5h 重置点(较近)
+  const T7 = 1_800_500_000; // 周重置点(较远)
+
+  it("还有额度 → 取两个重置点里较近的", () => {
+    expect(
+      schedule_expiry_of({
+        w5: { remaining: 100, reset_at: T5 },
+        w7: { remaining: 5000, reset_at: T7 },
+      }),
+    ).toBe(T5);
+  });
+
+  it("重置点顺序反过来也取较小的那个", () => {
+    expect(
+      schedule_expiry_of({
+        w5: { remaining: 100, reset_at: T7 },
+        w7: { remaining: 5000, reset_at: T5 },
+      }),
+    ).toBe(T5);
+  });
+
+  it("剩余额度取 5h/周 的**较小值**:5h 见底即算没额度(哪怕周还有)", () => {
+    // 5h = 0 而周 = 5000 → min = 0 → 没额度 → null(沉底)
+    expect(
+      schedule_expiry_of({
+        w5: { remaining: 0, reset_at: T5 },
+        w7: { remaining: 5000, reset_at: T7 },
+      }),
+    ).toBeNull();
+  });
+
+  it("周见底、5h 还有 → 同样算没额度", () => {
+    expect(
+      schedule_expiry_of({
+        w5: { remaining: 100, reset_at: T5 },
+        w7: { remaining: 0, reset_at: T7 },
+      }),
+    ).toBeNull();
+  });
+
+  it("负数剩余(上游超额)也算用光", () => {
+    expect(
+      schedule_expiry_of({
+        w5: { remaining: -5, reset_at: T5 },
+        w7: { remaining: 100, reset_at: T7 },
+      }),
+    ).toBeNull();
+  });
+
+  it("额度未知(null)→ null,不虚报(沉底而不是置顶)", () => {
+    expect(schedule_expiry_of({ w5: null, w7: null })).toBeNull();
+    expect(
+      schedule_expiry_of({
+        w5: { remaining: null, reset_at: T5 },
+        w7: { remaining: null, reset_at: T7 },
+      }),
+    ).toBeNull();
+  });
+
+  it("只有一侧有数时用那一侧(不因另一侧缺失而放弃)", () => {
+    expect(
+      schedule_expiry_of({ w5: { remaining: 100, reset_at: T5 }, w7: null }),
+    ).toBe(T5);
+    expect(
+      schedule_expiry_of({ w5: null, w7: { remaining: 100, reset_at: T7 } }),
+    ).toBe(T7);
+  });
+
+  it("有额度但没有重置点 → null(没有可用的「较近值」)", () => {
+    expect(
+      schedule_expiry_of({
+        w5: { remaining: 100, reset_at: null },
+        w7: { remaining: 100, reset_at: null },
+      }),
+    ).toBeNull();
+  });
+
+  it("一侧没有重置点 → 用另一侧的重置点", () => {
+    expect(
+      schedule_expiry_of({
+        w5: { remaining: 100, reset_at: null },
+        w7: { remaining: 100, reset_at: T7 },
+      }),
+    ).toBe(T7);
+  });
+
+  it("绝不返回 0:0 会被 due-first 当成「立刻到期」而置顶", () => {
+    const cases = [
+      null,
+      undefined,
+      { w5: null, w7: null },
+      { w5: { remaining: 0, reset_at: T5 }, w7: { remaining: 0, reset_at: T7 } },
+      { w5: { remaining: 100, reset_at: null }, w7: null },
+    ];
+    for (const c of cases) expect(schedule_expiry_of(c as never)).not.toBe(0);
+  });
+
+  it("reset_at 为 0 视为「没给」(不是「1970 立刻重置」)", () => {
+    expect(
+      schedule_expiry_of({
+        w5: { remaining: 100, reset_at: 0 },
+        w7: { remaining: 100, reset_at: T7 },
+      }),
+    ).toBe(T7);
+  });
+});
+
+/**
+ * 用**生产实测数据**回归(2026-12-12 抓取的三账号窗口值)。
+ *
+ * 关键发现:三个账号的 `w5_reset_at` 与 `w7_reset_at` **完全相同**
+ * (5h 重置 1797083140 / 周重置 1797302740)—— 因为它们是同一租户下的
+ * 同套餐账号,窗口边界对齐。所以「取较近重置点」这一步**不会**把三个号
+ * 区分开;真正能区分的只有「有没有额度」。
+ *
+ * 这也说明本条规则的实际作用:它不是「按额度大小排序」(due-first 本来就
+ * 不按额度排),而是**把额度用光的号沉底**。在重置点对齐的前提下,
+ * 有额度的号全部并列在同一档 —— 这是数据的真实形态,不是排序失效。
+ */
+describe("schedule_expiry_of(生产实测数据回归)", () => {
+  const REAL = [
+    { n: "buhhuv", r5: 107702.422976, r7: 837868.431728 },
+    { n: "hubhuv", r5: 119268.60768, r7: 1079230.733712 },
+    { n: "huvhub", r5: 120000, r7: 1173269.93384 },
+  ];
+  const T5 = 1797083140; // 三号相同的 5h 重置点
+  const T7 = 1797302740; // 三号相同的周重置点
+
+  it("三账号都有额度 → 都取 5h 重置点(较近的那个),与旧值 now+3h 不同", () => {
+    for (const a of REAL) {
+      expect(
+        schedule_expiry_of({
+          w5: { remaining: a.r5, reset_at: T5 },
+          w7: { remaining: a.r7, reset_at: T7 },
+        }),
+      ).toBe(T5);
+    }
+  });
+
+  it("某个号 5h 用光 → 它沉底(null),其余号照常", () => {
+    expect(
+      schedule_expiry_of({
+        w5: { remaining: 0, reset_at: T5 },
+        w7: { remaining: 1079230.733712, reset_at: T7 },
+      }),
+    ).toBeNull();
+    // 同批的另一个号仍有额度
+    expect(
+      schedule_expiry_of({
+        w5: { remaining: 119268.60768, reset_at: T5 },
+        w7: { remaining: 1079230.733712, reset_at: T7 },
+      }),
+    ).toBe(T5);
+  });
+
+  it("专属池(dedicated)不参与 —— 只有通用池决定到期", () => {
+    // buhhuv 的专属池(Flash-Lite)5h 余 119414,通用池 107702。
+    // 若误用专属池,数字会不同;这里只验证通用池口径下的结果稳定。
+    expect(
+      schedule_expiry_of({
+        w5: { remaining: 107702.422976, reset_at: T5 },
+        w7: { remaining: 837868.431728, reset_at: T7 },
+      }),
+    ).toBe(T5);
   });
 });

@@ -325,3 +325,71 @@ export function jwt_expiry_epoch_s(token: string): number | null {
   const n = Number(exp);
   return Number.isFinite(n) && n > 0 ? n : null;
 }
+
+
+// ---------------------------------------------------------------------------
+// 调度用「到期时刻」
+// ---------------------------------------------------------------------------
+
+/** 调度排序只关心这几个字段(与 panel 的 SensenovaQuota 解耦,便于单测)。 */
+export interface SensenovaScheduleWindow {
+  remaining: number | null;
+  reset_at: number | null;
+}
+export interface SensenovaScheduleInput {
+  /** 通用池(default)的 5h 窗口;没给 → null。 */
+  w5: SensenovaScheduleWindow | null;
+  /** 通用池(default)的 7d 窗口;没给 → null。 */
+  w7: SensenovaScheduleWindow | null;
+}
+
+/**
+ * 调度用的**到期时刻**(epoch 秒)—— 用户 2026-12-12 定案:
+ *
+ * > 按剩余额度(5h 和周额度取较小值)> 0 的账号的 5h 重置/周重置中较近的值。
+ *
+ * 语义解释:
+ * 1. **先看还有没有额度**:`min(5h余, 周余) > 0` 才算「这个号现在能用」。
+ *    取 min 是因为两个窗口都得有余量才真能继续跑 —— 任一窗口见底就卡住。
+ * 2. **有额度 → 用「下一个重置点」中较近的那个**。理由:`due-first` 是
+ *    到期升序,越近越先被用。对「还有额度」的号,重置点近 = 很快会回满,
+ *    早用它、把余量留在手里是划算的。
+ * 3. **没额度(min <= 0)→ 返回 null**(排本层末位)。这些号要等到重置才
+ *    恢复,`due-first` 的「到期未知」档正好把它们沉底,而不是排在最前。
+ *
+ * 与旧实现的区别:旧值恒为 `Date.now() + 3h`(控制台 JWT 的换新时刻),
+ * 与额度毫无关系 —— 三个 sensenova 账号因此完全并列,排序退化成配置序。
+ *
+ * 边界:
+ * - 任一侧 `remaining` 为 null(上游没给数)→ 视为**未知**,不用它做「有额度」判断;
+ *   两侧都未知 → 无法证明有额度,返回 null(沉底,不虚报)。
+ * - `reset_at` 为 null(没给重置点)→ 该侧不参与「较近」比较;两侧都没有 → null。
+ * - 返回 null 一律表示「排本层末」,绝不用 `0` 冒充(0 会被当成「立刻到期」而置顶)。
+ */
+export function schedule_expiry_of(
+  input: SensenovaScheduleInput | null | undefined,
+): number | null {
+  const w5 = input?.w5 ?? null;
+  const w7 = input?.w7 ?? null;
+
+  const rem5 = w5?.remaining ?? null;
+  const rem7 = w7?.remaining ?? null;
+  // 「剩余额度」= 两个窗口里较小的那个。未知(null)不参与取小:
+  // 只有一侧有数时就用那一侧,两侧都没数才判定为「未知」。
+  let minRemaining: number | null = null;
+  if (rem5 !== null && rem7 !== null) minRemaining = Math.min(rem5, rem7);
+  else if (rem5 !== null) minRemaining = rem5;
+  else if (rem7 !== null) minRemaining = rem7;
+
+  // 额度未知 → 无法证明「还有额度」,沉底。
+  if (minRemaining === null) return null;
+  // 额度用光(或上游给了负数)→ 要等重置,同样沉底。
+  if (minRemaining <= 0) return null;
+
+  // 还有额度 → 取两个重置点里较近的(小的)。
+  const candidates: number[] = [];
+  if (typeof w5?.reset_at === "number" && w5.reset_at > 0) candidates.push(w5.reset_at);
+  if (typeof w7?.reset_at === "number" && w7.reset_at > 0) candidates.push(w7.reset_at);
+  if (candidates.length === 0) return null;
+  return Math.min(...candidates);
+}

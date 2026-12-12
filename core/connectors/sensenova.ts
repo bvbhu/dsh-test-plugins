@@ -78,6 +78,7 @@ export {
   jwt_expiry_epoch_s,
   numOrNull,
   parse_pool_usage,
+  schedule_expiry_of,
   sensenova_username,
   toEpochSeconds,
   windowOf,
@@ -86,6 +87,8 @@ export type {
   SensenovaPoolUsageParsed,
   SensenovaPoolWindow,
   SensenovaQuotaPoolParsed,
+  SensenovaScheduleInput,
+  SensenovaScheduleWindow,
 } from "./sensenova-usage.js";
 export {
   APIKEYS_URL,
