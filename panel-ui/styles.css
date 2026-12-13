@@ -1488,9 +1488,12 @@ body {
   appearance: none;
   border: 0;
   background: transparent;
-  color: var(--text);
+  color: var(--text-soft);
   font: inherit;
   font-size: 12px;
+  /* 所有段统一 600：选中时要加粗，若只给选中段加粗，文字变宽会让整段控件抖动。
+     统一字重后「选中」只改颜色与底色，宽度天然不变（2026-12-13）。 */
+  font-weight: 600;
   line-height: 1;
   padding: 7px 12px;
   border-radius: 7px;
@@ -1502,10 +1505,25 @@ body {
   background: var(--surface-deep);
   color: var(--text);
 }
+/*
+ * 选中段（2026-12-13 用户「提高当前选中的可读性」）：
+ *
+ * 原实现只把背景换成 `--surface-hover`，而容器底色是 `--surface`、hover 是
+ * `--surface-deep` —— 三个颜色在亮/暗档下相差不过一档，截图里「全部」「按天」
+ * 与未选中段几乎分不出来，只能靠数位置猜。
+ *
+ * 改成与面板内其它选中态（`.settings-select-option.is-selected`、
+ * `.target-kind-icon.is-group`）同一套强调色配方：**强调色文字 + accent-soft 底
+ * + 内描边**。叠起来在亮档暗档都有足够对比，且不引入新色板。
+ *
+ * 内描边用 `box-shadow` 而不是 `border`：按钮本身 `border: 0`，加真 border 会让
+ * 选中时内容盒左右各缩 1px，切换瞬间文字跳动（分段控件里看得很明显）。
+ */
 .usage-seg button.on,
 .usage-seg button.on:hover {
-  background: var(--surface-hover);
-  color: var(--text);
+  background: var(--accent-soft);
+  color: var(--accent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
 }
 .usage-refresh {
   appearance: none;
