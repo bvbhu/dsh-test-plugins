@@ -206,10 +206,26 @@ export interface PluginLoginResult {
   error?: string;
 }
 
+/**
+ * 插件目录里一个模型的能力声明（2026-12-13）。
+ *
+ * 镜像 core 的 `PluginModelCapability`：magpie 的 `provider.models()` 返回
+ * AI SDK 形状条目（`limit.context` / `limit.output` / `capabilities.input.image`），
+ * 宿主收窄后带上来。**只有插件真的声明了的字段才存在**，缺省 = 没声明。
+ */
+export interface PluginModelCapability {
+  context?: number | null;
+  maxOutput?: number | null;
+  vision?: boolean | null;
+  name?: string | null;
+}
+
 export interface PluginModelsResult {
   ok: boolean;
   providerId?: string;
   models?: string[];
+  /** 模型 id → 能力声明（2026-12-13）。 */
+  capabilities?: Record<string, PluginModelCapability>;
   error?: string;
 }
 

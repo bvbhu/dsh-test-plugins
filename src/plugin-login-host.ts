@@ -39,6 +39,7 @@ import {
   type LoginSuccess,
   type PluginLoginResult,
   type PluginMethodsResult,
+  type PluginModelCapability,
   type PluginModelsResult,
 } from "@as-one/core/src/plugin-protocol/login.js";
 import type { CredentialVault } from "@as-one/core/src/config/credentials.js";
@@ -204,6 +205,84 @@ interface SessionRecord {
 /** 会话不存在/已结束时面板用的兜底视图（回显 id 便于前端关联）。 */
 export function pluginLoginMissingView(sessionId: string, error: string): LoginSessionView {
   return emptySessionView(sessionId, error);
+}
+
+/**
+ * 从插件 `provider.models()` 的返回值里收窄出**能力声明**（2026-12-13）。
+ *
+ * ## 为什么需要
+ *
+ * magpie 的条目是 AI SDK 形状：
+ * ```
+ * { id, name, limit: { context, output },
+ *   capabilities: { input: { text, image }, output: { text } } }
+ * ```
+ * 早先 `pluginModels` 只 `Object.keys()` 取 id，把这三项全丢了 —— 插件渠道的
+ * 模型在库里 `max_input_tokens`/`max_output_tokens` 恒为 null、
+ * `supports_vision` 恒为 0，渠道页显示「—」，网关也按「没有窗口」处理。
+ *
+ * ## 收窄口径（宁可少给，不许编）
+ *
+ * - 只认**正整数**窗口；`0`/负数/非数一律当没给。
+ * - 视觉只认 `capabilities.input.image === true`；其余一律当没给（不是 false）——
+ *   「插件没声明」和「插件说不能」必须能区分，前者要走「保留库里旧值」。
+ * - 整条只有 id、一个能力字段都没有 → 不进结果（不留空对象）。
+ *
+ * @param value 插件返回值（对象：id→条目；数组：条目带 id）
+ * @param ids   已收窄出的 id 清单（顺序无关，仅用于兜住数组形态）
+ * @returns id → 能力声明；一个都没有时返回 null
+ */
+export function pluginModelCapabilitiesOf(
+  value: unknown,
+  ids: readonly string[],
+): Record<string, PluginModelCapability> | null {
+  /** 正整数才算数（窗口/输出上限）。 */
+  const posInt = (v: unknown): number | null => {
+    const n = Number(v);
+    return Number.isInteger(n) && n > 0 ? n : null;
+  };
+  /** 取条目对象：对象形态按 id 取值，数组形态按条目自带 id 配对。 */
+  const entryOf = (id: string): Record<string, unknown> | null => {
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (item && typeof item === "object" && (item as { id?: unknown }).id === id) {
+          return item as Record<string, unknown>;
+        }
+      }
+      return null;
+    }
+    if (value && typeof value === "object") {
+      const hit = (value as Record<string, unknown>)[id];
+      return hit && typeof hit === "object" ? (hit as Record<string, unknown>) : null;
+    }
+    return null;
+  };
+
+  const out: Record<string, PluginModelCapability> = {};
+  for (const id of ids) {
+    const raw = entryOf(id);
+    if (!raw) continue;
+    const limit = raw["limit"];
+    const limitObj = limit && typeof limit === "object" ? (limit as Record<string, unknown>) : {};
+    const caps = raw["capabilities"];
+    const capsObj = caps && typeof caps === "object" ? (caps as Record<string, unknown>) : {};
+    const input = capsObj["input"];
+    const inputObj = input && typeof input === "object" ? (input as Record<string, unknown>) : {};
+
+    const cap: PluginModelCapability = {};
+    const context = posInt(limitObj["context"]);
+    if (context !== null) cap.context = context;
+    const maxOutput = posInt(limitObj["output"]);
+    if (maxOutput !== null) cap.maxOutput = maxOutput;
+    // 视觉只认显式 true；false 与「没给」都留空（前者表示插件明说不能，
+    // 但本契约只表达「声明了什么」，降级由宿主 nextSupportsVision 负责）。
+    if (inputObj["image"] === true) cap.vision = true;
+    const name = typeof raw["name"] === "string" ? raw["name"].trim() : "";
+    if (name !== "" && name !== id) cap.name = name;
+
+    if (Object.keys(cap).length > 0) out[id] = cap;
+  }
+  return Object.keys(out).length > 0 ? out : null;
 }
 
 /**
@@ -678,7 +757,12 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
           ? Object.keys(value as Record<string, unknown>)
           : [];
       if (ids.length === 0) return { ok: false, providerId, error: "插件 models 返回空清单" };
-      return { ok: true, providerId, models: ids };
+      // 能力字段（2026-12-13）：magpie 的条目是 AI SDK 形状，早先只取 id 把
+      // `limit.context`/`limit.output`/`capabilities.input.image` 全丢了，于是
+      // 插件渠道在库里窗口永远是 null、视觉永远是 0。这里按条目形状收窄出来，
+      // 交给面板写库；**插件没声明就不写键**，让宿主走「补空不覆盖」。
+      const capabilities = pluginModelCapabilitiesOf(value, ids);
+      return { ok: true, providerId, models: ids, ...(capabilities ? { capabilities } : {}) };
     },
 
     /**

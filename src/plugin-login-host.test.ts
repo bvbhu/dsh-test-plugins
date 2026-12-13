@@ -19,6 +19,7 @@ import { MemoryCredentialBackend, CredentialVault } from "@as-one/core/src/confi
 import type { PluginBridgeHooks } from "@as-one/core/src/connectors/plugin-bridge.js";
 import {
   createPluginLoginHost,
+  pluginModelCapabilitiesOf,
   type PluginLoginHost,
   type PluginLoginTimeouts,
 } from "./plugin-login-host.js";
@@ -319,6 +320,62 @@ describe("createPluginLoginHost（假插件钩子，零网络）", () => {
     const res = await f.host.pluginModels("demo");
     expect(res.ok).toBe(true);
     expect(res.models).toEqual(["m-1", "m-2"]);
+  });
+
+  it("pluginModels：把 magpie 的 AI SDK 形状能力字段一并带出来（2026-12-13）", () => {
+    // 真实 magpie 条目的形状（见 ~/.as-one/plugins/magpie-workrally/src/models.mjs
+    // 的 chatModelEntry）：窗口在 limit.*，视觉在 capabilities.input.image。
+    const caps = pluginModelCapabilitiesOf(
+      {
+        "deepseek-v4.1-flash-official": {
+          id: "deepseek-v4.1-flash-official",
+          name: "deepseek-v4.1-flash-official",
+          limit: { context: 1048576, output: 128000 },
+          capabilities: { reasoning: true, input: { text: true, image: true }, output: { text: true } },
+        },
+      },
+      ["deepseek-v4.1-flash-official"],
+    );
+    expect(caps).toEqual({
+      "deepseek-v4.1-flash-official": { context: 1048576, maxOutput: 128000, vision: true },
+    });
+  });
+
+  it("pluginModelCapabilitiesOf：非正整数的窗口当没给，不写 0", () => {
+    const caps = pluginModelCapabilitiesOf(
+      { a: { id: "a", limit: { context: 0, output: -5 } } },
+      ["a"],
+    );
+    // 一个有效字段都没有 → 整条不进结果
+    expect(caps).toBeNull();
+  });
+
+  it("pluginModelCapabilitiesOf：视觉只认显式 true，false 与缺省都不声明", () => {
+    const caps = pluginModelCapabilitiesOf(
+      {
+        yes: { id: "yes", capabilities: { input: { image: true } } },
+        no: { id: "no", capabilities: { input: { image: false } } },
+        none: { id: "none", capabilities: { input: { text: true } } },
+      },
+      ["yes", "no", "none"],
+    );
+    expect(caps).toEqual({ yes: { vision: true } });
+  });
+
+  it("pluginModelCapabilitiesOf：数组形态也接（宽容）", () => {
+    const caps = pluginModelCapabilitiesOf(
+      [{ id: "arr", limit: { context: 200000, output: 8192 } }],
+      ["arr"],
+    );
+    expect(caps).toEqual({ arr: { context: 200000, maxOutput: 8192 } });
+  });
+
+  it("pluginModelCapabilitiesOf：name 与 id 相同不重复声明", () => {
+    const caps = pluginModelCapabilitiesOf(
+      { m: { id: "m", name: "m", limit: { context: 1000 } } },
+      ["m"],
+    );
+    expect(caps).toEqual({ m: { context: 1000 } });
   });
 
   it("未配置的 provider / 越界 methodIndex / 缺项输入 → 如实报错", async () => {

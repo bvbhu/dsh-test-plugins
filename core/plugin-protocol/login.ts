@@ -496,11 +496,40 @@ export interface PluginMethodsResult {
   error?: string;
 }
 
+/**
+ * 插件目录里一个模型的能力声明（2026-12-13）。
+ *
+ * 为什么需要：magpie 的 `provider.models()` 返回的是 **AI SDK 形状**的条目
+ * （`limit.context` / `limit.output` / `capabilities.input.image`），而早先
+ * `pluginModels` 只取 `Object.keys()` 当 id 列表，把这三项全丢了 ——
+ * 结果插件渠道的模型在库里 `max_input_tokens`/`max_output_tokens` 永远是 null、
+ * `supports_vision` 永远是 0，渠道页显示「—」，网关也按「没有窗口」处理。
+ *
+ * 全部字段可选：插件可以只给 id，宿主不许替它编能力。
+ */
+export interface PluginModelCapability {
+  /** 上下文窗口（AI SDK `limit.context`）。 */
+  context?: number | null;
+  /** 最大输出（AI SDK `limit.output`）。 */
+  maxOutput?: number | null;
+  /** 能否读图（AI SDK `capabilities.input.image`）。 */
+  vision?: boolean | null;
+  /** 展示名（插件给的人话名，缺省用 id）。 */
+  name?: string | null;
+}
+
 /** pluginModels 面板方法的返回。 */
 export interface PluginModelsResult {
   ok: boolean;
   providerId?: string;
   models?: string[];
+  /**
+   * 模型 id → 能力声明（2026-12-13）。
+   *
+   * 只放**插件真的声明了**的字段；插件没给就没有这个键 —— 宿主据此走
+   * 「补空不覆盖」语义（见 panel/channels-sync.ts 的 nextDeclaredCapability）。
+   */
+  capabilities?: Record<string, PluginModelCapability>;
   error?: string;
 }
 

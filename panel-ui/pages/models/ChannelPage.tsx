@@ -438,9 +438,31 @@ export default function ChannelPage({ provider }: ChannelPageProps): React.JSX.E
           setError("插件没有列出任何模型");
           return;
         }
+        // 2026-12-13：插件条目自带能力声明（magpie 的 AI SDK 形状
+        // `limit.context` / `limit.output` / `capabilities.input.image`），
+        // 早先只传 id 导致库里窗口恒 null、视觉恒 0、渠道页显示「—」。
+        // 这里把插件**真的声明了**的字段一起提交；没声明的留 undefined，
+        // 由后端 upsertRealModelRow 走「保留原值 / 补目录」语义。
+        const caps = r.capabilities ?? {};
         const res = await rendererApi.setChannelModels(
           provider,
-          models.map((m) => ({ id: `${provider}/${m}` })),
+          models.map((m) => {
+            const cap = caps[m];
+            const spec: {
+              id: string;
+              name?: string | null;
+              context_window?: number | null;
+              max_output?: number | null;
+              vision?: boolean;
+            } = { id: `${provider}/${m}` };
+            // 只把**插件真的声明了**的字段带过去；没声明的留空让后端走
+            // 「保留原值 / 补目录」语义（nextDeclaredCapability）。
+            if (cap?.name !== undefined) spec.name = cap.name;
+            if (cap?.context !== undefined) spec.context_window = cap.context;
+            if (cap?.maxOutput !== undefined) spec.max_output = cap.maxOutput;
+            if (cap?.vision !== undefined && cap.vision !== null) spec.vision = cap.vision;
+            return spec;
+          }),
         );
         await load();
         if (!res.ok) setError(res.message ?? "模型目录落库未成功");

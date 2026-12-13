@@ -295,13 +295,10 @@ function groupLabel(mode: RecentGroupMode, rows: RecentRequest[]): string {
     const first = rows[0];
     if (first === undefined) return "—";
     if (isBillCompaction(first)) return "bill 压缩";
-    // 读不到标题的归并组（2026-12-13 用户定案）：组头只写「无标题会话」，
-    // 不再逐个显示 sid 前 8 位 / #conv / 真实模型 —— 那是十几个一样的 id。
-    if (rows[0] !== undefined && prettyTitleOf(rows[0]) === null) {
-      const sids = new Set(rows.map((r) => r.session_id).filter((s): s is string => typeof s === "string" && s !== ""));
-      const n = sids.size;
-      return n > 1 ? `无标题会话 · ${n} 个` : "无标题会话";
-    }
+    // 读不到标题的归并组（2026-12-13 用户定案「无标题会话→-（-表示没有该数据）」）：
+    // 组头写「—」= 这一格没有数据，不再写「无标题会话 · N 个」—— 条数/最后时间
+    // 已由组元信息那行给足，组头再报一次是重复，且「无标题会话」本身也是废话。
+    if (prettyTitleOf(first) === null) return "—";
     // 有标题用标题(用户要的「识别会话标题」);没标题才退成 id 前 8 位。
     // 2026-12-13:标题=提示词首行,先经 prettySessionTitle 规整(剥模板话术/
     // Markdown/超长截断);剥完为空视同没标题,继续走既有 sid→conv→模型回退链。

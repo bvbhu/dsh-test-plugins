@@ -345,7 +345,7 @@ describe("会话分组 + bill 独立组（2026-12-11）", () => {
     expect(a?.label).toBe("清理回收站");
   });
 
-  it("无标题行归并成一组，组头写「无标题会话 · N 个」", () => {
+  it("无标题行归并成一组，组头写「—」（= 没有该数据）", () => {
     const rows = [
       req({ seq: 1, session_id: "aaa11111-x" }),
       req({ seq: 2, session_id: "bbb22222-y" }),
@@ -355,14 +355,14 @@ describe("会话分组 + bill 独立组（2026-12-11）", () => {
     const groups = groupRecentRequests(rows, "session");
     expect(groups.length).toBe(1);
     expect(groups[0]?.id).toBe(UNTITLED_GROUP_ID);
-    // 3 个不同 session_id（aaa/bbb + conv:7 那条没有 sid）→ 标题里的 N 只数真 sid
-    expect(groups[0]?.label).toBe("无标题会话 · 2 个");
+    // 2026-12-13 用户定案：组头就是「—」，不写「无标题会话 · N 个」
+    expect(groups[0]?.label).toBe("—");
     expect(groups[0]?.rows.length).toBe(4);
   });
 
-  it("无标题归并组：只有一个会话时不带计数", () => {
+  it("无标题归并组：单个会话也是「—」", () => {
     const groups = groupRecentRequests([req({ seq: 1, session_id: "aaa11111-x" })], "session");
-    expect(groups[0]?.label).toBe("无标题会话");
+    expect(groups[0]?.label).toBe("—");
   });
 
   it("sortRecentGroups：无标题组垫底但排在 bill 之前", () => {
@@ -450,8 +450,8 @@ describe("会话组头标签规整（2026-12-13）", () => {
     );
     const labels = new Map(groups.map((g) => [g.id, g.label]));
     expect(labels.get("s:65051dc6-090b-4ace")).toBe("①任务文件");
-    // 标题只含话术 → prettyTitleOf 为 null → 归入无标题组（2026-12-13 起）
-    expect(labels.get(UNTITLED_GROUP_ID)).toBe("无标题会话");
+    // 标题只含话术 → prettyTitleOf 为 null → 归入无标题组，组头「—」
+    expect(labels.get(UNTITLED_GROUP_ID)).toBe("—");
   });
 
   it("组头：空标题归并到「无标题会话」，不再逐个显示 sid/conv/模型", () => {
