@@ -21,6 +21,7 @@ import {
   sourceSummary,
   subGroupsByRealModel,
   DIRECT_LABEL,
+  UNTITLED_GROUP_ID,
   type RecentGroup,
 } from "../panel-ui/recent-groups";
 // RecentRequest 定义在 panel/types.ts（recent-groups 只 import 不 re-export）。
@@ -315,16 +316,21 @@ describe("会话分组 + bill 独立组（2026-12-11）", () => {
   it("sessionGroupKey：bill 归同一组，真会话按 session_id，缺 session 回落", () => {
     expect(sessionGroupKey(sid("free-200k:lnx-1"))).toBe("bill");
     expect(sessionGroupKey(sid("free-1m:lnx-2"))).toBe("bill");
-    expect(sessionGroupKey(sid("65051dc6-090b"))).toBe("s:65051dc6-090b");
-    expect(sessionGroupKey(req({ seq: 2, session_id: null, conv: "7" }))).toBe("conv:7");
-    expect(sessionGroupKey(req({ seq: 3, session_id: null, conv: null }))).toBe("rm:codearts/model-a");
+    // 有标题 → 按 session_id 独立成组（2026-12-13 起：无标题才归并）
+    expect(sessionGroupKey(req({ seq: 9, session_id: "65051dc6-090b", session_title: "清理回收站" }))).toBe(
+      "s:65051dc6-090b",
+    );
+    // 无标题 → 统一归并到 untitled（2026-12-13 用户「读不到的也单列一组」）
+    expect(sessionGroupKey(sid("65051dc6-090b"))).toBe(UNTITLED_GROUP_ID);
+    expect(sessionGroupKey(req({ seq: 2, session_id: null, conv: "7" }))).toBe(UNTITLED_GROUP_ID);
+    expect(sessionGroupKey(req({ seq: 3, session_id: null, conv: null }))).toBe(UNTITLED_GROUP_ID);
   });
 
   it("session 模式分组：bill 合成一组且标签为「bill 压缩」", () => {
     const rows = [
-      req({ seq: 1, session_id: "aaa11111-x" }),
-      req({ seq: 2, session_id: "aaa11111-x" }),
-      req({ seq: 3, session_id: "bbb22222-y" }),
+      req({ seq: 1, session_id: "aaa11111-x", session_title: "清理回收站" }),
+      req({ seq: 2, session_id: "aaa11111-x", session_title: "清理回收站" }),
+      req({ seq: 3, session_id: "bbb22222-y", session_title: "本地部署" }),
       req({ seq: 4, session_id: "free-200k:lnx-1" }),
       req({ seq: 5, session_id: "free-1m:lnx-2" }),
     ];
@@ -335,8 +341,38 @@ describe("会话分组 + bill 独立组（2026-12-11）", () => {
     expect(bill?.rows.length).toBe(2);
     const a = groups.find((g) => g.id === "s:aaa11111-x");
     expect(a?.rows.length).toBe(2);
-    // 标签取 session_id 前 8 位（标题由前端另行解析）
-    expect(a?.label).toBe("aaa11111");
+    // 有标题 → 组头用标题
+    expect(a?.label).toBe("清理回收站");
+  });
+
+  it("无标题行归并成一组，组头写「无标题会话 · N 个」", () => {
+    const rows = [
+      req({ seq: 1, session_id: "aaa11111-x" }),
+      req({ seq: 2, session_id: "bbb22222-y" }),
+      req({ seq: 3, session_id: null, conv: "7" }),
+      req({ seq: 4, session_id: null, conv: null }),
+    ];
+    const groups = groupRecentRequests(rows, "session");
+    expect(groups.length).toBe(1);
+    expect(groups[0]?.id).toBe(UNTITLED_GROUP_ID);
+    // 3 个不同 session_id（aaa/bbb + conv:7 那条没有 sid）→ 标题里的 N 只数真 sid
+    expect(groups[0]?.label).toBe("无标题会话 · 2 个");
+    expect(groups[0]?.rows.length).toBe(4);
+  });
+
+  it("无标题归并组：只有一个会话时不带计数", () => {
+    const groups = groupRecentRequests([req({ seq: 1, session_id: "aaa11111-x" })], "session");
+    expect(groups[0]?.label).toBe("无标题会话");
+  });
+
+  it("sortRecentGroups：无标题组垫底但排在 bill 之前", () => {
+    const rows = [
+      req({ seq: 1, session_id: "aaa11111-x", session_title: "清理回收站", finished_s_ago: 100 }),
+      req({ seq: 2, session_id: "bbb22222-y", finished_s_ago: 0 }),
+      req({ seq: 3, session_id: "free-200k:lnx-1", finished_s_ago: 0 }),
+    ];
+    const sorted = sortRecentGroups(groupRecentRequests(rows, "session"));
+    expect(sorted.map((g) => g.id)).toEqual(["s:aaa11111-x", UNTITLED_GROUP_ID, "bill"]);
   });
 
   it("sortRecentGroups：bill 组永远垫底，即使它最新", () => {
@@ -404,7 +440,7 @@ describe("会话组头标签规整（2026-12-13）", () => {
     expect(prettySessionTitle(exact32)).toBe(exact32);
   });
 
-  it("组头：有标题→规整标题；纯噪声标题（任务：）视同没标题→sid 前 8 位", () => {
+  it("组头：有标题→规整标题；纯噪声标题（任务：）视同没标题→归并到无标题组", () => {
     const groups = groupRecentRequests(
       [
         req({ seq: 1, session_id: "65051dc6-090b-4ace", session_title: "六项交接包： ①**任务文件**" }),
@@ -414,11 +450,11 @@ describe("会话组头标签规整（2026-12-13）", () => {
     );
     const labels = new Map(groups.map((g) => [g.id, g.label]));
     expect(labels.get("s:65051dc6-090b-4ace")).toBe("①任务文件");
-    // 标题只含话术 → 不返回空串，退 sid 前 8 位。
-    expect(labels.get("s:fffffff1-0000")).toBe("fffffff1");
+    // 标题只含话术 → prettyTitleOf 为 null → 归入无标题组（2026-12-13 起）
+    expect(labels.get(UNTITLED_GROUP_ID)).toBe("无标题会话");
   });
 
-  it("组头：空标题回退链 sid 前 8 位 → #conv → real_model_id 逐字保留", () => {
+  it("组头：空标题归并到「无标题会话」，不再逐个显示 sid/conv/模型", () => {
     const groups = groupRecentRequests(
       [
         req({ seq: 1, session_id: "65051dc6-090b-4ace", session_title: null }),
@@ -427,10 +463,10 @@ describe("会话组头标签规整（2026-12-13）", () => {
       ],
       "session",
     );
-    const labels = groups.map((g) => g.label);
-    expect(labels).toContain("65051dc6");
-    expect(labels).toContain("#7");
-    expect(labels).toContain("codearts/model-a");
+    // 三条无标题行合并成一组（2026-12-13 用户「读不到的也单列一组」）
+    expect(groups.length).toBe(1);
+    expect(groups[0]?.id).toBe(UNTITLED_GROUP_ID);
+    expect(groups[0]?.rows.length).toBe(3);
   });
 
   it("消歧：两个会话同标题 → 末尾各附 sid 前 8 位，组头可区分；唯一标题不附加", () => {

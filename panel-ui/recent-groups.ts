@@ -123,14 +123,28 @@ export function sourceLabel(r: RecentRequest): { text: string; heuristic: boolea
  */
 export const BILL_SESSION_RE = /^free[^:]*:/;
 
+/**
+ * 「读不到标题」归并组的 id（2026-12-13 用户定案）。
+ *
+ * 这类行的组头只能显示 sid 前 8 位 / #conv / 真实模型 —— 全是无信息量的 id。
+ * 实测同一屏能刷出十几个 `workrally` 组头，把真会话全挤下去，所以合并成一组。
+ */
+export const UNTITLED_GROUP_ID = "untitled";
+
 /** 该行是不是 bill 压缩调用。 */
 export function isBillCompaction(r: RecentRequest): boolean {
   return typeof r.session_id === "string" && BILL_SESSION_RE.test(r.session_id);
 }
 
-/** 会话分组键：bill 归一组；其余按 session_id，缺失回落 conv / 真实模型。 */
+/** 会话分组键：bill 归一组；读不到标题的再归一组；其余按 session_id，缺失回落 conv / 真实模型。 */
 export function sessionGroupKey(r: RecentRequest): string {
   if (isBillCompaction(r)) return "bill";
+  // 读不到标题的合并成一组（2026-12-13 用户定案「读不到的也单列一组」）。
+  // 判定与 groupLabel 的回退链同源：标题剥完为空 = 读不到，这类会话的组头只能
+  // 显示 sid 前 8 位 / #conv / 真实模型，混在真标题中间既无信息量又刷屏。
+  // ⚠️ 必须用 prettyTitleOf 而不是直接看 session_title：剥完只剩话术的标题
+  // 在组头上同样退化成 id，属于「实质读不到」，要和真空标题同组。
+  if (prettyTitleOf(r) === null) return UNTITLED_GROUP_ID;
   const sid = r.session_id;
   if (typeof sid === "string" && sid !== "") return `s:${sid}`;
   const conv = r.conv;
@@ -281,6 +295,13 @@ function groupLabel(mode: RecentGroupMode, rows: RecentRequest[]): string {
     const first = rows[0];
     if (first === undefined) return "—";
     if (isBillCompaction(first)) return "bill 压缩";
+    // 读不到标题的归并组（2026-12-13 用户定案）：组头只写「无标题会话」，
+    // 不再逐个显示 sid 前 8 位 / #conv / 真实模型 —— 那是十几个一样的 id。
+    if (rows[0] !== undefined && prettyTitleOf(rows[0]) === null) {
+      const sids = new Set(rows.map((r) => r.session_id).filter((s): s is string => typeof s === "string" && s !== ""));
+      const n = sids.size;
+      return n > 1 ? `无标题会话 · ${n} 个` : "无标题会话";
+    }
     // 有标题用标题(用户要的「识别会话标题」);没标题才退成 id 前 8 位。
     // 2026-12-13:标题=提示词首行,先经 prettySessionTitle 规整(剥模板话术/
     // Markdown/超长截断);剥完为空视同没标题,继续走既有 sid→conv→模型回退链。
@@ -333,7 +354,7 @@ function disambiguateSessionLabels(groups: RecentGroup[]): void {
   const counts = new Map<string, number>();
   for (const g of groups) {
     const first = g.rows[0];
-    if (g.id === "bill" || first === undefined || prettyTitleOf(first) === null) continue;
+    if (g.id === "bill" || g.id === UNTITLED_GROUP_ID || first === undefined || prettyTitleOf(first) === null) continue;
     counts.set(g.label, (counts.get(g.label) ?? 0) + 1);
   }
   for (const g of groups) {
@@ -394,13 +415,17 @@ export function sortRecentGroups(groups: RecentGroup[]): RecentGroup[] {
   // bill 压缩单独一组、**永远垫底**（2026-12-11 用户「bill 的压缩单独一组」）：
   // 它是后台噪声 —— 一次对话能触发几十次摘要，混在真会话中间会把它们全挤下去。
   const bill = groups.filter((g) => g.id === "bill");
-  const others = groups.filter((g) => g.id !== "bill");
+  // 读不到标题的也垫底（2026-12-13 用户「读不到的也单列一组」）：这类组头只有
+  // id，没有可辨认信息，放在真标题前面等于把有用的组全推下去。排在 bill 之前，
+  // 因为它至少还是真请求，而 bill 是纯后台噪声。
+  const untitled = groups.filter((g) => g.id === UNTITLED_GROUP_ID);
+  const others = groups.filter((g) => g.id !== "bill" && g.id !== UNTITLED_GROUP_ID);
   const noConv = others.filter((g) => g.id.startsWith("rm:"));
   const conv = others.filter((g) => !g.id.startsWith("rm:"));
   const pinned = conv.filter((g) => g.hasFail);
   const rest = conv.filter((g) => !g.hasFail);
   const byActivity = (a: RecentGroup, b: RecentGroup): number => a.finishedSago - b.finishedSago;
-  return [...pinned.sort(byActivity), ...rest.sort(byActivity), ...noConv.sort(byActivity), ...bill];
+  return [...pinned.sort(byActivity), ...rest.sort(byActivity), ...noConv.sort(byActivity), ...untitled, ...bill];
 }
 
 /**
