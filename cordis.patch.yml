@@ -33,7 +33,10 @@
       name: '@bvbhu/as-one/bot-dsh'
     - id: as-one-bot-mhy
       name: '@bvbhu/as-one/bot-mhy'
-    # bot-session-tools 不再全局挂载（2026-11-28 用户定案，m04768 合并预设后
-    # 挂到单一 preset-bot）：现为空壳兼容行，桥接已并入 bot-dsh。profile 侧
-    # 移除 preset-bot 的引用之前必须保留 export，删掉会让预设激活失败。
+    # bot-session-tools 行已彻底删除（2026-12-14 用户定案）：桥接职责（setReplyChannel +
+    # session/event → onUserMessage）早在 2026-12-13 四行合一时就并入 bot-dsh，此后它只剩
+    # 一个空壳 apply。原先保留是因为 profile 的 preset-bot 仍引用其 export，删掉会让预设
+    # 激活失败；2026-12-14 已清掉预设里那条引用，于是可以安全移除。
+    # ⚠️ 现在 bot-dsh 是**全局唯一**的 bot 行，绝不能再塞进任何 preset 的 plugins 列表
+    # （两条 WS 连同一凭据 → 入站处理两遍 → QQ 重复回复）。
 

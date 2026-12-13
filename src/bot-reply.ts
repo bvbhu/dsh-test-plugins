@@ -1,5 +1,5 @@
 /**
- * QQ 回复发送（bot-chat 行的中继兜底与 bot-session-tools 行的桥接共享）。
+ * QQ 回复发送（bot-dsh 行的中继兜底与桥接共享）。
  *
  * 2026-12-08 用户定案：`deliver_message` 工具删除，长文/Markdown 转图能力
  * 下沉为 `sendReply()`，由 bot-relay 的 turn/end 兜底直接调用（见 bot-relay.ts）。
@@ -11,7 +11,7 @@
  *   - 无格式纯文字且 ≤200 字走文本；其它（Markdown 或超长）转图逐页发送；
  *   - 控制器短回执（/绑定 等）走 send，不经本路径。
  *
- * 进程内单例：bot-chat 行与 bot-session-tools 行都 import 本模块，
+ * 进程内单例：bot-dsh 行（合并后的唯一 bot 行）多处 import 本模块，
  * 天然共享同一份状态；不要复制第二份真源。
  */
 import type { RelayRoute } from "./bot-relay.js";

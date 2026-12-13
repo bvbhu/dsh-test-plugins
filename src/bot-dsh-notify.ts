@@ -848,7 +848,7 @@ export function applyNotifyAssembly(
 	 * user/message 事件断言 `data.id` 为非空 string 且 `data.role === "user"`
 	 * （报错文案 "session event lacks an identified message"）。旧实现只给
 	 * content + source，注入的事件过不了校验、会话被写坏（2026-11-30 缺陷修复，
-	 * 形状与 bot-relay / bot-session-tools 的投递对齐）。
+	 * 形状与 bot-relay 的投递对齐）。
 	 */
 	const deliverToSession = (sessionId: string, text: string): void => {
 		const agent = rawAgentOf(agents, sessionId);

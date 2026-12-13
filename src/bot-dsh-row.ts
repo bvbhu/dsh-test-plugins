@@ -958,7 +958,7 @@ export function apply(ctx: Context): void {
       // ⚠️ provide 必须同步、尽早（用户 2026-12-02 反馈「QQ 发送工具整个消失」）：
       // asOneBotChannel 原本 provide 在本异步体**末尾**——插件重载/更新时 core 的 db
       // 已 dispose，resolveQqbotCredential 之类的同步访问直接抛错，provide 永不执行；
-      // 下游 bot-session-tools（inject 该服务）等行全部停摆，deliver_message 消失，
+      // 下游 inject 该服务的行全部停摆，工具消失，
       // 界面反复催复而模型无工具可调，重启 DSH 才恢复。改为：构造一成功就 provide
       // 真服务；构造抛错时 provide 一个「未就绪」桩并 warn，绝不冒泡成未捕获异常。
       let channel: AsOneBotChannelService | null = null;
@@ -1194,7 +1194,7 @@ export function apply(ctx: Context): void {
       };
       /**
        * /总结（用户 2026-12-03 08:20 定案）：会话日志最后一条 assistant 正文。
-       * sessionQuery 由 bot-session-tools 行 inject，本行没有静态依赖——用字符串 get
+       * sessionQuery 由宿主提供，本行没有静态依赖——用字符串 get
        * 惰性取（行隔离扫描只禁 row↔row import，不禁宿主服务查询）。
        */
       const sessionQueryOf = (): { readSession(id: string): Promise<{ events: unknown[] }> } | undefined => {

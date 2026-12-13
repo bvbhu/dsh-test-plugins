@@ -7,7 +7,6 @@
 //   src/external-usage-row.ts → lib/external-usage.js (external usage row)
 //   src/bot-dsh-row.ts       → lib/bot-dsh.js      (bot 四行合一：channel/chat/notify/persona + 桥接)
 //   src/bot-mhy-row.ts       → lib/bot-mhy.js      (Yunzai host row)
-//   src/bot-session-tools.ts → lib/bot-session-tools.js (空壳兼容行，profile preset-bot 仍引用)
 //   src/channel-trae-row.ts  → lib/channel-trae.js  (trae channel sub-row)
 //   src/channel-workbuddy-row.ts → lib/channel-workbuddy.js (workbuddy channel sub-row)
 //   src/channel-sensenova-row.ts → lib/channel-sensenova.js (sensenova channel sub-row)
@@ -67,7 +66,6 @@ const entries = [
   { entry: "src/external-usage-row.ts", out: "external-usage.js" },
   { entry: "src/bot-dsh-row.ts", out: "bot-dsh.js" },
   { entry: "src/bot-mhy-row.ts", out: "bot-mhy.js" },
-  { entry: "src/bot-session-tools.ts", out: "bot-session-tools.js" },
   { entry: "src/channel-trae-row.ts", out: "channel-trae.js" },
   { entry: "src/channel-workbuddy-row.ts", out: "channel-workbuddy.js" },
   { entry: "src/channel-sensenova-row.ts", out: "channel-sensenova.js" },
