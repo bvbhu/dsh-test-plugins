@@ -16,6 +16,10 @@
  * - 会话完成：`turn/end` 且 reason.kind 缺失或为 completed；跳过 qq-* 会话、
  *   子代理会话自身、父会话还有在跑子代理的父会话；排队消息非空时跳过——
  *   依据 agent.ts 先 append turn/end 再判 inbox，队列此刻仍在。
+ * - 会话失败：同一批 `turn/end` 事件里 reason.kind 非成功值（白名单之外的
+ *   一律算失败，含插件扩展的未知 kind）也经 sendOwner 推一条「❌ 会话失败」，
+ *   复用完成通知的同一通道/同一批跳过规则，但不开「总结」等待窗口；
+ *   同一会话按最小间隔节流，避免连续失败刷屏。
  *
  * ## 回合正文的按轮取值（用户 2026-12-04 缺陷修复）
  * 完成推送与「总结」答复都只认**本轮**正文：`turn/start` 清缓冲、`turn/end`
@@ -128,6 +132,14 @@ function isAbsolutePath(p: string): boolean {
 /** 完成通知后的等待窗口：主人在这个窗口内回复才算「回那条通知」。 */
 const REPLY_WINDOW_MS = 10 * 60_000;
 
+/**
+ * 同一会话两次失败通知的最小间隔（60 秒，内存节流，不写库）。
+ * 依据：失败回合常伴随重试/批处理一连串 turn/end，逐条推送会刷屏；
+ * 60 秒与现有「完成通知后 10 分钟总结窗口」同属人工可读的通知尺度，
+ * 且失败通知只做提醒、不承载可交互状态（不开 pendingNotice），丢几条细节无碍。
+ */
+const FAILURE_NOTICE_MIN_INTERVAL_MS = 60_000;
+
 /** bot-channel emit 的入站帧（结构镜像 bot-chat 行，只取需要的字段）。 */
 interface BotMessageFrame {
 	messageType?: string;
@@ -159,6 +171,49 @@ interface ApprovalAskedData {
 /** turn/end 的 data。 */
 interface TurnEndData {
 	reason?: { kind?: string } | null;
+}
+
+/** turn/end 的 reason（dsh-session `TurnEndReasonMap` 的最小镜像 + 插件扩展的未知 kind）。 */
+type TurnEndReason = {
+	kind?: string | null;
+	reason?: unknown;
+};
+
+/**
+ * 成功口径：kind 缺失 / null / "completed" 算成功（全仓统一语义：bot-relay 的
+ * isCleanEnd、bot-chat 的 settleWaiter 都这样判，勿改）。其余 kind 一律视为失败。
+ */
+function isCleanTurnEnd(kind: string | null | undefined): boolean {
+	return kind === undefined || kind === null || kind === "completed";
+}
+
+/** 已知 DSH 终止原因 → 人话；未知 kind 原样带出，不瞎翻译成「失败」。 */
+const FAILURE_KIND_LABELS: Readonly<Record<string, string>> = {
+	error: "出错",
+	aborted: "被中断",
+	blocked: "被阻断",
+	"max-tokens": "超出最大 token",
+	interrupted: "异常中断",
+	forked: "分支关闭",
+};
+
+/**
+ * 失败通知里的人话原因：严格只按 session/event 的 `turn/end` reason.kind 解读
+ * （不要混进 LLM 流 finish 的 kind：那是另一层事件，且 `aborted` 语义不同）。
+ * `aborted` 再尽力附宿主记录的结构化取消原因（用户/hook 等），让主人知道谁中断的。
+ */
+function failureReasonText(reason: TurnEndReason | null | undefined): string {
+	const raw = reason?.kind;
+	const kind = typeof raw === "string" && raw.trim() !== "" ? raw : "unknown";
+	let human = FAILURE_KIND_LABELS[kind] ?? kind;
+	if (kind === "aborted") {
+		const cause = reason?.reason as { kind?: unknown; reason?: unknown } | null | undefined;
+		const causeKind = typeof cause?.kind === "string" && cause.kind.trim() !== "" ? cause.kind : "";
+		const causeReason = typeof cause?.reason === "string" ? cause.reason.trim() : "";
+		const detail = causeReason || causeKind;
+		if (detail !== "" && !human.includes(detail)) human += `（${detail}）`;
+	}
+	return `${human}（${kind}）`;
 }
 
 /** assistant/message 的 data（content 为分片数组）。 */
@@ -454,6 +509,8 @@ export function apply(ctx: Context): void {
 	const sessionLabels = new Map<string, string>();
 	/** 完成通知后的等待窗口（一次只留最近一条）。 */
 	let pendingNotice: PendingNotice | null = null;
+	/** 每个会话最近一条失败通知的时间戳（内存节流，重启即清零，不写库）。 */
+	const lastFailureNoticeAt = new Map<string, number>();
 
 	/** 工作区索引缓存（5 秒 TTL）：workspace.json 的 workspaces 表双通道索引。 */
 	const workspaceCache = { at: 0, bySession: new Map<string, WorkspaceInfo>(), byPath: new Map<string, WorkspaceInfo>() };
@@ -600,6 +657,18 @@ export function apply(ctx: Context): void {
 	 * {@link notifyRoutes} 里 warn 并跳过），不再要求 bot-bindings.json 有绑定。
 	 */
 	const deliverableNotifyRoutes = (): NotifyRoute[] => routesOf(notifyRoutes());
+
+	/**
+	 * 失败通知的最小间隔判定：同会话在窗口内已发过就压掉（只记成功发出的时刻）。
+	 * 无路由可发时 sendOwner 是空操作，此时不占额度，下一次失败仍可立即发出。
+	 */
+	const shouldSendFailureNotice = (sessionId: string, now: number): boolean => {
+		const last = lastFailureNoticeAt.get(sessionId);
+		if (last !== undefined && now - last < FAILURE_NOTICE_MIN_INTERVAL_MS) return false;
+		if (deliverableNotifyRoutes().length === 0) return false;
+		lastFailureNoticeAt.set(sessionId, now);
+		return true;
+	};
 
 	const sendOwner = (text: string, chimeEvent?: string, onlyRoute?: NotifyRoute): void => {
 		// 用户 m08493 定案：通知目标可配置多项，逐个路由发。
@@ -859,11 +928,28 @@ export function apply(ctx: Context): void {
 					// 子代理会话自身、父会话还有在跑子代理都跳过（用户 m01818 定案）。
 					if (shouldSkipCompletionForSubagents(session, subagentSessions, childrenByParent)) return;
 					const reason = (ev.data as TurnEndData | undefined)?.reason;
-					const okEnd = !reason || !reason.kind || reason.kind === "completed";
-					if (!okEnd) return;
+					const okEnd = isCleanTurnEnd(reason?.kind);
 					// 排队消息非空时这一轮马上会继续，「完成」是误判；结构判断不了也保守跳过。
+					// 失败场景同理：队列非空说明宿主马上重试这一轮，此刻推「失败」会先误报再
+					// 紧接着推「完成」，所以复用同一条跳过规则（成功路径的本行判定逐字不变）。
 					const queued = queuedInputCountOf(rawAgentOf(agents, sessionId));
 					if (queued === undefined || queued > 0) return;
+
+					if (!okEnd) {
+						// 白名单口径（非黑名单）：只有 kind 缺失/null/completed 算成功，
+						// 其余（含插件扩展、未知 kind）一律当失败 —— 漏报失败比多报更糟
+						// （依据 DSH 0.2.2-rc.5 dsh-session TurnEndReasonMap：aborted/
+						// blocked/error/max-tokens/interrupted/forked 都是失败类，且可扩展）。
+						// 失败通知只做提醒，不碰 pendingNotice（那是「✅ 完成」之后等主人回
+						// 「总结」的窗口）：失败轮没有可总结的本轮正文，更不能消费旧窗口。
+						if (!shouldSendFailureNotice(sessionId, Date.now())) return;
+						rememberLabel(session, sessionId);
+						sendOwner(
+							`❌ 会话失败：${labelOf(sessionId)}（${failureReasonText(reason as TurnEndReason | null | undefined)}）`,
+							"error",
+						);
+						return;
+					}
 
 					// 用户 m11906 定案：bindings 为空也要能反向控制 —— 通知记录
 					// 路由 → 该会话，而不是只记「有绑定」的路由（原 hasActiveBinding

@@ -5,6 +5,7 @@
  * 观察点验证其语义不变）。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+// 失败通知的最小间隔用 Date.now() 判定；过一个间隔的用例需要可控时钟。
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -898,6 +899,176 @@ describe("task-117（用户 m21115 定案）：完成时只发通知，不再自
 		await vi.waitFor(() => expect(f.sent).toHaveLength(3));
 		expect(f.sent[2]).toContain("第二轮的正文");
 		expect(f.sent[2]).not.toContain("第一轮的正文");
+	});
+});
+
+// ---------------------------------------------------------------------------
+// 会话运行失败通知（2026-12-13）：白名单口径之外的 turn/end reason.kind 都推失败通知。
+// 口径依据：DSH 0.2.2-rc.5 dsh-session TurnEndReasonMap（completed/aborted/blocked/
+// error/max-tokens/interrupted/forked，且可由插件扩展），全仓统一「缺失/null/completed
+// = 成功」，其余一律算失败——漏报失败比多报更糟。
+// ---------------------------------------------------------------------------
+describe("bot-notify 会话失败通知（turn/end 非成功 kind）", () => {
+	/** 失败回合事件：reason.kind 为给定机器值，可附结构化取消原因。 */
+	function endWithReason(kind: string, extra: Record<string, unknown> = {}) {
+		return { type: "turn/end", data: { reason: { kind, ...extra } } };
+	}
+
+	/** 完成通知后的等待窗口是否被打开/消费：发一条来自通知路由的单字回复，看是否回「总结」。 */
+	function replyIsConsumed(f: ReturnType<typeof fixture>): boolean {
+		const before = f.sent.length;
+		f.emitFrame("private", OWNER_OPENID, "好");
+		return f.sent.length > before;
+	}
+
+	it("error → 发失败通知，文案含会话 label、机器 kind 与人话；chime 用 error 音", async () => {
+		const f = fixture();
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession({ header: { id: "session-a" } }, endWithReason("error"));
+		expect(f.sent).toHaveLength(1);
+		expect(f.sent[0]).toContain("❌ 会话失败");
+		expect(f.sent[0]).toContain("session-a");
+		expect(f.sent[0]).toContain("error");
+		expect(f.sent[0]).toContain("出错");
+		expect(f.sent[0]).not.toContain("✅ 会话完成");
+		expect(f.chimePoll()).toEqual(["/as-one/chime/sounds/chime-error.mp3"]);
+	});
+
+	it.each(["aborted", "blocked", "max-tokens", "interrupted", "forked"])(
+		"%s → 已知失败 kind 带出人话，不误翻译成「失败」",
+		async (kind) => {
+			const f = fixture();
+			const { apply } = await import("./bot-notify-row.js");
+			apply(f.ctx as never);
+			f.emitSession({ header: { id: "session-a" } }, endWithReason(kind));
+			expect(f.sent).toHaveLength(1);
+			expect(f.sent[0]).toContain(`（${kind}）`);
+			expect(f.sent[0]).not.toContain("✅ 会话完成");
+			// 人话不是「失败」二字（未知 kind 才原样带出）。
+			expect(f.sent[0]).toMatch(/会话失败：.+（[^）]+（[^）]+））$/);
+		},
+	);
+
+	it("插件扩展的未知 kind → 原样带出 kind，不瞎翻译", async () => {
+		const f = fixture();
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession({ header: { id: "session-a" } }, endWithReason("plugin-custom-fail"));
+		expect(f.sent).toHaveLength(1);
+		expect(f.sent[0]).toContain("plugin-custom-fail");
+	});
+
+	it("aborted + 结构化取消原因（hook.reason）→ 文案带出人话原因", async () => {
+		const f = fixture();
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession(
+			{ header: { id: "session-a" } },
+			endWithReason("aborted", { reason: { kind: "hook", reason: "用户取消" } }),
+		);
+		expect(f.sent).toHaveLength(1);
+		expect(f.sent[0]).toContain("用户取消");
+	});
+
+	it.each([
+		["completed", { kind: "completed" }],
+		["kind 缺失", {}],
+		["kind 为 null", { kind: null }],
+	])("%s → 仍只发「✅ 会话完成」，不发失败通知", async (_label, reason) => {
+		const f = fixture();
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: { reason } });
+		expect(f.sent).toHaveLength(1);
+		expect(f.sent[0]).toContain("✅ 会话完成");
+		expect(f.sent[0]).not.toContain("❌ 会话失败");
+	});
+
+	it("qq- 前缀会话失败 → 不发", async () => {
+		const f = fixture();
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession({ header: { id: "qq-123" } }, endWithReason("error"));
+		expect(f.sent).toHaveLength(0);
+	});
+
+	it("子代理会话自身失败 → 不发", async () => {
+		const f = fixture();
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession(
+			{ header: { id: "child-1", origin: "subagent", parentSession: "session-a" } },
+			endWithReason("error"),
+		);
+		expect(f.sent).toHaveLength(0);
+	});
+
+	it("父会话还有在跑子代理 → 失败也不发", async () => {
+		const running = new Set(["child-1"]);
+		const f = fixture(running);
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitAgent("agent/created", {
+			agent: { id: "child-1", session: { header: { origin: "subagent", parentSession: "session-a" } } },
+		});
+		f.emitSession({ header: { id: "session-a" } }, endWithReason("error"));
+		expect(f.sent).toHaveLength(0);
+	});
+
+	it("排队消息非空 → 失败也不发（马上重试，避免先误报失败再报完成）", async () => {
+		const f = fixture(new Set(), { nextTurn: [{ text: "retry" }] });
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		f.emitSession({ header: { id: "session-a" } }, endWithReason("error"));
+		expect(f.sent).toHaveLength(0);
+	});
+
+	it("同会话连续失败在 60 秒间隔内只发一条（不同会话各自节流）", async () => {
+		vi.useFakeTimers();
+		try {
+			vi.setSystemTime(new Date("2026-12-13T08:00:00Z"));
+			const f = fixture();
+			const { apply } = await import("./bot-notify-row.js");
+			apply(f.ctx as never);
+			f.emitSession({ header: { id: "session-a" } }, endWithReason("error"));
+			f.emitSession({ header: { id: "session-a" } }, endWithReason("error"));
+			// 59 秒：仍在窗口内。
+			vi.setSystemTime(new Date("2026-12-13T08:00:59Z"));
+			f.emitSession({ header: { id: "session-a" } }, endWithReason("error"));
+			expect(f.sent).toHaveLength(1);
+			// 另一个会话不共用额度。
+			f.emitSession({ header: { id: "session-b" } }, endWithReason("error"));
+			expect(f.sent).toHaveLength(2);
+			// 满 60 秒：可以再发。
+			vi.setSystemTime(new Date("2026-12-13T08:01:00Z"));
+			f.emitSession({ header: { id: "session-a" } }, endWithReason("error"));
+			expect(f.sent).toHaveLength(3);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("失败通知不设置 pendingNotice，也不消费既有完成窗口", async () => {
+		const f = fixture();
+		const { apply } = await import("./bot-notify-row.js");
+		apply(f.ctx as never);
+		// 失败轮紧跟在完成通知之后：既不开新窗口，也不吃掉完成的窗口。
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		expect(f.sent).toHaveLength(1); // 完成通知
+		f.emitSession({ header: { id: "session-a" } }, endWithReason("error"));
+		expect(f.sent).toHaveLength(2); // 失败通知
+		expect(f.sent[1]).toContain("❌ 会话失败");
+		// 原完成窗口仍未被消费（失败分支没碰 pendingNotice）。
+		expect(replyIsConsumed(f)).toBe(true);
+		expect(f.sent[2]).toContain("还没有可总结的助手回复");
+
+		// 只有失败回合时：不开窗口（回复不被消费）。用新 fixture 避开节流。
+		const g = fixture();
+		apply(g.ctx as never);
+		g.emitSession({ header: { id: "session-a" } }, endWithReason("error"));
+		expect(g.sent).toHaveLength(1);
+		expect(replyIsConsumed(g)).toBe(false);
 	});
 });
 
