@@ -202,6 +202,18 @@ export interface UpstreamRuntime {
    * 而族的信息只有加载插件时才知道（descriptor 由 plugin-host 缓存）。
    */
   pluginFamilyOf?: (provider: string) => WireFamily | undefined;
+  /**
+   * 插件的**逐模型**线族（2026-12-13，缺口 B）。
+   *
+   * 为什么 provider 级不够：workbuddy 插件把 Claude 系列挂 Anthropic Messages、
+   * 其余模型仍走 chat，并在 `config.provider[id].models[<model>].provider.npm`
+   * 逐模型声明（插件 `index.mjs:5617-5619`）。只按 provider 选方言 → Claude 模型
+   * 被发去 `/chat/completions`，上游 500。
+   *
+   * 返回 `undefined` = 该模型没有覆盖 → 回落到 {@link pluginFamilyOf}。
+   * **绝不猜**：插件没声明的模型不进覆盖表。
+   */
+  pluginModelFamilyOf?: (provider: string, model: string) => WireFamily | undefined;
   /** 插件 loader 用的账号快照（默认用凭据 secret 造 api 型账号）。 */
   pluginAccountOf?: (provider: string, secret: string | null) => Record<string, unknown> | undefined;
   /** 插件模型 id 改写表（避免把 as-one 的 provider/ 前缀发给上游）。 */
@@ -440,6 +452,8 @@ import type { WireFamily } from "@as-one/core/src/wire/index.js";
 // 而 duck.ai 等站按出口 IP 做地区限制。既有渠道（trae/workbuddy/sensenova/…）
 // 各有成熟直连实现，用户定案「其他渠道尽量保持直连不走代理」，故不在此注入。
 import { pluginProxyFetch } from "./plugin-proxy.js";
+// 缺口 E（2026-12-13）：插件渠道的非 2xx 用**它自己那家**连接器分类。
+import { pluginErrorClassifierOf } from "./plugin-error-classifier.js";
 import {
   counterForModel,
   describeMaskedOverflow,
@@ -463,6 +477,28 @@ import {
 function wireProtocolOf(protocol: string): string {
   // magpie/OpenCode 插件桥返回标准 OpenAI SSE。
   return protocol === "plugin" ? "openai" : protocol;
+}
+
+/**
+ * 这条请求该用哪种插件方言：**逐模型覆盖优先，其次 provider 级**（缺口 B）。
+ *
+ * 为什么必须是「模型优先」：workbuddy 插件把 Claude 系列挂 Anthropic Messages、
+ * 其余模型仍走 chat（插件 `index.mjs:208-210` 的 nativeOf + `:5617-5619` 的
+ * 逐模型 `provider.npm`）。只按 provider 选 → Claude 模型发去 /chat/completions。
+ *
+ * 非 plugin 协议直接返回 undefined：既有渠道的方言由 `wireFamilyOf(protocol)`
+ * 决定，这里**不参与**（保证既有行为逐字不变）。
+ */
+function pluginFamilyForOf(
+  runtime: UpstreamRuntime,
+  provider: string,
+  protocol: string,
+  model: string,
+): WireFamily | undefined {
+  if (protocol !== "plugin") return undefined;
+  const perModel = runtime.pluginModelFamilyOf?.(provider, model);
+  if (perModel !== undefined) return perModel;
+  return runtime.pluginFamilyOf?.(provider);
 }
 
 /** 工厂:gateway 每次调用(每个请求)都会调 resolveUpstream(model)。 */
@@ -970,7 +1006,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             }
             // 插件线族覆盖（2026-12-13）：非插件 provider 返回 undefined → 走既有
           // `wireCodecFor(protocol)`，行为逐字不变。
-          const body = bodyForProtocol(item.endpoint.provider, item.endpoint.protocol, { ...bodyReq, messages: fitted.messages, model: item.endpoint.model, max_tokens: clamped }, creds, runtime.pluginFamilyOf?.(item.endpoint.provider));
+          const body = bodyForProtocol(item.endpoint.provider, item.endpoint.protocol, { ...bodyReq, messages: fitted.messages, model: item.endpoint.model, max_tokens: clamped }, creds, pluginFamilyForOf(runtime, item.endpoint.provider, item.endpoint.protocol, item.endpoint.model));
             // 形状账观测(INV-1/2/3):只对非 chat 族打一条 debug,证明本次是
             // 「块投影直接写成 Messages」(crossed=false)还是「chat 体跨族转一次」。
             {
@@ -1025,6 +1061,15 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                   provider: creds,
                   baseURL: item.endpoint.baseUrl ?? undefined,
                   modelMap: runtime.pluginModelMapOf?.(item.endpoint.provider),
+                  // 缺口 C：URL 后缀必须按方言拼（chat→/chat/completions、
+                  // anthropic→/v1/messages、responses→/responses）。缺这一项时
+                  // createPluginFetch 默认 chat → anthropic 插件收到错路径，
+                  // 上游 404/500（phanthycode 真机踩过）。
+                  family: pluginFamilyForOf(runtime, item.endpoint.provider, item.endpoint.protocol, item.endpoint.model),
+                  // 缺口 E：非 2xx 用**这家渠道自己的**连接器分类（workbuddy
+                  // 11128/11140、sensenova 429 双码、codearts 业务码…），否则冷却/
+                  // 换档判据会静默失真。没有同名连接器 → 桥回落通用 OpenAI 分类。
+                  classifyError: pluginErrorClassifierOf(item.endpoint.provider),
                   // providerId/sessionId 给 chat.headers 钩子（phanthycode 靠它
                   // 生成上游验签必需的会话头，缺了 = 500 空响应）。直连无会话
                   // 用固定占位 —— 上游只要求非空。
@@ -1095,7 +1140,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
           // iterUpstreamChunks 放行,yield 出来的最后一个 chunk 带着 usage。
           // 以前只给 complete() 传 token 三件套,流式请求的实时日志 token 恒为 0。
           let usage: ChatCompletionChunk["usage"] = null;
-          for await (const chunk of iterUpstreamChunks(res.body, wireProtocolOf(item.endpoint.protocol), chunkMeta, item.endpoint.provider, runtime.pluginFamilyOf?.(item.endpoint.provider))) {
+          for await (const chunk of iterUpstreamChunks(res.body, wireProtocolOf(item.endpoint.protocol), chunkMeta, item.endpoint.provider, pluginFamilyForOf(runtime, item.endpoint.provider, item.endpoint.protocol, item.endpoint.model))) {
             if (chunk.usage) usage = chunk.usage;
             if (ttftMs === null) ttftMs = performance.now() - t0;
             firstChunkEmitted = true;
@@ -1602,7 +1647,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                   `(省略 ${fitted.droppedMessages} 条消息 / 截短 ${fitted.compactedToolResults} 条工具结果)`,
               );
             }
-            const body = bodyForProtocol(item.endpoint.provider, protocol, { ...bodyReq, messages: fitted.messages, model: item.endpoint.model, max_tokens: clamped }, creds, runtime.pluginFamilyOf?.(item.endpoint.provider));
+            const body = bodyForProtocol(item.endpoint.provider, protocol, { ...bodyReq, messages: fitted.messages, model: item.endpoint.model, max_tokens: clamped }, creds, pluginFamilyForOf(runtime, item.endpoint.provider, protocol, item.endpoint.model));
             // 形状账观测(同 stream() 口径;complete() 走这条)。
             {
               const shape = wireShapeOf(protocol, bodyReq.blocks !== undefined);
@@ -1643,6 +1688,10 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                   provider: creds,
                   baseURL: item.endpoint.baseUrl ?? undefined,
                   modelMap: runtime.pluginModelMapOf?.(item.endpoint.provider),
+                  // 缺口 C：URL 后缀必须按方言拼（同 stream 分支的理由）。
+                  family: pluginFamilyForOf(runtime, item.endpoint.provider, protocol, item.endpoint.model),
+                  // 缺口 E：同 stream 分支 —— 用这家渠道自己的连接器分类。
+                  classifyError: pluginErrorClassifierOf(item.endpoint.provider),
                   // providerId/sessionId 给 chat.headers 钩子（phanthycode 靠它
                   // 生成上游验签必需的会话头，缺了 = 500 空响应）。直连无会话
                   // 用固定占位 —— 上游只要求非空。
@@ -1681,7 +1730,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             // 必须先走 SSE 聚合分支，绝不能 `res.json()`（真机实测：
             // phanthycode 非流式请求报 `Unexpected token 'd', "data: {\"ch"...`）。
             // chat 族保持原样（绝大多数插件回普通 JSON）。
-            const pluginFamily = protocol === "plugin" ? runtime.pluginFamilyOf?.(item.endpoint.provider) : undefined;
+            const pluginFamily = pluginFamilyForOf(runtime, item.endpoint.provider, protocol, item.endpoint.model);
             const pluginStreamsEvenWhenAsked = protocol === "plugin" && pluginFamily !== undefined && pluginFamily !== "chat";
             if ((protocol === "openai" || protocol === "codearts" || protocol === "plugin") && !req.stream && !pluginStreamsEvenWhenAsked) {
               // OpenAI 兼容:非流式直接读 JSON。
@@ -1718,7 +1767,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               // 因此:非流式在内部聚合同一条解析路径)。
               const completionId = completionIdOf();
               const created = createdOf();
-              const chunks = iterUpstreamChunks(res.body!, wireProtocolOf(protocol), { completionId, created, model: req.model }, item.endpoint.provider, runtime.pluginFamilyOf?.(item.endpoint.provider));
+              const chunks = iterUpstreamChunks(res.body!, wireProtocolOf(protocol), { completionId, created, model: req.model }, item.endpoint.provider, pluginFamilyForOf(runtime, item.endpoint.provider, protocol, item.endpoint.model));
               data = await aggregateCompletion(chunks, { model: req.model, completionId, created });
             }
             // 🧮 **按上游口径校准估算**(2026-11-26):同 stream() 口径。
@@ -1972,7 +2021,6 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
 
 
 /* ── 上游 SSE 解析(按协议) ─────────────────────────────────────────────── */
-
 
 
 

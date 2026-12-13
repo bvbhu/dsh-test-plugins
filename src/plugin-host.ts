@@ -32,10 +32,9 @@ import type { AsOneDatabase } from "@as-one/core/src/db/database.js";
 import {
   resolveHooks,
   type PluginBridgeHooks,
-  type PluginFamily,
   type PluginModelMap,
 } from "@as-one/core/src/connectors/plugin-bridge.js";
-import { familyOfNpm } from "@as-one/core/src/plugin-protocol/normalize.js";
+import { descriptorOf } from "@as-one/core/src/plugin-protocol/normalize.js";
 import type { WireFamily } from "@as-one/core/src/wire/index.js";
 import { BunPluginHost, findBunExecutable } from "./plugin-bun-host.js";
 // 插件出口代理（2026-12-13）：注入到插件工厂的 options.fetch（见 withProxyFetchOptions）。
@@ -45,39 +44,20 @@ import { pluginProxyFetch } from "./plugin-proxy.js";
 export const PLUGIN_PROVIDERS_KEY = "plugin.providers";
 
 /**
- * 调插件的 `config` 钩子，取出该 provider 声明的 npm 包名（2026-12-13）。
+ * 调插件 `config` 钩子，取回 `cfg.provider[provider]` 这个对象（2026-12-13）。
  *
- * magpie 的插件用 `config(cfg)` **原地改**一个配置对象来声明供应商，
- * `cfg.provider[id].npm` 就是「这个供应商说哪种线协议」的唯一真源
- * （`@ai-sdk/openai-compatible` = chat / `@ai-sdk/openai` = responses /
- * `@ai-sdk/anthropic` = messages；magpie 没有 api_style 字段）。
+ * 为什么要返回整个对象而不是只回 npm：缺口 B 要求**按模型**覆盖方言 ——
+ * workbuddy 插件把 Claude 系列的 npm 写在 `models[<id>].provider.npm`
+ * （`index.mjs:5617-5619`），只取 provider 级 npm 会把两种方言混为一谈。
+ * 收窄交给 core/plugin-protocol/normalize.ts 的 `descriptorOf`，宿主只负责
+ * 把插件写出来的原始对象拿回来。
  *
- * 返回值语义：
- * - `string`：拿到的包名；
- * - `null`：插件没有 config 钩子、没给 npm、或钩子抛错 —— 调用方按「推不出」
- *   处理（退回 chat），**不要**编一个默认值。
- *
- * ⚠️ 每次现调（不缓存）：config 钩子是纯同步赋值、开销可忽略；缓存反而会在
- * 插件热重载后留下脏值。抛错一律吞掉 —— 方言推导失败不该让渠道彻底不可用。
+ * 返回 `null` = 没有 config 钩子 / 没写这个 provider / 钩子抛错。
  */
-/**
- * 调插件的 `config` 钩子，取出该 provider 声明的 npm 包名（2026-12-13）。
- *
- * ⚠️ **必须 await**（2026-12-13 修）：magpie 的 config 钩子**允许是 async**
- * （phanthycode `index.mjs:194` 就是 `config: async (cfg) => {...}`）—— 同步
- * 调用拿到 Promise 时 `cfg.provider` 还是空的，方言推导永远落空。旧实现同步
- * 调用，phanthycode 因此被打成 chat 族、请求发去 /chat/completions → 上游 500。
- *
- * 返回值语义：
- * - `string`：拿到的包名；
- * - `null`：插件没有 config 钩子、没给 npm、或钩子抛错 —— 调用方按「推不出」
- *   处理（退回 chat），**不要**编一个默认值。
- *
- * 因为是 async，调用点只能在加载期（loadOne/reload 的 async 上下文）跑一次
- * 并缓存进 LoadedPlugin；同步的 `familyOf()` 读缓存 —— UpstreamRuntime 的
- * 钩子签名是同步的，不能现调 async config。
- */
-async function providerNpmOf(hooks: PluginBridgeHooks, provider: string): Promise<string | null> {
+async function providerConfigOf(
+  hooks: PluginBridgeHooks,
+  provider: string,
+): Promise<Record<string, unknown> | null> {
   const config = (hooks as { config?: unknown }).config;
   if (typeof config !== "function") return null;
   try {
@@ -90,9 +70,7 @@ async function providerNpmOf(hooks: PluginBridgeHooks, provider: string): Promis
     const providers = cfg.provider;
     if (!providers || typeof providers !== "object") return null;
     const one = (providers as Record<string, unknown>)[provider];
-    if (!one || typeof one !== "object") return null;
-    const npm = (one as Record<string, unknown>).npm;
-    return typeof npm === "string" && npm.trim() !== "" ? npm : null;
+    return one && typeof one === "object" ? (one as Record<string, unknown>) : null;
   } catch {
     return null;
   }
@@ -145,6 +123,18 @@ export interface PluginHost {
    * 走既有路径（chat）。**绝不猜**：猜错方言会让整条渠道 400。
    */
   familyOf(provider: string): WireFamily | undefined;
+  /**
+   * 该 provider 的**逐模型**线族（2026-12-13，缺口 B）。
+   *
+   * 为什么要单独一根：workbuddy 插件把 Claude 系列挂 Anthropic Messages、
+   * 其余模型走 chat，并在 `config.provider[id].models[<model>].provider.npm`
+   * 逐模型声明（插件 `index.mjs:5617-5619`）。只按 provider 选方言会让 Claude
+   * 模型被发去 `/chat/completions`（上游 500）。
+   *
+   * 返回 `undefined` = 该模型没有覆盖 → 调用方回落到 {@link familyOf}。
+   * **绝不猜**：插件没声明的模型不进这张表。
+   */
+  familyOfModel(provider: string, model: string): WireFamily | undefined;
   /** 重新读 setting 并加载插件（面板保存配置后调用；不重启网关）。 */
   refresh(): Promise<void>;
   /**
@@ -162,17 +152,22 @@ interface LoadedPlugin {
   bunHost?: BunPluginHost;
   /**
    * 加载期算好的线族（2026-12-13）：async config 钩子只能在 async 上下文跑
-   * （见 providerNpmOf 的注释），UpstreamRuntime 的 familyOf 是同步签名 ——
+   * （见 providerConfigOf 的注释），UpstreamRuntime 的 familyOf 是同步签名 ——
    * 所以加载时算一次缓存在这，同步读。`undefined` = 手动兜底也没有、
    * npm 推不出 → 调用方按 chat 走。
    */
   family?: WireFamily;
+  /**
+   * 加载期算好的**逐模型**线族（缺口 B）：`models[<id>]` 覆盖，未声明的模型
+   * 不在表里。同步读（同 family 的理由：async config 只能加载期跑）。
+   */
+  modelFamilies?: Record<string, WireFamily>;
 }
 
 /**
  * 加载期算线族 → 装进 LoadedPlugin 的字段（2026-12-13）。
  *
- * 为什么放加载期：config 钩子可能是 async（见 providerNpmOf），只能在 async
+ * 为什么放加载期：config 钩子可能是 async（见 providerConfigOf），只能在 async
  * 上下文跑；`familyOf()` 是同步签名（UpstreamRuntime 钩子），读这里的缓存。
  * 推不出（没 config 钩子 / 没写 npm / npm 认不出）→ 不带 family 字段，
  * `familyOf` 返回 undefined → 网关按 chat 走（与改动前行为一致）。
@@ -180,11 +175,17 @@ interface LoadedPlugin {
 async function familyEntryOf(
   provider: string,
   hooks: PluginBridgeHooks,
-): Promise<{ family?: WireFamily }> {
-  const npm = await providerNpmOf(hooks, provider);
-  if (npm === null) return {};
-  const family: PluginFamily | null = familyOfNpm(npm);
-  return family === null ? {} : { family };
+): Promise<{ family?: WireFamily; modelFamilies?: Record<string, WireFamily> }> {
+  const cfg = await providerConfigOf(hooks, provider);
+  if (cfg === null) return {};
+  // 收窄交给 core：npm → 线族、逐模型覆盖、未知一律不进表（不猜）。
+  const descriptor = descriptorOf(provider, cfg);
+  const out: { family?: WireFamily; modelFamilies?: Record<string, WireFamily> } = {};
+  if (descriptor.family !== null) out.family = descriptor.family;
+  if (Object.keys(descriptor.modelFamilies).length > 0) {
+    out.modelFamilies = { ...descriptor.modelFamilies };
+  }
+  return out;
 }
 
 /** 从 setting 表读配置；坏 JSON / 空值 → 空对象（插件特性默认关闭）。 */
@@ -441,9 +442,18 @@ export async function createPluginHost(
       // ① 手动兜底优先：插件没写 npm、或 npm 认不出时由配置指定方言。
       const explicit = one.config.family;
       if (explicit !== undefined) return explicit;
-      // ② 正路：加载期由 async config 钩子算好缓存的线族（providerNpmOf）。
+      // ② 正路：加载期由 async config 钩子算好缓存的线族（providerConfigOf）。
       //    这是 magpie 唯一声明方言的地方（无 api_style 字段），见设计文档 §2.2。
       return one.family;
+    },
+    familyOfModel: (provider, model): WireFamily | undefined => {
+      const one = loaded.get(provider);
+      if (!one) return undefined;
+      // 手动 provider 级 family 是「这条渠道就是这种方言」的强断言，覆盖逐模型表
+      // （否则用户填了 family=anthropic 却仍被某模型的 chat 覆盖，行为不可预期）。
+      if (one.config.family !== undefined) return undefined;
+      const hit = one.modelFamilies?.[model];
+      return hit;
     },
     accountOf: (provider, secret) => {
       const config = configs.get(provider);

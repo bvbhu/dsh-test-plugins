@@ -51,6 +51,7 @@ describe("descriptorOf", () => {
       family: "chat",
       models: ["model-a", "model-b"],
       passthrough: false,
+      modelFamilies: {},
     });
   });
 
@@ -58,6 +59,8 @@ describe("descriptorOf", () => {
     const d = descriptorOf("marvis", { npm: "@ai-sdk/anthropic", models: ["m1", "m2"] });
     expect(d.family).toBe("anthropic");
     expect(d.models).toEqual(["m1", "m2"]);
+    // 字符串数组没有逐模型元数据 → 逐模型表为空（调用方用 provider 级方言）。
+    expect(d.modelFamilies).toEqual({});
   });
 
   it("缺字段/坏类型不抛错：npm 与 family 为 null，models 为空，passthrough 严格 true", () => {
@@ -67,6 +70,7 @@ describe("descriptorOf", () => {
       family: null,
       models: [],
       passthrough: false,
+      modelFamilies: {},
     });
     expect(descriptorOf("bad", { npm: 123, models: "not-an-object", passthrough: "true" })).toEqual({
       id: "bad",
@@ -74,6 +78,7 @@ describe("descriptorOf", () => {
       family: null,
       models: [],
       passthrough: false,
+      modelFamilies: {},
     });
     expect(descriptorOf("null", null).npm).toBeNull();
     expect(descriptorOf("arr", []).models).toEqual([]);
@@ -84,6 +89,32 @@ describe("descriptorOf", () => {
     expect(d.npm).toBe("@ai-sdk/custom");
     expect(d.family).toBeNull();
     expect(d.passthrough).toBe(true);
+  });
+
+  it("逐模型方言：workbuddy 的 Claude 模型走 anthropic，其余不覆盖（缺口 B）", () => {
+    // 形状取自 workbuddy 插件 index.mjs:5611-5621 —— 模型级 npm 写在
+    // `models[<id>].provider.npm`（OpenCode/magpie 的读法），不是 models[<id>].npm。
+    const d = descriptorOf("workbuddy", {
+      npm: "@ai-sdk/openai-compatible",
+      models: {
+        "claude-opus-5.5": { provider: { npm: "@ai-sdk/anthropic", api: "https://x/v1" } },
+        "glm-5.3": {},
+        "gpt-5.5": { provider: { npm: "@ai-sdk/openai-compatible" } },
+        // 认不出的 npm 不进表：不猜方言。
+        "odd-model": { provider: { npm: "@ai-sdk/custom" } },
+        // 顶层 npm 也收（少数插件这么写）。
+        "deepseek-v4": { npm: "@ai-sdk/anthropic" },
+      },
+    });
+    expect(d.family).toBe("chat");
+    expect(d.modelFamilies).toEqual({
+      "claude-opus-5.5": "anthropic",
+      "gpt-5.5": "chat",
+      "deepseek-v4": "anthropic",
+    });
+    // 没有覆盖的模型必须**不在表里**（调用方回落 provider 级），不是给个默认值。
+    expect(d.modelFamilies["glm-5.3"]).toBeUndefined();
+    expect(d.modelFamilies["odd-model"]).toBeUndefined();
   });
 });
 

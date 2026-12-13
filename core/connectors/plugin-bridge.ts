@@ -117,6 +117,14 @@ export interface PluginUpstreamDeps {
    * 固定占位（上游只要求非空，见 chatHeadersOf 注释）。
    */
   sessionId?: string;
+  /**
+   * 错误分类器（缺口 E，2026-12-13）：provider 级连接器分类，缺省走通用
+   * `classify_openai_error`。装配层用 `getConnector(provider)` 包一层传进来。
+   *
+   * 为什么在这里而不是网关：非 2xx 的分类发生在 `createPluginFetch` 内部
+   * （它才是拿到 Response 的那一层），网关只看得到已经分类好的错误。
+   */
+  classifyError?: PluginErrorClassifier;
 }
 
 /**
@@ -282,12 +290,106 @@ export function pluginChatUrl(base: string): string {
   return pluginUrlOf(base, "chat");
 }
 
-/** 错误响应 → UpstreamError（带上游原文，供网关逐字透传）。 */
-async function errorOf(response: Response): Promise<UpstreamError> {
+/**
+ * 非 2xx → UpstreamError：**先问 provider 级分类器，再回落通用分类**（缺口 E）。
+ *
+ * 为什么分类器失败要回落而不是抛：分类只是「判据」，上游原文才是客户端该看到的
+ * 东西（用户 m36329）。分类器写坏了不该让整条渠道 500。
+ */
+async function errorOfWith(
+  response: Response,
+  classifier: PluginErrorClassifier | undefined,
+): Promise<UpstreamError> {
   const text = await response.text().catch(() => "");
   const headers = Object.fromEntries(response.headers.entries());
+  const classified = classifyWith(text, response.status, headers, classifier);
+  if (classified !== null) return classified;
   return classify_openai_error(response.status, text, headers);
 }
+
+/** 调一次注入的分类器；没给或抛错 → `null`（调用方回落通用分类）。 */
+function classifyWith(
+  text: string,
+  status: number,
+  headers: Record<string, string>,
+  classifier: PluginErrorClassifier | undefined,
+): UpstreamError | null {
+  if (!classifier) return null;
+  let body: unknown = text;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    /* 保持原始文本：非 JSON 错误体（网关 HTML/纯文本）分类器也要能看 */
+  }
+  try {
+    return classifier(status, body, headers);
+  } catch {
+    /* 分类器抛错 → 回落通用分类，不让分类本身成为故障源 */
+    return null;
+  }
+}
+
+/**
+ * 2xx 但 body 其实是**拒绝** → UpstreamError（缺口 E 的 200+code 分支）。
+ *
+ * 为什么必须做：workbuddy 的 11128/11140 常以 `HTTP 200 + body.code` 返回
+ * （参考实现 `openai-compat.ts:347-368`「HTTP 200 + 非零 code = 拒绝」）。
+ * 旧路径对 200 一律当成功交给下游 → body 没有 choices → 聚合出空 completion →
+ * 最终报「上游 200 但未返回任何内容(502)」：**auth 语义丢失**，冷却/熔断判据
+ * 全部失真，而且看不出错（这正是缺口 E 要消灭的静默劣化）。
+ *
+ * ⚠️ 触发条件**必须窄**（否则会把正常答复误判成错误）：
+ *   - 只在给了 provider 分类器时判定（没有分类器就没有「这家渠道的拒绝语义」，
+ *     不能拿通用分类去猜 200 是错误 —— 正常 200 也可能带 code 字段）；
+ *   - body 里**没有** choices/completion 这类成功载荷；
+ *   - 且带 `code` 或 `error` 键（与 `completionOf` 的判据对齐）。
+ * 三条同时成立才抛；分类器抛错或判成非错误时原样放行。
+ *
+ * 返回 `null` = 这是正常 2xx，调用方照常返回 Response。
+ */
+function refusalOfBody(
+  text: string,
+  status: number,
+  headers: Record<string, string>,
+  classifier: PluginErrorClassifier | undefined,
+): UpstreamError | null {
+  if (!classifier) return null;
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return null; // 非 JSON 的 2xx 体：不猜，交给下游照常处理
+  }
+  if (!body || typeof body !== "object") return null;
+  const o = body as Record<string, unknown>;
+  // 成功载荷在场 → 绝不是拒绝（窄判据的第 2 条）。
+  if (Array.isArray(o["choices"]) || o["completion"] !== undefined) return null;
+  // 拒绝标记（窄判据的第 3 条）：与 completionOf / isErrorPayload 的判据一致。
+  const codeRaw = o["code"];
+  const hasCode = typeof codeRaw === "number" || (typeof codeRaw === "string" && codeRaw.trim() !== "");
+  if (!hasCode && !("error" in o)) return null;
+  return classifyWith(text, status, headers, classifier);
+}
+
+/**
+ * 错误分类器：缺口 E（2026-12-13 用户定案「补桥所有缺口」）。
+ *
+ * 为什么需要外部注入：`classify_openai_error` 只认 OpenAI 通用形状，而
+ * as-one 的换档/冷却强依赖各家专属码 —— workbuddy 11128/11140/6004+resetAt、
+ * sensenova 429 双码、codearts 业务码、qoder 10605。插件渠道如果不按自己的
+ * 连接器分类，行为会**静默劣化**（不报错，只是冷却/换档判据失真），最难排查。
+ *
+ * 采用任务书 §缺口 E 指定的「保留错误分类连接器」做法：插件只负责签名 + 方言，
+ * as-one 侧继续用 `getConnector` 注册表里的连接器分类 —— 不新造机制。
+ *
+ * 签名收窄成「拿到状态码 + 原始体 + 响应头 → 网关 UpstreamError」，让 core 不必
+ * 依赖 AuthConnector 类型（分类器由宿主层用连接器包一层传进来）。
+ */
+export type PluginErrorClassifier = (
+  status: number,
+  body: unknown,
+  headers: Record<string, string>,
+) => UpstreamError;
 
 function headersOf(response: Response): Record<string, string> {
   return Object.fromEntries(response.headers.entries());
@@ -643,7 +745,16 @@ export function createPluginFetch(deps: PluginUpstreamDeps): PluginFetch {
       body: JSON.stringify(payload),
       ...(init?.signal ? { signal: init.signal } : {}),
     });
-    if (!response.ok) throw await errorOf(response);
+    if (!response.ok) throw await errorOfWith(response, deps.classifyError);
+    // ⚠️ 200 + body.code 的拒绝形态（缺口 E）：只在**非流式**响应上判 ——
+    // 流式体是一次性的 SSE 流，读掉它就毁了后续解析（见 refusalOfBody 注释）。
+    // 流式路径的等价判据在下游 `completionOf` / 流内 error 帧里。
+    const isStreamResponse = (response.headers.get("content-type") ?? "").includes("text/event-stream");
+    if (!isStreamResponse && deps.classifyError) {
+      const text = await response.clone().text().catch(() => "");
+      const refusal = refusalOfBody(text, response.status, headersOf(response), deps.classifyError);
+      if (refusal !== null) throw refusal;
+    }
     return response;
   };
 }

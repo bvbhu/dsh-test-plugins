@@ -1011,6 +1011,10 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
     // 插件线族（2026-12-13 用户定案「接大量渠道」）：让 anthropic/responses 方言的
     // 插件也能走对 body/URL/流解析。非插件 provider 返回 undefined → 既有路径。
     pluginFamilyOf: (provider) => pluginHost.familyOf(provider),
+    // 逐模型方言（2026-12-13 缺口 B）：workbuddy 插件把 Claude 系列挂 Anthropic
+    // Messages、其余模型走 chat，并在 models[<id>].provider.npm 逐模型声明。
+    // 只按 provider 选 → Claude 模型被发去 /chat/completions（上游 500）。
+    pluginModelFamilyOf: (provider, model) => pluginHost.familyOfModel(provider, model),
     routes: () => rerouteSettingsFrom((key) => settingOf(db, key)),
     // 逻辑模型级输出上限(成员链最小值)—— `max_tokens` 钳制要用。
     // 唯一真源 = db(不读 registry:面板删掉的模型不该还参与钳制)。

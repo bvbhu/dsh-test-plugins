@@ -60,6 +60,19 @@ export interface PluginProviderDescriptor {
   models: readonly string[];
   /** passthrough:true 时把网关 stitch 好的字节原样交插件 fetch。 */
   passthrough: boolean;
+  /**
+   * **模型级**方言覆盖（2026-12-13，缺口 B）。
+   *
+   * 为什么需要：workbuddy 插件把 Claude 系列挂在 Anthropic Messages 端点、
+   * 其余模型仍走 chat（`nativeOf()`，插件 `index.mjs:208-210`），并在
+   * `config.provider[id].models[<model>].provider.npm` 里逐模型声明
+   * （`index.mjs:5617-5619`）。只按 provider 选方言会把这两种模型混为一谈：
+   * Claude 模型被发去 `/chat/completions` 直接 500。
+   *
+   * 收窄规则与 provider 级一致：只保留能映射成已知线族的项，未知 npm 不进表
+   * （调用方回落到 provider 级/chat），绝不猜。
+   */
+  modelFamilies: Readonly<Record<string, PluginFamily>>;
 }
 
 /**
@@ -88,6 +101,31 @@ function modelIdsOf(raw: unknown): readonly string[] {
 }
 
 /**
+ * 逐模型方言表：`config.provider[id].models[<id>].provider.npm`（缺口 B）。
+ *
+ * 为什么是 `models[m].provider.npm` 而不是 `models[m].npm`：workbuddy 插件
+ * 明确按 OpenCode/magpie 的读法写在 `provider` 子对象里（`index.mjs:5617-5619`
+ * 的注释「OpenCode (and magpie's host) read a config model's package and URL
+ * from provider: { npm, api }, not api」）。两种写法都收，优先 `provider.npm`。
+ *
+ * 收窄：只保留能映射成已知线族的模型；认不出的 npm 不进表 —— 让调用方回落到
+ * provider 级/chat，而不是塞一个「猜出来的方言」进去。
+ */
+function modelFamiliesOf(raw: unknown): Readonly<Record<string, PluginFamily>> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, PluginFamily> = {};
+  for (const [modelId, meta] of Object.entries(raw as Record<string, unknown>)) {
+    if (!modelId.trim()) continue;
+    const nested = fieldOf(fieldOf(meta, "provider"), "npm");
+    const direct = fieldOf(meta, "npm");
+    const npm = typeof nested === "string" ? nested : typeof direct === "string" ? direct : undefined;
+    const family = familyOfNpm(npm);
+    if (family !== null) out[modelId] = family;
+  }
+  return out;
+}
+
+/**
  * 把 config hook 执行后的 provider descriptor 收窄成 as-one 可用形状。
  *
  * cfgProvider 是 `cfg.provider[id]`（host.js:1871-1893），可能是任意插件写的
@@ -95,6 +133,7 @@ function modelIdsOf(raw: unknown): readonly string[] {
  *   - id 由调用方传入（config 对象里没有 id），空 id 也照实保留（调用方负责校验）；
  *   - npm 只在是字符串时保留，未知包名由 familyOfNpm 给 null；
  *   - models 支持静态对象表与字符串数组（§0.4）；
+ *   - modelFamilies 逐模型覆盖（缺口 B：workbuddy 的 Claude 模型走 Messages）；
  *   - passthrough 只有严格 true 才算，避免把 "true"/1 误当开关。
  */
 export function descriptorOf(id: string, cfgProvider: unknown): PluginProviderDescriptor {
@@ -106,6 +145,7 @@ export function descriptorOf(id: string, cfgProvider: unknown): PluginProviderDe
     family: familyOfNpm(npm ?? undefined),
     models: modelIdsOf(fieldOf(cfgProvider, "models")),
     passthrough: fieldOf(cfgProvider, "passthrough") === true,
+    modelFamilies: modelFamiliesOf(fieldOf(cfgProvider, "models")),
   };
 }
 
