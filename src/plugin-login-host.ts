@@ -92,7 +92,11 @@ export interface PluginLoginHostDeps {
 // ===========================================================================
 
 const AUTHORIZE_TIMEOUT_MS = 120_000;
-const CALLBACK_TIMEOUT_MS = 180_000;
+// 2026-12-13 从 180s 提到 600s：oauth 型 callback 要等用户在浏览器完成授权
+// （phanthycode 实测：用户找到窗口→登录→点授权常超 3 分钟，180s 白白作废
+//  一次 code）。面板把 URL 交给用户后（pluginLogin 立即返回），600s 给慢网络
+//  与二次登录留余量。
+const CALLBACK_TIMEOUT_MS = 600_000;
 const MODELS_TIMEOUT_MS = 30_000;
 const AUTH_METHODS_TIMEOUT_MS = 10_000;
 
@@ -475,24 +479,50 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
         }
       }
       if (session.state === "polling") {
-        // oauth+auto：宿主**立刻**调 callback（无需用户填 code，magpie
-        // host.js:3547；期间面板展示 instructions）。
+        // oauth+auto：**立即把 URL 交给面板，callback 后台等**（2026-12-13 改）。
+        //
+        // 旧实现整个流程在一个 HTTP 请求内阻塞：pluginLogin 挂 180s（超时或成功）
+        // 才返回 —— 期间用户**拿不到 URL**，只能干等插件自己弹的窗口；窗口没
+        // 注意到就是 180s 白等（phanthycode 两次实测）。magpie 语义是 authorize
+        // 返回后面板展示 url+instructions，用户可以自己开浏览器（已登录的域
+        // 直接是授权确认页，秒完成）。
+        //
+        // 所以这里：① 立刻返回会话视图（state 仍为 polling，带 url）；②
+        // callback 在后台跑（成功落库 / 失败写会话），用户稍后用
+        // pluginModels / 下次登录验证结果。会话保留到 callback 终态，重复
+        // 发起会产生新会话 —— 与 magpie「同一时刻一个待处理登录」一致。
         if (!record.callbackFn) {
           session.state = "failed";
           session.error = "插件 method:auto 但 authorize 没有返回 callback";
           return settle(record);
         }
-        const outcome = await callPlugin(
-          "callback",
-          (signal) => record.callbackFn!(undefined, { signal }),
-          record.controller.signal,
-          t.callbackMs,
-        );
-        if (!outcome.ok) {
-          applyCallbackResult(session, { type: "failed", error: outcome.error });
-        } else {
-          applyCallbackResult(session, outcome.value);
-        }
+        const callbackFn = record.callbackFn;
+        const controller = record.controller;
+        const timeoutMs = t.callbackMs;
+        // fire-and-forget：错误只写会话，绝不向上抛（没人接）。
+        void (async () => {
+          try {
+            const outcome = await callPlugin(
+              "callback",
+              (signal) => callbackFn(undefined, { signal }),
+              controller.signal,
+              timeoutMs,
+            );
+            if (!outcome.ok) {
+              applyCallbackResult(session, { type: "failed", error: outcome.error });
+            } else {
+              applyCallbackResult(session, outcome.value);
+            }
+            await finishSuccess(record);
+          } catch (err) {
+            session.state = "failed";
+            session.error = err instanceof Error ? err.message : String(err);
+          } finally {
+            sessions.delete(session.id);
+          }
+        })();
+        // 立刻把带 URL 的视图交给调用方（不等 callback）。
+        return { ok: true, session: loginSessionView(session) };
       }
       await finishSuccess(record);
       return settle(record);

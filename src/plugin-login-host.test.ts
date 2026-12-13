@@ -216,12 +216,20 @@ describe("createPluginLoginHost（假插件钩子，零网络）", () => {
     expect(f.secretPresence.get("demo/demo")).toBe(true);
   });
 
-  it("oauth+auto：authorize 返回后宿主立刻调 callback（无需用户填 code）", async () => {
+  it("oauth+auto：立即返回带 URL 的会话，callback 后台完成落库（2026-12-13 改）", async () => {
     const f = makeFixture();
     const res = await f.host.pluginLogin("demo", 2, {});
     expect(res.ok).toBe(true);
-    expect(res.session?.state).toBe("success");
-    expect(res.session?.needsCode).toBe(false);
+    // 新语义：authorize 返回后**立即**把 URL 交给调用方（不等 callback ——
+    // phanthycode 实测用户拿不到 URL 只能干等超时）。state 停在 polling。
+    expect(res.session?.state).toBe("polling");
+    expect(res.session?.url).toContain("auth.example.com/auto");
+    // callback 在后台跑：等一小会儿后凭据应已落库。
+    for (let i = 0; i < 100; i += 1) {
+      const rows = await f.vault.list("demo");
+      if (rows.length > 0) break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
     const row = await f.vault.get("demo", "demo");
     expect(row?.secret).toBe("auto-access");
   });
