@@ -50,7 +50,7 @@ export interface AsOneBotFrame {
   segments: unknown[];
   /** 群消息是否 @ 了机器人。 */
   atBot: boolean;
-  /** OneBot 原始帧（下游需要细节时自取）。 */
+  /** QQ 官方网关下行的原始 payload（下游需要细节时自取）。 */
   raw: unknown;
   /**
    * 消息来源机器人（用户 2026-12-01 定案，双机器人并存）：
@@ -63,24 +63,21 @@ export interface AsOneBotFrame {
    * 入站附件（用户 2026-12-01 定案，官方机器人能力拓展）：
    * 官方 attachments[] 的投影（url / contentType / filename）；**只透传 URL 不自动下载**
    * —— 腾讯 CDN 链接是临时的，落盘会过期失效且可能很大，由下游按需自取。
-   * 旧通道（OneBot 等）不产生该字段。
+   * SnowLuma/OneBot 时代的旧通道不产生该字段（那条通道 2026-12-01 已整体移除）。
    */
   attachments?: Array<{ url: string; contentType?: string; filename?: string; kind?: string }>;
-  /** 该入站消息的官方消息 id（能力拓展：发送/撤回记账用；旧通道省略）。 */
+  /** 该入站消息的官方消息 id（能力拓展：发送/撤回记账用；SnowLuma 时代旧通道省略）。 */
   messageId?: string;
+
   /**
-   * 引用回复的被引用消息 id（OneBot reply 段 data.id；没有引用回复时省略）。
-   * bot-channel 行在 emit 前用它经 OneBot get_message 拉取被引用文本。
-   */
-  replyTo?: string;
-  /**
-   * 被引用消息的纯文本（经 OneBot get_message 拉取并解析；拉不到/非文本时省略）。
+   * 被引用消息的纯文本（**从入站 payload 的引用条目里解析**，官方没有单独的查询接口；
+   * 引用了但读不到正文时为空串 —— 与「根本没引用」区分开）。
    * 下游 incomingText() 用它拼「引用 …」上下文，让会话知道用户在回复哪条消息。
    */
   quotedText?: string;
-  /** 被引用消息的发送者 QQ（拉取成功才有）。 */
+  /** 被引用消息的发送者 openid（官方 payload 里带 author 才填，取不到留空）。 */
   quotedUserId?: string;
-  /** 被引用消息所在群号（私聊引用时为 undefined）。 */
+  /** 被引用消息所在群 openid（官方暂不下发群引用上下文，恒为 undefined；保留字段形状）。 */
   quotedGroupId?: string;
   /**
    * 自定义菜单 switch 回传（task-102 G 项，用户 m25000 定案）：本次消息是用户在
@@ -109,7 +106,7 @@ export interface AsOneBotFrame {
   noticeSessionId?: string;
 }
 
-/** 一条聊天记录消息（OneBot 历史消息规范化结果；移植自旧桥 lib/history.js）。 */
+/** 一条聊天记录消息（历史消息规范化结果；QQ 官方无历史消息接口 → 目前没有实现产出）。 */
 export interface AsOneHistoryMessage {
   /** 发送者 QQ（字符串，与 BotTarget 同口径；系统消息可能为空）。 */
   userId: string;
@@ -121,33 +118,33 @@ export interface AsOneHistoryMessage {
   text: string;
 }
 
-/** bot-channel 行 provide 的服务：SnowLuma OneBot v11 正向 WS 通道。 */
+/** bot-channel 行 provide 的服务：QQ 官方机器人通道（网关 wss://api.sgroup.qq.com/websocket + REST /v2/*）。 */
 export interface AsOneBotChannelService {
   /**
-   * 单向发送（OneBot send_private_msg / send_group_msg）。
+   * 单向发送（官方 `POST /v2/{users|groups}/{openid}/messages`）。
    * 连接不可用时 warn 一次后 resolve —— 不做故障降级、不做状态机。
    * opts.replyTo 控制被动回复（带 msg_id），详见 BotSendOptions。
    */
   send(target: BotTarget, text: string, opts?: BotSendOptions): Promise<void>;
-  /** { connected: WS 是否 OPEN, qq: 最近一次帧里的 self_id（未知为 null） }。 */
+  /** { connected: 网关 WS 是否 OPEN, qq: 官方就绪帧里的机器人 id（未知为 null） }。 */
   status(): { connected: boolean; qq: string | null };
   /**
-   * 读取目标聊天最近的消息（OneBot get_group_msg_history / get_friend_msg_history，只读）。
-   * 连接不可用时 reject（调用方自行降级为提示文案，不抛未处理异常）。
+   * 读取目标聊天最近的消息 —— **官方不提供历史消息接口**，实现直接 reject
+   * （调用方自行降级为提示文案，不抛未处理异常）。
    * limit 1–100，默认 20；返回按时间升序的规范化消息。
    */
   recentHistory(target: BotTarget, limit?: number): Promise<AsOneHistoryMessage[]>;
 
   /**
-   * SL 好友/群列表（用户 m08493 定案：为前端面板提供数据）。
-   * 调 OneBot get_friend_list / get_group_list；连接不可用时 reject（与 recentHistory 同语义）。
+   * 好友/群列表（用户 m08493 定案：为前端面板提供数据）。
+   * 好友/群列表用**本地见过缓存**（官方既不给昵称/群名，也没有全量列表接口）；
    * 字段名前后端契约：好友 {id,name,remark,nickname}；群 {id,name,remark,groupName}
-   * （name = group_remark || group_name 显示名；remark = group_remark；groupName = group_name）。
+   * （当前实现全部取本地见过缓存，name/remark/groupName 与 id 同值）。
    */
   listBotTargets(): Promise<BotTargetsResult>;
 
   // ---- 能力拓展（用户 2026-12-01 定案，docs/qqbot-capabilities-impl-task.md）----
-  // 全部可选：旧通道实现不提供时下游降级（不抛、不改既有语义）。
+  // SnowLuma 时代的旧通道实现不提供时下游降级（不抛、不改既有语义）。
   /** 群成员列表（官方 /v2/groups/{id}/members）；无权限/失败 → null + 调用方 warn。 */
   listGroupMembers?(groupId: string): Promise<Array<{ id: string; name?: string }> | null>;
   /** 发图片（PNG 等字节）：上传 file_info 后 msg_type=7。 */
@@ -190,23 +187,25 @@ export interface AsOneBotChannelService {
   syncBotMenu?(): Promise<{ status: "updated" | "unchanged" | "failed"; items: number; error?: string }>;
 }
 
-/** SL 好友（OneBot get_friend_list 规范化）。 */
+/** 好友条目（本地见过缓存规范化：id = openid，昵称未取到时与 id 同值）。 */
 export interface BotTargetFriend {
   id: string;
-  /** remark || nickname（备注优先）。 */
+  /** 显示名（当前实现与 id 同值）。 */
   name: string;
+  /** 备注（当前实现为空串）。 */
   remark: string;
+  /** 昵称（当前实现与 id 同值）。 */
   nickname: string;
 }
 
-/** SL 群（OneBot get_group_list 规范化；lead 契约修正：不用重复 name 字段）。 */
+/** 群条目（本地见过缓存规范化：id = group_openid；name/remark/groupName 同值）。 */
 export interface BotTargetGroup {
   id: string;
-  /** group_remark || group_name（显示名）。 */
+  /** 显示名（当前实现与 id 同值）。 */
   name: string;
-  /** group_remark（群备注，可能为空串）。 */
+  /** 群备注（当前实现为空串）。 */
   remark: string;
-  /** group_name（原始群名）。 */
+  /** 原始群名（当前实现与 id 同值）。 */
   groupName: string;
 }
 

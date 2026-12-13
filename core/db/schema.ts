@@ -151,7 +151,7 @@ INSERT OR IGNORE INTO setting (k, v) VALUES ('version', '4');
 --   - bot.mhy.yunzai.{dir,port,autoStart,heartbeatMs,status}
 --   - bot.mhy.signin.{enabled,time,ownerQQ,ltuids}
 --   - bot.notify.targets / bot.owner.* / bot.persona.*
--- 已退役（键可能残留，代码不再读；2026-12-05 用户定案「残留无害」）:
+-- 已退役（2026-12-13 用户定案「清理死键」：库里的残留行已删、代码也不再读）:
 --   - bot.channel.snowLuma.*（SnowLuma 通道已整体移除，用户 m11099/m11110）
 --   - bot.menu.fingerprint（菜单写入已移除，as-one 只读菜单）
 -- 形状与 setting 表完全一致(k TEXT PRIMARY KEY, v TEXT),repo 同形。
