@@ -1699,7 +1699,14 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             }
 
             let data: ChatCompletion;
-            if ((protocol === "openai" || protocol === "codearts" || protocol === "plugin") && !req.stream) {
+            // 插件线族（2026-12-13）：anthropic/responses 族的插件**恒流式**
+            // （wire 层定案，见 core/wire），即使 req.stream=false 上游也回 SSE ——
+            // 必须先走 SSE 聚合分支，绝不能 `res.json()`（真机实测：
+            // phanthycode 非流式请求报 `Unexpected token 'd', "data: {\"ch"...`）。
+            // chat 族保持原样（绝大多数插件回普通 JSON）。
+            const pluginFamily = protocol === "plugin" ? runtime.pluginFamilyOf?.(item.endpoint.provider) : undefined;
+            const pluginStreamsEvenWhenAsked = protocol === "plugin" && pluginFamily !== undefined && pluginFamily !== "chat";
+            if ((protocol === "openai" || protocol === "codearts" || protocol === "plugin") && !req.stream && !pluginStreamsEvenWhenAsked) {
               // OpenAI 兼容:非流式直接读 JSON。
               // ⚠️ 能走到这里的 workbuddy 只有 `protocol === "workbuddy"`,
               // 它在请求体构造阶段就被置了 `stream: true`(buildWorkbuddyBody),
