@@ -107,6 +107,16 @@ export interface PluginUpstreamDeps {
    * 现有 plugin 渠道都是 chat，默认行为必须与改动前逐字一致。
    */
   family?: PluginFamily;
+  /**
+   * provider id（2026-12-13，chat.headers 用）：插件按 `input.model.providerID`
+   * 判断这个钩子是否归它管 —— 不传则 chat.headers 不执行。
+   */
+  providerId?: string;
+  /**
+   * 会话 id（2026-12-13）：DSH 会话号优先；直连/探针没有会话时由调用方给
+   * 固定占位（上游只要求非空，见 chatHeadersOf 注释）。
+   */
+  sessionId?: string;
 }
 
 /**
@@ -568,7 +578,7 @@ export function createPluginFetch(deps: PluginUpstreamDeps): PluginFetch {
   const { hooks, account, provider = {}, modelMap, family = "chat" } = deps;
   let cached: Promise<{ baseURL: string; headers: Record<string, string>; fetchFn: PluginFetch }> | null = null;
   const resolved = (): Promise<{ baseURL: string; headers: Record<string, string>; fetchFn: PluginFetch }> => {
-    cached ??= loadPluginAuth(hooks, account, provider).then((opts) => {
+    cached ??= loadPluginAuth(hooks, account, provider).then(async (opts) => {
       const headers: Record<string, string> = {
         "Content-Type": "application/json",
         ...(deps.defaultHeaders ?? {}),
@@ -576,6 +586,30 @@ export function createPluginFetch(deps: PluginUpstreamDeps): PluginFetch {
       };
       if (opts.apiKey && !Object.keys(headers).some((k) => k.toLowerCase() === "authorization")) {
         headers.Authorization = `Bearer ${opts.apiKey}`;
+      }
+      // chat.headers 钩子（2026-12-13 补，magpie host.js:4481-4515 的请求头链
+      // 第四层：sdk → loader → gateway → chat.headers）。phanthycode 靠它把
+      // magpie 会话 id 写进 `x-phanthycode-session`，其 fetch 再翻译成官方的
+      // `x-claude-code-session-id` —— 上游验签（desktop-inference-v2 canonical
+      // 12 段里有它）**必须**非空，没有就是 500 空响应（真机实测）。
+      const chatHeadersOf = (hooks as Record<string, unknown>)["chat.headers"];
+      if (typeof chatHeadersOf === "function" && deps.providerId) {
+        const output: { headers?: Record<string, unknown> } = { headers: {} };
+        const input = {
+          sessionID: deps.sessionId ?? "",
+          model: { providerID: deps.providerId },
+          provider: { info: { id: deps.providerId } },
+        };
+        try {
+          const r = (chatHeadersOf as (i: unknown, o: unknown) => unknown)(input, output);
+          // 钩子可能是 async（phanthycode 是）—— 等它写完 output。
+          if (r && typeof (r as Promise<unknown>).then === "function") await r;
+          for (const [k, v] of Object.entries(output.headers ?? {})) {
+            if (typeof v === "string") headers[k] = v;
+          }
+        } catch {
+          // chat.headers 失败不阻断请求：它只是加头，坏了让上游自己说。
+        }
       }
       const fetchFn = opts.fetch ?? deps.fetch ?? globalThis.fetch.bind(globalThis);
       return {

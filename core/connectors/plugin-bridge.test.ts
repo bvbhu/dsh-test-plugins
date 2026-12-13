@@ -9,6 +9,7 @@
 
 import { describe, expect, it } from "vitest";
 import {
+  createPluginFetch,
   createPluginUpstream,
   loadPluginAuth,
   pluginChatUrl,
@@ -391,5 +392,64 @@ describe("pluginUrlOf anthropic /v1 ȥ�أ�2026-12-13 �ޣ�", () => {
   });
   it("��ƴ�õ������˵㲻��׷��", () => {
     expect(pluginUrlOf("https://x.com/v1/messages", "anthropic")).toBe("https://x.com/v1/messages");
+  });
+});
+
+describe("chat.headers ���ӣ�2026-12-13 ����phanthycode �����Ҫ��", () => {
+  const chatHeadersHooks = (extraHeaders: Record<string, string>) => ({
+    "chat.headers": async (
+      input: { model?: { providerID?: string }; sessionID?: string },
+      output: { headers: Record<string, string> },
+    ) => {
+      if (input?.model?.providerID !== "demo-p") return;
+      if (!input?.sessionID) return;
+      output.headers["x-demo-session"] = String(input.sessionID).slice(0, 128);
+      Object.assign(output.headers, extraHeaders ?? {});
+    },
+  });
+
+  it("����д��ͷ������sessionID + providerID ���� �� ���� fetch �յ�", async () => {
+    const seen: Record<string, unknown> = {};
+    const hooks = {
+      auth: {
+        loader: async () => ({
+          baseURL: "https://up.example",
+          apiKey: "sk-1",
+          headers: {},
+          fetch: async (_u: string, init: RequestInit) => {
+            Object.assign(seen, init?.headers);
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+          },
+        }),
+      },
+      ...chatHeadersHooks({ "x-extra": "e" }),
+    };
+    const f = createPluginFetch({ hooks: hooks as never, account: { type: "api", key: "k" }, providerId: "demo-p", sessionId: "sess-1" });
+    await f("https://up.example/chat/completions", { method: "POST", headers: {} });
+    expect(seen["x-demo-session"]).toBe("sess-1");
+    expect(seen["x-extra"]).toBe("e");
+  });
+
+  it("û�� providerId / �����״� / sessionID Ϊ�� �� �����������", async () => {
+    let called = 0;
+    const hooks = {
+      auth: {
+        loader: async () => ({
+          baseURL: "https://up.example",
+          apiKey: "",
+          headers: {},
+          fetch: async () => { called += 1; return new Response("{}", { status: 200 }); },
+        }),
+      },
+      "chat.headers": async () => { throw new Error("����ը��"); },
+    };
+    // �����״�������շ���
+    const f1 = createPluginFetch({ hooks: hooks as never, account: { type: "api" }, providerId: "p", sessionId: "s" });
+    await f1("https://up.example/chat/completions", { method: "POST", headers: {} });
+    expect(called).toBe(1);
+    // ���� providerId�����Ӳ�ִ�У������շ���
+    const f2 = createPluginFetch({ hooks: hooks as never, account: { type: "api" } });
+    await f2("https://up.example/chat/completions", { method: "POST", headers: {} });
+    expect(called).toBe(2);
   });
 });

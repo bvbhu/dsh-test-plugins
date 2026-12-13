@@ -1040,6 +1040,11 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                   provider: creds,
                   baseURL: item.endpoint.baseUrl ?? undefined,
                   modelMap: runtime.pluginModelMapOf?.(item.endpoint.provider),
+                  // providerId/sessionId 给 chat.headers 钩子（phanthycode 靠它
+                  // 生成上游验签必需的会话头，缺了 = 500 空响应）。直连无会话
+                  // 用固定占位 —— 上游只要求非空。
+                  providerId: item.endpoint.provider,
+                  sessionId: sessionId ?? `asone-direct`,
                   fetch: await pluginProxyFetch(),
                 })(url, {
                   method: "POST",
@@ -1661,6 +1666,11 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                   provider: creds,
                   baseURL: item.endpoint.baseUrl ?? undefined,
                   modelMap: runtime.pluginModelMapOf?.(item.endpoint.provider),
+                  // providerId/sessionId 给 chat.headers 钩子（phanthycode 靠它
+                  // 生成上游验签必需的会话头，缺了 = 500 空响应）。直连无会话
+                  // 用固定占位 —— 上游只要求非空。
+                  providerId: item.endpoint.provider,
+                  sessionId: sessionId ?? `asone-direct`,
                   fetch: await pluginProxyFetch(),
                 })(url, {
                   method: "POST",
