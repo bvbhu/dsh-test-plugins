@@ -34,6 +34,8 @@
 | `arch-scan` | `test/arch.test.ts` 行隔离静态扫描（现状：**只有角色定义、没有常驻实例**；需要时按名新建，用完保留） | 改 `src/` 行结构后 |
 | `doc-update` | 更新 README/DETAILS/AGENTS.md 对应章节 | 架构或约定变化后 |
 | `plugin-update` | 首选手工脚本 `node scripts/update-as-one.mjs`（构建 → 推送核对 → 备份 → 直接替换安装态 → 自检）；脚本不可用时按 `docs/plugin-update-task.md` 备选流程（remove → install → pnpm update → 产物校验），使用用户直连模型 | as-one 需更新安装态时 |
+| `magpie-bridge` | 读 `docs/magpie-bridge-gaps-task.md` 一类任务卡，维护 magpie 协议宿主（`src/plugin-host.ts`、`core/plugin-protocol/`、`core/connectors/plugin-bridge.ts`、三方言编解码分流） | magpie 插件桥/方言/错误分类相关改动 |
+| `strategy-removal` | 读 `docs/sched-tier-semantics-task.md` 一类任务卡，维护调度策略与档位语义（`core/scheduler/`：due-first 档序、P0–P4 规则解析、时段窗口、额度到期排序）。调度是纯本地逻辑，与 DSH 版本无关 | 调度策略/档位/排序语义改动 |
 
 ### 调用规则
 
