@@ -38,8 +38,16 @@
     "./bot-channel/locale/*.json": "./locale/bot-channel/*.json",
     "./bot-mhy/locale/*.json": "./locale/bot-mhy/*.json",
     "./bot-chat/locale/*.json": "./locale/bot-chat/*.json",
+    "./bot-persona/locale/*.json": "./locale/bot-persona/*.json",
     "./bot-session-tools/locale/*.json": "./locale/bot-session-tools/*.json",
-    "./bot-notify/locale/*.json": "./locale/bot-notify/*.json"
+    "./bot-notify/locale/*.json": "./locale/bot-notify/*.json",
+    "./channel-trae/locale/*.json": "./locale/channel-trae/*.json",
+    "./channel-workbuddy/locale/*.json": "./locale/channel-workbuddy/*.json",
+    "./channel-sensenova/locale/*.json": "./locale/channel-sensenova/*.json",
+    "./channel-minimax/locale/*.json": "./locale/channel-minimax/*.json",
+    "./channel-qoder/locale/*.json": "./locale/channel-qoder/*.json",
+    "./channel-codearts/locale/*.json": "./locale/channel-codearts/*.json",
+    "./channel-astudio/locale/*.json": "./locale/channel-astudio/*.json"
   },
   "files": [
     "lib",

@@ -52,4 +52,37 @@ describe("cordis.patch.yml ↔ package.json exports ↔ lib/ 产物一致性（�
 			expect(existsSync(join(root, "lib", `${sub}.js`)), `${id} 缺构建产物 lib/${sub}.js`).toBe(true);
 		});
 	}
+
+	/**
+	 * 每个 patch 行都要有**中英双语**的插件列表描述（用户 2026-12-13）。
+	 *
+	 * 起因：用户在 DSH 插件列表截图里看到 7 个 channel 行**只有标题和 id、没有描述**，
+	 * 而 bot-channel 那行的描述还在讲已经移除的 SnowLuma。DSH 解析行描述走
+	 * `<导出子路径>/locale/<lang>.json` 的 `meta.description` —— 缺 `exports` 条目
+	 * 或缺 locale 文件，描述就**静默为空**，界面上表现为「这一行没说明」。
+	 *
+	 * 所以这三条必须同时成立，否则描述到不了界面上：
+	 * ① exports 有 `./<sub>/locale/*.json`；
+	 * ② `locale/<sub>/zh.json` 与 `locale/<sub>/en.json` 都在；
+	 * ③ 两份文件的 `meta.description` 都非空。
+	 */
+	describe("每个 patch 行都有中英双语描述（2026-12-13）", () => {
+		for (const { id, sub } of rows) {
+			it(`${id}: exports 有 ./${sub}/locale/*.json，zh/en 的 meta.description 非空`, () => {
+				expect(
+					Object.prototype.hasOwnProperty.call(exportsMap, `./${sub}/locale/*.json`),
+					`${id} 缺 exports "./${sub}/locale/*.json" → 描述到不了界面`,
+				).toBe(true);
+
+				for (const lang of ["zh", "en"]) {
+					const file = join(root, "locale", sub, `${lang}.json`);
+					expect(existsSync(file), `${id} 缺 locale/${sub}/${lang}.json`).toBe(true);
+					const doc = JSON.parse(readFileSync(file, "utf8")) as { meta?: { description?: unknown } };
+					const desc = doc.meta?.description;
+					expect(typeof desc, `${id} 的 ${lang} 描述不是字符串`).toBe("string");
+					expect(String(desc).trim().length, `${id} 的 ${lang} 描述是空串`).toBeGreaterThan(0);
+				}
+			});
+		}
+	});
 });

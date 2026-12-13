@@ -1,5 +1,5 @@
 {
   "meta": {
-    "description": "Delivers chat-tier QQ binding messages to their configured sessions."
+    "description": "Messages on bound QQ routes go to their bound session (no tiers; behaviour follows that session's preset)."
   }
 }

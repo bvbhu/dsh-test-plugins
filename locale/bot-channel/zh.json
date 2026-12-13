@@ -1,5 +1,5 @@
 {
   "meta": {
-    "description": "维护 SnowLuma（OneBot v11 正向 WS）连接、分级路由并识别回复引用。"
+    "description": "QQ 官方机器人通道（网关 WebSocket 收事件 + REST /v2 发消息），按绑定路由投递并解析回复引用。"
   }
 }

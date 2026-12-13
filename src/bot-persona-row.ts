@@ -9,8 +9,12 @@
  * 用户 2026-11-29 定案：删除独立启停开关 bot.persona.enabled，路径非空即启用。
  *
  * 消费方：bot-chat 行 inject 本行 provide 的 `asOneBotPersona`，在
- * `relay.deliver` 前把 personaPrefix() 前置到入站文本（chat 档专用，
- * assistant 档不拼人设）。
+ * `relay.deliver` 前把 personaPrefix() 前置到入站文本。
+ *
+ * ⚠️ 2026-12-13 更正：原注释写「chat 档专用，assistant 档不拼人设」——
+ * **档位概念已于 2026-12-04（m25000）整体删除**（见 src/bot-chat-row.ts:10-13），
+ * 现在**所有绑定**都用这里的人设：绑定没写 personaPath 时用本行的全局默认，
+ * 写了就用该绑定自己的文件（见 src/bot-bindings.ts:146-153）。
  *
  * 跨行契约（只 import type / 共享模块，零运行时依赖其他行）：
  *   - asOneCore 提供 runtime.db.botSetting（bot 组配置统一真源，用户 m02265 定案）；
