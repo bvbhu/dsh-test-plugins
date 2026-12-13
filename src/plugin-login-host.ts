@@ -200,6 +200,41 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
     authMethodsMs: deps.timeouts?.authMethodsMs ?? AUTH_METHODS_TIMEOUT_MS,
   };
 
+  /**
+   * 组装给插件钩子用的**账号快照**（`provider.models(provider, {auth})` 的
+   * `auth` 参数，2026-12-13）。
+   *
+   * 形状对齐 magpie 的 auth 对象：`{ type, key, access, cookie, refresh, ... }`。
+   * 为什么把同一个 secret 同时塞进 `key`/`access`/`cookie`：不同插件读不同字段
+   * （workrally 的 `cookieHeader()` 优先读 `auth.cookie ?? auth.key`，回落
+   * `auth.access`；别的插件可能只认 `key`）。我们落库时用一个 `secret` 列存
+   * apiKey / access / cookie 三种形态，所以读出来时全给，让插件自己挑 ——
+   * 这比在宿主侧猜「这个 provider 的 secret 是哪种」可靠。
+   *
+   * 多账号取第一条（与 magpie「先到先用」一致）；没有账号返回 null。
+   */
+  const accountSnapshotOf = async (providerId: string): Promise<Record<string, unknown> | null> => {
+    try {
+      const rows = await deps.vault.list(providerId);
+      const first = rows[0];
+      if (!first) return null;
+      const row = await deps.vault.get(providerId, first.username);
+      if (!row) return null;
+      const secret = typeof row.secret === "string" ? row.secret : "";
+      return {
+        type: row.refreshSecret ? "oauth" : "api",
+        key: secret,
+        access: secret,
+        cookie: secret,
+        ...(row.refreshSecret ? { refresh: row.refreshSecret } : {}),
+        ...(row.expiresAt ? { expires: row.expiresAt } : {}),
+        ...(row.raw && typeof row.raw === "object" ? (row.raw as Record<string, unknown>) : {}),
+      };
+    } catch {
+      return null;
+    }
+  };
+
   /** 库里的既有账号（accountKeyOf 判重用；只取身份字段，不碰 secret）。 */
   const existingAccountsOf = async (providerId: string): Promise<ExistingAccount[]> => {
     try {
@@ -525,9 +560,15 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
           return { ok: false, providerId, error: `插件 ${providerId} 未加载或 provider.models 不是函数` };
         }
         const providerObj = { id: providerId, ...(providerHook as Record<string, unknown>) };
+        // ⚠️ 必须把**账号快照**传进去（2026-12-13 修）：magpie 的
+        // `provider.models(provider, { auth, signal })` 第二参带 `auth`，
+        // 多数插件靠它拿 cookie/令牌去请求上游（workrally 读 `auth.cookie`
+        // 走 /zenstudio/api/user，不传就是「所有账号已退出登录」）。
+        // 账号来源与 `pluginLogin` 落库时同一套：vault 里的 secret 即 cookie/key。
+        const account = await accountSnapshotOf(providerId);
         const outcome = await callPlugin(
           "models",
-          (signal) => modelsFn(providerObj, { signal }),
+          (signal) => modelsFn(providerObj, { ...(account ? { auth: account } : {}), signal }),
           undefined,
           t.modelsMs,
         );
