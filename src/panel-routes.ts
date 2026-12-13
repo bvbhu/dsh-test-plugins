@@ -118,6 +118,7 @@ export const PANEL_METHODS = [
   "pluginLoginCallback",
   "pluginLoginCancel",
   "pluginModels",
+  "pluginReload",
   // 数据目录
   "getDataDir",
   // 旧兼容

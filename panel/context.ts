@@ -22,6 +22,7 @@ import type {
   PluginLoginResult,
   PluginMethodsResult,
   PluginModelsResult,
+  PluginReloadResult,
 } from "@as-one/core/src/plugin-protocol/login.js";
 import type { CommandPanelReadOk } from "./types.js";
 
@@ -206,5 +207,7 @@ export interface PanelContext {
     pluginLoginCancel(sessionId: string): Promise<PluginLoginResult>;
     /** 调 provider.models 列模型。 */
     pluginModels(providerId: string): Promise<PluginModelsResult>;
+    /** 重读 plugin.providers 并重载插件（不重启 DSH）。 */
+    pluginReload(): Promise<PluginReloadResult>;
   };
 }

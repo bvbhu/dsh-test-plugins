@@ -68,6 +68,7 @@ import type {
   PluginLoginResult,
   PluginMethodsResult,
   PluginModelsResult,
+  PluginReloadResult,
 } from "@as-one/core/src/plugin-protocol/login.js";
 // trae 凭据的一次性自动续期(2026-12-06 用户定案)—— 实现在共享逻辑层,
 // 装配层只负责「接到网关钩子 + 成功后解冻账号」。这里能直接调,是因为续期
@@ -228,6 +229,8 @@ export interface AsOneRuntime {
     pluginLoginCallback(sessionId: string, code: string | undefined): Promise<PluginLoginResult>;
     pluginLoginCancel(sessionId: string): Promise<PluginLoginResult>;
     pluginModels(providerId: string): Promise<PluginModelsResult>;
+    /** 重读 `plugin.providers` 并重载插件（不重启 DSH，2026-12-13）。 */
+    pluginReload(): Promise<PluginReloadResult>;
   };
   startedAtMs: number;
   /**
@@ -1111,6 +1114,19 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
       pluginLoginCallback: (sessionId, code) => pluginLoginHost.pluginLoginCallback(sessionId, code),
       pluginLoginCancel: (sessionId) => pluginLoginHost.pluginLoginCancel(sessionId),
       pluginModels: (providerId) => pluginLoginHost.pluginModels(providerId),
+      /**
+       * 插件重载（2026-12-13）：配置写在 setting 表，但 createPluginHost 只在
+       * setupAsOne 跑一次 —— 没有这个入口，改完 plugin.providers 不重启进程就
+       * 永远读不到（实测「插件已装好却一直报未加载」）。
+       */
+      pluginReload: async () => {
+        try {
+          const r = await pluginHost.reload();
+          return { ok: true, loaded: r.loaded, failed: r.failed };
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      },
     },
     /** 渠道开关判定(只认 DSH 子组件 live 值;见 `channelEnabledOf`)。 */
     isChannelEnabled: channelEnabledOf,

@@ -124,6 +124,11 @@ export interface PluginHost {
   familyOf(provider: string): WireFamily | undefined;
   /** 重新读 setting 并加载插件（面板保存配置后调用；不重启网关）。 */
   refresh(): Promise<void>;
+  /**
+   * 重载并**汇报结果**（2026-12-13）：`refresh()` 把加载错误只 warn 掉，面板看不
+   * 到哪个插件失败、为什么失败。这根方法返回成功/失败清单，让面板能如实显示。
+   */
+  reload(): Promise<{ loaded: string[]; failed: Record<string, string> }>;
   close(): void;
 }
 
@@ -316,6 +321,36 @@ export async function createPluginHost(
     }
   };
 
+  /**
+   * 重载 + 汇报（2026-12-13）：与 {@link refresh} 同一套加载逻辑，但把每个
+   * provider 的成功/失败都收集起来交给面板 —— 「插件装好了却没生效」时，
+   * 面板必须能说出是哪一个、为什么，而不是只留一行宿主日志。
+   */
+  const reload = async (): Promise<{ loaded: string[]; failed: Record<string, string> }> => {
+    closeHosts();
+    loaded.clear();
+    configs.clear();
+    const loadedIds: string[] = [];
+    const failed: Record<string, string> = {};
+    const raw = readConfig(db);
+    for (const [provider, config] of Object.entries(raw)) {
+      configs.set(provider, config);
+      try {
+        const one = await loadOne(config, baseDir);
+        loaded.set(provider, {
+          config,
+          hooks: one.hooks,
+          ...(one.bunHost ? { bunHost: one.bunHost } : {}),
+        });
+        loadedIds.push(provider);
+      } catch (err) {
+        failed[provider] = err instanceof Error ? err.message : String(err);
+        console.warn(`[as-one] 插件 provider ${provider} 加载失败 (${config.spec}):`, err);
+      }
+    }
+    return { loaded: loadedIds, failed };
+  };
+
   await refresh();
 
   return {
@@ -346,6 +381,7 @@ export async function createPluginHost(
       return config.account;
     },
     refresh,
+    reload,
     close: () => {
       closeHosts();
       loaded.clear();

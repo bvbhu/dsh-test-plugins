@@ -14,6 +14,7 @@ import type {
   PluginLoginResult,
   PluginMethodsResult,
   PluginModelsResult,
+  PluginReloadResult,
 } from "@as-one/core/src/plugin-protocol/login.js";
 import type { PanelContext } from "./context.js";
 
@@ -36,6 +37,8 @@ export interface PluginAuthMethods {
   pluginLoginCancel(sessionId: string): Promise<PluginLoginResult>;
   /** 调 provider.models 列模型。 */
   pluginModels(providerId: string): Promise<PluginModelsResult>;
+  /** 重读 plugin.providers 并重载插件（不重启 DSH）。 */
+  pluginReload(): Promise<PluginReloadResult>;
 }
 
 /** 建插件登录域：转发 ctx.pluginAuth；未注入时如实报「能力不可用」。 */
@@ -73,6 +76,11 @@ export function createPluginAuthDomain(ctx: PanelContext): { methods: PluginAuth
         const cap = ctx.pluginAuth;
         if (!cap) return { ok: false, error: UNAVAILABLE };
         return cap.pluginModels(providerId);
+      },
+      async pluginReload(): Promise<PluginReloadResult> {
+        const cap = ctx.pluginAuth;
+        if (!cap) return { ok: false, error: UNAVAILABLE };
+        return cap.pluginReload();
       },
     },
   };

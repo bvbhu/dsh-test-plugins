@@ -499,6 +499,23 @@ export interface PluginModelsResult {
 }
 
 /**
+ * pluginReload 面板方法的返回（2026-12-13）。
+ *
+ * 为什么需要它：插件配置写在 setting 表，而 `createPluginHost` 只在 `setupAsOne`
+ * 时跑一次 —— 改完配置不重启进程就永远读不到（实测：写 `plugin.providers` 后
+ * `pluginMethods("duckai")` 一律回「插件未加载」）。这个方法让我们重读配置并
+ * 重新加载全部插件，**不重启 DSH**。
+ */
+export interface PluginReloadResult {
+  ok: boolean;
+  /** 本次成功加载的 provider。 */
+  loaded?: string[];
+  /** 加载失败的 provider → 原因（不阻断其它 provider）。 */
+  failed?: Record<string, string>;
+  error?: string;
+}
+
+/**
  * 登录面板方法（pluginLogin / pluginLoginCallback / pluginLoginCancel）的统一出口。
  * 失败时 error 说明原因；成功/进行中带 session 视图（视图不含任何令牌材料）。
  */
