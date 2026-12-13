@@ -1,0 +1,525 @@
+/**
+ * magpie `auth.methods` 登录宿主（Phase 1）—— 持有登录会话、调插件钩子、凭据落库。
+ *
+ * 为什么单独一个文件：登录流横跨「面板表单 → authorize → 用户浏览器 → callback →
+ * 凭据落库 → 密钥在场刷新」六步，状态机（core/plugin-protocol/login.ts）只负责
+ * 决策，IO（调插件、写 vault、刷 secretPresence）全在这里。面板方法（panel/
+ * plugin-auth.ts）只做转调，装配（谁给 hooksOf/bunHostOf）由 panel-host 接线。
+ *
+ * 关键纪律：
+ * - **会话只活在内存**（Map）：token 只在「插件 authorize/callback 返回 → 落库」
+ *   这一段出现，绝不进日志/错误消息/会话视图（loginSessionView 本就不带 result）。
+ * - **落库沿用既有 credential 表**（ctx.vault.put）：不改 DB schema（AGENTS.md 硬约束）。
+ * - **成功后必须刷新 secretPresence**：照 panel/channels-methods.ts adoptChannelAccount
+ *   的 2026-12-13 修复口径（先 syncRegistry 再 vault.secretsFor 重探测）——不刷新
+ *   账号进不了调度链（404「未知模型」），这是刚踩过的坑。
+ * - **超时与取消**：authorize/callback 都带超时与 AbortSignal；面板取消时如实结束会话。
+ *
+ * 插件调用二分（取决于插件加载方式，任务 §3）：
+ * - Node 直调插件：宿主直接调 `methods[i].authorize/callback`（函数可直达）；
+ * - Bun 子进程插件：**方法条目（含函数）只活在子进程里** —— 父进程按 methodIndex
+ *   发 RPC（authMethods/authorize/callback/models，见 plugin-bun-host.ts），子进程
+ *   内部执行 authorize/callback，只把 JSON 安全的形状过 stdio。oauth+auto 的回调
+ *   也在子进程里立刻执行（无需用户填 code）。
+ */
+
+import type { PluginBridgeHooks } from "@as-one/core/src/connectors/plugin-bridge.js";
+import {
+  accountKeyOf,
+  applyAuthorizeResult,
+  applyCallbackResult,
+  beginLogin,
+  emptySessionView,
+  loginSessionView,
+  normalizeAuthMethods,
+  validatePrompts,
+  type ExistingAccount,
+  type LoginSession,
+  type LoginSessionView,
+  type LoginSuccess,
+  type PluginLoginResult,
+  type PluginMethodsResult,
+  type PluginModelsResult,
+} from "@as-one/core/src/plugin-protocol/login.js";
+import type { CredentialVault } from "@as-one/core/src/config/credentials.js";
+import { normalizeExpiresSeconds } from "@as-one/core/src/config/types.js";
+import type { BunPluginRpcPort } from "./plugin-bun-host.js";
+
+// ===========================================================================
+// 依赖
+// ===========================================================================
+
+export interface PluginLoginHostDeps {
+  /** 按 provider 取插件钩子（createPluginHost.hooksOf 的窄投影）。 */
+  hooksOf: (provider: string) => PluginBridgeHooks | undefined;
+  /**
+   * Bun 子进程宿主端口（走 RPC 的插件才有；Node 直调的插件不需要）。
+   * panel-host 接线时从 LoadedPlugin.bunHost 拿 —— 未注入 = 所有插件按 Node 直调。
+   */
+  bunHostOf?: (provider: string) => BunPluginRpcPort | undefined;
+  /** 凭据库（落库走既有 credential 表）。 */
+  vault: CredentialVault;
+  /** 注册表重投影（写库后必须调，否则新账号在 registry 里看不见）。 */
+  syncRegistry: () => void;
+  /** 「密钥在场」快照（`"<provider>/<username>" → true`；成功后必须重探测）。 */
+  secretPresence: Map<string, boolean>;
+  /** 该 provider 已知账号名（registry.listAccounts 的窄投影，重探测在场表用）。 */
+  listAccounts: (provider: string) => string[];
+  /** 超时注入（测试用毫秒级值跑超时分支；缺省为分钟级默认值）。 */
+  timeouts?: PluginLoginTimeouts;
+}
+
+// ===========================================================================
+// 超时（登录是分钟级动作：authorize 等用户开浏览器，callback 等用户粘码；
+// deps.timeouts 可注入 —— 测试用毫秒级值跑超时分支，不改默认行为）
+// ===========================================================================
+
+const AUTHORIZE_TIMEOUT_MS = 120_000;
+const CALLBACK_TIMEOUT_MS = 180_000;
+const MODELS_TIMEOUT_MS = 30_000;
+const AUTH_METHODS_TIMEOUT_MS = 10_000;
+
+/** 超时注入（全部可选，缺省用上面的默认值）。 */
+export interface PluginLoginTimeouts {
+  authorizeMs?: number;
+  callbackMs?: number;
+  modelsMs?: number;
+  authMethodsMs?: number;
+}
+
+/**
+ * 插件调用统一出口：父信号取消 / 超时 / 插件抛错 → 如实转成错误文案，不向上抛。
+ * 双保险：超时先 abort（插件支持 signal 时能省流量），同时 race 兜底 —— 插件
+ * 不理会 signal 也不会把宿主挂死。
+ */
+async function callPlugin(
+  label: string,
+  run: (signal: AbortSignal) => Promise<unknown>,
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+): Promise<{ ok: true; value: unknown } | { ok: false; error: string }> {
+  const controller = new AbortController();
+  let timedOut = false;
+  const onParentAbort = (): void => controller.abort();
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener("abort", onParentAbort, { once: true });
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+      reject(new Error("timeout"));
+    }, timeoutMs);
+    (timer as ReturnType<typeof setTimeout>).unref?.();
+  });
+  try {
+    const value = await Promise.race([run(controller.signal), timeoutPromise]);
+    // 取消后即使插件硬返回了结果也按取消处理 —— 面板已经放弃这个会话。
+    if (signal?.aborted) return { ok: false, error: `${label} 已取消` };
+    return { ok: true, value };
+  } catch (err) {
+    if (timedOut) {
+      return { ok: false, error: `${label} 超时（${Math.round(timeoutMs / 1000)}s）` };
+    }
+    if (signal?.aborted) return { ok: false, error: `${label} 已取消` };
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (signal) signal.removeEventListener("abort", onParentAbort);
+  }
+}
+
+// ===========================================================================
+// 宿主
+// ===========================================================================
+
+export interface PluginLoginHost {
+  /** 该插件的 auth.methods 元数据（供前端渲染登录表单）。 */
+  pluginMethods(providerId: string): Promise<PluginMethodsResult>;
+  /** 开始登录：校验 → 建会话 → 调 authorize（api 型直接成功；oauth 型返回重定向视图）。 */
+  pluginLogin(
+    providerId: string,
+    methodIndex: number,
+    inputs: Record<string, unknown>,
+  ): Promise<PluginLoginResult>;
+  /** 提交 code（method:"code" 流程）。 */
+  pluginLoginCallback(sessionId: string, code: string | undefined): Promise<PluginLoginResult>;
+  /** 取消会话（abort 在途 authorize/callback，如实结束；用户取消不是错误）。 */
+  pluginLoginCancel(sessionId: string): Promise<PluginLoginResult>;
+  /** 调 provider.models 列模型。 */
+  pluginModels(providerId: string): Promise<PluginModelsResult>;
+}
+
+interface SessionRecord {
+  session: LoginSession;
+  /** 原始 methods 数组（callback 前重校验要原始形状——validate 函数在原始条目上）。 */
+  rawMethods: unknown[];
+  /** Node 直调插件：authorize 返回的 callback 闭包（oauth+auto 立刻调它）。 */
+  callbackFn?: (code?: string, opts?: { signal?: AbortSignal }) => Promise<unknown>;
+  controller: AbortController;
+  /** 成功落库后的 credential username（多账号展示用；不进会话状态本身）。 */
+  username?: string;
+}
+
+/** 会话不存在/已结束时面板用的兜底视图（回显 id 便于前端关联）。 */
+export function pluginLoginMissingView(sessionId: string, error: string): LoginSessionView {
+  return emptySessionView(sessionId, error);
+}
+
+/**
+ * 创建登录宿主。deps 由 panel-host 接线（hooksOf/bunHostOf 来自 createPluginHost，
+ * vault/syncRegistry/secretPresence/listAccounts 来自 PanelContext）。
+ */
+export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHost {
+  /** 只保存「等用户动作」与在途的会话；终态会话随响应返回后即删，Map 不会膨胀。 */
+  const sessions = new Map<string, SessionRecord>();
+  // 超时值（可注入；缺省用默认常量 —— 测试注入毫秒级值跑超时分支）。
+  const t = {
+    authorizeMs: deps.timeouts?.authorizeMs ?? AUTHORIZE_TIMEOUT_MS,
+    callbackMs: deps.timeouts?.callbackMs ?? CALLBACK_TIMEOUT_MS,
+    modelsMs: deps.timeouts?.modelsMs ?? MODELS_TIMEOUT_MS,
+    authMethodsMs: deps.timeouts?.authMethodsMs ?? AUTH_METHODS_TIMEOUT_MS,
+  };
+
+  /** 库里的既有账号（accountKeyOf 判重用；只取身份字段，不碰 secret）。 */
+  const existingAccountsOf = async (providerId: string): Promise<ExistingAccount[]> => {
+    try {
+      const rows = await deps.vault.list(providerId);
+      return rows.map((r) => ({
+        username: r.username,
+        uid: typeof r.raw?.uid === "string" ? r.raw.uid : null,
+        accountId: typeof r.raw?.accountId === "string" ? r.raw.accountId : null,
+      }));
+    } catch {
+      return [];
+    }
+  };
+
+  /**
+   * 登录成功 → 凭据落库 + 密钥在场刷新（顺序照 adoptChannelAccount 2026-12-13 修复：
+   * 先 syncRegistry 再 secretsFor 重探测，反了会读到空注册表）。
+   */
+  const persistSuccess = async (
+    providerId: string,
+    result: LoginSuccess,
+  ): Promise<{ username: string } | { error: string }> => {
+    const existing = await existingAccountsOf(providerId);
+    const key = accountKeyOf(providerId, result, existing);
+    try {
+      await deps.vault.put({
+        provider: providerId,
+        username: key.username,
+        // api 型用 key，oauth 型用 access（两种凭据都映射到 secret 列）。
+        secret: String(result.key ?? result.access ?? ""),
+        refreshSecret:
+          typeof result.refresh === "string" && result.refresh !== "" ? result.refresh : undefined,
+        expiresAt: normalizeExpiresSeconds(result.expires),
+        raw: {
+          ...(result.metadata ?? {}),
+          ...(typeof result.uid === "string" && result.uid !== "" ? { uid: result.uid } : {}),
+          ...(typeof result.accountId === "string" && result.accountId !== ""
+            ? { accountId: result.accountId }
+            : {}),
+        },
+      });
+    } catch (err) {
+      return { error: `凭据落库失败：${err instanceof Error ? err.message : String(err)}` };
+    }
+    try {
+      deps.syncRegistry();
+      const map = await deps.vault.secretsFor(providerId);
+      for (const username of deps.listAccounts(providerId)) {
+        deps.secretPresence.set(`${providerId}/${username}`, map.has(username));
+      }
+    } catch {
+      /* 探测失败不改行为：下次启动/下次写库会重新探测 */
+    }
+    return { username: key.username };
+  };
+
+  /** 拿某个 provider 的 auth.methods 原始数组（Bun 插件在子进程里，走 RPC 取元数据）。 */
+  const rawMethodsOf = async (
+    providerId: string,
+    bun: BunPluginRpcPort | undefined,
+  ): Promise<{ ok: true; methods: unknown[] } | { ok: false; error: string }> => {
+    if (bun) {
+      const outcome = await callPlugin(
+        "authMethods",
+        () => bun.authMethods(),
+        undefined,
+        t.authMethodsMs,
+      );
+      if (!outcome.ok) return { ok: false, error: `读取登录方法失败：${outcome.error}` };
+      return { ok: true, methods: Array.isArray(outcome.value) ? outcome.value : [] };
+    }
+    const hooks = deps.hooksOf(providerId);
+    if (!hooks?.auth) return { ok: false, error: `插件 ${providerId} 未加载或没有 auth 钩子` };
+    return { ok: true, methods: Array.isArray(hooks.auth.methods) ? hooks.auth.methods : [] };
+  };
+
+  /** 把终态会话落成视图 + 按需删会话（终态 = success/failed，Map 只留等用户动作的）。 */
+  const settle = (record: SessionRecord): PluginLoginResult => {
+    const { session } = record;
+    if (session.state === "success" || session.state === "failed") sessions.delete(session.id);
+    return { ok: session.state !== "failed", session: loginSessionView(session, record.username) };
+  };
+
+  /** 成功态 → 落库 + 刷新在场（落库失败把会话转成 failed 并如实带原因）。 */
+  const finishSuccess = async (record: SessionRecord): Promise<void> => {
+    const { session } = record;
+    if (session.state !== "success" || !session.result) return;
+    const persisted = await persistSuccess(session.providerId, session.result);
+    if ("error" in persisted) {
+      session.state = "failed";
+      session.error = persisted.error;
+    } else {
+      record.username = persisted.username;
+    }
+  };
+
+  return {
+    async pluginMethods(providerId: string): Promise<PluginMethodsResult> {
+      if (!providerId) return { ok: false, error: "providerId 不能为空" };
+      const bun = deps.bunHostOf?.(providerId);
+      const methods = await rawMethodsOf(providerId, bun);
+      if (!methods.ok) return { ok: false, error: methods.error };
+      return {
+        ok: true,
+        providerId,
+        methods: normalizeAuthMethods(methods.methods),
+      };
+    },
+
+    async pluginLogin(
+      providerId: string,
+      methodIndex: number,
+      inputs: Record<string, unknown>,
+    ): Promise<PluginLoginResult> {
+      if (!providerId) return { ok: false, error: "providerId 不能为空" };
+      const bun = deps.bunHostOf?.(providerId);
+      const raw = await rawMethodsOf(providerId, bun);
+      if (!raw.ok) return { ok: false, error: raw.error };
+
+      const started = beginLogin({ providerId, methodIndex, rawMethods: raw.methods, inputs });
+      if (!started.ok) return { ok: false, error: started.error };
+      const { session } = started;
+      const record: SessionRecord = {
+        session,
+        rawMethods: raw.methods,
+        controller: new AbortController(),
+      };
+      sessions.set(session.id, record);
+
+      const methodEntry = raw.methods[methodIndex];
+      if (!methodEntry || typeof methodEntry !== "object") {
+        sessions.delete(session.id);
+        return { ok: false, error: `插件没有第 ${methodIndex} 个登录方法` };
+      }
+      const entry = methodEntry as Record<string, unknown>;
+
+      // ── Bun 子进程插件：函数过不了 stdio，authorize 在子进程里跑 ──
+      if (bun) {
+        const outcome = await callPlugin(
+          "authorize",
+          (signal) => bun.authorize(methodIndex, session.inputs, signal),
+          record.controller.signal,
+          t.authorizeMs,
+        );
+        if (!outcome.ok) {
+          session.state = "failed";
+          session.error = outcome.error;
+          return settle(record);
+        }
+        // 子进程对 oauth+auto 已在内部完成回调（无需用户填 code），这里直接拿终态；
+        // 对 method:"code" 回的是重定向元数据 → awaiting_code 等用户粘码。
+        applyAuthorizeResult(session, outcome.value);
+        await finishSuccess(record);
+        return settle(record);
+      }
+
+      // ── Node 直调插件 ──
+      const authorize = typeof entry.authorize === "function" ? entry.authorize : undefined;
+      if (!authorize) {
+        sessions.delete(session.id);
+        return { ok: false, error: "该登录方法没有 authorize 钩子（插件契约违约）" };
+      }
+      // authorize 也走统一出口：超时/取消/抛错都如实转成会话错误（插件卡死
+      // 不会把面板挂住 —— race 兜底，不等真实的分钟级超时）。
+      const authorizeOutcome = await callPlugin(
+        "authorize",
+        (signal) => authorize(session.inputs, { signal }),
+        record.controller.signal,
+        t.authorizeMs,
+      );
+      if (!authorizeOutcome.ok) {
+        session.state = "failed";
+        session.error = authorizeOutcome.error;
+        return settle(record);
+      }
+      const rawResult = authorizeOutcome.value;
+      // api 型 authorize 直接回 success（免浏览器）→ 收窄函数本身就能落 success。
+      applyAuthorizeResult(session, rawResult);
+
+      if (session.state === "polling" || session.state === "awaiting_code") {
+        // oauth 型：authorize 返回的重定向带 callback 闭包 —— 暂存给后续流程
+        //（auto 立刻调；code 等用户粘码后调）。
+        const cb = (rawResult as { callback?: unknown }).callback;
+        if (typeof cb === "function") {
+          record.callbackFn = cb as SessionRecord["callbackFn"];
+        }
+      }
+      if (session.state === "polling") {
+        // oauth+auto：宿主**立刻**调 callback（无需用户填 code，magpie
+        // host.js:3547；期间面板展示 instructions）。
+        if (!record.callbackFn) {
+          session.state = "failed";
+          session.error = "插件 method:auto 但 authorize 没有返回 callback";
+          return settle(record);
+        }
+        const outcome = await callPlugin(
+          "callback",
+          (signal) => record.callbackFn!(undefined, { signal }),
+          record.controller.signal,
+          t.callbackMs,
+        );
+        if (!outcome.ok) {
+          applyCallbackResult(session, { type: "failed", error: outcome.error });
+        } else {
+          applyCallbackResult(session, outcome.value);
+        }
+      }
+      await finishSuccess(record);
+      return settle(record);
+    },
+
+    async pluginLoginCallback(sessionId: string, code: string | undefined): Promise<PluginLoginResult> {
+      const record = sessions.get(sessionId);
+      if (!record) {
+        return {
+          ok: false,
+          session: pluginLoginMissingView(sessionId, "会话不存在或已结束"),
+          error: "会话不存在或已结束",
+        };
+      }
+      const { session, rawMethods } = record;
+      if (session.state !== "awaiting_code") {
+        return { ok: false, error: `会话当前状态是 ${session.state}，不接受 code 提交` };
+      }
+      // callback 前重校验：会话建立时 inputs 已验过一次，这里防御 inputs 被绕路篡改
+      // 的形状（缺项如实报错）。
+      const check = validatePrompts(rawMethods[session.methodIndex], session.inputs);
+      if (!check.ok) {
+        session.state = "failed";
+        session.error = check.error;
+        return settle(record);
+      }
+      const methodEntry = rawMethods[session.methodIndex] as Record<string, unknown> | undefined;
+
+      const bun = deps.bunHostOf?.(session.providerId);
+      if (bun) {
+        const outcome = await callPlugin(
+          "callback",
+          (signal) => bun.callback(session.methodIndex, code, signal),
+          record.controller.signal,
+          t.callbackMs,
+        );
+        if (!outcome.ok) {
+          applyCallbackResult(session, { type: "failed", error: outcome.error });
+        } else {
+          applyCallbackResult(session, outcome.value);
+        }
+      } else {
+        const callback =
+          record.callbackFn ??
+          (typeof methodEntry?.callback === "function"
+            ? (methodEntry.callback as SessionRecord["callbackFn"])
+            : undefined);
+        if (!callback) {
+          session.state = "failed";
+          session.error = "该登录方法没有 callback（插件契约违约）";
+          return settle(record);
+        }
+        const outcome = await callPlugin(
+          "callback",
+          (signal) => callback(code, { signal }),
+          record.controller.signal,
+          t.callbackMs,
+        );
+        if (!outcome.ok) {
+          applyCallbackResult(session, { type: "failed", error: outcome.error });
+        } else {
+          applyCallbackResult(session, outcome.value);
+        }
+      }
+
+      await finishSuccess(record);
+      return settle(record);
+    },
+
+    async pluginLoginCancel(sessionId: string): Promise<PluginLoginResult> {
+      const record = sessions.get(sessionId);
+      if (!record) {
+        return {
+          ok: false,
+          session: pluginLoginMissingView(sessionId, "会话不存在或已结束"),
+          error: "会话不存在或已结束",
+        };
+      }
+      record.controller.abort();
+      record.session.state = "failed";
+      record.session.error = "已取消";
+      return settle(record);
+    },
+
+    async pluginModels(providerId: string): Promise<PluginModelsResult> {
+      if (!providerId) return { ok: false, error: "providerId 不能为空" };
+      const bun = deps.bunHostOf?.(providerId);
+      let value: unknown;
+      if (bun) {
+        const outcome = await callPlugin(
+          "models",
+          (signal) => bun.models({ id: providerId }, signal),
+          undefined,
+          t.modelsMs,
+        );
+        if (!outcome.ok) return { ok: false, providerId, error: outcome.error };
+        value = outcome.value;
+      } else {
+        const hooks = deps.hooksOf(providerId);
+        // PluginBridgeHooks 只有 auth 是显式字段，provider 走索引签名（unknown）——
+        // 这里收窄出 models 钩子（§0.4：函数或静态表都接）。
+        const providerHook = (hooks?.provider ?? null) as { models?: unknown } | null;
+        const modelsFn = typeof providerHook?.models === "function"
+          ? (providerHook.models as (
+              provider: Record<string, unknown>,
+              ctx: { signal?: AbortSignal },
+            ) => Promise<unknown>)
+          : null;
+        if (!modelsFn) {
+          return { ok: false, providerId, error: `插件 ${providerId} 未加载或 provider.models 不是函数` };
+        }
+        const providerObj = { id: providerId, ...(providerHook as Record<string, unknown>) };
+        const outcome = await callPlugin(
+          "models",
+          (signal) => modelsFn(providerObj, { signal }),
+          undefined,
+          t.modelsMs,
+        );
+        if (!outcome.ok) return { ok: false, providerId, error: outcome.error };
+        value = outcome.value;
+      }
+      // magpie models 返回「以模型 id 为键的对象」（§0.4）；宽容数组形态。
+      const ids = Array.isArray(value)
+        ? value
+            .map((m) => (typeof m === "string" ? m : (m as { id?: unknown } | null)?.id))
+            .filter((id): id is string => typeof id === "string")
+        : value && typeof value === "object"
+          ? Object.keys(value as Record<string, unknown>)
+          : [];
+      if (ids.length === 0) return { ok: false, providerId, error: "插件 models 返回空清单" };
+      return { ok: true, providerId, models: ids };
+    },
+  };
+}

@@ -687,6 +687,13 @@ const snQuotaFetch = async (username: string): Promise<SensenovaQuota | null> =>
       //
       // 键形状与 `quotaKey(row)` 同构(`provider/username`),`remaining`/`limit`
       // 直接沿用 pool-usage 的解析结果(它是通用池周窗口口径,与面板显示一致)。
+      // 分层窗口剩余(用户 2026-12-13 定案:同到期按剩余额度平局裁决,sensenova
+      // 先 5h 后周):从通用池(`pool_type === "default"`,与 ratiosOfQuota 同口径)
+      // 抄进快照,经 `quotaHub.table()` 白名单透传给调度器做选号平局裁决 ——
+      // 与 w5_ratio/w7_ratio 同一条通路。null = 该窗口读不到(≠ 0),调度器
+      // 按「未知排已知后」处理。通用池不存在时两个字段都给 null:平局裁决
+      // 退回通用 remaining 口径,而不是拿专属池(dedicated)的数字冒充。
+      const generalPool = quota.pools.find((p) => p.pool_type === "default") ?? null;
       quotaHub.set(`sensenova/${username}`, {
         fetchedAtMs: Date.now(),
         snapshot: {
@@ -697,6 +704,8 @@ const snQuotaFetch = async (username: string): Promise<SensenovaQuota | null> =>
           fetched_at: Math.floor(Date.now() / 1000),
           packs: [],
           error: null,
+          w5_remaining: generalPool?.w5_remaining ?? null,
+          w7_remaining: generalPool?.w7_remaining ?? null,
         },
       });
       // 顺手把**通用池窗口比例**写进模块级表(供 chQuotaTableForScheduler 读):

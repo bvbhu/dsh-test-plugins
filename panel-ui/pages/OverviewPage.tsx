@@ -19,6 +19,7 @@ import React from "react";
 import { rendererApi } from "../api";
 import type {
   GatewayStatus,
+  InflightLease,
   InflightLogicalGroup,
   RecentRequest,
   RuntimeSnapshot,
@@ -31,6 +32,7 @@ import {
   inflightRows,
   isBillCompaction,
   parseExpandedGroups,
+  prettySessionTitle,
   sortRecentGroups,
 } from "../recent-groups";
 
@@ -48,6 +50,22 @@ function fmtMs(ms: number | null | undefined): string {
 function fmtTps(tps: number | null | undefined): string {
   if (tps == null) return "—";
   return `${Number(tps).toFixed(1)} tok/s`;
+}
+
+/**
+ * 缓存命中率：`cached / prompt`，**保留一位小数 + `%`**（2026-12-13 用户定案
+ * 「显示输入/输出/缓存命中率（%，保留一位小数）」）。
+ *
+ * 为什么分母是 `prompt_tokens` 而不是 `cached + prompt`：上游口径里
+ * `prompt_tokens` **已经包含**缓存命中的部分（`cached_tokens` 是它的子集），
+ * 与 `recent-groups.ts:chipCacheRate` 的既有算法同源（`cached / prompt`）。
+ *
+ * 无输入（或为 0）→ `—`：没有样本时写 0% 会让人误以为「缓存完全没命中」。
+ */
+function fmtRate(prompt: number | null | undefined, cached: number | null | undefined): string {
+  if (prompt == null || prompt <= 0) return "—";
+  const hit = cached == null ? 0 : cached;
+  return `${((hit / prompt) * 100).toFixed(1)}%`;
 }
 
 /**
@@ -97,14 +115,45 @@ async function copyText(text: string): Promise<boolean> {
 }
 
 /** 「运行中」卡片里的真实模型 → 在途条数行(条数自同卡 leases 前端计数)。 */
-function realModelRows(lm: InflightLogicalGroup): Array<{ real_model: string; n: number }> {
+/**
+ * 在途卡片里每个真实模型一行：`→ real_model ×n`，并附**会话来源**（2026-12-13）。
+ *
+ * 同一真实模型可能被多个会话并发占用，所以来源是**列表**（去重、保序）；
+ * 全部读不到来源时 `origins` 为空数组，调用方不渲染来源位。
+ */
+function realModelRows(
+  lm: InflightLogicalGroup,
+): Array<{ real_model: string; n: number; origins: string[] }> {
   const counts = new Map<string, number>();
+  const origins = new Map<string, string[]>();
   for (const l of lm.leases) {
     counts.set(l.real_model_id, (counts.get(l.real_model_id) ?? 0) + 1);
+    const label = leaseOriginLabel(l);
+    if (label === "") continue;
+    const list = origins.get(l.real_model_id) ?? [];
+    if (!list.includes(label)) list.push(label);
+    origins.set(l.real_model_id, list);
   }
   return [...counts.entries()]
-    .map(([real_model, n]) => ({ real_model, n }))
+    .map(([real_model, n]) => ({ real_model, n, origins: origins.get(real_model) ?? [] }))
     .sort((a, b) => b.n - a.n || a.real_model.localeCompare(b.real_model));
+}
+
+/**
+ * 在途租约 → 会话来源标签（2026-12-13 用户定案「运行中的请求也标注来源」）。
+ *
+ * 与「实时日志」的组头同口径：优先用会话标题，读不到退 session_id 短名，
+ * 两者都没有（客户端没给 session_id，如直连/探针）返回空串，由调用方决定不渲染。
+ *
+ * ⚠️ 标题规整复用 `prettySessionTitle`（`recent-groups.ts`）：subagent 的 DSH
+ * 标题就是提示词首行（`六项交接包：①**任务文件**`），不规整的话「运行中」卡片
+ * 会被这类噪声撑爆 —— 与组头共用同一个纯函数才能保证两处显示一致。
+ */
+function leaseOriginLabel(l: InflightLease): string {
+  const title = typeof l.session_title === "string" ? l.session_title.trim() : "";
+  if (title !== "") return prettySessionTitle(title);
+  const sid = typeof l.session_id === "string" ? l.session_id.trim() : "";
+  return sid !== "" ? sid.slice(0, 8) : "";
 }
 
 /** 供应商/真实模型拆列:provider 淡色 + 模型名;title 保留全名。 */
@@ -275,8 +324,12 @@ export default function OverviewPage(): React.JSX.Element {
         <td className="ov-num" title="TTFT 首字延迟（首块口径）">{fmtMs(r.ttft_ms)}</td>
         <td className="ov-num" title="耗时(端到端)">{fmtMs(r.latency_ms)}</td>
         <td className="ov-num ov-dim" title="生成阶段输出速率 tok/s">{fmtTps(r.tps)}</td>
-        <td className="ov-num ov-dim" title="输入(含缓存) / 输出 / 缓存命中">
-          {fmtCount(r.prompt_tokens)} / {fmtCount(r.completion_tokens)} / {fmtCount(r.cached_tokens)}
+        <td
+          className="ov-num ov-dim"
+          title={`输入 ${fmtCount(r.prompt_tokens)} / 输出 ${fmtCount(r.completion_tokens)} / 缓存命中 ${fmtCount(r.cached_tokens)}（命中率 ${fmtRate(r.prompt_tokens, r.cached_tokens)}）`}
+        >
+          {fmtCount(r.prompt_tokens)} / {fmtCount(r.completion_tokens)} /{" "}
+          {fmtRate(r.prompt_tokens, r.cached_tokens)}
         </td>
       </tr>
     );
@@ -368,6 +421,20 @@ export default function OverviewPage(): React.JSX.Element {
                         <li key={rm.real_model}>
                           <span className="ov-mono">→ {rm.real_model}</span>
                           <span className="ov-inflightRmN ov-mono">×{rm.n}</span>
+                          {/* 会话来源（2026-12-13 用户定案「运行中的请求也标注来源」）：
+                              与「实时日志」组头同一套标题规整，读不到来源时整行不渲染。 */}
+                          {rm.origins.length > 0 ? (
+                            <span
+                              className="ov-inflightOrigin"
+                              title={
+                                rm.origins.length > 1
+                                  ? `来源会话：${rm.origins.join("、")}`
+                                  : `来源会话：${rm.origins[0]}`
+                              }
+                            >
+                              {rm.origins.join("、")}
+                            </span>
+                          ) : null}
                         </li>
                       ))}
                     </ul>
@@ -434,7 +501,7 @@ export default function OverviewPage(): React.JSX.Element {
                     <th title="TTFT 首字延迟（首块口径）">TTFT</th>
                     <th title="耗时(端到端)">耗时</th>
                     <th title="输出速率(生成阶段 tok/s)">TPS</th>
-                    <th title="输入(含缓存) / 输出 / 缓存">token 入/出/缓存</th>
+                    <th title="输入 / 输出 / 缓存命中率（缓存命中 token ÷ 输入 token）">token</th>
                   </tr>
                 </thead>
                 <tbody>

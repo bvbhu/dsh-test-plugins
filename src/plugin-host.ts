@@ -32,12 +32,48 @@ import type { AsOneDatabase } from "@as-one/core/src/db/database.js";
 import {
   resolveHooks,
   type PluginBridgeHooks,
+  type PluginFamily,
   type PluginModelMap,
 } from "@as-one/core/src/connectors/plugin-bridge.js";
+import { familyOfNpm } from "@as-one/core/src/plugin-protocol/normalize.js";
+import type { WireFamily } from "@as-one/core/src/wire/index.js";
 import { BunPluginHost, findBunExecutable } from "./plugin-bun-host.js";
 
 /** setting 表键：插件 provider 配置（JSON）。 */
 export const PLUGIN_PROVIDERS_KEY = "plugin.providers";
+
+/**
+ * 调插件的 `config` 钩子，取出该 provider 声明的 npm 包名（2026-12-13）。
+ *
+ * magpie 的插件用 `config(cfg)` **原地改**一个配置对象来声明供应商，
+ * `cfg.provider[id].npm` 就是「这个供应商说哪种线协议」的唯一真源
+ * （`@ai-sdk/openai-compatible` = chat / `@ai-sdk/openai` = responses /
+ * `@ai-sdk/anthropic` = messages；magpie 没有 api_style 字段）。
+ *
+ * 返回值语义：
+ * - `string`：拿到的包名；
+ * - `null`：插件没有 config 钩子、没给 npm、或钩子抛错 —— 调用方按「推不出」
+ *   处理（退回 chat），**不要**编一个默认值。
+ *
+ * ⚠️ 每次现调（不缓存）：config 钩子是纯同步赋值、开销可忽略；缓存反而会在
+ * 插件热重载后留下脏值。抛错一律吞掉 —— 方言推导失败不该让渠道彻底不可用。
+ */
+function providerNpmOf(hooks: PluginBridgeHooks, provider: string): string | null {
+  const config = (hooks as { config?: unknown }).config;
+  if (typeof config !== "function") return null;
+  try {
+    const cfg: Record<string, unknown> = {};
+    (config as (c: Record<string, unknown>) => unknown).call(hooks, cfg);
+    const providers = cfg.provider;
+    if (!providers || typeof providers !== "object") return null;
+    const one = (providers as Record<string, unknown>)[provider];
+    if (!one || typeof one !== "object") return null;
+    const npm = (one as Record<string, unknown>).npm;
+    return typeof npm === "string" && npm.trim() !== "" ? npm : null;
+  } catch {
+    return null;
+  }
+}
 
 export interface PluginProviderConfig {
   /** 插件 spec：目录或入口文件；相对路径按 baseDir 解析。 */
@@ -57,6 +93,14 @@ export interface PluginProviderConfig {
   runtime?: "auto" | "node" | "bun";
   /** 额外默认头；同名键仍以插件 loader.headers 为准。 */
   defaultHeaders?: Record<string, string>;
+  /**
+   * 线族覆盖（2026-12-13，用户定案「接大量渠道」→ 必须支持非 chat 方言）。
+   *
+   * 正路是由插件 `config` 钩子写的 `cfg.provider[id].npm` 自动推导（见
+   * {@link familyOfProvider}）；这里是**手动兜底**：插件没写 npm、或 npm 认不出
+   * 而用户明确知道方言时填它。留空 = 自动推导，再不行按 chat。
+   */
+  family?: "chat" | "anthropic" | "responses";
 }
 
 /** 同步 getter 集合 —— 注入 UpstreamRuntime 的三个钩子由它支撑。 */
@@ -65,6 +109,19 @@ export interface PluginHost {
   accountOf(provider: string, secret: string | null): Record<string, unknown> | undefined;
   modelMapOf(provider: string): PluginModelMap | undefined;
   configOf(provider: string): PluginProviderConfig | undefined;
+  /**
+   * 该 provider 的 Bun 子进程宿主（走 Node 直载的插件返回 undefined）——
+   * 登录 RPC 需要它把 authorize/callback/models 转给子进程执行（2026-12-13）。
+   */
+  bunHostOf(provider: string): BunPluginHost | undefined;
+  /**
+   * 该 provider 的线族（2026-12-13）：手动 `config.family` 优先，其次由插件的
+   * `config` 钩子写的 `cfg.provider[id].npm` 推导。
+   *
+   * 返回 `undefined` = 不是插件、或推不出来 → 网关按 `wireFamilyOf(protocol)`
+   * 走既有路径（chat）。**绝不猜**：猜错方言会让整条渠道 400。
+   */
+  familyOf(provider: string): WireFamily | undefined;
   /** 重新读 setting 并加载插件（面板保存配置后调用；不重启网关）。 */
   refresh(): Promise<void>;
   close(): void;
@@ -134,16 +191,24 @@ function resolveEntry(spec: string, baseDir: string): string {
         main?: unknown;
         exports?: unknown;
       };
+      // 候选顺序严格对齐 magpie 的 entries()（host.js:1731-1762，docs §0.1）：
+      //   exports["./server"] → main → exports["."] → exports(字符串) → 5 个 index 文件。
+      // 为什么 ./server 优先：magpie 的 server 插件入口就是它；旧实现把 main 排在
+      // ./server 之前，会加载错入口（docs §1 差距矩阵第 1 行）。
       const candidates: unknown[] = [];
       if (pkg.exports && typeof pkg.exports === "object" && !Array.isArray(pkg.exports)) {
         const ex = pkg.exports as Record<string, unknown>;
-        candidates.push(ex["./server"], ex["."]);
+        candidates.push(ex["./server"]);
+      }
+      candidates.push(pkg.main);
+      if (pkg.exports && typeof pkg.exports === "object" && !Array.isArray(pkg.exports)) {
+        const ex = pkg.exports as Record<string, unknown>;
+        candidates.push(ex["."]);
         const root = ex[""];
         if (typeof root === "string") candidates.push(root);
       } else if (typeof pkg.exports === "string") {
         candidates.push(pkg.exports);
       }
-      candidates.push(pkg.main);
       for (const c of candidates) {
         if (typeof c !== "string" || !c.trim()) continue;
         // exports 可能是 "./dist/index.js" 或带条件的对象（此处只取字符串）。
@@ -257,6 +322,20 @@ export async function createPluginHost(
     hooksOf: (provider) => loaded.get(provider)?.hooks,
     configOf: (provider) => configs.get(provider),
     modelMapOf: (provider) => configs.get(provider)?.modelMap,
+    bunHostOf: (provider) => loaded.get(provider)?.bunHost,
+    familyOf: (provider): WireFamily | undefined => {
+      const one = loaded.get(provider);
+      if (!one) return undefined;
+      // ① 手动兜底优先：插件没写 npm、或 npm 认不出时由配置指定方言。
+      const explicit = one.config.family;
+      if (explicit !== undefined) return explicit;
+      // ② 正路：插件 `config` 钩子写的 `cfg.provider[id].npm`（AI SDK 包名）。
+      //    这是 magpie 唯一声明方言的地方（无 api_style 字段），见设计文档 §2.2。
+      const npm = providerNpmOf(one.hooks, provider);
+      if (npm === null) return undefined;
+      const family: PluginFamily | null = familyOfNpm(npm);
+      return family ?? undefined;
+    },
     accountOf: (provider, secret) => {
       const config = configs.get(provider);
       if (!config?.account) return undefined;

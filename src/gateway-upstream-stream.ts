@@ -11,6 +11,7 @@ import { anthropicErrorOf, createAnthropicChunkTranslator } from "@as-one/core/s
 import { createResponsesChunkTranslator, parseResponsesSseEvent, responsesErrorOf } from "@as-one/core/src/wire/responses.js";
 import { createCodeartsTranslator } from "@as-one/core/src/connectors/codearts-wire.js";
 import { wireFamilyOf } from "@as-one/core/src/wire/index.js";
+import type { WireFamily } from "@as-one/core/src/wire/index.js";
 import { decodeTraeEvent, TraeChunkBuilder, TraeSseParser } from "@as-one/core/src/connectors/trae-wire.js";
 import {
   decorateWorkbuddyChunk,
@@ -171,7 +172,13 @@ export async function* iterUpstreamChunks(
   protocol: string,
   meta: ChunkMeta,
   providerId = "",
+  /**
+   * 插件描述符推导的线族覆盖：plugin 协议不在 wire 注册表里，由
+   * src/gateway-upstream.ts 把 family 透传到既有族分支。不传 = 完全旧行为。
+   */
+  familyOverride?: WireFamily,
 ): AsyncGenerator<ChatCompletionChunk> {
+  const family = familyOverride ?? wireFamilyOf(protocol);
   if (protocol === "trae") {
     const parser = new TraeSseParser();
     const builder = new TraeChunkBuilder(meta.completionId, meta.created, meta.model);
@@ -225,7 +232,7 @@ export async function* iterUpstreamChunks(
     return;
   }
 
-  if (wireFamilyOf(protocol) === "anthropic") {
+  if (family === "anthropic") {
     // Anthropic SSE → OpenAI chunk。帧仍是标准 `data: {json}`(只是事件语义是
     // Anthropic 那套:message_start / content_block_delta / message_delta …),
     // 所以逐行喂解析器即可,不需要缓冲整块。按**线族**分支而不是按协议名:
@@ -253,7 +260,7 @@ export async function* iterUpstreamChunks(
     return;
   }
 
-  if (wireFamilyOf(protocol) === "responses") {
+  if (family === "responses") {
     // Responses 方言：data JSON 自带 type，parseResponsesSseEvent 只负责兼容
     // event: 行变体；流中 error/failed 不是 HTTP 错误，必须在这里抛断，
     // 否则客户端会收到半截回答且 HTTP 200（与 anthropic 分支同因）。

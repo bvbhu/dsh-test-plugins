@@ -28,6 +28,7 @@ import { createSensenovaDomain } from "./sensenova.js";
 import { createModelsDomain } from "./models.js";
 import { createOverviewDomain } from "./overview.js";
 import { createQoderDomain } from "./qoder.js";
+import { createPluginAuthDomain } from "./plugin-auth.js";
 import { getCachedCheckin, setCachedCheckin, invalidateCheckinCache } from "./checkin-cache.js";
 import type {
   ApiResult,
@@ -51,6 +52,7 @@ import type {
   UsageRange,
   BotIdentityRefreshResult,
 } from "./types.js";
+import type { PluginAuthMethods } from "./plugin-auth.js";
 
 /**
  * 面板装配的宿主依赖 —— 只有一样东西必须由装配层提供:
@@ -115,6 +117,19 @@ export interface Panel extends RendererApi {
    * settings-page。IPC 方法名本身不受影响（invokePanel 按字符串调用）。
    */
   refreshBotIdentities(): Promise<BotIdentityRefreshResult>;
+  /**
+   * 插件登录五方法（magpie auth.methods，Phase 1；用户已授权新增）。
+   *
+   * 与 refreshBotIdentities 同理挂 Panel 而不是 RendererApi：panel-ui/api.ts
+   * 保留 RendererApi 的局部类型镜像（避与 panel/** 并行开发冲突），新增方法会
+   * 逼它同步 —— 契约同步由 lead 转给 settings-page。实现是 ctx.pluginAuth 窄槽
+   * 的薄转发（见 panel/plugin-auth.ts），未注入时如实返回「能力不可用」。
+   */
+  pluginMethods: PluginAuthMethods["pluginMethods"];
+  pluginLogin: PluginAuthMethods["pluginLogin"];
+  pluginLoginCallback: PluginAuthMethods["pluginLoginCallback"];
+  pluginLoginCancel: PluginAuthMethods["pluginLoginCancel"];
+  pluginModels: PluginAuthMethods["pluginModels"];
 }
 
 export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
@@ -346,6 +361,10 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
     // 各自的目录端点里,得走渠道域这条现成的路。
     chAwaitCatalog: chd.chAwaitCatalog,
   });
+
+  // 插件登录域(magpie auth.methods,Phase 1):只转发 ctx.pluginAuth 窄槽 ——
+  // 会话/落库/超时全在宿主半(src/plugin-login-host.ts),面板零状态。
+  const pauth = createPluginAuthDomain(ctx);
 
   // 签到总览 / 一键全部签到(总览页「每日签到」卡)。
   //
@@ -895,6 +914,8 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
     ...md.methods,
     ...od.methods,
     ...qd.methods,
+    // 插件登录(magpie auth.methods):转发宿主窄槽,未注入时如实报能力不可用。
+    ...pauth.methods,
 
     // ── 签到总览 / 一键全部签到(总览页「每日签到」卡)────────────────────
     checkinOverview: () => checkinOverviewImpl(),
@@ -1309,6 +1330,21 @@ export function dispatchPanel(panel: Panel, method: string, args: unknown[]): Pr
       return panel.getSessionCurrentRoute(String(a[0] ?? ""), a[1] === undefined ? undefined : String(a[1]));
     case "getRequestLogStatus": return panel.getRequestLogStatus();
     case "getUsageSummary": return panel.getUsageSummary();
+    // 插件登录（magpie auth.methods，Phase 1）：code 参数对 oauth+auto 的会话
+    // 没意义，面板可不传 —— 宿主按会话状态如实处理。
+    case "pluginMethods": return panel.pluginMethods(String(a[0] ?? ""));
+    case "pluginLogin":
+      return panel.pluginLogin(
+        String(a[0] ?? ""),
+        Number(a[1] ?? 0),
+        (a[2] !== null && typeof a[2] === "object" && !Array.isArray(a[2])
+          ? (a[2] as Record<string, unknown>)
+          : {}) as Record<string, unknown>,
+      );
+    case "pluginLoginCallback":
+      return panel.pluginLoginCallback(String(a[0] ?? ""), a[1] === undefined || a[1] === null ? undefined : String(a[1]));
+    case "pluginLoginCancel": return panel.pluginLoginCancel(String(a[0] ?? ""));
+    case "pluginModels": return panel.pluginModels(String(a[0] ?? ""));
     default:
       return Promise.resolve({ ok: false, message: "未知面板方法" });
   }

@@ -189,6 +189,19 @@ export interface UpstreamRuntime {
    * `hooks.auth.loader().fetch`，不在 as-one 侧重写签名逻辑。
    */
   pluginHooksOf?: (provider: string) => PluginBridgeHooks | undefined;
+  /**
+   * magpie 插件的**线族**（用户 2026-12-13 定案「接大量渠道」→ 必须支持非 chat 方言）。
+   *
+   * 来源是插件 `config` 钩子写的 `cfg.provider[id].npm`，经 `familyOfNpm` 归一：
+   * `@ai-sdk/openai-compatible`→chat、`@ai-sdk/openai`→responses、
+   * `@ai-sdk/anthropic`→anthropic。返回 `undefined` = 非插件或未知 → 调用方按
+   * `wireFamilyOf(protocol)` 走既有路径，**行为与改动前逐字一致**。
+   *
+   * 为什么要在网关这一层注入、而不是让 plugin-bridge 自己决定：body 构造
+   * （`bodyForProtocol`）与流解析（`iterUpstreamChunks`）都在网关侧按族分派，
+   * 而族的信息只有加载插件时才知道（descriptor 由 plugin-host 缓存）。
+   */
+  pluginFamilyOf?: (provider: string) => WireFamily | undefined;
   /** 插件 loader 用的账号快照（默认用凭据 secret 造 api 型账号）。 */
   pluginAccountOf?: (provider: string, secret: string | null) => Record<string, unknown> | undefined;
   /** 插件模型 id 改写表（避免把 as-one 的 provider/ 前缀发给上游）。 */
@@ -422,6 +435,8 @@ import {
   type SnConnector,
 } from "./gateway-upstream-peers.js";
 import { iterUpstreamChunks } from "./gateway-upstream-stream.js";
+// 插件线族（2026-12-13）：`pluginFamilyOf` 的签名用，类型只在编译期存在。
+import type { WireFamily } from "@as-one/core/src/wire/index.js";
 import {
   counterForModel,
   describeMaskedOverflow,
@@ -950,7 +965,9 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                   `(省略 ${fitted.droppedMessages} 条消息 / 截短 ${fitted.compactedToolResults} 条工具结果)`,
               );
             }
-            const body = bodyForProtocol(item.endpoint.provider, item.endpoint.protocol, { ...bodyReq, messages: fitted.messages, model: item.endpoint.model, max_tokens: clamped }, creds);
+            // 插件线族覆盖（2026-12-13）：非插件 provider 返回 undefined → 走既有
+          // `wireCodecFor(protocol)`，行为逐字不变。
+          const body = bodyForProtocol(item.endpoint.provider, item.endpoint.protocol, { ...bodyReq, messages: fitted.messages, model: item.endpoint.model, max_tokens: clamped }, creds, runtime.pluginFamilyOf?.(item.endpoint.provider));
             // 形状账观测(INV-1/2/3):只对非 chat 族打一条 debug,证明本次是
             // 「块投影直接写成 Messages」(crossed=false)还是「chat 体跨族转一次」。
             {
@@ -1083,7 +1100,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
           // iterUpstreamChunks 放行,yield 出来的最后一个 chunk 带着 usage。
           // 以前只给 complete() 传 token 三件套,流式请求的实时日志 token 恒为 0。
           let usage: ChatCompletionChunk["usage"] = null;
-          for await (const chunk of iterUpstreamChunks(res.body, wireProtocolOf(item.endpoint.protocol), chunkMeta, item.endpoint.provider)) {
+          for await (const chunk of iterUpstreamChunks(res.body, wireProtocolOf(item.endpoint.protocol), chunkMeta, item.endpoint.provider, runtime.pluginFamilyOf?.(item.endpoint.provider))) {
             if (chunk.usage) usage = chunk.usage;
             if (ttftMs === null) ttftMs = performance.now() - t0;
             firstChunkEmitted = true;
@@ -1590,7 +1607,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                   `(省略 ${fitted.droppedMessages} 条消息 / 截短 ${fitted.compactedToolResults} 条工具结果)`,
               );
             }
-            const body = bodyForProtocol(item.endpoint.provider, protocol, { ...bodyReq, messages: fitted.messages, model: item.endpoint.model, max_tokens: clamped }, creds);
+            const body = bodyForProtocol(item.endpoint.provider, protocol, { ...bodyReq, messages: fitted.messages, model: item.endpoint.model, max_tokens: clamped }, creds, runtime.pluginFamilyOf?.(item.endpoint.provider));
             // 形状账观测(同 stream() 口径;complete() 走这条)。
             {
               const shape = wireShapeOf(protocol, bodyReq.blocks !== undefined);
@@ -1701,7 +1718,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               // 因此:非流式在内部聚合同一条解析路径)。
               const completionId = completionIdOf();
               const created = createdOf();
-              const chunks = iterUpstreamChunks(res.body!, wireProtocolOf(protocol), { completionId, created, model: req.model }, item.endpoint.provider);
+              const chunks = iterUpstreamChunks(res.body!, wireProtocolOf(protocol), { completionId, created, model: req.model }, item.endpoint.provider, runtime.pluginFamilyOf?.(item.endpoint.provider));
               data = await aggregateCompletion(chunks, { model: req.model, completionId, created });
             }
             // 🧮 **按上游口径校准估算**(2026-11-26):同 stream() 口径。

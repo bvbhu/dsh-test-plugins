@@ -111,6 +111,13 @@ export const PANEL_METHODS = [
   "qoderSetAccountEnabled",
   "qoderProbeChat",
   "qoderRecentErrors",
+  // 插件登录（magpie auth.methods，Phase 1，用户已授权新增；实现为
+  // ctx.pluginAuth 窄槽的薄转发，宿主半在 src/plugin-login-host.ts）
+  "pluginMethods",
+  "pluginLogin",
+  "pluginLoginCallback",
+  "pluginLoginCancel",
+  "pluginModels",
   // 数据目录
   "getDataDir",
   // 旧兼容

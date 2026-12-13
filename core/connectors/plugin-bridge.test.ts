@@ -12,6 +12,7 @@ import {
   createPluginUpstream,
   loadPluginAuth,
   pluginChatUrl,
+  pluginUrlOf,
   pluginRequestBody,
   resolveHooks,
   type PluginBridgeHooks,
@@ -84,6 +85,38 @@ describe("resolveHooks", () => {
     const hooks = await resolveHooks(fakeHooks);
     expect(typeof hooks.auth?.loader).toBe("function");
   });
+
+  it("具名函数导出仍是插件工厂（向后兼容）", async () => {
+    const hooks = await resolveHooks({ createPlugin: async () => fakeHooks });
+    expect(typeof hooks.auth?.loader).toBe("function");
+  });
+
+  it("不再调用 o.server：page 插件的 server 是宿主专用，误调会真的启动服务", async () => {
+    // 用一个会抛错的假 server 验证：若 resolveHooks 仍把它当候选，测试必失败。
+    const poisonedServer = () => {
+      throw new Error("server 被误调用：page 插件不应在 as-one 里启动");
+    };
+    const hooks = await resolveHooks({
+      server: poisonedServer,
+      createPlugin: async () => fakeHooks,
+    });
+    expect(typeof hooks.auth?.loader).toBe("function");
+  });
+
+  it("只有 server 导出且 server 会抛错时不吞掉错误，明确报缺钩子", async () => {
+    const poisonedServer = () => {
+      throw new Error("server 被误调用");
+    };
+    await expect(resolveHooks({ server: poisonedServer })).rejects.toThrow(
+      /没有返回|既不是函数/,
+    );
+  });
+
+  it("只返回 provider/config 的插件也能解析（magpie 具名导出规则）", async () => {
+    const configHooks = { config: () => {}, provider: { id: "x", models: {} } };
+    expect(await resolveHooks(async () => configHooks)).toBe(configHooks);
+    expect(await resolveHooks({ named: async () => ({ config: () => {} }) })).toHaveProperty("config");
+  });
 });
 
 describe("pluginRequestBody", () => {
@@ -119,6 +152,123 @@ describe("pluginChatUrl", () => {
     expect(pluginChatUrl("https://x/v1/")).toBe("https://x/v1/chat/completions");
     expect(pluginChatUrl("https://x/v1/chat/completions")).toBe("https://x/v1/chat/completions");
     expect(pluginChatUrl("")).toBe("/chat/completions");
+  });
+});
+
+describe("pluginUrlOf（方言分派）", () => {
+  it("按 family 拼 magpie pathOf 对应的端点，chat 封装与旧行为逐字一致", () => {
+    expect(pluginUrlOf("https://x/v1/", "chat")).toBe("https://x/v1/chat/completions");
+    expect(pluginUrlOf("https://x/v1", "responses")).toBe("https://x/v1/responses");
+    expect(pluginUrlOf("https://x/v1/", "anthropic")).toBe("https://x/v1/v1/messages");
+    // 已是对应家庭的完整端点时不重复追加。
+    expect(pluginUrlOf("https://x/v1/responses", "responses")).toBe("https://x/v1/responses");
+    expect(pluginChatUrl("https://x/v1/")).toBe("https://x/v1/chat/completions");
+  });
+});
+
+describe("family 缺省 = chat（重点回归：改动前行为逐字一致）", () => {
+  it("不给 family 时 URL/body/headers 与旧实现完全相同，且不碰 wire 编码器", async () => {
+    let seenUrl = "";
+    let seenBody: Record<string, unknown> = {};
+    let seenHeaders: Record<string, string> = {};
+    const upstream = createPluginUpstream({
+      hooks: {
+        auth: {
+          loader: async () => ({
+            baseURL: "https://x/v1/",
+            apiKey: "k",
+            fetch: async (input, init) => {
+              seenUrl = String(input);
+              seenHeaders = Object.fromEntries(new Headers(init?.headers).entries());
+              seenBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+              return new Response(
+                `data: ${JSON.stringify({ id: "c", choices: [{ index: 0, delta: { content: "x" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
+                { status: 200, headers: { "content-type": "text/event-stream" } },
+              );
+            },
+          }),
+        },
+      },
+      account: {},
+    });
+    for await (const _ of upstream.stream(fakeRequest)) void _;
+    // 旧口径：chat completions 路径 + 原白名单 body（messages/stream 原样，无 instructions/input）。
+    expect(seenUrl).toBe("https://x/v1/chat/completions");
+    expect(seenBody).toEqual({ model: "demo-model", messages: fakeRequest.messages, stream: true });
+    expect(seenBody).not.toHaveProperty("instructions");
+    expect(seenBody).not.toHaveProperty("input");
+    expect(seenBody).not.toHaveProperty("max_tokens");
+    expect(seenHeaders["content-type"]).toBe("application/json");
+  });
+});
+
+describe("createPluginUpstream 的方言分派", () => {
+  it("anthropic：走 /v1/messages、复用 wire 编码器与 SSE 翻译器", async () => {
+    let seenUrl = "";
+    let seenBody: Record<string, unknown> = {};
+    const upstream = createPluginUpstream({
+      hooks: {
+        auth: {
+          loader: async () => ({
+            baseURL: "https://x/v1",
+            fetch: async (input, init) => {
+              seenUrl = String(input);
+              seenBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+              return new Response(
+                [
+                  `data: ${JSON.stringify({ type: "message_start", message: { usage: { input_tokens: 1, output_tokens: 0 } } })}\n\n`,
+                  `data: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "你好" } })}\n\n`,
+                  `data: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } })}\n\n`,
+                  `data: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+                ].join(""),
+                { status: 200, headers: { "content-type": "text/event-stream" } },
+              );
+            },
+          }),
+        },
+      },
+      account: {},
+      family: "anthropic",
+    });
+    const chunks: ChatCompletionChunk[] = [];
+    for await (const c of upstream.stream(fakeRequest)) chunks.push(c);
+    expect(seenUrl).toBe("https://x/v1/v1/messages");
+    expect(seenBody).toMatchObject({ model: "demo-model", stream: true, max_tokens: 4096 });
+    expect(seenBody).not.toHaveProperty("reasoning_effort");
+    expect(chunks.map((c) => c.choices[0]?.delta?.content ?? "").join("")).toBe("你好");
+  });
+
+  it("responses：走 /responses、body 为 instructions/input 形状，SSE 用 responses 翻译", async () => {
+    let seenUrl = "";
+    let seenBody: Record<string, unknown> = {};
+    const upstream = createPluginUpstream({
+      hooks: {
+        auth: {
+          loader: async () => ({
+            baseURL: "https://x/v1",
+            fetch: async (input, init) => {
+              seenUrl = String(input);
+              seenBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+              return new Response(
+                [
+                  `data: ${JSON.stringify({ type: "response.output_text.delta", delta: "ok" })}\n\n`,
+                  `data: ${JSON.stringify({ type: "response.completed", response: { usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } })}\n\n`,
+                ].join(""),
+                { status: 200, headers: { "content-type": "text/event-stream" } },
+              );
+            },
+          }),
+        },
+      },
+      account: {},
+      family: "responses",
+    });
+    const chunks: ChatCompletionChunk[] = [];
+    for await (const c of upstream.stream(fakeRequest)) chunks.push(c);
+    expect(seenUrl).toBe("https://x/v1/responses");
+    expect(seenBody).toMatchObject({ model: "demo-model", stream: true });
+    expect(seenBody).not.toHaveProperty("messages");
+    expect(chunks.map((c) => c.choices[0]?.delta?.content ?? "").join("")).toBe("ok");
   });
 });
 

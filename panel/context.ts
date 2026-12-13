@@ -18,6 +18,11 @@ import type { Router } from "@as-one/core/src/router/router.js";
 import type { InflightLedger as RouterLedger } from "@as-one/core/src/router/inflight-ledger.js";
 import type { HealthRegistry as RouterHealthRegistry } from "@as-one/core/src/router/health.js";
 import type { KeyProvider } from "@as-one/core/src/gateway/types.js";
+import type {
+  PluginLoginResult,
+  PluginMethodsResult,
+  PluginModelsResult,
+} from "@as-one/core/src/plugin-protocol/login.js";
 import type { CommandPanelReadOk } from "./types.js";
 
 /**
@@ -177,5 +182,29 @@ export interface PanelContext {
     state(): { enabled: boolean; bindings: number };
     /** 读取 QQ 当前菜单与各 scope 指令面板；失败抛错，由面板层转成 ok:false。 */
     read(): Promise<CommandPanelReadOk>;
+  };
+  /**
+   * 插件登录能力（magpie auth.methods，Phase 1）—— 宿主（src/plugin-login-host.ts
+   * 的 createPluginLoginHost）注入；未注入（纯面板测试 / 老装配点没有插件）时
+   * 相关方法如实返回「能力不可用」，不抛错。
+   *
+   * 与 botTargets/botIdentityRefresh 同款窄槽设计：面板包只依赖 core 的视图
+   * 类型（LoginSessionView 等），插件的加载/登录编排留在宿主半。
+   */
+  pluginAuth?: {
+    /** 该插件的 auth.methods 元数据（登录表单渲染）。 */
+    pluginMethods(providerId: string): Promise<PluginMethodsResult>;
+    /** 开始登录（api 型直接成功；oauth 型返回 url/要不要 code）。 */
+    pluginLogin(
+      providerId: string,
+      methodIndex: number,
+      inputs: Record<string, unknown>,
+    ): Promise<PluginLoginResult>;
+    /** 提交 code（method:"code" 流程）。 */
+    pluginLoginCallback(sessionId: string, code: string | undefined): Promise<PluginLoginResult>;
+    /** 取消会话。 */
+    pluginLoginCancel(sessionId: string): Promise<PluginLoginResult>;
+    /** 调 provider.models 列模型。 */
+    pluginModels(providerId: string): Promise<PluginModelsResult>;
   };
 }

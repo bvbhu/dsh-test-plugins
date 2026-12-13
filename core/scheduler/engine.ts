@@ -743,6 +743,58 @@ export class Scheduler {
     if (typeof tokenExp === "number" && tokenExp > 0) return tokenExp;
     return null;
   }
+
+  /**
+   * 同到期平局裁决键:档序与到期都并列时,比「谁剩余额度多」(2026-12-13 用户
+   * 定案:「到期时间相同的账号,优先选剩余额度多的」;sensenova 口径:先比
+   * 5h 窗口剩余,5h 相同再比周窗口剩余)。
+   *
+   * 键序列按快照里**有没有**分层字段选口径(每方独立取,互不借用对方口径):
+   * - sensenova 分层口径:快照带 `w5_remaining`/`w7_remaining`(panel 侧从通用
+   *   池写进快照)→ `[5h 窗口剩余, 周窗口剩余]`;
+   * - 通用口径 → `[remaining]`(各渠道自有积分;sensenova 的 remaining 是通用
+   *   池周窗口口径,但既然有了更细的分层值就不再回头看它)。
+   *
+   * 读数与高消耗闸门同源:凭据级 `quotaKey(row, pair)` 回落 provider 聚合
+   * (与闸门读 w5_ratio/w7_ratio 的既有模式一致)—— 多账号渠道只有一个号时
+   * 装配层可能只写 provider 那一行。读不到的字段记 null(≠ 0)。
+   */
+  private _quotaRankKeysOf(row: RawEndpointRow, pair: Pair): Array<number | null> {
+    const qkey = quotaKey(row, pair);
+    const snap = (qkey !== null ? this._quotas[qkey] : undefined) ?? this._quotas[pair[0]];
+    if (!snap) return [null];
+    const w5 = typeof snap.w5_remaining === "number" ? snap.w5_remaining : null;
+    const w7 = typeof snap.w7_remaining === "number" ? snap.w7_remaining : null;
+    // 只要任一窗口有读数就走分层口径 —— w5 读不到也不退回比 remaining:
+    // 后者是周窗口+活动积分的混合口径,和 5h 窗口比没有意义,宁可留 null。
+    if (w5 !== null || w7 !== null) return [w5, w7];
+    const rem = typeof snap.remaining === "number" ? snap.remaining : null;
+    return [rem];
+  }
+
+  /**
+   * 裁决键序列比较(降序:剩余多者在前)。
+   *
+   * null/未知处理(⚠️「没有数据 ≠ 0」,与 `_exhausted` 的耗尽判据同一纪律):
+   * 一方读不到剩余值 → 排**已知值之后**。不把未知当 0 惩罚成「剩余最少」
+   * (0 会与真 0 打平、参与降序竞争),它只是证明不了「自己余量更多」;
+   * 双方都未知 → 该层平,继续下一层;全部平 → 0,保持 rows 原序(稳定排序)。
+   */
+  private _compareRankKeys(
+    a: Array<number | null> | undefined,
+    b: Array<number | null> | undefined,
+  ): number {
+    const n = Math.max(a?.length ?? 0, b?.length ?? 0);
+    for (let i = 0; i < n; i++) {
+      const va = a?.[i] ?? null;
+      const vb = b?.[i] ?? null;
+      if (va === null && vb === null) continue;
+      if (va === null) return 1; // a 未知 → 排 b 后
+      if (vb === null) return -1; // b 未知 → a 在前
+      if (va !== vb) return vb - va; // 降序:剩余多者在前
+    }
+    return 0;
+  }
   /** 每个真实模型取各凭据里**最早**的到期。 */
   private _expiryMap(
     rows: RawEndpointRow[],
@@ -980,6 +1032,10 @@ export class Scheduler {
     // 「先到期的先被用」,避免快过期的额度烂在池里;未知到期排本档末位(Infinity)。
     // ⚠️ 键用 endpointId(含 key):不同 key 的到期不同,不能折叠成 provider/model。
     const keyExpiry = new Map<string, number>();
+    // 同到期平局裁决键(2026-12-13 用户定案:「到期时间相同的账号,优先选剩余
+    // 额度多的」):与 keyExpiry 并列,每 row 预计算一次,排序时只查表不重算
+    // —— _quotas 在 chain() 一次调用内不变,循环里算与比较器里算结果一致。
+    const quotaRank = new Map<string, Array<number | null>>();
     for (const row of rows) {
       const pair = rowMember(row);
       if (!pair) continue;
@@ -1040,16 +1096,23 @@ export class Scheduler {
       // `provider/username`),缺省回落 provider 级聚合 → 都无 → null。
       const exp = this._expiryOf(row, this._quotas, pair);
       keyExpiry.set(item.endpoint.endpointId, exp ?? Number.POSITIVE_INFINITY);
+      // 同档+同到期并列时的「谁剩余多」裁决键(见 _quotaRankKeysOf 的口径注释)。
+      quotaRank.set(item.endpoint.endpointId, this._quotaRankKeysOf(row, pair));
       items.push(item);
     }
     // 稳定排序:先按档序(priority),同档内按「key 到期升序」;
-    // 两者都相等时保持 rows 原序(同一到期的 key 顺序不搅乱)。
+    // 两者都相等时再按「剩余额度降序」平局裁决(2026-12-13 用户定案),
+    // 全部并列(含剩余未知)才保持 rows 原序(同一到期的 key 顺序不搅乱)。
     items.sort((a, b) => {
       const pa = a.priority - b.priority;
       if (pa !== 0) return pa;
       const ea = keyExpiry.get(a.endpoint.endpointId) ?? Number.POSITIVE_INFINITY;
       const eb = keyExpiry.get(b.endpoint.endpointId) ?? Number.POSITIVE_INFINITY;
-      return ea - eb;
+      if (ea !== eb) return ea - eb;
+      return this._compareRankKeys(
+        quotaRank.get(a.endpoint.endpointId),
+        quotaRank.get(b.endpoint.endpointId),
+      );
     });
     return items;
   }

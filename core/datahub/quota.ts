@@ -176,7 +176,9 @@ export class QuotaHub {
    * 快照表 → 调度器的额度表（`AppSchedulerRepo.quotas()` 的**唯一**实现）。
    *
    * 包含三段：
-   * 1. 逐账号一行（键 `provider/username`，与调度侧 `quotaKey(row)` 同构）；
+   * 1. 逐账号一行（键 `provider/username`，与调度侧 `quotaKey(row)` 同构；
+   *    sensenova 的分层窗口剩余 `w5_remaining`/`w7_remaining` 也在这一段
+   *    白名单透传 —— 平局裁决用，见下方写入处注释）；
    * 2. 多账号渠道的 provider 级聚合行（键 = 裸 provider id，到期取最早）；
    * 3. sensenova 通用池的窗口剩余比例（只补 `w5_ratio`/`w7_ratio`，
    *    **不覆盖** remaining/limit —— 这条路上本来就没有那些字段，不伪造）。
@@ -197,6 +199,12 @@ export class QuotaHub {
       }
       if (typeof snapshot.fetched_at === "number") row.fetched_at = snapshot.fetched_at;
       if (snapshot.error !== null) row.error = snapshot.error;
+      // sensenova 分层窗口剩余(用户 2026-12-13 定案:同到期按剩余额度平局裁决,
+      // sensenova 先 5h 后周):与 w5_ratio/w7_ratio 同一条通路,按字段名白名单
+      // 透传给调度器。⚠️ 只在**逐账号行**透传 —— provider 聚合行不聚合它们:
+      // 跨账号求和无意义,凭据级读不到时调度器按「未知」(排已知之后)处理即可。
+      if (typeof snapshot.w5_remaining === "number") row.w5_remaining = snapshot.w5_remaining;
+      if (typeof snapshot.w7_remaining === "number") row.w7_remaining = snapshot.w7_remaining;
       out[k] = row;
     }
     for (const [provider, rollup] of quotaRollupOf(collected)) {

@@ -18,6 +18,7 @@ import type { BridgeMessage } from "@as-one/core/src/gateway/image-bridge.js";
 import { isWorkbuddyWire, rewriteHostIdentity } from "@as-one/core/src/connectors/workbuddy-gate.js";
 import { minimaxUpstreamModelOf } from "@as-one/core/src/connectors/minimax-models.js";
 import { wireCodecFor } from "@as-one/core/src/wire/index.js";
+import type { WireFamily } from "@as-one/core/src/wire/index.js";
 import { CACHE_ROUTING_KEY_FIELD } from "@as-one/core/src/gateway/request-fields.js";
 
 /**
@@ -138,12 +139,30 @@ export function createdOf(): number {
  * 上游已把那个指纹问题解决掉了。
  */
 
+/**
+ * 按线族选 wire 编解码器：既有协议走注册表；plugin 协议的线族来自插件描述符，
+ * 由调用方通过 `familyOverride` 传进来（src/gateway-upstream.ts 负责接线）。
+ * 未给覆盖时行为与改动前逐字一致。
+ */
+function codecFor(protocol: string, familyOverride?: WireFamily) {
+  if (familyOverride !== undefined) {
+    // plugin 的描述符 family：复用 core/wire 既有的 anthropic/responses 编解码器。
+    // 这里只按 family 选，不走 wireCodecFor 的协议名注册表（plugin 不在注册表里）。
+    if (familyOverride === "anthropic") return wireCodecFor("anthropic");
+    if (familyOverride === "responses") return wireCodecFor("astudio");
+    return undefined; // chat：走下面的通用 OpenAI bodyFor。
+  }
+  return wireCodecFor(protocol);
+}
+
 /** 请求体按协议构建(openai 用通用 bodyFor;trae/workbuddy/sensenova 走 wire)。 */
 export function bodyForProtocol(
   providerId: string,
   protocol: string,
   req: UpstreamRequest,
   creds: Record<string, unknown>,
+  /** 插件协议描述符推导出的线族覆盖；仅 plugin 分支传，其它调用方不传。 */
+  familyOverride?: WireFamily,
 ): Record<string, unknown> {
   // 思考强度:`req.reasoning_effort` **已经是上游要的取值** ——
   // 网关按库里的档位表钳制时选中的就是表里那行原文(`xhigh`/`light`/`extra_high`…),
@@ -152,7 +171,7 @@ export function bodyForProtocol(
   // - 其余协议仍是 `reasoning_effort`,原样透传。
   // Messages 线族（minimax 内建 / anthropic 自建）统一走编解码器注册表：
   // 每接一个 Messages 渠道只需在 `core/wire/index.ts` 里登记一条，不必再改这里。
-  const codec = wireCodecFor(protocol);
+  const codec = codecFor(protocol, familyOverride);
   if (codec !== undefined) {
     // 上游模型串：minimax 有「本地 id → 上游串」的映射；自建渠道原样用。
     const model =

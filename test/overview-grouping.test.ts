@@ -13,6 +13,7 @@ import {
   logicalModelSummary,
   median,
   parseExpandedGroups,
+  prettySessionTitle,
   realModelSummary,
   sessionLabel,
   sortRecentGroups,
@@ -345,5 +346,111 @@ describe("会话分组 + bill 独立组（2026-12-11）", () => {
     ];
     const sorted = sortRecentGroups(groupRecentRequests(rows, "session"));
     expect(sorted[sorted.length - 1].id).toBe("bill");
+  });
+});
+
+/**
+ * 会话组头标签规整（2026-12-13，subagent-title-fix）—— DSH 标题=提示词首行，
+ * subagent 交接包/分派话术原样占满组头，同质化且难看；规则实现见
+ * panel-ui/recent-groups.ts 的 prettySessionTitle（纯函数）。
+ *
+ * 样本取自 lead 2026-12-13 实测近 40 个会话的真实标题。
+ */
+describe("会话组头标签规整（2026-12-13）", () => {
+  it("真实 subagent 样本：剥模板话术前缀与 Markdown 噪声", () => {
+    expect(prettySessionTitle("六项交接包： ①**仓库**：`D:\\p")).toBe("①仓库：D:\\p");
+    expect(prettySessionTitle("六项交接包： ①**任务文件**")).toBe("①任务文件");
+    expect(prettySessionTitle("任务：为 as-one 设计**完整兼容")).toBe("为 as-one 设计完整兼容");
+    expect(prettySessionTitle("调研任务：为 as-one 新增 **豆")).toBe("为 as-one 新增豆");
+    expect(prettySessionTitle("修一个真缺陷：**通过「自动")).toBe("修一个真缺陷：通过「自动");
+    expect(prettySessionTitle("你负责分析：**为什么请求日")).toBe("为什么请求日");
+    expect(prettySessionTitle("在仓库 `D:\\projects\\as-one`（分支")).toBe("在仓库 D:\\projects\\as-one（分支");
+    expect(prettySessionTitle("你的任务：调研「如何在 Window")).toBe("调研「如何在 Window");
+    // 共性钉死：不残留模板前缀、强调符、反引号。
+    for (const t of [
+      "六项交接包： ①**仓库**：`D:\\p",
+      "任务：为 as-one 设计**完整兼容",
+      "你的任务：调研「如何在 Window",
+      "你负责分析：**为什么请求日",
+    ]) {
+      const out = prettySessionTitle(t);
+      expect(out).not.toContain("**");
+      expect(out).not.toContain("`");
+      expect(out.startsWith("任务")).toBe(false);
+    }
+  });
+
+  it("角色声明整行剥净后为空 → 空串（调用方走 sid 回退，不显示空标签）", () => {
+    expect(prettySessionTitle("你是 as-one 仓库的调研子代理")).toBe("");
+    expect(prettySessionTitle("任务：")).toBe("");
+  });
+
+  it("主会话短标题原样保留（不截断、不改写）", () => {
+    for (const t of ["清理回收站", "本地部署", "asone10", "整理dsh工具", "模型请求测试", "视频", "部署巡检"]) {
+      expect(prettySessionTitle(t)).toBe(t);
+    }
+    // 长而有效的主会话标题（29 码点）整体保留 —— 上限取 32 正是为此。
+    const long = "读取并执行 D:\\projects\\as-one\\docs\\";
+    expect(prettySessionTitle(long)).toBe(long);
+  });
+
+  it("超长截断到 32 码点带…；恰好 32 不截断", () => {
+    const cjk40 = "一二三四五六七八九十".repeat(4);
+    const out = prettySessionTitle(cjk40);
+    expect(Array.from(out).length).toBe(32);
+    expect(out.endsWith("…")).toBe(true);
+    expect(out.startsWith("一二三四五六七八九十".repeat(3))).toBe(true);
+    const exact32 = "一二三四五六七八九十".repeat(3) + "一二";
+    expect(prettySessionTitle(exact32)).toBe(exact32);
+  });
+
+  it("组头：有标题→规整标题；纯噪声标题（任务：）视同没标题→sid 前 8 位", () => {
+    const groups = groupRecentRequests(
+      [
+        req({ seq: 1, session_id: "65051dc6-090b-4ace", session_title: "六项交接包： ①**任务文件**" }),
+        req({ seq: 2, session_id: "fffffff1-0000", session_title: "任务：" }),
+      ],
+      "session",
+    );
+    const labels = new Map(groups.map((g) => [g.id, g.label]));
+    expect(labels.get("s:65051dc6-090b-4ace")).toBe("①任务文件");
+    // 标题只含话术 → 不返回空串，退 sid 前 8 位。
+    expect(labels.get("s:fffffff1-0000")).toBe("fffffff1");
+  });
+
+  it("组头：空标题回退链 sid 前 8 位 → #conv → real_model_id 逐字保留", () => {
+    const groups = groupRecentRequests(
+      [
+        req({ seq: 1, session_id: "65051dc6-090b-4ace", session_title: null }),
+        req({ seq: 2, session_id: null, session_title: null, conv: "7" }),
+        req({ seq: 3, session_id: null, session_title: null, conv: null }),
+      ],
+      "session",
+    );
+    const labels = groups.map((g) => g.label);
+    expect(labels).toContain("65051dc6");
+    expect(labels).toContain("#7");
+    expect(labels).toContain("codearts/model-a");
+  });
+
+  it("消歧：两个会话同标题 → 末尾各附 sid 前 8 位，组头可区分；唯一标题不附加", () => {
+    const rows = [
+      req({ seq: 1, session_id: "aaa11111-x", session_title: "六项交接包： ①**任务文件**" }),
+      req({ seq: 2, session_id: "bbb22222-y", session_title: "六项交接包： ①**任务文件**" }),
+      req({ seq: 3, session_id: "ccc33333-z", session_title: "清理回收站" }),
+    ];
+    const groups = groupRecentRequests(rows, "session");
+    const label = (sid: string): string => groups.find((g) => g.id === `s:${sid}`)!.label;
+    // 同标题的两组互不相同，且各带自己 sid 的前 8 位。
+    expect(label("aaa11111-x")).not.toBe(label("bbb22222-y"));
+    expect(label("aaa11111-x")).toBe("①任务文件 ·aaa11111");
+    expect(label("bbb22222-y")).toBe("①任务文件 ·bbb22222");
+    // 唯一标题不附加尾缀。
+    expect(label("ccc33333-z")).toBe("清理回收站");
+  });
+
+  it("规整只影响会话模式组头；conv 模式标签仍是 #n", () => {
+    const rows = [req({ seq: 1, conv: "7", session_id: "aaa1-x", session_title: "六项交接包： ①**任务文件**" })];
+    expect(groupRecentRequests(rows, "conv")[0].label).toBe("#7");
   });
 });

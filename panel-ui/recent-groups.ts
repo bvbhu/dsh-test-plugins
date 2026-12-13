@@ -200,6 +200,81 @@ function groupKey(mode: RecentGroupMode, r: RecentRequest): string {
   return conv === null || conv === "0" ? `rm:${r.real_model_id}` : `conv:${conv}`;
 }
 
+// ─────────────── 会话标题规整（subagent 交接包话术，2026-12-13） ───────────────
+
+/**
+ * 模板话术前缀表（2026-12-13，用户定案「模板话术不该占据显示位」）：
+ * DSH 把「提示词首行」存成会话标题 —— 主会话首行是短主题（清理回收站 / 本地
+ * 部署），subagent 首行却是交接包/分派话术，而这类话术对每个子代理都一样，
+ * 原样占满组头既难看又让多个会话无法区分。
+ *
+ * 刻意只收**实测出现过**的话术（「六项交接包」是 AGENTS.md 规定的派单开场），
+ * 不做通用 NLP 猜测：自用插件宁可漏剥，也不误伤真标题。
+ */
+const TITLE_TEMPLATE_PREFIXES: readonly RegExp[] = [
+  // 六项交接包：AGENTS.md 规定的派单开场，每个 subagent 会话首行都是它。
+  /^六项交接包[：:]\s*/,
+  // 任务：/调研任务：
+  /^(?:调研)?任务[：:]\s*/,
+  // 你的任务：
+  /^你的任务[：:]\s*/,
+  // 你负责分析：/你负责调研：… 中间夹的动词超过 8 个字就不像话术，按内容保留。
+  /^你负责[^：:\n]{0,8}[：:]\s*/,
+  // 角色声明整句（声明本身不是任务内容）：剥掉后常跟着「任务：…」由循环继续剥。
+  // 已知代价：「你是哪个子代理」这类真标题会被剥空 → 走 sid 回退，可接受。
+  /^你是[^，。：:\n]{0,24}?子代理[，,。：:]?\s*/,
+];
+
+/** 组头标签上限（2026-12-13）：含结尾省略号共 32 码点。取 32 而非更短，是为了
+ *  「读取并执行 D:\projects\as-one\docs\」这类长而有效的主会话标题（29 码点）整条保留。 */
+const SESSION_LABEL_MAX_CHARS = 32;
+
+/**
+ * 会话标题 → 组头显示标签（纯函数、不碰 IO；2026-12-13）。
+ *
+ * 步骤：剥 Markdown 噪声（`**`/反引号 —— 含 DSH 把首行截断在强调符中间留下的
+ * 残半对）→ 循环套剥模板前缀（话术可能叠加）→ 空白收敛、压掉中文之间的空格
+ * （中文无词间空格，剥噪声残留的空格是残渣；ASCII 两侧空格保留，如「为 as-one 设计」）
+ * → 超长截断到 32 码点 +「…」，短标题原样不动。
+ *
+ * 剥完为空（标题全是话术）返回空串 —— 调用方据此走 sid 回退链，绝不显示空标签。
+ */
+export function prettySessionTitle(raw: string): string {
+  let s = raw.trim();
+  // Markdown 噪声先剥：前缀匹配要贴行首，「**六项交接包：」这类被强调符包裹的
+  // 话术也得认得。
+  s = s.replace(/[*`]+/g, "");
+  // 套剥：如「你是…子代理，任务：xxx」一轮剥角色句、下一轮剥任务前缀。
+  for (let i = 0; i < 4; i++) {
+    const before = s;
+    for (const re of TITLE_TEMPLATE_PREFIXES) s = s.replace(re, "");
+    if (s === before) break;
+  }
+  s = s
+    .replace(/\s+/g, " ")
+    .replace(
+      /([\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]) (?=[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef])/g,
+      "$1",
+    );
+  const chars = Array.from(s);
+  if (chars.length > SESSION_LABEL_MAX_CHARS) {
+    // 截断点落在空格上时去掉尾空白，避免「xxx …」。
+    return chars.slice(0, SESSION_LABEL_MAX_CHARS - 1).join("").trimEnd() + "…";
+  }
+  return s;
+}
+
+/**
+ * 首行 → 规整标题；没标题、或标题剥完只剩话术 → null（调用方走既有回退链：
+ * sid 前 8 位 → #conv → 真实模型，语义逐字保留）。
+ */
+function prettyTitleOf(first: RecentRequest): string | null {
+  const title = first.session_title;
+  if (typeof title !== "string" || title === "") return null;
+  const pretty = prettySessionTitle(title);
+  return pretty === "" ? null : pretty;
+}
+
 /** 组标签：conv → #n；real_model → 真实模型全名；logical_model → 逻辑模型或「直连」。 */
 function groupLabel(mode: RecentGroupMode, rows: RecentRequest[]): string {
   if (mode === "session") {
@@ -207,8 +282,10 @@ function groupLabel(mode: RecentGroupMode, rows: RecentRequest[]): string {
     if (first === undefined) return "—";
     if (isBillCompaction(first)) return "bill 压缩";
     // 有标题用标题(用户要的「识别会话标题」);没标题才退成 id 前 8 位。
-    const title = first.session_title;
-    if (typeof title === "string" && title !== "") return title;
+    // 2026-12-13:标题=提示词首行,先经 prettySessionTitle 规整(剥模板话术/
+    // Markdown/超长截断);剥完为空视同没标题,继续走既有 sid→conv→模型回退链。
+    const pretty = prettyTitleOf(first);
+    if (pretty !== null) return pretty;
     const sid = first.session_id;
     if (typeof sid === "string" && sid !== "") return sid.slice(0, 8);
     const conv = first.conv;
@@ -244,6 +321,26 @@ export function subGroupsByRealModel(rows: RecentRequest[]): RecentSubGroup[] {
       };
     })
     .sort((a, b) => b.rows.length - a.rows.length || a.realModel.localeCompare(b.realModel));
+}
+
+/**
+ * 同名会话组消歧（2026-12-13）：交接包话术剥净后，多个 subagent 会话可能剩下
+ * 完全相同的短标签（如都叫「①任务文件」），组头无法区分。对**标签来自标题**
+ * 且重名的组，末尾附 session_id 前 8 位 —— 与「无标题回退」同位宽，视觉一致；
+ * 唯一标题不附加。sid/conv 回退的标签天然唯一，bill 组标签固定，都不参与。
+ */
+function disambiguateSessionLabels(groups: RecentGroup[]): void {
+  const counts = new Map<string, number>();
+  for (const g of groups) {
+    const first = g.rows[0];
+    if (g.id === "bill" || first === undefined || prettyTitleOf(first) === null) continue;
+    counts.set(g.label, (counts.get(g.label) ?? 0) + 1);
+  }
+  for (const g of groups) {
+    if ((counts.get(g.label) ?? 0) < 2) continue;
+    const sid = g.rows[0]?.session_id;
+    if (typeof sid === "string" && sid !== "") g.label = `${g.label} ·${sid.slice(0, 8)}`;
+  }
 }
 
 /** 三种模式分组 + 组摘要指标。 */
@@ -287,6 +384,8 @@ export function groupRecentRequests(rows: RecentRequest[], mode: RecentGroupMode
       sessionCount: recentSessionCount(groupRows),
     });
   }
+  // 只有会话模式会出现「多个组同标题」（交接包话术同质化）→ 需要消歧（2026-12-13）。
+  if (mode === "session") disambiguateSessionLabels(groups);
   return groups;
 }
 

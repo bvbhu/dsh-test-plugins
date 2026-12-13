@@ -871,6 +871,154 @@ describe("Scheduler.策略选择", () => {
     expect(creds).toEqual(["keyA", "keyB"]);
   });
 
+  // ── 同到期平局裁决(2026-12-13 用户定案:「到期时间相同的账号,优先选剩余
+  //    额度多的」;sensenova 先比 5h 窗口剩余,5h 相同再比周窗口剩余)──
+  //    红线:只在(priority, keyExpiry)都并列时生效,due-first 的到期升序语义
+  //    与档序优先级逐字不变(见最后两个回归用例)。
+
+  it("同到期平局:剩余额度多的 key 排前(通用 remaining 口径)", () => {
+    const repo = new InMemoryRepo();
+    repo.setLogicalModel("tie-generic", { strategy: "due-first" });
+    repo.setMembers("tie-generic", [{ provider: "codearts", model: "deepseek" }]);
+    const exp = expiryEpoch("2026-12-17")!;
+    repo.setChain("tie-generic", [
+      endpointRow("codearts", "deepseek", "small"), // rows 原序在前
+      endpointRow("codearts", "deepseek", "large"),
+    ]);
+    repo.setQuota("codearts/small", { expires_at: exp, remaining: 30 });
+    repo.setQuota("codearts/large", { expires_at: exp, remaining: 500 });
+    const chain = new Scheduler(repo).chain("tie-generic", { now: at(3, 0), force: true });
+    // 到期并列 → 剩余多的 large 在前,不按 rows 原序
+    expect(chain.map((c) => c.endpoint.credentialKey[1])).toEqual(["large", "small"]);
+  });
+
+  it("同到期平局:sensenova 先比 5h 窗口剩余(分层口径优先于通用 remaining)", () => {
+    const repo = new InMemoryRepo();
+    repo.setLogicalModel("tie-sn", { strategy: "due-first" });
+    repo.setMembers("tie-sn", [{ provider: "sensenova", model: "deepseek-flash" }]);
+    const exp = expiryEpoch("2026-12-17")!;
+    repo.setChain("tie-sn", [
+      endpointRow("sensenova", "deepseek-flash", "a1"),
+      endpointRow("sensenova", "deepseek-flash", "a2"),
+    ]);
+    // a1 的通用 remaining 反而更多 —— 但快照带分层字段时不看它,只比 5h 窗口
+    repo.setQuota("sensenova/a1", {
+      expires_at: exp,
+      remaining: 9000,
+      w5_remaining: 1000,
+      w7_remaining: 9000,
+    });
+    repo.setQuota("sensenova/a2", {
+      expires_at: exp,
+      remaining: 900,
+      w5_remaining: 4200,
+      w7_remaining: 900,
+    });
+    const chain = new Scheduler(repo).chain("tie-sn", { now: at(3, 0), force: true });
+    expect(chain.map((c) => c.endpoint.credentialKey[1])).toEqual(["a2", "a1"]);
+  });
+
+  it("同到期平局:sensenova 5h 窗口相同再比周窗口剩余", () => {
+    const repo = new InMemoryRepo();
+    repo.setLogicalModel("tie-sn-w7", { strategy: "due-first" });
+    repo.setMembers("tie-sn-w7", [{ provider: "sensenova", model: "deepseek-flash" }]);
+    const exp = expiryEpoch("2026-12-17")!;
+    repo.setChain("tie-sn-w7", [
+      endpointRow("sensenova", "deepseek-flash", "a1"),
+      endpointRow("sensenova", "deepseek-flash", "a2"),
+    ]);
+    repo.setQuota("sensenova/a1", {
+      expires_at: exp,
+      remaining: 900,
+      w5_remaining: 1000,
+      w7_remaining: 2000,
+    });
+    repo.setQuota("sensenova/a2", {
+      expires_at: exp,
+      remaining: 900,
+      w5_remaining: 1000,
+      w7_remaining: 5000,
+    });
+    const chain = new Scheduler(repo).chain("tie-sn-w7", { now: at(3, 0), force: true });
+    // 5h 并列 → 周窗口多的 a2 在前
+    expect(chain.map((c) => c.endpoint.credentialKey[1])).toEqual(["a2", "a1"]);
+  });
+
+  it("同到期平局:剩余未知排已知之后,但都在链上(「没有数据 ≠ 0」)", () => {
+    // 未知 ≠ 0:不能因为探针没采到剩余就把号当「剩余最少」参与降序竞争,
+    // 更不能当耗尽剔除(耗尽判据只认明确的 remaining <= 0)。
+    const repo = new InMemoryRepo();
+    repo.setLogicalModel("tie-unknown", { strategy: "due-first" });
+    repo.setMembers("tie-unknown", [{ provider: "codearts", model: "deepseek" }]);
+    const exp = expiryEpoch("2026-12-17")!;
+    repo.setChain("tie-unknown", [
+      endpointRow("codearts", "deepseek", "unknown"),
+      endpointRow("codearts", "deepseek", "known"),
+    ]);
+    // unknown 连 remaining 都没写 → 裁决键 [null];known 有 70
+    repo.setQuota("codearts/unknown", { expires_at: exp });
+    repo.setQuota("codearts/known", { expires_at: exp, remaining: 70 });
+    const chain = new Scheduler(repo).chain("tie-unknown", { now: at(3, 0), force: true });
+    expect(chain.map((c) => c.endpoint.credentialKey[1])).toEqual(["known", "unknown"]);
+    expect(chain).toHaveLength(2); // 未知的一方不被剔除,仍在链上兜底
+
+    // sensenova 分层同理:5h 没读数(w5 缺席)的一方排「5h 已知」的后面,
+    // 哪怕它的周窗口读数更多 —— 「先比 5h」的字面语义,5h 未知就排在已知后。
+    const repo2 = new InMemoryRepo();
+    repo2.setLogicalModel("tie-sn-null", { strategy: "due-first" });
+    repo2.setMembers("tie-sn-null", [{ provider: "sensenova", model: "deepseek-flash" }]);
+    repo2.setChain("tie-sn-null", [
+      endpointRow("sensenova", "deepseek-flash", "a1"),
+      endpointRow("sensenova", "deepseek-flash", "a2"),
+    ]);
+    repo2.setQuota("sensenova/a1", { expires_at: exp, w7_remaining: 9999 });
+    repo2.setQuota("sensenova/a2", { expires_at: exp, w5_remaining: 500, w7_remaining: 1 });
+    const chain2 = new Scheduler(repo2).chain("tie-sn-null", { now: at(3, 0), force: true });
+    expect(chain2.map((c) => c.endpoint.credentialKey[1])).toEqual(["a2", "a1"]);
+  });
+
+  it("回归红线:到期不同时仍按到期升序优先,平局裁决不越权(due-first 语义不变)", () => {
+    // early 到期更早但剩余只有 1;late 剩余 9999 —— 2026-11-09 定案的
+    // 「最快到期的 key 先用」仍然赢,平局裁决只在到期并列时才登场。
+    const repo = new InMemoryRepo();
+    repo.setLogicalModel("tie-due-first", { strategy: "due-first" });
+    repo.setMembers("tie-due-first", [{ provider: "codearts", model: "deepseek" }]);
+    repo.setChain("tie-due-first", [
+      endpointRow("codearts", "deepseek", "late"),
+      endpointRow("codearts", "deepseek", "early"),
+    ]);
+    repo.setQuota("codearts/late", { expires_at: expiryEpoch("2026-12-17")!, remaining: 9999 });
+    repo.setQuota("codearts/early", { expires_at: expiryEpoch("2026-12-15")!, remaining: 1 });
+    const chain = new Scheduler(repo).chain("tie-due-first", { now: at(3, 0), force: true });
+    expect(chain.map((c) => c.endpoint.credentialKey[1])).toEqual(["early", "late"]);
+  });
+
+  it("回归红线:档序优先级仍最高,平局裁决只在同档内生效", () => {
+    // T2 赠送档(zzz/grant,有到期)即使剩余远少于 T3 消耗档(codearts/consume,
+    // 到期未知 → hasExpiry=false 落消耗档),也排在它前面 —— 档序是第一排序键,
+    // 剩余裁决挤不掉档位。
+    setGrantTiers([["zzz", "grant"]]);
+    try {
+      const repo = new InMemoryRepo();
+      repo.setLogicalModel("tie-tiers", { strategy: "due-first" });
+      repo.setMembers("tie-tiers", [
+        { provider: "codearts", model: "consume" },
+        { provider: "zzz", model: "grant" },
+      ]);
+      repo.setChain("tie-tiers", [
+        endpointRow("codearts", "consume", "c1"),
+        endpointRow("zzz", "grant", "g1"),
+      ]);
+      // codearts 剩余多但到期未知(不写 expires_at → 不进 expiry map → T3)
+      repo.setQuota("codearts/c1", { remaining: 5000 });
+      repo.setQuota("zzz/g1", { expires_at: expiryEpoch("2026-12-17")!, remaining: 5 });
+      const chain = new Scheduler(repo).chain("tie-tiers", { now: at(3, 0), force: true });
+      expect(chain.map((c) => c.endpoint.realModelKey)).toEqual(["zzz/grant", "codearts/consume"]);
+    } finally {
+      setGrantTiers([]);
+    }
+  });
+
   it("token 到期作为最后回落:额度到期全空时 WB 号池按 credential_expires_at 升序(2026-12-02 m16865)", () => {
     // 场景:workbuddy 同模型两把 key，额度快照都为空；token 分别 12-13/12-29 到期。
     // 期望先调用 12-13 到期的 key，且静态到期规则不存在才走该回落。

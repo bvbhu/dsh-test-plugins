@@ -9,8 +9,11 @@
  *   fetch → 调插件 fetch，先发 head，再发 base64 chunk，最后 result:null
  *   abort → 取消某个在途 fetch
  *
- * 边界：只覆盖 provider 插件的 loader/fetch；`usage/refresh/checkin` 等 magpie
- * 专有钩子、credit 流控、多账号 scope 暂未实现（见回报的未覆盖清单）。
+ * 边界：loader/fetch 覆盖请求路径；登录（authMethods/authorize/callback）与
+ * provider.models 是 Phase 1 扩展（magpie-host-design.md §3）——方法条目（含
+ * authorize/callback 函数）**只活在子进程里**，父进程按 methodIndex 发 RPC，
+ * 只把 JSON 安全的形状过 stdio。oauth+auto 的回调在子进程里立刻执行（无需
+ * 用户填 code）；oauth+code 的回调闭包暂存子进程，等 callback RPC 来取。
  * 子进程的宿主脚本内联在本文件里，运行时写到系统临时目录 —— **不改构建入口**、
  * 不往仓库写文件。
  */
@@ -67,6 +70,32 @@ export interface BunPluginLoadResult {
 }
 
 /**
+ * 登录/模型 RPC 的宿主侧端口 —— `PluginLoginHost`（src/plugin-login-host.ts）
+ * 经它调子进程里的 auth.methods[i].authorize / callback 与 provider.models。
+ * 方法条目（含函数）只活在子进程里，父进程只按 methodIndex 编排。
+ */
+export interface BunPluginRpcPort {
+  /** auth.methods 元数据投影（函数已剥离；父进程据此渲染登录表单/做结构校验）。 */
+  authMethods(): Promise<unknown>;
+  /**
+   * 发起 authorize：api 型/ oauth+auto 直接回最终 outcome；oauth+code 回重定向元数据
+   * （url/instructions/method/opened，callback 闭包留在子进程）。
+   */
+  authorize(methodIndex: number, inputs: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>;
+  /** 提交 code：调 authorize 暂存的闭包（或方法条目自己的 callback 钩子）。 */
+  callback(methodIndex: number, code: string | undefined, signal?: AbortSignal): Promise<unknown>;
+  /** 列模型：调 provider.models（函数或静态表）。 */
+  models(provider: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown> | null>;
+}
+
+// 登录 RPC 的超时（与 plugin-login-host 的宿主级超时同量级；这里再兜一层，
+// 防止「父进程先超时、子进程回复永远不来」把宿主挂死）。
+const RPC_AUTH_METHODS_TIMEOUT_MS = 10_000;
+const RPC_AUTHORIZE_TIMEOUT_MS = 120_000;
+const RPC_CALLBACK_TIMEOUT_MS = 180_000;
+const RPC_MODELS_TIMEOUT_MS = 30_000;
+
+/**
  * 宿主脚本（Bun 里执行）。协议与 magpie host.js 的 provider 子集一致：
  * 请求 {id,method,params}，回复 {id,result} / {id,error:{message}}；
  * fetch 额外发 {id,event:"head"...} / {id,event:"chunk",data(base64)}。
@@ -78,6 +107,12 @@ import { pathToFileURL } from "node:url";
 const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\n");
 const loaders = new Map();
 const inflight = new Map();
+// 登录/模型 RPC 的 AbortController(键 = RPC id)——与 fetch 的 inflight 共用 abort
+// 语义:父进程对某个请求 id 发 abort,两边的 controller 都会被触发。
+const aborters = new Map();
+// oauth+code 的 callback 闭包:authorize 时暂存,等父进程的 callback RPC 来取。
+// (函数过不了 stdio,只能留在子进程;会话重登 = 新 authorize 覆盖旧闭包。)
+const authCallbacks = new Map();
 let hooks = null;
 
 const input = {
@@ -133,6 +168,31 @@ async function optionsOf(account, provider) {
   return opts;
 }
 
+/**
+ * 从方法条目里剥掉函数字段,产出 JSON 安全的元数据(父进程渲染登录表单用)。
+ * prompts 里的 validate 也是函数 —— 一并剥离(结构校验在父进程,自定义校验
+ * 在子进程的 authorize 里跑)。
+ */
+function projectMethod(m) {
+  const out = {};
+  if (!m || typeof m !== "object") return out;
+  for (const [k, v] of Object.entries(m)) {
+    if (typeof v === "function") continue;
+    if (k === "prompts") {
+      out.prompts = (Array.isArray(v) ? v : []).map((p) => {
+        const pp = {};
+        if (p && typeof p === "object") {
+          for (const [pk, pv] of Object.entries(p)) if (typeof pv !== "function") pp[pk] = pv;
+        }
+        return pp;
+      });
+      continue;
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
 async function handle(msg) {
   const { id, method, params } = msg;
   try {
@@ -140,6 +200,92 @@ async function handle(msg) {
       const mod = await import(pathToFileURL(params.spec).href);
       hooks = await resolveHooks(mod, params.options ?? {});
       send({ id, result: { ok: true } });
+      return;
+    }
+    if (method === "authMethods") {
+      // auth.methods 的元数据投影(函数剥离;结构校验在父进程做)。
+      const methods = hooks && hooks.auth && Array.isArray(hooks.auth.methods) ? hooks.auth.methods : [];
+      send({ id, result: { methods: methods.map(projectMethod) } });
+      return;
+    }
+    if (method === "authorize") {
+      const methods = hooks && hooks.auth && Array.isArray(hooks.auth.methods) ? hooks.auth.methods : [];
+      const m = methods[params.methodIndex];
+      if (!m || typeof m !== "object") throw new Error("auth.methods[" + params.methodIndex + "] 不存在");
+      if (typeof m.authorize !== "function") throw new Error("auth.methods[" + params.methodIndex + "] 没有 authorize 钩子");
+      const controller = new AbortController();
+      aborters.set(id, controller);
+      try {
+        const r = (await m.authorize(params.inputs ?? {}, { signal: controller.signal })) ?? {};
+        if (r.type === "success" || r.type === "failed") {
+          // api 型直接成功/失败(免浏览器)——原样回(函数字段剥掉,防意外泄漏)。
+          send({ id, result: { outcome: r } });
+          return;
+        }
+        if (r.method === "auto" && typeof r.callback === "function") {
+          // oauth+auto:子进程里**立刻**完成回调,面板无需用户填 code
+          // (magpie host.js:3547 的语义;回调闭包不过线)。
+          const final = await r.callback(undefined, { signal: controller.signal });
+          authCallbacks.delete(params.methodIndex);
+          send({ id, result: { outcome: final ?? {} } });
+          return;
+        }
+        if (r.method === "code" && typeof r.callback === "function") {
+          // oauth+code:闭包留在子进程,把重定向元数据回给父进程。
+          authCallbacks.set(params.methodIndex, r.callback);
+          const meta = {};
+          for (const [k, v] of Object.entries(r)) if (k !== "callback") meta[k] = v;
+          send({ id, result: { redirect: meta } });
+          return;
+        }
+        // 形状不规范(重定向没带闭包):剥函数后原样回,父进程的收窄函数会如实报
+        // "无法识别/缺 callback" —— 不替插件圆谎。
+        const meta = {};
+        for (const [k, v] of Object.entries(r)) if (typeof v !== "function") meta[k] = v;
+        send({ id, result: { redirect: meta } });
+      } finally {
+        aborters.delete(id);
+      }
+      return;
+    }
+    if (method === "callback") {
+      // 优先用 authorize 暂存的闭包;其次方法条目自己的 callback 钩子。
+      const methods = hooks && hooks.auth && Array.isArray(hooks.auth.methods) ? hooks.auth.methods : [];
+      const m = methods[params.methodIndex];
+      const cb =
+        authCallbacks.get(params.methodIndex) ??
+        (m && typeof m.callback === "function" ? m.callback : null);
+      if (!cb) throw new Error("该登录方法没有待处理的回调(未 authorize 或已消费),请重新发起登录");
+      const controller = new AbortController();
+      aborters.set(id, controller);
+      try {
+        const result = await cb(params.code === undefined ? undefined : String(params.code), {
+          signal: controller.signal,
+        });
+        authCallbacks.delete(params.methodIndex);
+        send({ id, result: { outcome: result ?? {} } });
+      } finally {
+        aborters.delete(id);
+      }
+      return;
+    }
+    if (method === "models") {
+      // provider.models(provider, {signal})——静态对象形态(非函数)也接(§0.4:
+      // models 可为函数或静态表;插件把静态表挂在 hooks.provider.models 上时原样回)。
+      const modelsFn = hooks && hooks.provider && typeof hooks.provider.models === "function" ? hooks.provider.models : null;
+      if (!modelsFn) {
+        const staticTable = hooks && hooks.provider ? hooks.provider.models : null;
+        send({ id, result: { models: staticTable && typeof staticTable === "object" ? staticTable : null } });
+        return;
+      }
+      const controller = new AbortController();
+      aborters.set(id, controller);
+      try {
+        const result = await modelsFn(params.provider ?? {}, { signal: controller.signal });
+        send({ id, result: { models: result ?? null } });
+      } finally {
+        aborters.delete(id);
+      }
       return;
     }
     if (method === "load") {
@@ -192,7 +338,8 @@ async function handle(msg) {
       return;
     }
     if (method === "abort") {
-      const c = inflight.get(params.id);
+      // fetch 的 inflight 与登录/模型的 aborters 共用同一套语义(按请求 id 中断)。
+      const c = inflight.get(params.id) ?? aborters.get(params.id);
       if (c) c.abort();
       send({ id, result: null });
       return;
@@ -366,6 +513,100 @@ export class BunPluginHost {
       this.pending.set(id, { resolve, reject });
       this.write({ id, method, params });
     });
+  }
+
+  /**
+   * 带超时 + AbortSignal 的 RPC（登录/模型用）。
+   *
+   * 与既有 request 的差别：①超时先 abort 子进程侧的在途调用（插件支持 signal
+   * 时能省掉无谓等待）再 reject；②调用方取消（面板的「取消登录」）同样传播。
+   * 超时/取消后子进程的迟到回复找不到 pending，自然被忽略 —— 不会串话。
+   */
+  private rpc(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const id = this.nextId++;
+    return new Promise<Record<string, unknown>>((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const cleanup = (): void => {
+        if (timer !== undefined) clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const fail = (err: Error): void => {
+        this.pending.delete(id);
+        cleanup();
+        // 中断子进程侧的在途调用（消息 id 是新的，回复会被忽略，不会串话）。
+        this.write({ id: this.nextId++, method: "abort", params: { id } });
+        reject(err);
+      };
+      const onAbort = (): void => fail(new Error("已取消"));
+      timer = setTimeout(() => fail(new Error(`bun 插件宿主 ${method} 超时（${Math.round(timeoutMs / 1000)}s）`)), timeoutMs);
+      (timer as ReturnType<typeof setTimeout>).unref?.();
+      if (signal) {
+        if (signal.aborted) {
+          fail(new Error("已取消"));
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      const entry = this.pending.get(id)!;
+      this.pending.set(id, {
+        resolve: (value) => {
+          cleanup();
+          entry.resolve(value);
+        },
+        reject: (err) => {
+          cleanup();
+          entry.reject(err);
+        },
+      });
+      this.write({ id, method, params });
+    });
+  }
+
+  /** auth.methods 元数据投影（子进程剥离函数字段后的 JSON 安全形状）。 */
+  async authMethods(): Promise<unknown> {
+    const result = await this.rpc("authMethods", {}, RPC_AUTH_METHODS_TIMEOUT_MS);
+    return result.methods ?? [];
+  }
+
+  /** 发起 authorize（api/oauth 两型；重定向的 callback 闭包留在子进程）。 */
+  async authorize(
+    methodIndex: number,
+    inputs: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    const result = await this.rpc("authorize", { methodIndex, inputs }, RPC_AUTHORIZE_TIMEOUT_MS, signal);
+    // 子进程回 {outcome: 最终结果}（api 成功 / oauth+auto 已回调）或
+    // {redirect: 重定向元数据}（oauth+code）—— 两种都直接喂父侧状态机收窄。
+    return result.outcome ?? result.redirect ?? null;
+  }
+
+  /** 提交 code：调子进程里暂存的回调闭包（或方法条目自己的 callback 钩子）。 */
+  async callback(methodIndex: number, code: string | undefined, signal?: AbortSignal): Promise<unknown> {
+    const result = await this.rpc(
+      "callback",
+      { methodIndex, code: code ?? null },
+      RPC_CALLBACK_TIMEOUT_MS,
+      signal,
+    );
+    return result.outcome ?? null;
+  }
+
+  /** 调 provider.models 列模型（函数或静态表都接）。 */
+  async models(
+    provider: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown> | null> {
+    const result = await this.rpc("models", { provider }, RPC_MODELS_TIMEOUT_MS, signal);
+    const models = result.models;
+    return models && typeof models === "object" && !Array.isArray(models)
+      ? (models as Record<string, unknown>)
+      : null;
   }
 
   /** 调插件 auth.loader，拿 baseURL/headers（不把 apiKey 带回父进程）。 */

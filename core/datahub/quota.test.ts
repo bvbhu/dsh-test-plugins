@@ -124,6 +124,42 @@ describe("QuotaHub", () => {
     expect(t["sensenova/u1"]?.expires_at).toBeUndefined();
   });
 
+  it("table(): sensenova 分层窗口剩余 w5/w7 白名单透传,null 不谎报(2026-12-13)", () => {
+    // 用户 2026-12-13 定案:同到期按剩余额度平局裁决(sensenova 先 5h 后周)。
+    // panel 侧把通用池窗口剩余写进快照,table() 必须按字段名透传给调度器,
+    // 否则值算对了却进不了 `_quotas`(同 w5_ratio/w7_ratio 的通路教训)。
+    hub.set("sensenova/u1", {
+      fetchedAtMs: 1000,
+      snapshot: snap({
+        credentialKey: "sensenova/u1",
+        remaining: 900,
+        expires_at: 3000,
+        w5_remaining: 119839,
+        w7_remaining: 914851,
+      }),
+    });
+    hub.set("sensenova/u2", {
+      fetchedAtMs: 1000,
+      snapshot: snap({
+        credentialKey: "sensenova/u2",
+        remaining: 50,
+        expires_at: 3000,
+        // 窗口读不到 → null:不能透传成 0(调度器会当「剩余 0」参与降序比较)
+        w5_remaining: null,
+        w7_remaining: null,
+      }),
+    });
+    const t = hub.table();
+    expect(t["sensenova/u1"]?.w5_remaining).toBe(119839);
+    expect(t["sensenova/u1"]?.w7_remaining).toBe(914851);
+    expect(t["sensenova/u2"]?.w5_remaining).toBeUndefined();
+    expect(t["sensenova/u2"]?.w7_remaining).toBeUndefined();
+    // ⚠️ provider 聚合行**不**带分层字段:跨账号窗口求和无意义,
+    // 凭据级读不到时调度器按「未知」处理(排已知之后,不惩罚成 0)。
+    expect(t["sensenova"]?.w5_remaining).toBeUndefined();
+    expect(t["sensenova"]?.remaining).toBe(950);
+  });
+
   it("snapshotsForFreshness / summary 读的是同一份存储", () => {
     hub.set("workbuddy/a", {
       fetchedAtMs: 1000,

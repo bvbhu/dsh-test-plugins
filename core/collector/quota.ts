@@ -152,6 +152,15 @@ export interface QuotaSnapshot {
   fetched_at: number;
   packs: QuotaPack[];
   error: string | null;
+  /**
+   * sensenova 通用池 5h 窗口剩余(用户 2026-12-13 定案:同到期按剩余额度平局
+   * 裁决,sensenova 先比 5h 窗口、5h 相同再比周窗口)。调度器经
+   * `quotaHub.table()` 读它做选号平局裁决;其它渠道没有窗口概念 → 不写;
+   * null = 该窗口读不到(≠ 0,调度器按「未知排已知后」处理)。
+   */
+  w5_remaining?: number | null;
+  /** sensenova 通用池周(7d)窗口剩余;语义同 {@link w5_remaining}。 */
+  w7_remaining?: number | null;
 }
 
 // ---------------------------------------------------------------------------

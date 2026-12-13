@@ -13,6 +13,23 @@
 import { classify_openai_error } from "./openai-compat.js";
 import { aggregateCompletion, normalizeUsageInts } from "./stream-aggregate.js";
 import { UpstreamError } from "./types.js";
+// 非 chat 方言复用 core/wire/ 的既有编解码器（用户定案「优先复用，不要重写」）：
+// 只在这里做族分派，不复制 messages/responses 的转换逻辑。
+import {
+  createAnthropicChunkTranslator,
+  anthropicErrorOf,
+  toAnthropicRequest,
+} from "../wire/anthropic.js";
+import {
+  createResponsesChunkTranslator,
+  parseResponsesSseEvent,
+  responsesErrorOf,
+  toResponsesRequest,
+} from "../wire/responses.js";
+// 线路族定义统一走 core/plugin-protocol/normalize.ts（另一个代理的落点），
+// 这里只做 re-export，避免两处各定义一次同义类型。
+export type { PluginFamily } from "../plugin-protocol/normalize.js";
+import type { PluginFamily } from "../plugin-protocol/normalize.js";
 import type {
   ChatCompletion,
   ChatCompletionChunk,
@@ -85,6 +102,11 @@ export interface PluginUpstreamDeps {
   models?: readonly string[];
   /** 没有插件 fetch 时使用的底层 fetch（测试可注入假函数）。 */
   fetch?: PluginFetch;
+  /**
+   * 线路族（docs §2.2：由插件 config.npm 推导）。缺省/未知一律 chat ——
+   * 现有 plugin 渠道都是 chat，默认行为必须与改动前逐字一致。
+   */
+  family?: PluginFamily;
 }
 
 /**
@@ -95,7 +117,8 @@ export interface PluginUpstreamDeps {
  * - `export const auth = ...`（少数插件直接把 auth 作为命名导出）
  *
  * `options` 是 plugins.json 里该项的 options（OpenCode/magpie 插件工厂第二参）。
- * 只接受「调用后带 auth」的结果，避免把中间件插件误当 provider。
+ * 只接受「调用后带 auth / provider / config 任一字段」的结果，避免把中间件插件
+ * 误当 provider（详见下方 call()）。
  */
 export async function resolveHooks(
   mod: unknown,
@@ -104,29 +127,42 @@ export async function resolveHooks(
   const input = {}; // 宿主层可传 client/project/directory；当前 loader 一般不依赖。
   const call = async (factory: (...args: unknown[]) => unknown): Promise<PluginBridgeHooks | null> => {
     const hooks = await factory(input, options);
-    return hooks && typeof hooks === "object" && "auth" in (hooks as object)
-      ? (hooks as PluginBridgeHooks)
-      : null;
+    if (!hooks || typeof hooks !== "object") return null;
+    // 为什么同时认 auth/provider/config：magpie 把「返回其中任一」的函数当插件
+    // （host.js:1764-1781），且 Phase 1 会接住只有 config（静态模型表）的插件；
+    // 仍然拒绝纯中间件插件，避免误调改请求链路的钩子（docs/magpie-host-design.md §6）。
+    const candidate = hooks as Record<string, unknown>;
+    if ("auth" in candidate || "provider" in candidate || "config" in candidate) {
+      return hooks as PluginBridgeHooks;
+    }
+    return null;
   };
   if (typeof mod === "function") {
     // JS 忽略多传的参数：无参工厂也能安全接 (input, options)。
     const hooks = await call(mod as (...args: unknown[]) => unknown);
     if (hooks) return hooks;
-    throw new Error("[plugin-bridge] 插件工厂没有返回 auth 钩子");
+    throw new Error("[plugin-bridge] 插件工厂没有返回 auth/provider/config 钩子");
   }
   if (mod && typeof mod === "object") {
     const o = mod as Record<string, unknown>;
-    const candidates: unknown[] = [o.default, o.server];
+    // 为什么把 o.server 排除：magpie 把具名导出函数都当插件，但 `server` 是
+    // page 宿主专用（host.js:1764-1781）——调用它真的会启动 HTTP 服务，且丢失
+    // close 句柄（docs/magpie-host-design.md §1 差距矩阵、§6 第 1 条）。
+    // 显式列 default 保留优先级，其余具名函数按导出顺序兜底。
+    const candidates: unknown[] = [o.default];
+    // 兜底扫其余具名函数：社区约定「入口只导出一个函数，辅助函数放 _internal」，
+    // 所以按导出顺序试通常只会命中真正的插件工厂（docs §0.1）。
     candidates.push(...Object.values(o).filter((v) => typeof v === "function"));
     // 顶层导出对象里已有 auth（极少数插件）→ 直接当 hooks。
     if (o.auth && typeof o.auth === "object") return o as PluginBridgeHooks;
     for (const candidate of candidates) {
-      if (typeof candidate !== "function") continue;
+      if (typeof candidate !== "function" || candidate === o.server) continue;
       const hooks = await call(candidate as (...args: unknown[]) => unknown);
+      // 保持向后兼容：现有只返回 auth 的插件走同一条 call()，行为逐字不变。
       if (hooks) return hooks;
     }
   }
-  throw new Error("[plugin-bridge] 插件导出既不是函数也不是带 auth 的对象");
+  throw new Error("[plugin-bridge] 插件导出既不是函数也不是带 auth/provider/config 的对象");
 }
 
 /** 调一次插件 loader，拿到 baseURL/apiKey/headers/fetch。 */
@@ -172,12 +208,25 @@ export function pluginRequestBody(req: UpstreamRequest, modelMap?: PluginModelMa
   return body;
 }
 
-/** 把 loader.baseURL / provider.base_url 拼成 chat completions 端点。 */
-export function pluginChatUrl(base: string): string {
+/**
+ * 把 loader.baseURL / provider.base_url 拼成对应线族的端点。
+ *
+ * 对齐 magpie `gateway.go:12802-12815` 的 pathOf：chat → /chat/completions、
+ * responses → /responses、anthropic → /v1/messages。仍保留「已经拼好完整路径
+ * 就不再追加」的兼容（插件 loader 有时直接给完整端点）。
+ */
+export function pluginUrlOf(base: string, family: PluginFamily = "chat"): string {
   const trimmed = base.replace(/\/+$/, "");
-  if (!trimmed) return "/chat/completions";
-  if (trimmed.endsWith("/chat/completions")) return trimmed;
-  return `${trimmed}/chat/completions`;
+  const suffix =
+    family === "anthropic" ? "/v1/messages" : family === "responses" ? "/responses" : "/chat/completions";
+  if (!trimmed) return suffix;
+  if (trimmed.endsWith(suffix)) return trimmed;
+  return `${trimmed}${suffix}`;
+}
+
+/** 既有调用方的 chat 封装 —— family 缺省时与改动前逐字一致。 */
+export function pluginChatUrl(base: string): string {
+  return pluginUrlOf(base, "chat");
 }
 
 /** 错误响应 → UpstreamError（带上游原文，供网关逐字透传）。 */
@@ -328,14 +377,152 @@ function headerValue(headers: HeadersInit | undefined, name: string): string | u
 }
 
 /**
- * 造一个可被网关注入的 fetch：调用方仍按标准 `fetch(input, init)` 调，桥把
- * `init.body` 重建成插件请求并委托给插件 loader 的 fetch 签名。
+ * 非 chat 族的请求体：复用 core/wire/ 的编解码器，绝不在这里复制转换逻辑。
+ *
+ * 为什么把 modelMap 放在这里做：wire 编解码器收的是**上游模型串**，
+ * 与网关 `bodyForProtocol` 的口径一致（见 gateway-upstream-body.ts）。
+ */
+function encodePluginBody(
+  family: PluginFamily,
+  req: UpstreamRequest,
+  modelMap: PluginModelMap | undefined,
+): Record<string, unknown> {
+  const base = pluginRequestBody(req, modelMap);
+  if (family === "chat") return base;
+  const model = String(base["model"] ?? req.model ?? "");
+  if (family === "anthropic") {
+    // 与 wire/index.ts 的 ANTHROPIC_CODEC 同口径：默认 quirks（MiniMax 实测形态）。
+    return toAnthropicRequest(base, model);
+  }
+  return toResponsesRequest(base, model);
+}
+
+/** 逐行读响应体（与 gateway-upstream-stream.ts 的 rawLines 同口径，core 内自持）。 */
+async function* rawLinesOf(response: Response): AsyncGenerator<string> {
+  if (!response.body) {
+    const text = await response.text().catch(() => "");
+    if (text.trim()) yield text.trim();
+    return;
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let nl: number;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        yield line;
+        if (isSseDone(line)) {
+          await reader.cancel().catch(() => {});
+          return;
+        }
+      }
+    }
+    const tail = buf.trim();
+    if (tail) yield tail;
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // cancel 之后无锁可还：正常收尾。
+    }
+  }
+}
+
+function isSseDone(line: string): boolean {
+  return line.startsWith("data:") && line.slice("data:".length).trim() === "[DONE]";
+}
+
+function sseDataPayload(line: string): unknown {
+  if (!line.startsWith("data:")) return null;
+  const data = line.slice("data:".length).trim();
+  if (data === "" || data === "[DONE]") return null;
+  try {
+    return JSON.parse(data);
+  } catch {
+    return null;
+  }
+}
+
+/** rawLines 的别名：让族翻译器的调用点与网关同名，便于对照。 */
+const rawLines = rawLinesOf;
+
+/**
+ * 非 chat 的 SSE 帧翻译：`createAnthropicChunkTranslator` / `createResponsesChunkTranslator`
+ * 都只认逻辑事件对象，行 → 事件的拆帧在这里复用网关同款口径。
+ */
+async function* translatedChunks(
+  response: Response,
+  family: PluginFamily,
+  meta: ChunkMeta,
+): AsyncGenerator<ChatCompletionChunk> {
+  if (family === "anthropic") {
+    const tr = createAnthropicChunkTranslator({
+    completionId: meta.id,
+    created: meta.created,
+    model: meta.model,
+  });
+    for await (const line of rawLines(response)) {
+      if (isSseDone(line)) return;
+      const ev = sseDataPayload(line);
+      if (!ev || typeof ev !== "object") continue;
+      const failure = anthropicErrorOf(ev);
+      if (failure !== null) {
+        throw new UpstreamError("bad_request", `[plugin-bridge] anthropic 流内错误:${failure}`, false, 502);
+      }
+      for (const chunk of tr.handle(ev)) yield chunk as ChatCompletionChunk;
+      if (tr.finished) return;
+    }
+    return;
+  }
+  const tr = createResponsesChunkTranslator({
+    completionId: meta.id,
+    created: meta.created,
+    model: meta.model,
+  });
+  const state: import("../wire/responses.js").ResponsesSseState = {};
+  for await (const line of rawLines(response)) {
+    if (isSseDone(line)) return;
+    const ev = parseResponsesSseEvent(line, state);
+    if (ev === null) continue;
+    const failure = responsesErrorOf(ev);
+    if (failure !== null) {
+      throw new UpstreamError("bad_request", `[plugin-bridge] responses 流内错误:${failure}`, false, 502);
+    }
+    for (const chunk of tr.handle(ev)) yield chunk;
+    if (tr.finished) return;
+  }
+}
+
+/**
+ * 非流式 body → completion：Messages/Responses 都是恒流式，这里把 SSE 聚合回
+ * chat.completion（与网关 complete() 对这两族的处理同款，不另造 JSON 分支）。
+ */
+async function completionFromWire(
+  response: Response,
+  family: PluginFamily,
+  meta: ChunkMeta,
+): Promise<ChatCompletion> {
+  return aggregateCompletion(translatedChunks(response, family, meta), {
+    model: meta.model,
+    completionId: meta.id,
+    created: meta.created,
+  });
+}
+
+/**
+ * 把 loader/fetch 包成 as-one 的 Upstream fetch。
  *
  * 为什么单独暴露：网关的 stream/complete 两条路都已经围绕 `Response` 建好，
  * 注入 fetch 比在网关里塞一个 Upstream 分支侵入小得多（用户 m02230 定案「都做」）。
  */
 export function createPluginFetch(deps: PluginUpstreamDeps): PluginFetch {
-  const { hooks, account, provider = {}, modelMap } = deps;
+  const { hooks, account, provider = {}, modelMap, family = "chat" } = deps;
   let cached: Promise<{ baseURL: string; headers: Record<string, string>; fetchFn: PluginFetch }> | null = null;
   const resolved = (): Promise<{ baseURL: string; headers: Record<string, string>; fetchFn: PluginFetch }> => {
     cached ??= loadPluginAuth(hooks, account, provider).then((opts) => {
@@ -373,7 +560,7 @@ export function createPluginFetch(deps: PluginUpstreamDeps): PluginFetch {
       ...r.headers,
       ...(headerValue(init?.headers, "accept") ? { Accept: headerValue(init?.headers, "accept") as string } : {}),
     };
-    const response = await r.fetchFn(pluginChatUrl(r.baseURL), {
+    const response = await r.fetchFn(pluginUrlOf(r.baseURL, family), {
       method: "POST",
       headers,
       body: JSON.stringify(payload),
@@ -388,7 +575,7 @@ export function createPluginFetch(deps: PluginUpstreamDeps): PluginFetch {
  * 创建一个把请求委托给插件 fetch 的 Upstream（给不经过网关的调用方用）。
  */
 export function createPluginUpstream(deps: PluginUpstreamDeps): Upstream {
-  const { models } = deps;
+  const { models, family = "chat", modelMap } = deps;
   const fetchFn = createPluginFetch(deps);
   const metaBase: ChunkMeta = {
     id: `chatcmpl-plugin-${Date.now().toString(36)}`,
@@ -398,34 +585,45 @@ export function createPluginUpstream(deps: PluginUpstreamDeps): Upstream {
 
   return {
     async *stream(req) {
-      // 非网关注入路径：这里先用白名单裁掉内部字段，再交给 createPluginFetch 透传。
+      // 非网关注入路径：按线路族组 body —— chat 保持原白名单形状，
+      // anthropic/responses 复用 core/wire 的编码器（用户定案「优先复用」）。
+      const body = encodePluginBody(family, { ...req, stream: true }, modelMap);
       const response = await fetchFn("", {
         method: "POST",
         headers: { Accept: "text/event-stream" },
-        body: JSON.stringify(pluginRequestBody({ ...req, stream: true })),
+        body: JSON.stringify(body),
         signal: req.clientSignal,
       });
       const meta: ChunkMeta = { ...metaBase, model: req.model };
-      yield* pluginChunks(response, meta);
+      if (family === "chat") {
+        yield* pluginChunks(response, meta);
+      } else {
+        yield* translatedChunks(response, family, meta);
+      }
     },
     async complete(req) {
+      const body = encodePluginBody(family, { ...req, stream: false }, modelMap);
       const response = await fetchFn("", {
         method: "POST",
-        headers: { Accept: "application/json" },
-        body: JSON.stringify(pluginRequestBody({ ...req, stream: false })),
+        headers: { Accept: family === "chat" ? "application/json" : "text/event-stream" },
+        body: JSON.stringify(body),
         signal: req.clientSignal,
       });
       const meta: ChunkMeta = { ...metaBase, model: req.model };
-      const text = await response.text();
-      const payload = parseJson(text);
-      const direct = completionOf(payload, meta);
-      if (direct) return direct;
-      // 少数插件即使 stream=false 也回 SSE：按流聚合兜底。
-      const chunks = pluginChunks(
-        new Response(text, { status: 200, headers: headersOf(response) }),
-        meta,
-      );
-      return aggregateCompletion(chunks, { model: req.model, completionId: meta.id, created: meta.created });
+      if (family === "chat") {
+        const text = await response.text();
+        const payload = parseJson(text);
+        const direct = completionOf(payload, meta);
+        if (direct) return direct;
+        // 少数插件即使 stream=false 也回 SSE：按流聚合兜底。
+        const chunks = pluginChunks(
+          new Response(text, { status: 200, headers: headersOf(response) }),
+          meta,
+        );
+        return aggregateCompletion(chunks, { model: req.model, completionId: meta.id, created: meta.created });
+      }
+      // Messages/Responses 恒流式（wire 层定案）：即使 req.stream=false 也回 SSE。
+      return completionFromWire(response, family, meta);
     },
     hasModel(model) {
       return models ? models.includes(model) : undefined;

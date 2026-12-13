@@ -442,6 +442,10 @@ export function createPanelHost(rt: AsOneRuntime, options: PanelHostOptions = {}
     // 核心行把宿主 ctx.emit 挂在 runtime 上，这里窄转发；旧宿主/测试没注入时静默跳过。
     notifyModelsUpdated: rt.notifyModelsUpdated,
     botBindings,
+    // 插件登录能力（2026-12-13，magpie auth.methods）：setupAsOne 造好 login host
+    // 后挂到 runtime.pluginAuth；未挂载（老装配点 / 纯面板测试）时不加字段 →
+    // 面板五方法如实返回「能力不可用」，不抛错（与 botTargets 同款窄槽）。
+    ...(rt.pluginAuth ? { pluginAuth: rt.pluginAuth } : {}),
     // SL 好友/群列表（用户 m08493 定案）：bot-channel 行把通道服务窄投影挂到
     // runtime.botChannel，这里转发；未挂载（通道行没加载）时 undefined → 面板
     // listBotTargets 返回 connected=false。

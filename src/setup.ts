@@ -63,6 +63,12 @@ import { listModelEntries, providersWithCredentials, resolveModelEntry } from ".
 // magpie / OpenCode 插件宿主（用户 m02230 定案「都做」）：读 setting 表 → 动态
 // import 插件 → 解析 hooks，给网关注入同步 getter；无配置时不加载任何插件。
 import { createPluginHost } from "./plugin-host.js";
+import { createPluginLoginHost } from "./plugin-login-host.js";
+import type {
+  PluginLoginResult,
+  PluginMethodsResult,
+  PluginModelsResult,
+} from "@as-one/core/src/plugin-protocol/login.js";
 // trae 凭据的一次性自动续期(2026-12-06 用户定案)—— 实现在共享逻辑层,
 // 装配层只负责「接到网关钩子 + 成功后解冻账号」。这里能直接调,是因为续期
 // 只需要 vault(装配层已持有),不像 sensenova 自愈要建 key + 换池。
@@ -211,6 +217,17 @@ export interface AsOneRuntime {
    */
   botIdentity?: {
     refresh(knownOpenids?: ReadonlyArray<{ kind: "private" | "group"; openid: string }>): Promise<{ ok: boolean; refreshed: number; failed: number }>;
+  };
+  /**
+   * 插件登录能力（magpie `auth.methods`，2026-12-13）—— panel-host 把它转发到
+   * `ctx.pluginAuth` 窄槽；插件没配时这些方法仍存在、只是报「该插件未加载」。
+   */
+  pluginAuth?: {
+    pluginMethods(providerId: string): Promise<PluginMethodsResult>;
+    pluginLogin(providerId: string, methodIndex: number, inputs: Record<string, unknown>): Promise<PluginLoginResult>;
+    pluginLoginCallback(sessionId: string, code: string | undefined): Promise<PluginLoginResult>;
+    pluginLoginCancel(sessionId: string): Promise<PluginLoginResult>;
+    pluginModels(providerId: string): Promise<PluginModelsResult>;
   };
   startedAtMs: number;
   /**
@@ -909,6 +926,28 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
   // 配置在 setting 表 `plugin.providers`，没有配置就是空宿主、零开销。
   const pluginHost = await createPluginHost(db, { baseDir: dataDir });
 
+  /**
+   * 插件登录宿主（2026-12-13，magpie `auth.methods` Phase 1）。
+   *
+   * 为什么在 setup 里造而不是 panel-host：登录成功后要落 vault 并刷新
+   * `secretPresence`，这两样都在本函数的闭包里；面板包只依赖 core 的视图类型
+   * （`ctx.pluginAuth` 窄槽），因此这里造好再挂到 runtime 上给它取。
+   */
+  const pluginLoginHost = createPluginLoginHost({
+    hooksOf: (provider) => pluginHost.hooksOf(provider),
+    bunHostOf: (provider) => pluginHost.bunHostOf(provider),
+    vault,
+    syncRegistry,
+    secretPresence,
+    listAccounts: (provider) =>
+      // `credentialRef` 形如 `provider/username`，取斜杠后那段即账号名
+      // （与 panel 侧 `splitRef(...)[1]` 同义；这里不引 panel 的辅助函数以保持分层）。
+      registry
+        .listAccounts(provider)
+        .map((a) => a.credentialRef.slice(provider.length + 1))
+        .filter((u) => u !== ""),
+  });
+
   const resolveUpstream = buildResolveUpstream({
     scheduler,
     router,
@@ -928,6 +967,9 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
     pluginHooksOf: (provider) => pluginHost.hooksOf(provider),
     pluginAccountOf: (provider, secret) => pluginHost.accountOf(provider, secret),
     pluginModelMapOf: (provider) => pluginHost.modelMapOf(provider),
+    // 插件线族（2026-12-13 用户定案「接大量渠道」）：让 anthropic/responses 方言的
+    // 插件也能走对 body/URL/流解析。非插件 provider 返回 undefined → 既有路径。
+    pluginFamilyOf: (provider) => pluginHost.familyOf(provider),
     routes: () => rerouteSettingsFrom((key) => settingOf(db, key)),
     // 逻辑模型级输出上限(成员链最小值)—— `max_tokens` 钳制要用。
     // 唯一真源 = db(不读 registry:面板删掉的模型不该还参与钳制)。
@@ -1058,6 +1100,18 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
     keyProvider,
     accountOverlay,
     setAccountEnabled,
+    /**
+     * 插件登录能力（2026-12-13）：形状与 `PanelContext.pluginAuth` 一致，
+     * panel-host 直接转发。返回值类型的精确性由 panel 包收窄，这里只做搬运。
+     */
+    pluginAuth: {
+      pluginMethods: (providerId) => pluginLoginHost.pluginMethods(providerId),
+      pluginLogin: (providerId, methodIndex, inputs) =>
+        pluginLoginHost.pluginLogin(providerId, methodIndex, inputs),
+      pluginLoginCallback: (sessionId, code) => pluginLoginHost.pluginLoginCallback(sessionId, code),
+      pluginLoginCancel: (sessionId) => pluginLoginHost.pluginLoginCancel(sessionId),
+      pluginModels: (providerId) => pluginLoginHost.pluginModels(providerId),
+    },
     /** 渠道开关判定(只认 DSH 子组件 live 值;见 `channelEnabledOf`)。 */
     isChannelEnabled: channelEnabledOf,
     setChannelLive,

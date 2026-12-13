@@ -1169,12 +1169,30 @@ body {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
+  /* 会话来源（2026-12-13 用户定案）：一行三件 = 模型 / 来源 / ×n。
+     模型名可截断、来源可省略，但 ×n 永不被压走。 */
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+/* 会话来源标签：与「实时日志」组头同口径的标题文本，弱化显示、超长省略。 */
+.ov-inflightOrigin {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+  color: var(--text-soft);
+  font-size: 10px;
+  opacity: 0.85;
 }
 .ov-inflightRmN {
   color: var(--text);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  /* 来源可省略：×n 永不被压。 */
+  flex: 0 0 auto;
 }
 .ov-inflightLeases {
   margin-top: 4px;

@@ -10,7 +10,7 @@
 
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { openDatabase, type AsOneDatabase } from "@as-one/core/src/db/database.js";
@@ -115,6 +115,74 @@ describe("createPluginHost", () => {
     const host = await createPluginHost(db, { baseDir: dir });
     expect(host.hooksOf("provider-b")?.auth?.loader).toBeTypeOf("function");
     host.close();
+  });
+
+  it("resolveEntry 顺序：exports[./server] → main → exports[.] → index.*（对齐 magpie）", async () => {
+    // 写一个「只有被加载到才会在 loader 里带标记」的假插件工厂，用标记区分入口。
+    const writeMarked = (file: string, mark: string): void => {
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(
+        file,
+        `export default async () => ({ auth: { loader: async () => ({ apiKey: "${mark}" }) } });\n`,
+        "utf8",
+      );
+    };
+    const apiKeyOf = async (spec: string, pkg: Record<string, unknown>): Promise<string | undefined> => {
+      const pkgDir = join(dir, spec);
+      mkdirSync(pkgDir, { recursive: true });
+      writeFileSync(join(pkgDir, "package.json"), JSON.stringify(pkg), "utf8");
+      setConfig({ probe: { spec } });
+      const host = await createPluginHost(db, { baseDir: dir });
+      try {
+        const hooks = host.hooksOf("probe");
+        if (!hooks?.auth?.loader) return undefined;
+        const opts = await hooks.auth.loader(async () => ({}), {});
+        return opts?.apiKey;
+      } finally {
+        host.close();
+      }
+    };
+
+    const all = "all";
+    for (const [file, mark] of [
+      ["server.mjs", "server"],
+      ["main.mjs", "main"],
+      ["dot.mjs", "dot"],
+      ["index.mjs", "index"],
+    ] as const) {
+      writeMarked(join(dir, all, file), mark);
+    }
+    expect(
+      await apiKeyOf(all, {
+        main: "./main.mjs",
+        exports: { "./server": "./server.mjs", ".": "./dot.mjs" },
+      }),
+    ).toBe("server");
+
+    const noServer = "no-server";
+    for (const [file, mark] of [
+      ["main.mjs", "main"],
+      ["dot.mjs", "dot"],
+      ["index.mjs", "index"],
+    ] as const) {
+      writeMarked(join(dir, noServer, file), mark);
+    }
+    expect(
+      await apiKeyOf(noServer, { main: "./main.mjs", exports: { ".": "./dot.mjs" } }),
+    ).toBe("main");
+
+    const noMain = "no-main";
+    for (const [file, mark] of [
+      ["dot.mjs", "dot"],
+      ["index.mjs", "index"],
+    ] as const) {
+      writeMarked(join(dir, noMain, file), mark);
+    }
+    expect(await apiKeyOf(noMain, { exports: { ".": "./dot.mjs" } })).toBe("dot");
+
+    const indexOnly = "index-only";
+    writeMarked(join(dir, indexOnly, "index.mjs"), "index");
+    expect(await apiKeyOf(indexOnly, {})).toBe("index");
   });
 
   it("account 显式配置优先；api 型缺 key 时用凭据 secret 兜底", async () => {
