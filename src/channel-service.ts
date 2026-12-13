@@ -27,6 +27,19 @@ export interface AsOneChannelService {
    * 读取即当前值(Volatile live),设置页拨动后下一个调度决策就能看到。
    */
   readonly enabled: boolean;
+  /**
+   * 该渠道绑定的 magpie 插件 provider id（2026-12-14，channel 试点接线位）。
+   *
+   * 空串 = **未绑定**，渠道仍由手写连接器驱动（原生路径，行为不变）。
+   * 非空 = 渠道页/网关按该插件 provider 走（`plugin.providers` 的键，
+   * 如 `minimax-code` / `trae-cn`）。可选的原因：老装配点（测试、老面板）不提供
+   * 这个字段，读 `undefined` 时按「未绑定」处理。
+   *
+   * 是否真的生效还要看 `plugin.providers` 里有没有这个键 —— 判定走
+   * `core/plugin-protocol/channel-binding.ts` 的 `resolveChannelPluginBinding`
+   * （显式绑定未配置时不认领，避免把一个还能用的原生渠道搞失效）。
+   */
+  readonly pluginProvider?: string;
 }
 
 /** 各渠道的 patch 行名 → 服务名(`asOneChannelTrae` …)。 */

@@ -247,3 +247,136 @@ describe("createPluginHost", () => {
     }
   });
 });
+
+/**
+ * 线族解析的优先级（用户 2026-12-14 定案，**写死在注释里**）：
+ *   手动 modelFamilies > 插件逐模型 npm > 手动 family > 插件 provider 级 npm > 回落 chat
+ *
+ * 为什么要钉死：四条来源里有两条来自第三方插件（可能改版本就不声明了），
+ * 两条来自用户配置。顺序错一位，minimax/astudio 会被发去 /chat/completions
+ * （400），workbuddy 的 Claude 模型会被发去 chat（500）。
+ */
+describe("线族解析优先级（family / modelFamilies）", () => {
+  /**
+   * 写一个在 `config` 钩子里声明方言的假插件。
+   * @param cfgBody config 钩子函数体的 JS 源码（拿 cfg 写 cfg.provider[id]）
+   */
+  function writeDialectPlugin(name: string, cfgBody: string): string {
+    const file = join(dir, `${name}.mjs`);
+    writeFileSync(
+      file,
+      [
+        `export default async () => ({`,
+        `  config: async (cfg) => {`,
+        `    cfg.provider ??= {}`,
+        cfgBody,
+        `  },`,
+        `  auth: { loader: async () => ({ apiKey: "k" }) },`,
+        `});`,
+      ].join("\n"),
+      "utf8",
+    );
+    return file;
+  }
+
+  it("插件 provider 级 npm 推导方言（minimax 形态：anthropic）", async () => {
+    const spec = writeDialectPlugin(
+      "npm-anthropic",
+      `    cfg.provider["dialect"] = { npm: "@ai-sdk/anthropic" }`,
+    );
+    setConfig({ dialect: { spec } });
+    const host = await createPluginHost(db, { baseDir: dir });
+    expect(host.familyOf("dialect")).toBe("anthropic");
+    // 没逐模型声明 → 该模型没有覆盖，由调用方回落到 provider 级。
+    expect(host.familyOfModel("dialect", "any-model")).toBeUndefined();
+    host.close();
+  });
+
+  it("插件不写 npm（workrally 形态）→ familyOf 返回 undefined（网关回落 chat）", async () => {
+    const spec = writeDialectPlugin(
+      "no-npm",
+      `    cfg.provider["workrally"] = { name: "WorkRally", api: { url: "http://127.0.0.1:9/v1" } }`,
+    );
+    setConfig({ workrally: { spec } });
+    const host = await createPluginHost(db, { baseDir: dir });
+    expect(host.familyOf("workrally")).toBeUndefined();
+    expect(host.familyOfModel("workrally", "any-model")).toBeUndefined();
+    host.close();
+  });
+
+  it("插件不写 npm 时，手动 family 兜底生效（这是 astudio/minimax 的保险）", async () => {
+    const spec = writeDialectPlugin("manual-family", `    cfg.provider["p"] = { name: "P" }`);
+    setConfig({ p: { spec, family: "responses" } });
+    const host = await createPluginHost(db, { baseDir: dir });
+    expect(host.familyOf("p")).toBe("responses");
+    host.close();
+  });
+
+  it("手动 modelFamilies 生效，未覆盖的模型准确回落 undefined（由 familyOf 决定）", async () => {
+    const spec = writeDialectPlugin(
+      "manual-models",
+      `    cfg.provider["wb"] = { npm: "@ai-sdk/openai-compatible" }`,
+    );
+    setConfig({
+      wb: { spec, modelFamilies: { "claude-x": "anthropic" } },
+    });
+    const host = await createPluginHost(db, { baseDir: dir });
+    expect(host.familyOfModel("wb", "claude-x")).toBe("anthropic");
+    expect(host.familyOfModel("wb", "glm-5.3")).toBeUndefined();
+    // provider 级仍是插件声明的 chat 族。
+    expect(host.familyOf("wb")).toBe("chat");
+    host.close();
+  });
+
+  it("优先级 ①：手动 modelFamilies 压过插件逐模型声明", async () => {
+    const spec = writeDialectPlugin(
+      "conflict-models",
+      [
+        `    cfg.provider["p"] = { npm: "@ai-sdk/openai-compatible", models: {`,
+        `      "m1": { provider: { npm: "@ai-sdk/anthropic" } },`,
+        `    } }`,
+      ].join("\n"),
+    );
+    setConfig({ p: { spec, modelFamilies: { m1: "chat" } } });
+    const host = await createPluginHost(db, { baseDir: dir });
+    // 插件说 anthropic，手动说 chat → 手动赢。
+    expect(host.familyOfModel("p", "m1")).toBe("chat");
+    host.close();
+  });
+
+  it("优先级 ②：插件逐模型声明仍生效，不被手动 provider 级 family 压掉（2026-12-14 改口）", async () => {
+    const spec = writeDialectPlugin(
+      "conflict-provider",
+      [
+        `    cfg.provider["p"] = { npm: "@ai-sdk/openai-compatible", models: {`,
+        `      "claude-y": { provider: { npm: "@ai-sdk/anthropic" } },`,
+        `    } }`,
+      ].join("\n"),
+    );
+    setConfig({ p: { spec, family: "chat" } });
+    const host = await createPluginHost(db, { baseDir: dir });
+    // 逐模型（插件声明）比 provider 级（手动）更具体 → 逐模型赢。
+    expect(host.familyOfModel("p", "claude-y")).toBe("anthropic");
+    // 其它模型回落手动 provider 级。
+    expect(host.familyOfModel("p", "glm-5.3")).toBeUndefined();
+    expect(host.familyOf("p")).toBe("chat");
+    host.close();
+  });
+
+  it("非法 family / modelFamilies 值被收窄，不猜（按没填处理）", async () => {
+    const spec = writeDialectPlugin("bad-values", `    cfg.provider["p"] = { name: "P" }`);
+    setConfig({
+      p: {
+        spec,
+        family: "grpc",
+        modelFamilies: { m1: "bogus", m2: "anthropic", "": "chat" },
+      },
+    });
+    const host = await createPluginHost(db, { baseDir: dir });
+    expect(host.familyOf("p")).toBeUndefined();
+    expect(host.familyOfModel("p", "m1")).toBeUndefined();
+    // 合法项保留，空模型名丢弃。
+    expect(host.familyOfModel("p", "m2")).toBe("anthropic");
+    host.close();
+  });
+});

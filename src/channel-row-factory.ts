@@ -28,11 +28,20 @@ import type { AsOneChannelService } from "./channel-service.js";
 export interface ChannelRowConfig {
   /** 渠道总开关(DSH 设置页可编辑;Volatile 引用,免重启)。 */
   enabled: Volatile<boolean>;
+  /**
+   * 可选：把该渠道绑定到某个 magpie 插件 provider（`plugin.providers` 的键）。
+   *
+   * 用户 2026-12-14 定案「channel 系列转 magpie 插件」的**接线位**：留空 = 仍由
+   * 手写连接器驱动（原生路径，行为不变）；填了 = 渠道页/网关按插件 provider 走。
+   * 为什么做成行上的开关而不是 setting 镜像：与 `enabled` 同理，行本身就是真源。
+   */
+  plugin?: Volatile<string>;
 }
 
 /** 六个渠道行共用的 schema(全字段 volatile;输出型 = ChannelRowConfig)。 */
 const channelConfigSchema = z.object({
   enabled: z.boolean().default(true).volatile(),
+  plugin: z.string().default("").volatile(),
 });
 type ChannelRowSchema = typeof channelConfigSchema;
 
@@ -67,6 +76,16 @@ export function defineChannelRow(provider: string, label: string): ChannelRowDef
     }
   };
 
+  /** 读 live 插件绑定(异常/空串 = 没绑定,走原生连接器)。 */
+  const readPlugin = (config: ChannelRowConfig): string => {
+    try {
+      const v = config.plugin?.get?.();
+      return typeof v === "string" ? v.trim() : "";
+    } catch {
+      return "";
+    }
+  };
+
   const apply = (ctx: Context, config: ChannelRowConfig): void => {
     // ① live 服务:enabled 是 getter,每次读都取当前 Volatile 值 —— 设置页
     //    拨动后下一个调度决策就生效,不需要重启 DSH。
@@ -75,6 +94,10 @@ export function defineChannelRow(provider: string, label: string): ChannelRowDef
       label,
       get enabled(): boolean {
         return readEnabled(config);
+      },
+      // 插件绑定：空串 = 未绑定（原生连接器驱动，默认路径）。
+      get pluginProvider(): string {
+        return readPlugin(config);
       },
     };
     ctx.provide(serviceName, service);

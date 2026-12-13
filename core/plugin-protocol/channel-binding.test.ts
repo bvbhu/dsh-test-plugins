@@ -1,0 +1,259 @@
+/**
+ * 渠道 ↔ 插件绑定与能力换算的单元测试（channel 试点，2026-12-14）。
+ *
+ * 判据：四个试点渠道（minimax / trae / workbuddy / astudio）在**不切换线上**的
+ * 前提下，能回答三个问题 —— 认领哪个插件 provider、插件 usage 怎么换算成调度读的
+ * 额度快照、切过去会丢哪些能力。
+ *
+ * 纪律：纯函数测试，零网络、零 DB、零真实插件（钩子面用本地对象伪造）。
+ */
+
+import { describe, expect, it } from "vitest";
+
+import {
+  bindingConfigErrorOf,
+  CAPABILITY_LABELS,
+  catalogEntriesOf,
+  CHANNEL_PLUGIN_PROVIDERS,
+  credentialProviderOf,
+  epochSecondsOf,
+  hookSurfaceOf,
+  lostCapabilitiesOf,
+  PLUGIN_VENDOR_ALIASES,
+  quotaSnapshotOf,
+  resolveChannelPluginBinding,
+  vendorOfPluginProvider,
+} from "./channel-binding.js";
+import { familyOfNpm } from "./normalize.js";
+
+describe("渠道认领插件 provider", () => {
+  it("按已知表自动认领 CN 版 id（四个试点渠道）", () => {
+    expect(resolveChannelPluginBinding("minimax", ["minimax-code"])?.pluginProvider).toBe("minimax-code");
+    expect(resolveChannelPluginBinding("trae", ["trae-cn"])?.pluginProvider).toBe("trae-cn");
+    expect(resolveChannelPluginBinding("workbuddy", ["workbuddy"])?.pluginProvider).toBe("workbuddy");
+    expect(resolveChannelPluginBinding("astudio", ["astudio"])?.pluginProvider).toBe("astudio");
+    expect(resolveChannelPluginBinding("minimax", ["minimax-code"])?.via).toBe("registry");
+  });
+
+  it("只装了国际版 → 不自动认领（用户定案：这四个渠道只有 CN 账号）", () => {
+    expect(resolveChannelPluginBinding("minimax", ["minimax-code-global"])).toBeUndefined();
+    expect(resolveChannelPluginBinding("trae", ["trae-global"])).toBeUndefined();
+    expect(resolveChannelPluginBinding("workbuddy", ["workbuddy-ai"])).toBeUndefined();
+  });
+
+  it("显式绑定优先，可指向国际版/自定义 id", () => {
+    const b = resolveChannelPluginBinding("minimax", ["minimax-code", "minimax-code-global"], "minimax-code-global");
+    expect(b).toMatchObject({ pluginProvider: "minimax-code-global", via: "explicit" });
+    expect(bindingConfigErrorOf("minimax-code-global", ["minimax-code-global"])).toBeUndefined();
+  });
+
+  it("显式绑定但没配置 → 不认领（原生实现还能用，不许把它搞失效）", () => {
+    expect(resolveChannelPluginBinding("trae", [], "trae-cn")).toBeUndefined();
+    expect(bindingConfigErrorOf("trae-cn", [])).toContain("未在 plugin.providers 中配置");
+  });
+
+  it("没配插件 → undefined（默认原生连接器路径）", () => {
+    expect(resolveChannelPluginBinding("astudio", [])).toBeUndefined();
+    expect(resolveChannelPluginBinding("sensenova", ["sensenova-token-plan"])).toBeUndefined();
+    expect(bindingConfigErrorOf(undefined, ["x"])).toBeUndefined();
+  });
+
+  it("已知表只收 CN 版（防止错连国际端点）", () => {
+    expect(CHANNEL_PLUGIN_PROVIDERS).toEqual({
+      minimax: ["minimax-code"],
+      trae: ["trae-cn"],
+      workbuddy: ["workbuddy"],
+      astudio: ["astudio"],
+    });
+  });
+});
+
+describe("账号作用域（credential 表读哪个 provider 键）", () => {
+  it("绑定后按插件 id 读（插件登录回填的就是那个键）", () => {
+    const b = resolveChannelPluginBinding("minimax", ["minimax-code"]);
+    expect(credentialProviderOf(b, "minimax")).toBe("minimax-code");
+  });
+
+  it("未绑定按渠道名读（原生路径，行为不变）", () => {
+    expect(credentialProviderOf(undefined, "trae")).toBe("trae");
+  });
+});
+
+describe("插件 provider id → 连接器 vendorId（错误分类的前提）", () => {
+  it("带后缀的 id 映射回渠道名", () => {
+    expect(vendorOfPluginProvider("minimax-code")).toBe("minimax");
+    expect(vendorOfPluginProvider("trae-cn")).toBe("trae");
+    expect(vendorOfPluginProvider("minimax-code-global")).toBe("minimax");
+    expect(vendorOfPluginProvider("workbuddy-ai")).toBe("workbuddy");
+  });
+
+  it("同名的直接命中（workbuddy / astudio 不需要别名）", () => {
+    expect(vendorOfPluginProvider("workbuddy")).toBe("workbuddy");
+    expect(vendorOfPluginProvider("astudio")).toBe("astudio");
+    expect(PLUGIN_VENDOR_ALIASES["astudio"]).toBeUndefined();
+  });
+});
+
+describe("钩子面收窄与丢失能力清单", () => {
+  it("四个真插件形态的钩子面：四件套齐全 → 只丢 as-one 侧那几项", () => {
+    // minimax-workbuddy-trea 的实际形态：config/provider.models/chat.headers/auth.{loader,usage,checkin,refresh,methods}
+    const surface = hookSurfaceOf({
+      config: () => {},
+      provider: { id: "x", models: () => ({}) },
+      "chat.headers": () => {},
+      auth: {
+        loader: () => ({}),
+        usage: () => ({}),
+        checkin: () => ({}),
+        refresh: () => ({}),
+        methods: [{ type: "oauth", label: "x" }],
+      },
+    });
+    expect(surface).toMatchObject({
+      loader: true,
+      models: true,
+      config: true,
+      usage: true,
+      checkin: true,
+      refresh: true,
+      methods: true,
+      chatHeaders: true,
+      action: false,
+    });
+    expect(lostCapabilitiesOf(surface)).toEqual(["action", "accountPool", "requestGate", "selfCheck", "localDiscovery"]);
+  });
+
+  it("astudio 形态（无 refresh/action）如实记两处缺失", () => {
+    const surface = hookSurfaceOf({
+      config: () => {},
+      provider: { id: "astudio", models: () => ({}) },
+      auth: {
+        provider: "astudio",
+        methods: [{ type: "api", label: "token" }],
+        loader: () => ({}),
+        usage: () => ({}),
+        checkin: () => ({}),
+      },
+    });
+    expect(surface.refresh).toBe(false);
+    expect(surface.action).toBe(false);
+    expect(lostCapabilitiesOf(surface)).toContain("refresh");
+  });
+
+  it("workbuddy-ai 形态（无 checkin）→ 签到确实丢", () => {
+    const surface = hookSurfaceOf({
+      provider: { id: "workbuddy-ai", models: {} },
+      auth: { loader: () => ({}), usage: () => ({}), methods: [] },
+    });
+    expect(surface.checkin).toBe(false);
+    expect(lostCapabilitiesOf(surface)).toContain("checkin");
+  });
+
+  it("as-one 侧若不再有别名/换算，则错误分类与额度路由也算丢失", () => {
+    const surface = hookSurfaceOf({ auth: { loader: () => ({}) } });
+    const lost = lostCapabilitiesOf(surface, { errorClassification: false, quotaRouting: false });
+    expect(lost).toContain("errorClassification");
+    expect(lost).toContain("quotaRouting");
+  });
+
+  it("每个能力项都有中文展示名（面板不许出现裸 key）", () => {
+    for (const key of Object.keys(CAPABILITY_LABELS)) {
+      expect(CAPABILITY_LABELS[key as keyof typeof CAPABILITY_LABELS]).toMatch(/[\u4e00-\u9fa5]/);
+    }
+  });
+});
+
+describe("插件 usage → QuotaSnapshot", () => {
+  it("amount/limit 数字对累加，expires_at 取最早 resetsAt", () => {
+    const snap = quotaSnapshotOf(
+      [
+        { name: "5h", used: 40, amount: 60, limit: 100, unit: "req", resetsAt: "2026-12-14T10:00:00Z" },
+        { name: "7d", used: 10, amount: 900, limit: 1000, unit: "req", resetsAt: "2026-12-18T00:00:00Z" },
+      ],
+      { credentialKey: "minimax/user", fetchedAt: 1000 },
+    );
+    expect(snap).toMatchObject({
+      credentialKey: "minimax/user",
+      remaining: 960,
+      limit: 1100,
+      fetched_at: 1000,
+      packs: [],
+    });
+    // 最早那个窗口的到期时刻（秒）。
+    expect(snap.expires_at).toBe(Math.floor(Date.parse("2026-12-14T10:00:00Z") / 1000));
+  });
+
+  it("只有百分比时折算成 0-100，取最紧的水位（used 是已用）", () => {
+    const snap = quotaSnapshotOf(
+      [
+        { name: "a", used: 30 },
+        { name: "b", used: 80 },
+      ],
+      { credentialKey: "k", fetchedAt: 1 },
+    );
+    expect(snap.remaining).toBe(20);
+    expect(snap.limit).toBe(100);
+    expect(snap.expires_at).toBeNull();
+  });
+
+  it("used=null（插件明确说不知道）不参与，且不伪造数字", () => {
+    const snap = quotaSnapshotOf(
+      [{ name: "wallet", used: null, amount: 12.5, limit: 20, unit: "CNY" }],
+      { credentialKey: "k", fetchedAt: 1 },
+    );
+    expect(snap).toMatchObject({ remaining: 12.5, limit: 20 });
+  });
+
+  it("单位不一致不混算（宁可不给总额，也不显示假的）", () => {
+    const snap = quotaSnapshotOf(
+      [
+        { name: "a", used: null, amount: 5, limit: 10, unit: "CNY" },
+        { name: "b", used: null, amount: 100, limit: 200, unit: "req" },
+      ],
+      { credentialKey: "k", fetchedAt: 1 },
+    );
+    // 只累加与第一项同单位的（CNY）。
+    expect(snap).toMatchObject({ remaining: 5, limit: 10 });
+  });
+
+  it("error 如实带上（面板要能显示「为什么读不全」）", () => {
+    const snap = quotaSnapshotOf([], { credentialKey: "k", fetchedAt: 1, error: "登录已失效" });
+    expect(snap.error).toBe("登录已失效");
+    expect(snap.remaining).toBeNull();
+  });
+
+  it("resetsAt 支持毫秒时间戳与 ISO 串；坏值 → null", () => {
+    expect(epochSecondsOf(1_800_000_000_000)).toBe(1_800_000_000);
+    expect(epochSecondsOf(1_800_000_000)).toBe(1_800_000_000);
+    expect(epochSecondsOf("2026-12-14T00:00:00Z")).toBe(Math.floor(Date.parse("2026-12-14T00:00:00Z") / 1000));
+    expect(epochSecondsOf("not-a-date")).toBeNull();
+    expect(epochSecondsOf(undefined)).toBeNull();
+  });
+});
+
+describe("插件 models → 渠道目录", () => {
+  it("对象表按 id 取条目，并带上逐模型方言（workbuddy 的 Claude 段）", () => {
+    const entries = catalogEntriesOf(
+      {
+        "glm-5.3": { name: "GLM 5.3", api: { npm: "@ai-sdk/openai-compatible" } },
+        "claude-opus-5": { name: "Claude Opus 5", provider: { npm: "@ai-sdk/anthropic" } },
+      },
+      familyOfNpm,
+    );
+    expect(entries).toEqual([
+      { id: "glm-5.3", name: "GLM 5.3", family: "chat" },
+      { id: "claude-opus-5", name: "Claude Opus 5", family: "anthropic" },
+    ]);
+  });
+
+  it("数组形态与缺 npm 的条目：保留 id，不猜方言", () => {
+    const entries = catalogEntriesOf([{ id: "spark-x2.6", name: "Spark X2.6" }], familyOfNpm);
+    expect(entries).toEqual([{ id: "spark-x2.6", name: "Spark X2.6" }]);
+  });
+
+  it("坏数据 → 空数组（第三方返回值不可信）", () => {
+    expect(catalogEntriesOf(null, familyOfNpm)).toEqual([]);
+    expect(catalogEntriesOf("nope", familyOfNpm)).toEqual([]);
+    expect(catalogEntriesOf({ "": { name: "x" } }, familyOfNpm)).toEqual([]);
+  });
+});

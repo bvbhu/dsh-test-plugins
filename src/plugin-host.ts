@@ -100,8 +100,24 @@ export interface PluginProviderConfig {
    * 正路是由插件 `config` 钩子写的 `cfg.provider[id].npm` 自动推导（见
    * {@link familyOfProvider}）；这里是**手动兜底**：插件没写 npm、或 npm 认不出
    * 而用户明确知道方言时填它。留空 = 自动推导，再不行按 chat。
+   *
+   * ⚠️ 2026-12-14 用户定案：**插件可以不写 npm**（已装的 `magpie-workrally`
+   * 只写 name/api/website），此时桥回落 chat；对 OpenAI 兼容插件是对的，但对
+   * anthropic/responses 方言的插件就是错判（400）。所以这个手动位是**刚需**。
    */
   family?: "chat" | "anthropic" | "responses";
+  /**
+   * **逐模型**线族手动覆盖（2026-12-14 用户定案，缺口 B 的手动版）。
+   *
+   * 为什么需要：`family` 只有 provider 级，而 workbuddy 是混合方言 —— Claude
+   * 系列走 Anthropic Messages、其余走 chat。此前只能依赖插件自己声明
+   * `models[m].provider.npm`；插件版本一变不再声明，就只剩「整个 provider 单一
+   * 方言」这一条路，Claude 模型会被发去 `/chat/completions`（上游 500）。
+   *
+   * 优先级（**写死，不许改顺序**，见 {@link PluginHost.familyOfModel}）：
+   *   手动 modelFamilies > 插件逐模型 npm > 手动 family > 插件 provider 级 npm > 回落 chat
+   */
+  modelFamilies?: Record<string, "chat" | "anthropic" | "responses">;
 }
 
 /** 同步 getter 集合 —— 注入 UpstreamRuntime 的三个钩子由它支撑。 */
@@ -207,6 +223,10 @@ function readConfig(db: AsOneDatabase): Record<string, PluginProviderConfig> {
     if (typeof v.spec !== "string" || !v.spec.trim()) continue;
     const runtime =
       v.runtime === "auto" || v.runtime === "node" || v.runtime === "bun" ? v.runtime : undefined;
+    // 线族覆盖：2026-12-14 修 —— 此前 `family` 虽在类型里声明，readConfig **从未
+    // 读它**，手动兜底是死代码（用户定案的覆盖位根本进不了内存）。
+    const family = narrowFamily(v.family);
+    const modelFamilies = narrowModelFamilies(v.modelFamilies);
     out[id] = {
       spec: v.spec.trim(),
       ...(runtime ? { runtime } : {}),
@@ -225,9 +245,32 @@ function readConfig(db: AsOneDatabase): Record<string, PluginProviderConfig> {
       ...(v.defaultHeaders && typeof v.defaultHeaders === "object" && !Array.isArray(v.defaultHeaders)
         ? { defaultHeaders: v.defaultHeaders as Record<string, string> }
         : {}),
+      ...(family !== undefined ? { family } : {}),
+      ...(modelFamilies !== undefined ? { modelFamilies } : {}),
     };
   }
   return out;
+}
+
+/** 只认三种线族；非法值当没填（不猜）。 */
+function narrowFamily(value: unknown): "chat" | "anthropic" | "responses" | undefined {
+  return value === "chat" || value === "anthropic" || value === "responses" ? value : undefined;
+}
+
+/**
+ * 逐模型线族手动覆盖的收窄：只保留合法值，非法/空表 → undefined。
+ *
+ * 为什么逐项过滤而不是整表丢弃：用户手填 JSON 时写错一个模型不该让整张表失效
+ * （其余模型的手动覆盖仍然有用）；认不出的值当没填，回落到插件声明。
+ */
+function narrowModelFamilies(value: unknown): Record<string, "chat" | "anthropic" | "responses"> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const out: Record<string, "chat" | "anthropic" | "responses"> = {};
+  for (const [model, family] of Object.entries(value as Record<string, unknown>)) {
+    const one = narrowFamily(family);
+    if (one !== undefined && model.trim()) out[model.trim()] = one;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 /** 解析插件入口：单文件直接返回；目录按 magpie/OpenCode 约定找入口。 */
@@ -449,11 +492,22 @@ export async function createPluginHost(
     familyOfModel: (provider, model): WireFamily | undefined => {
       const one = loaded.get(provider);
       if (!one) return undefined;
-      // 手动 provider 级 family 是「这条渠道就是这种方言」的强断言，覆盖逐模型表
-      // （否则用户填了 family=anthropic 却仍被某模型的 chat 覆盖，行为不可预期）。
-      if (one.config.family !== undefined) return undefined;
-      const hit = one.modelFamilies?.[model];
-      return hit;
+      // 优先级（用户 2026-12-14 定案，**写死**）：
+      //   手动 modelFamilies > 插件逐模型 npm > 手动 family > 插件 provider 级 npm > 回落 chat
+      //
+      // ①② 在本函数返回；③④⑤ 交给调用方：网关的 pluginFamilyForOf 先问
+      // familyOfModel 再问 familyOf，familyOf 里已有 ③ 手动 family 与 ④ 插件
+      // provider 级 npm，最后才由 wireFamilyOf 回落 chat。所以这里**只**负责
+      // 前两级，返回 undefined 就是「本模型没有覆盖」的准确语义。
+      //
+      // ⚠️ 2026-12-14 改口：旧实现里「手动 provider 级 family」会**压掉**插件逐
+      // 模型声明（`if (one.config.family !== undefined) return undefined`）。用户
+      // 定案的优先级正好相反 —— 逐模型比 provider 级更具体，所以插件逐模型 npm
+      // 仍要生效；手动 family 只在没有更具体的信息时兜底。
+      const manual = one.config.modelFamilies?.[model];
+      if (manual !== undefined) return manual;
+      const declared = one.modelFamilies?.[model];
+      return declared;
     },
     accountOf: (provider, secret) => {
       const config = configs.get(provider);
