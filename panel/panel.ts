@@ -131,6 +131,10 @@ export interface Panel extends RendererApi {
   pluginLoginCallback: PluginAuthMethods["pluginLoginCallback"];
   pluginLoginCancel: PluginAuthMethods["pluginLoginCancel"];
   pluginModels: PluginAuthMethods["pluginModels"];
+  /** 额度窗口（L2）：调插件 auth.usage；面板链路，不进推理桥。 */
+  pluginUsage: PluginAuthMethods["pluginUsage"];
+  /** 动作按钮（L3）：调插件 auth.action；只回 message。 */
+  pluginAction: PluginAuthMethods["pluginAction"];
   pluginReload: PluginAuthMethods["pluginReload"];
 }
 
@@ -1421,6 +1425,9 @@ export function dispatchPanel(panel: Panel, method: string, args: unknown[]): Pr
       return panel.pluginLoginCallback(String(a[0] ?? ""), a[1] === undefined || a[1] === null ? undefined : String(a[1]));
     case "pluginLoginCancel": return panel.pluginLoginCancel(String(a[0] ?? ""));
     case "pluginModels": return panel.pluginModels(String(a[0] ?? ""));
+    case "pluginUsage": return panel.pluginUsage(String(a[0] ?? ""));
+    case "pluginAction":
+      return panel.pluginAction(String(a[0] ?? ""), String(a[1] ?? ""));
     case "pluginReload": return panel.pluginReload();
     default:
       return Promise.resolve({ ok: false, message: "未知面板方法" });

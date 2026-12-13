@@ -43,6 +43,13 @@ import {
 } from "@as-one/core/src/plugin-protocol/login.js";
 import type { CredentialVault } from "@as-one/core/src/config/credentials.js";
 import { normalizeExpiresSeconds } from "@as-one/core/src/config/types.js";
+import { normalizeUsageWindows } from "@as-one/core/src/plugin-protocol/normalize.js";
+import type {
+  PluginActionResult,
+  PluginUsageAction,
+  PluginUsageResult,
+  PluginUsageWindow,
+} from "@as-one/panel/src/plugin-auth.js";
 import type { BunPluginRpcPort } from "./plugin-bun-host.js";
 
 // ===========================================================================
@@ -99,6 +106,10 @@ const AUTHORIZE_TIMEOUT_MS = 120_000;
 const CALLBACK_TIMEOUT_MS = 600_000;
 const MODELS_TIMEOUT_MS = 30_000;
 const AUTH_METHODS_TIMEOUT_MS = 10_000;
+/** 额度查询（L2）：打上游，比读本地元数据慢，给 30s。 */
+const USAGE_TIMEOUT_MS = 30_000;
+/** 动作（L3）：可能导出账号文件，给 60s。 */
+const ACTION_TIMEOUT_MS = 60_000;
 
 /** 超时注入（全部可选，缺省用上面的默认值）。 */
 export interface PluginLoginTimeouts {
@@ -106,6 +117,8 @@ export interface PluginLoginTimeouts {
   callbackMs?: number;
   modelsMs?: number;
   authMethodsMs?: number;
+  usageMs?: number;
+  actionMs?: number;
 }
 
 /**
@@ -171,6 +184,10 @@ export interface PluginLoginHost {
   pluginLoginCancel(sessionId: string): Promise<PluginLoginResult>;
   /** 调 provider.models 列模型。 */
   pluginModels(providerId: string): Promise<PluginModelsResult>;
+  /** 调 auth.usage 取额度窗口与动作按钮（L2；面板链路）。 */
+  pluginUsage(providerId: string): Promise<PluginUsageResult>;
+  /** 调 auth.action 执行额度卡上的动作（L3）。 */
+  pluginAction(providerId: string, actionId: string): Promise<PluginActionResult>;
 }
 
 interface SessionRecord {
@@ -202,6 +219,8 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
     callbackMs: deps.timeouts?.callbackMs ?? CALLBACK_TIMEOUT_MS,
     modelsMs: deps.timeouts?.modelsMs ?? MODELS_TIMEOUT_MS,
     authMethodsMs: deps.timeouts?.authMethodsMs ?? AUTH_METHODS_TIMEOUT_MS,
+    usageMs: deps.timeouts?.usageMs ?? USAGE_TIMEOUT_MS,
+    actionMs: deps.timeouts?.actionMs ?? ACTION_TIMEOUT_MS,
   };
 
   /**
@@ -661,5 +680,145 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
       if (ids.length === 0) return { ok: false, providerId, error: "插件 models 返回空清单" };
       return { ok: true, providerId, models: ids };
     },
+
+    /**
+     * 额度窗口（L2）—— 调插件的 `auth.usage(getAuth, provider, { signal })`。
+     *
+     * ⚠️ 这条链是**面板链路**，不是推理链路：core/connectors/plugin-bridge.ts:73
+     * 明说「本桥只认 auth.loader」—— 那条桥走的是 chat 请求，别把 usage 塞进去
+     * （额度查询要的是账号快照 + 用户视角的窗口，跟请求转发是两件事）。
+     *
+     * ⚠️ `used` 是**已用**百分比（magpie 契约，host.js:4080-4131），不是剩余。
+     * 这里原样透传（只做类型收窄），文案由前端负责（前端必须写「已用」）。
+     *
+     * ⚠️ Bun 子进程插件走不到这里：那条路只伪造了 loader 钩子（src/plugin-host.ts
+     * 的 loadOne），usage/action 钩子只活在子进程里、当前没有对应 RPC ——
+     * 如实报「不支持」，不假装读到了额度。
+     */
+    async pluginUsage(providerId: string): Promise<PluginUsageResult> {
+      if (!providerId) return { ok: false, error: "providerId 不能为空" };
+      if (deps.bunHostOf?.(providerId)) {
+        return { ok: false, providerId, error: "该插件运行在 Bun 子进程里，额度查询暂不支持" };
+      }
+      const hooks = deps.hooksOf(providerId);
+      const authHooks = hooks?.auth as { usage?: unknown } | undefined;
+      const usageFn = typeof authHooks?.usage === "function" ? authHooks.usage : null;
+      if (!usageFn) {
+        return { ok: false, providerId, error: `插件 ${providerId} 未加载或没有 auth.usage 钩子` };
+      }
+      // 账号快照与 pluginModels 同源（vault 的 secret 即 cookie/key）。
+      const account = await accountSnapshotOf(providerId);
+      const providerObj = { id: providerId, ...(authHooks as Record<string, unknown>) };
+      const outcome = await callPlugin(
+        "usage",
+        (signal) =>
+          usageFn(
+            async () => account,
+            providerObj,
+            { signal },
+          ),
+        undefined,
+        t.usageMs,
+      );
+      if (!outcome.ok) return { ok: false, providerId, error: outcome.error };
+      const raw = outcome.value as
+        | { windows?: unknown; actions?: unknown; error?: unknown; signIn?: unknown }
+        | null
+        | undefined;
+      // 归一化：used 越界/name 空 的脏条目整项剔除（core 的 normalizeUsageWindows）。
+      const windows: PluginUsageWindow[] = normalizeUsageWindows(raw?.windows).map((w) => ({
+        name: w.name,
+        used: w.used,
+        ...(w.amount !== undefined ? { amount: w.amount } : {}),
+        ...(w.limit !== undefined ? { limit: w.limit } : {}),
+        ...(w.unit !== undefined ? { unit: w.unit } : {}),
+        ...(w.resetsAt !== undefined ? { resetsAt: w.resetsAt } : {}),
+        ...(w.models && w.models.length > 0 ? { models: w.models } : {}),
+      }));
+      const actions = normalizeUsageActions(raw?.actions);
+      const error = typeof raw?.error === "string" && raw.error.trim() !== "" ? raw.error.trim() : undefined;
+      const signIn =
+        raw?.signIn === "expired" || raw?.signIn === "kept" || raw?.signIn === "renewed"
+          ? raw.signIn
+          : undefined;
+      // ⚠️ ok 只表示「调用本身成功」；插件自报的失败原因走 error/signIn，
+      // 窗口照样带回来 —— 前端要能同时显示「读到了什么」和「为什么读不全」。
+      return {
+        ok: true,
+        providerId,
+        windows,
+        actions,
+        ...(error ? { error } : {}),
+        ...(signIn ? { signIn } : {}),
+      };
+    },
+
+    /**
+     * 动作（L3）—— 调插件的 `auth.action(getAuth, provider, { id })`。
+     *
+     * ⚠️ 动作**可能产生文件**（如导出账号 JSON）：这里只把插件回的 message
+     * 原样带回面板，由用户自己决定去不去看那个路径 —— 面板不自动打开、不下载。
+     */
+    async pluginAction(providerId: string, actionId: string): Promise<PluginActionResult> {
+      if (!providerId) return { ok: false, error: "providerId 不能为空" };
+      if (!actionId) return { ok: false, providerId, error: "动作 id 不能为空" };
+      if (deps.bunHostOf?.(providerId)) {
+        return { ok: false, providerId, error: "该插件运行在 Bun 子进程里，动作按钮暂不支持" };
+      }
+      const hooks = deps.hooksOf(providerId);
+      const authHooks = hooks?.auth as { action?: unknown } | undefined;
+      const actionFn = typeof authHooks?.action === "function" ? authHooks.action : null;
+      if (!actionFn) {
+        return { ok: false, providerId, error: `插件 ${providerId} 未加载或没有 auth.action 钩子` };
+      }
+      const account = await accountSnapshotOf(providerId);
+      const providerObj = { id: providerId, ...(authHooks as Record<string, unknown>) };
+      const outcome = await callPlugin(
+        "action",
+        (signal) => actionFn(async () => account, providerObj, { id: actionId, signal }),
+        undefined,
+        t.actionMs,
+      );
+      if (!outcome.ok) return { ok: false, providerId, error: outcome.error };
+      const raw = outcome.value as { message?: unknown; messages?: unknown } | null | undefined;
+      const message =
+        typeof raw?.message === "string" && raw.message.trim() !== ""
+          ? raw.message
+          : Array.isArray(raw?.messages)
+            ? raw.messages
+                .filter((m): m is string => typeof m === "string")
+                .join("；")
+            : "";
+      return {
+        ok: true,
+        providerId,
+        ...(message ? { message } : {}),
+      };
+    },
   };
+}
+
+/**
+ * 归一化 usage 带出的动作按钮（magpie `MagpieUsageAction`）。
+ *
+ * 按钮**由 usage 带出**（不是独立枚举）：id 空 / label 空的条目整项跳过 ——
+ * 一个没有 id 的按钮点了也不知道调哪个动作。
+ */
+function normalizeUsageActions(raw: unknown): PluginUsageAction[] {
+  if (!Array.isArray(raw)) return [];
+  const out: PluginUsageAction[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const id = (item as { id?: unknown }).id;
+    const label = (item as { label?: unknown }).label;
+    if (typeof id !== "string" || id.trim() === "") continue;
+    if (typeof label !== "string" || label.trim() === "") continue;
+    const confirm = (item as { confirm?: unknown }).confirm;
+    out.push({
+      id: id.trim(),
+      label: label.trim(),
+      ...(typeof confirm === "string" && confirm.trim() !== "" ? { confirm: confirm.trim() } : {}),
+    });
+  }
+  return out;
 }

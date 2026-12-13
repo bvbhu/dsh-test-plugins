@@ -74,6 +74,11 @@ import type {
 // 装配层只负责「接到网关钩子 + 成功后解冻账号」。这里能直接调,是因为续期
 // 只需要 vault(装配层已持有),不像 sensenova 自愈要建 key + 换池。
 import { renewTraeAccount } from "@as-one/panel/src/trae-renew.js";
+// 插件额度/动作的结果类型（L2/L3）—— 与 panel 的 pluginAuth 窄槽同形。
+import type {
+  PluginActionResult,
+  PluginUsageResult,
+} from "@as-one/panel/src/plugin-auth.js";
 
 /** sensenova key 自愈结果(与 `@as-one/panel` 的 `PanelBundle["snRepairKey"]` 同形)。 */
 export interface SensenovaKeyRepairResult {
@@ -229,6 +234,10 @@ export interface AsOneRuntime {
     pluginLoginCallback(sessionId: string, code: string | undefined): Promise<PluginLoginResult>;
     pluginLoginCancel(sessionId: string): Promise<PluginLoginResult>;
     pluginModels(providerId: string): Promise<PluginModelsResult>;
+    /** 额度窗口（`auth.usage`，L2）—— 面板链路，不进推理桥。 */
+    pluginUsage(providerId: string): Promise<PluginUsageResult>;
+    /** 动作按钮（`auth.action`，L3）。 */
+    pluginAction(providerId: string, actionId: string): Promise<PluginActionResult>;
     /** 重读 `plugin.providers` 并重载插件（不重启 DSH，2026-12-13）。 */
     pluginReload(): Promise<PluginReloadResult>;
   };
@@ -1122,6 +1131,10 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
       pluginLoginCallback: (sessionId, code) => pluginLoginHost.pluginLoginCallback(sessionId, code),
       pluginLoginCancel: (sessionId) => pluginLoginHost.pluginLoginCancel(sessionId),
       pluginModels: (providerId) => pluginLoginHost.pluginModels(providerId),
+      /** 额度窗口（L2）：面板链路，走插件的 auth.usage 钩子。 */
+      pluginUsage: (providerId) => pluginLoginHost.pluginUsage(providerId),
+      /** 动作按钮（L3）：走插件的 auth.action 钩子，只回 message。 */
+      pluginAction: (providerId, actionId) => pluginLoginHost.pluginAction(providerId, actionId),
       /**
        * 插件重载（2026-12-13）：配置写在 setting 表，但 createPluginHost 只在
        * setupAsOne 跑一次 —— 没有这个入口，改完 plugin.providers 不重启进程就

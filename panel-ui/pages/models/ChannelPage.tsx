@@ -50,8 +50,10 @@ import type { CatalogModel, ChannelAccount, ChannelCredits, ProviderPage } from 
 import ModelTable from "../../components/ModelTable";
 import type { ModelTableEdit } from "../../components/ModelTable";
 import { AccountRows } from "../../components/AccountRows";
-import type { AccountRow } from "../../components/AccountRows";
+import type { AccountRow, AccountRowRight } from "../../components/AccountRows";
 import PluginAccountAccess from "../../components/PluginAccountAccess";
+import { usageBadgeOf, usageErrorText } from "../../components/plugin-usage-view";
+import type { PluginUsageResult } from "../../api";
 
 export interface ChannelPageProps {
   /** minimax(2026-11-07 渠道合并页):走同一套三段式,但目录是内置名单、
@@ -190,6 +192,17 @@ export default function ChannelPage({ provider }: ChannelPageProps): React.JSX.E
    * 没有额度探针 —— 账号靠插件的登录流程接入,目录靠插件的 provider.models 钩子。
    */
   const isPlugin = !NATIVE_PROVIDERS.has(provider);
+  /**
+   * 插件额度(L2,2026-12-13):`auth.usage` 的返回。
+   *
+   * ⚠️ **不打上游**:额度查询要真打插件上游(拿账号 cookie 问额度接口),
+   * 所以不随展开自动跑 —— 与 2026-11-08「展开不自动拉目录」同一条纪律,
+   * 由用户点「刷新额度」触发。
+   */
+  const [pluginUsage, setPluginUsage] = React.useState<PluginUsageResult | null>(null);
+  const [usageBusy, setUsageBusy] = React.useState(false);
+  /** 动作按钮(L3)的回执:插件回一句话(可能是文件路径),只显示不自动打开。 */
+  const [actionMsg, setActionMsg] = React.useState<string | null>(null);
 
   /** 读页面。**不打上游**:凭据与模型目录都来自本地库(与 load() 同义:
    *  load() 也是无条件把草稿同步成后端给的状态)。 */
@@ -226,28 +239,72 @@ export default function ChannelPage({ provider }: ChannelPageProps): React.JSX.E
    *
    *  ⚠️ 用 `account.credits`(逐账号快照)而不是顶层 `page.credits`:后者只有一个口径
    *  (第一把有密钥的账号),多账号时会把同一个数字抄到每一行 —— 那是在撒谎。
-   *  没拉到额度的账号右侧留空(不摆「未知」)。 */
+   *  没拉到额度的账号右侧留空(不摆「未知」)。
+   *
+   *  ⚠️ 插件渠道(L2)的额度挂在**第一行**:插件的 `auth.usage` 是按 provider
+   *  问的(拿第一个账号的登录态),不是逐账号 —— 抄到每一行等于把一个数说成多个。 */
   const accountRows: AccountRow[] = React.useMemo(() => {
     const list: ChannelAccount[] = page?.accounts ?? [];
-    return list.map((a) => {
+    // 插件额度徽章:「已用 N%」(used 是已用,不是剩余 —— 见 plugin-usage-view)。
+    const pluginBadges: AccountRowRight[] = isPlugin
+      ? (pluginUsage?.windows ?? []).map(usageBadgeOf)
+      : [];
+    return list.map((a, i) => {
       const c = a.credits ?? null;
       const hasLeft = c !== null && !c.not_applicable && c.left != null;
-      return {
-        id: a.label,
-        label: a.label,
-        note: a.region,
-        dot: "ok",
-        right: hasLeft && c
+      const nativeRight: AccountRowRight | null =
+        hasLeft && c
           ? {
               key: "剩余积分",
               value: fmtNum(c.left),
               sub: `最近到期 ${fmtTime(c.expires_at_ms)}`,
               tone: "ok",
             }
-          : null,
+          : null;
+      return {
+        id: a.label,
+        label: a.label,
+        note: a.region,
+        dot: "ok",
+        right:
+          i === 0 && pluginBadges.length > 0 ? pluginBadges : nativeRight,
       };
     });
-  }, [page]);
+  }, [page, isPlugin, pluginUsage]);
+
+  /** 插件额度区的错误/失效原因(null = 没有要显示的原因)。 */
+  const usageError = React.useMemo(
+    () => (pluginUsage ? usageErrorText(pluginUsage) : null),
+    [pluginUsage],
+  );
+
+  /** 查一次插件额度(用户点「刷新额度」才打上游)。 */
+  const loadUsage = React.useCallback(async () => {
+    if (!isPlugin || usageBusy) return;
+    setUsageBusy(true);
+    setActionMsg(null);
+    try {
+      setPluginUsage(await rendererApi.pluginUsage(provider));
+    } catch (e) {
+      setPluginUsage({ ok: false, error: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setUsageBusy(false);
+    }
+  }, [isPlugin, provider, usageBusy]);
+
+  /** 执行额度卡上的动作(L3):只把插件回的 message 显示出来,不自动打开/下载。 */
+  const runPluginAction = React.useCallback(
+    async (actionId: string) => {
+      setActionMsg(null);
+      try {
+        const r = await rendererApi.pluginAction(provider, actionId);
+        setActionMsg(r.ok ? (r.message ?? "动作完成") : (r.error ?? "动作失败"));
+      } catch (e) {
+        setActionMsg(e instanceof Error ? e.message : String(e));
+      }
+    },
+    [provider],
+  );
 
   /** 一行额度都没拉到 → 把原因摆一行 warn-line(只摆一次,不按行重复)。
    *
@@ -420,6 +477,47 @@ export default function ChannelPage({ provider }: ChannelPageProps): React.JSX.E
           面板只读展示(2026-11-08 用户定案),不该在这里给原生渠道开登录入口。 */}
       {isPlugin ? (
         <PluginAccountAccess providerId={provider} onChanged={() => void load()} />
+      ) : null}
+
+      {/* 插件额度与动作（L2/L3,2026-12-13）。
+          ⚠️ 额度徽章挂在**账号行**上（第一行,见 accountRows）；这一块只放
+          「刷新额度」按钮、动作按钮与回执。
+          ⚠️ 额度查询会真打插件上游,所以**不随展开自动跑** —— 与 2026-11-08
+          「展开不自动拉目录」同一条纪律,由用户点按钮触发。 */}
+      {isPlugin ? (
+        <article className="chan-card">
+          <header className="chan-head">
+            <h3>额度</h3>
+            <button type="button" className="btn btn-sm" disabled={usageBusy} onClick={() => void loadUsage()}>
+              {usageBusy ? "查询中…" : "刷新额度"}
+            </button>
+          </header>
+          {usageError ? <p className="chan-hint warn-line">{usageError}</p> : null}
+          {/* 还没有账号行时(没接入账号)把窗口列出来,免得读到了额度却看不见。 */}
+          {!usageError && (pluginUsage?.windows?.length ?? 0) > 0 && accountRows.length === 0 ? (
+            <p className="chan-hint">
+              {(pluginUsage?.windows ?? [])
+                .map((w) => `${w.name} ${usageBadgeOf(w).value}`)
+                .join(" · ")}
+            </p>
+          ) : null}
+          {(pluginUsage?.actions ?? []).length > 0 ? (
+            <div className="rowHead">
+              {(pluginUsage?.actions ?? []).map((a) => (
+                <button
+                  key={a.id}
+                  type="button"
+                  className="btn btn-sm"
+                  title={a.confirm ?? undefined}
+                  onClick={() => void runPluginAction(a.id)}
+                >
+                  {a.label}
+                </button>
+              ))}
+            </div>
+          ) : null}
+          {actionMsg ? <p className="chan-hint">{actionMsg}</p> : null}
+        </article>
       ) : null}
 
       {!page ? (

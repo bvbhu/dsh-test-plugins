@@ -24,6 +24,7 @@ import type {
   PluginModelsResult,
   PluginReloadResult,
 } from "@as-one/core/src/plugin-protocol/login.js";
+import type { PluginActionResult, PluginUsageResult } from "./plugin-auth.js";
 import type { CommandPanelReadOk } from "./types.js";
 
 /**
@@ -207,6 +208,10 @@ export interface PanelContext {
     pluginLoginCancel(sessionId: string): Promise<PluginLoginResult>;
     /** 调 provider.models 列模型。 */
     pluginModels(providerId: string): Promise<PluginModelsResult>;
+    /** 调 auth.usage 取额度窗口与动作按钮（L2）。 */
+    pluginUsage(providerId: string): Promise<PluginUsageResult>;
+    /** 调 auth.action 执行额度卡上的动作（L3）。 */
+    pluginAction(providerId: string, actionId: string): Promise<PluginActionResult>;
     /** 重读 plugin.providers 并重载插件（不重启 DSH）。 */
     pluginReload(): Promise<PluginReloadResult>;
   };

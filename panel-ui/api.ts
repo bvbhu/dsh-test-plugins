@@ -213,6 +213,45 @@ export interface PluginModelsResult {
   error?: string;
 }
 
+/**
+ * 插件额度窗口（L2）。
+ *
+ * ⚠️ `used` 是**已用**百分比（0-100），不是剩余 —— magpie 契约如此
+ * （host.js:4080-4131）。文案必须写「已用」。
+ */
+export interface PluginUsageWindow {
+  name: string;
+  used: number | null;
+  amount?: number;
+  limit?: number;
+  unit?: string;
+  resetsAt?: string | number;
+  models?: readonly string[];
+}
+
+/** 额度卡上的按钮（由 usage 带出）。 */
+export interface PluginUsageAction {
+  id: string;
+  label: string;
+  confirm?: string;
+}
+
+export interface PluginUsageResult {
+  ok: boolean;
+  providerId?: string;
+  windows?: PluginUsageWindow[];
+  actions?: PluginUsageAction[];
+  error?: string;
+  signIn?: "expired" | "kept" | "renewed";
+}
+
+export interface PluginActionResult {
+  ok: boolean;
+  providerId?: string;
+  message?: string;
+  error?: string;
+}
+
 export interface PanelRendererApi extends RendererApi {
   /** 会话已创建但绑定失败时，只重试当前 route 的绑定（不重建会话）。 */
   bindBotSession(a: { sessionId: string; binding: unknown; route?: string }): Promise<ApiResult>;
@@ -233,6 +272,10 @@ export interface PanelRendererApi extends RendererApi {
   pluginLoginCancel(sessionId: string): Promise<PluginLoginResult>;
   /** 调插件的 provider.models 列模型 id。 */
   pluginModels(providerId: string): Promise<PluginModelsResult>;
+  /** 调插件的 auth.usage 取额度窗口与动作按钮（L2）。 */
+  pluginUsage(providerId: string): Promise<PluginUsageResult>;
+  /** 调插件的 auth.action 执行额度卡上的动作（L3）。 */
+  pluginAction(providerId: string, actionId: string): Promise<PluginActionResult>;
 }
 
 // ── 数据桥实现(宿主注入) ────────────────────────────────────────────────
@@ -664,6 +707,13 @@ export function createPanelApi(): PanelRendererApi {
     },
     async pluginModels(providerId: string) {
       return call<PluginModelsResult>("pluginModels", providerId);
+    },
+    // ── 插件额度与动作（L2/L3）────────────────────────────────────────────
+    async pluginUsage(providerId: string) {
+      return call<PluginUsageResult>("pluginUsage", providerId);
+    },
+    async pluginAction(providerId: string, actionId: string) {
+      return call<PluginActionResult>("pluginAction", providerId, actionId);
     },
   };
 }

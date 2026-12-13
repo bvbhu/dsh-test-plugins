@@ -119,6 +119,9 @@ export const PANEL_METHODS = [
   "pluginLoginCancel",
   "pluginModels",
   "pluginReload",
+  // 插件额度与动作（L2/L3）：面板链路，不进推理桥。
+  "pluginUsage",
+  "pluginAction",
   // 数据目录
   "getDataDir",
   // 旧兼容
