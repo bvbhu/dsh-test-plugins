@@ -83,10 +83,12 @@
 
 `scripts/bundle-host.mjs` 是**先清 `lib/`、再跑 esbuild**，所以 build 中途失败 = `lib/` 当场只剩 4 件，此时提交/安装安装态直接崩（2026-12-04 真实事故，靠 `git checkout -- lib` 从 4 个还原回 78 个）。
 
-**`pnpm check:hygiene` 已强制这条**：`lib/` 少于 70 个文件或缺少 `client.js` / `client.js.map` 就报错。所以只剩两条判断留给文字：
+**`pnpm check:hygiene` 已强制这条**：`lib/` 少于 `LIB_MIN_FILES` 个文件（当前 **60**）或缺少 `client.js` / `client.js.map` 就报错。所以只剩两条判断留给文字：
 
 - **build 失败后立即** `git checkout -- lib` 还原，不要带着残缺 `lib/` 继续 install / 打包 / 再 build。
 - **不改 `bundle-host.mjs` 去做「先构建到临时目录再替换」**：用户不要求，且 `lib/` 在版本控制下，`git status` 一眼可见的成本远低于改构建脚本引入的风险。
+
+> **`LIB_MIN_FILES` 从 70 下调到 60 的依据**（2026-12-13，bot 四行合一后 `d93c9c9`）：esbuild 的 splitting 让 4 个行合并成 1 个行后，共用 chunk 变少，**clean build 实测从 78→64 个文件**。这条检查要拦的是「build 中途失败只剩 4 件」的事故形态，不是卡正常的增删 —— 60 仍远高于 4，且缺 `client.js`/`.map` 另外单独报错。**若将来再合并行、基线继续下降，按同样理由下调并在注释里记实测值**；不要因为嫌麻烦就把这条护栏删掉。
 
 ## 边界
 

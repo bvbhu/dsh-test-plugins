@@ -1,2 +1,12 @@
+# pnpm 11 默认不执行依赖包的 build script，需显式白名单。
+#
+# esbuild 必须放行：它的 `install.js`（postinstall）负责校验/落地原生二进制，
+# 被 pnpm 拦下时任何 `pnpm run <script>` 都会在**依赖状态预检**阶段直接失败
+# （ERR_PNPM_IGNORED_BUILDS），连 typecheck / build 都跑不起来 —— 2026-12-14
+# 实测：`pnpm verify` 与 `pnpm build` 全部被挡，只能退回 `npm run`（脚本等价，
+# 但违背 AGENTS.md 的「提交前跑 pnpm verify」约定）。
+#
+# ⚠️ 先前这里是不小心留下的占位符 `set this to true or false`（pnpm 生成的
+# 提示语未填），字符串在 YAML 里不等于布尔 true，于是白名单一直没生效。
 allowBuilds:
-  esbuild: set this to true or false
+  esbuild: true
