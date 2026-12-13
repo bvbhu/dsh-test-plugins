@@ -55,6 +55,15 @@ const CARDS = [
 ] as const;
 
 /**
+ * 原生渠道 id 集合 —— 用来把后端 `channelOverview` 里的**插件渠道**卡认出来。
+ *
+ * ⚠️ 2026-12-13 L1:插件渠道(magpie plugin 协议)的 provider id 是运行期才知道的,
+ * 后端按 `registry.listProvidersByProtocol("plugin")` 枚举出来 —— 不在前端写死。
+ * 判据就是「不在原生清单里」。
+ */
+const NATIVE_PROVIDER_IDS = new Set<string>(CARDS.map((c) => c.provider));
+
+/**
  * 支持签到的渠道(2026-11-07 定案):SenseNova 没有签到概念,chip 都不摆 ——
  * 之前它显示「不支持签到」既误导又占位。加载中的 chip 显示「…」而不是
  * 「不支持签到」(checkinById 未命中 ≠ 不支持)。
@@ -347,6 +356,30 @@ export default function ChannelsPage(): React.JSX.Element {
     [ov, cardById],
   );
 
+  /**
+   * 插件渠道卡(2026-12-13 L1)—— 后端按 plugin 协议枚举出来的,排在原生渠道之后。
+   *
+   * ⚠️ 可见性判据与原生渠道**不同**:原生渠道「没凭据 = 对用户不存在」,
+   * 但插件渠道的账号正是靠展开后的「接入账号」区接进来的 —— 一条凭据都没有时
+   * 恰恰最需要看到这张卡,否则用户永远走不到接入入口。所以判据 = **后端出了这张卡**
+   * (= 有 provider 行 = 插件已配置并加载)。
+   */
+  const pluginCards = React.useMemo(() => {
+    if (ov === null) return [];
+    return (ov.cards ?? [])
+      .filter((c) => !NATIVE_PROVIDER_IDS.has(c.provider))
+      .map((c) => ({ provider: c.provider, label: c.label }));
+  }, [ov]);
+
+  /** 渲染顺序:原生渠道在前(肌肉记忆),插件渠道在后(任务书定案)。 */
+  const allCards = React.useMemo(
+    () => [
+      ...visibleCards.map((spec) => ({ provider: spec.provider, label: spec.label, plugin: false })),
+      ...pluginCards.map((spec) => ({ provider: spec.provider, label: spec.label, plugin: true })),
+    ],
+    [visibleCards, pluginCards],
+  );
+
   return (
     <section className="channels-page">
       <div className="channels-checkin">
@@ -383,7 +416,7 @@ export default function ChannelsPage(): React.JSX.Element {
       </div>
       {note ? <p className="chx-note">{note}</p> : null}
 
-      {ov !== null && visibleCards.length === 0 ? (
+      {ov !== null && allCards.length === 0 ? (
         // 全部渠道都没凭据:如实说明「没有渠道」而不是摆一堆空卡。
         // 凭据由 Agent 写入数据库、渠道开关由 DSH 子组件行承载,两句话都是可执行的指引。
         <p className="chx-empty hint na">
@@ -392,7 +425,7 @@ export default function ChannelsPage(): React.JSX.Element {
         </p>
       ) : null}
 
-      {visibleCards.map((spec) => {
+      {allCards.map((spec) => {
         const open = openId === spec.provider;
         const card = cardById.get(spec.provider);
         return (
@@ -406,8 +439,21 @@ export default function ChannelsPage(): React.JSX.Element {
               >
                 <span className={`chx-caret${open ? " open" : ""}`} aria-hidden="true" />
                 <span className="chx-name">{spec.label}</span>
+                {/* 插件渠道没有签到、也没有额度探针 —— 标一下,免得用户找签到按钮。
+                    ⚠️ 用既有 .pill 类(本任务写入范围不含 styles.css,不加新类)。 */}
+                {spec.plugin ? <span className="pill na">插件渠道</span> : null}
               </button>
-              <BalanceSummary card={card} />
+              {spec.plugin ? (
+                // ⚠️ 插件渠道卡头只报**账号数**:额度窗口本轮不做(L2),
+                // 摆「未采集」会让人以为额度探测坏了 —— 插件渠道本来就没有额度。
+                <span className="chx-balance">
+                  {card && card.accounts.length > 0
+                    ? `${card.accounts.length} 个账号`
+                    : "未接入账号"}
+                </span>
+              ) : (
+                <BalanceSummary card={card} />
+              )}
             </header>
             {open ? (
               <div className="chx-body">
@@ -417,6 +463,8 @@ export default function ChannelsPage(): React.JSX.Element {
                   // `key` 里带 `quotaTick`:点过「全部刷新」后重挂一次,
                   // 让内嵌页重新读本地库(它读的是落库后的积分,不重读就还是旧数)。
                   // 2026-11-15:Qoder 独立页已移除,与其它渠道一样走 ChannelPage。
+                  // 2026-12-13 L1:插件渠道也走 ChannelPage(它自己判断要不要显示
+                  // 「接入账号」区),不为插件单开页面。
                   <ChannelPage key={`${spec.provider}:${quotaTick}`} provider={spec.provider} />
                 )}
               </div>

@@ -144,11 +144,95 @@ export interface BotFileText {
 
 /** task-18 后迁移执行入口已下沉到手动脚本；面板契约不再暴露复制方法。 */
 
+/* ── 插件渠道(magpie plugin 协议)面板契约镜像 ────────────────────────────
+ * 与上面的 Bot 契约同理：保留**局部**类型镜像，避免 panel/** 与 panel-ui/**
+ * 的并行开发冲突；共享 RendererApi 同步声明后本扩展仍兼容。
+ * 形状对齐 core 的 `core/plugin-protocol/login.ts`(NormalizedAuthMethod /
+ * LoginSessionView / PluginMethodsResult / PluginLoginResult / PluginModelsResult)。 */
+
+/** 插件登录表单的一个提问项（函数型 validate 已在前端侧不需要，剥离）。 */
+export interface PluginAuthPrompt {
+  type: "text" | "password" | "select";
+  key: string;
+  message: string;
+  placeholder?: string;
+  options?: string[];
+}
+
+/** 一个登录方式（magpie `auth.methods[]` 归一化后的形状）。 */
+export interface PluginAuthMethod {
+  index: number;
+  type: "oauth" | "api";
+  label: string;
+  placeholder?: string;
+  /** 该方式要问哪些项（空 = 直接登录，不用填表）。 */
+  prompts: PluginAuthPrompt[];
+}
+
+/** 登录会话状态（与 core 的 LoginSessionState 同名同义）。 */
+export type PluginLoginState =
+  | "awaiting_input"
+  | "awaiting_code"
+  | "polling"
+  | "success"
+  | "failed";
+
+/** 面板看到的登录会话视图。 */
+export interface PluginLoginSession {
+  sessionId: string;
+  providerId: string;
+  methodIndex: number;
+  state: PluginLoginState;
+  /** oauth+code 流程在等用户粘 code。 */
+  needsCode: boolean;
+  url?: string;
+  instructions?: string;
+  opened?: boolean;
+  error?: string;
+  /** 成功落库后的凭据用户名。 */
+  username?: string;
+}
+
+export interface PluginMethodsResult {
+  ok: boolean;
+  providerId?: string;
+  methods?: PluginAuthMethod[];
+  error?: string;
+}
+
+export interface PluginLoginResult {
+  ok: boolean;
+  session?: PluginLoginSession;
+  error?: string;
+}
+
+export interface PluginModelsResult {
+  ok: boolean;
+  providerId?: string;
+  models?: string[];
+  error?: string;
+}
+
 export interface PanelRendererApi extends RendererApi {
   /** 会话已创建但绑定失败时，只重试当前 route 的绑定（不重建会话）。 */
   bindBotSession(a: { sessionId: string; binding: unknown; route?: string }): Promise<ApiResult>;
   /** 刷新昵称（用户 2026-12-02 23:24 定案）：强制回查已知 openid，忽略 TTL。 */
   refreshBotIdentities(): Promise<BotIdentityRefreshResult>;
+  // ── 插件渠道（magpie auth.methods，2026-12-13 L1）────────────────────────
+  /** 列该插件的登录方式（前端渲染「接入账号」表单）。 */
+  pluginMethods(providerId: string): Promise<PluginMethodsResult>;
+  /** 开始登录；返回会话视图（url / 要不要 code / 成功后的用户名）。 */
+  pluginLogin(
+    providerId: string,
+    methodIndex: number,
+    inputs: Record<string, unknown>,
+  ): Promise<PluginLoginResult>;
+  /** 提交 code（oauth+code 流程）。 */
+  pluginLoginCallback(sessionId: string, code?: string): Promise<PluginLoginResult>;
+  /** 取消登录会话（中止在途插件调用）。 */
+  pluginLoginCancel(sessionId: string): Promise<PluginLoginResult>;
+  /** 调插件的 provider.models 列模型 id。 */
+  pluginModels(providerId: string): Promise<PluginModelsResult>;
 }
 
 // ── 数据桥实现(宿主注入) ────────────────────────────────────────────────
@@ -559,6 +643,27 @@ export function createPanelApi(): PanelRendererApi {
     // 数据目录
     async getDataDir() {
       return call<DataDirInfo>("getDataDir");
+    },
+    // ── 插件渠道（magpie auth.methods，2026-12-13 L1）──────────────────────
+    // 方法名即后端 dispatchPanel 的 case 名（panel/panel.ts:1336-1349）。
+    async pluginMethods(providerId: string) {
+      return call<PluginMethodsResult>("pluginMethods", providerId);
+    },
+    async pluginLogin(providerId: string, methodIndex: number, inputs: Record<string, unknown>) {
+      return call<PluginLoginResult>("pluginLogin", providerId, methodIndex, inputs);
+    },
+    async pluginLoginCallback(sessionId: string, code?: string) {
+      return call<PluginLoginResult>(
+        "pluginLoginCallback",
+        sessionId,
+        ...(code === undefined ? [] : [code]),
+      );
+    },
+    async pluginLoginCancel(sessionId: string) {
+      return call<PluginLoginResult>("pluginLoginCancel", sessionId);
+    },
+    async pluginModels(providerId: string) {
+      return call<PluginModelsResult>("pluginModels", providerId);
     },
   };
 }

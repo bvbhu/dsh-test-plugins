@@ -746,6 +746,47 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
     return { channels };
   };
 
+  /**
+   * 插件渠道的 provider id 清单(2026-12-13 L1)。
+   *
+   * = registry 里 protocol="plugin" 的 provider **∪** setting 表 `plugin.providers`
+   * 里配置了、但**还没建 provider 行**的插件。
+   *
+   * ⚠️ 为什么要并上后者(这是死锁,不并就永远走不到「接入账号」):
+   *   插件的 provider 行是**登录时**才补建的(src/plugin-login-host.ts 的
+   *   `ensureProvider`,在 `pluginLogin` 里调用)—— 也就是说「有 provider 行」等价于
+   *   「已经登录过」。而渠道页的插件卡正是**接入账号的入口**:只看 provider 行的话,
+   *   第一次登录前渠道页根本没有这张卡,用户永远走不到登录入口(鸡生蛋)。
+   *   配置里有的插件一律出卡;插件没加载成功时,展开后 `pluginMethods` 会如实报
+   *   「插件未加载」,不编造。
+   *
+   * 配置来源:setting 表 `plugin.providers`(与 src/plugin-host.ts 的
+   * PLUGIN_PROVIDERS_KEY 同一键;面板包不 import 宿主半,故此处写常量)。
+   */
+  const pluginChannelIds = (): string[] => {
+    const ids = new Set<string>();
+    for (const p of ctx.registry.listProvidersByProtocol("plugin")) ids.add(p.id);
+    // 配置里已登记的插件(即使还没登录过、provider 行还没建)。
+    const raw = ctx.db.setting.get("plugin.providers")?.v;
+    if (raw) {
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          for (const [id, value] of Object.entries(parsed as Record<string, unknown>)) {
+            // 条目形状与 plugin-host 的 readConfig 同款:必须有 spec 才算配置好。
+            if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+            const spec = (value as { spec?: unknown }).spec;
+            if (typeof spec !== "string" || spec.trim() === "") continue;
+            ids.add(id);
+          }
+        }
+      } catch {
+        // 配置不是合法 JSON:忽略(与 plugin-host 的 readConfig 同款口径,不炸整页)。
+      }
+    }
+    return [...ids].sort();
+  };
+
   // ── 渠道页卡头聚合(2026-11-07 合并页定案)──────────────────────────────
   //
   // **只读缓存,绝不打上游**:卡头"余额常显"的数据源是各域的运行期缓存
@@ -899,6 +940,31 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
         provider: "sensenova",
         label: checkinLabelOf("sensenova"),
         enabled: ctx.isChannelEnabled("sensenova"),
+        signedIn: accounts.length > 0,
+        accounts,
+        note: null,
+      });
+    }
+
+    // 插件渠道(magpie plugin 协议,2026-12-13 L1 定案)。
+    //
+    // 为什么单开一块而不是塞进上面的固定列表:插件渠道是**运行期才知道**的 ——
+    // provider 行由插件宿主在 `plugin.providers` 配置加载后补建(protocol="plugin"),
+    // 插件数量与 id 都不固定,写死列表必然漏。
+    //
+    // 启用语义:插件渠道**没有 channel 行**,`isChannelEnabled` 不适用 →
+    // enabled 恒为 true;「这张卡要不要出现」= 插件已配置(见 pluginChannelIds)。
+    // 账号口径与原生渠道同款(`registry.listAccounts`),额度本轮不做(left 恒 null)。
+    //
+    // ⚠️ 卡片顺序:原生渠道在前、插件渠道在后 —— 由前端排序保证(任务书「插件渠道排最后」),
+    // 这里只负责如实枚举。
+    for (const pid of pluginChannelIds()) {
+      const accounts = await accountsOfProvider(pid);
+      cards.push({
+        provider: pid,
+        // 人话名:未登记的 provider 原样返回 id(不编名),如 "workrally"。
+        label: checkinLabelOf(pid),
+        enabled: true,
         signedIn: accounts.length > 0,
         accounts,
         note: null,

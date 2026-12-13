@@ -51,6 +51,7 @@ import ModelTable from "../../components/ModelTable";
 import type { ModelTableEdit } from "../../components/ModelTable";
 import { AccountRows } from "../../components/AccountRows";
 import type { AccountRow } from "../../components/AccountRows";
+import PluginAccountAccess from "../../components/PluginAccountAccess";
 
 export interface ChannelPageProps {
   /** minimax(2026-11-07 渠道合并页):走同一套三段式,但目录是内置名单、
@@ -62,9 +63,34 @@ export interface ChannelPageProps {
    * 通路,保存走同一条 `setChannelModel` 单行 upsert。
    *
    * astudio(2026-12-12 AStudio 渠道接入):与其它渠道共用同一套三段式,
-   * provider 联合类型收紧枚举,不放宽成 string。 */
-  provider: "trae" | "workbuddy" | "minimax" | "qoder" | "codearts" | "astudio";
+   * provider 联合类型收紧枚举,不放宽成 string。
+   *
+   * ⚠️ 插件渠道(2026-12-13 L1):provider id 是**运行期才知道**的(magpie plugin
+   * 协议,provider 由插件自己声明),所以这里不能只留字面量枚举 ——
+   * 用 `(string & {})` 保留字面量自动补全的同时放行任意插件 id。
+   * 插件渠道走的是同一套三段式,只是多一个「接入账号」区(登录是插件的事)。 */
+  provider: ChannelProviderId;
 }
+
+/** 渠道 provider id:原生渠道是字面量(有自动补全),插件渠道是任意 id。 */
+export type ChannelProviderId =
+  | "trae"
+  | "workbuddy"
+  | "minimax"
+  | "qoder"
+  | "codearts"
+  | "astudio"
+  | (string & {});
+
+/** 原生渠道 id 集合:不在里面的 provider 一律按插件渠道处理。 */
+const NATIVE_PROVIDERS = new Set<string>([
+  "trae",
+  "workbuddy",
+  "minimax",
+  "qoder",
+  "codearts",
+  "astudio",
+]);
 
 /** 完整 id(`provider/模型`)→ 裸模型名(表格行键 + 提交用)。
  *
@@ -159,6 +185,11 @@ export default function ChannelPage({ provider }: ChannelPageProps): React.JSX.E
   const [saving, setSaving] = React.useState(false);
   /** 「刷新模型列表」在跑(只拉上游目录并落库;不碰额度、不签到)。 */
   const [catalogBusy, setCatalogBusy] = React.useState(false);
+  /**
+   * 插件渠道(magpie plugin 协议,2026-12-13 L1):没有 channel 行、没有签到、
+   * 没有额度探针 —— 账号靠插件的登录流程接入,目录靠插件的 provider.models 钩子。
+   */
+  const isPlugin = !NATIVE_PROVIDERS.has(provider);
 
   /** 读页面。**不打上游**:凭据与模型目录都来自本地库(与 load() 同义:
    *  load() 也是无条件把草稿同步成后端给的状态)。 */
@@ -337,6 +368,27 @@ export default function ChannelPage({ provider }: ChannelPageProps): React.JSX.E
     setCatalogBusy(true);
     setError("");
     try {
+      if (isPlugin) {
+        // 插件渠道:目录来自插件的 `provider.models` 钩子(没有采集层通路),
+        // 拿到 id 清单后走**现有**的 setChannelModels 落库(整批替换 = 以插件为准)。
+        const r = await rendererApi.pluginModels(provider);
+        if (!r.ok) {
+          setError(r.error ?? "从插件拉模型列表失败");
+          return;
+        }
+        const models = r.models ?? [];
+        if (models.length === 0) {
+          setError("插件没有列出任何模型");
+          return;
+        }
+        const res = await rendererApi.setChannelModels(
+          provider,
+          models.map((m) => ({ id: `${provider}/${m}` })),
+        );
+        await load();
+        if (!res.ok) setError(res.message ?? "模型目录落库未成功");
+        return;
+      }
       const r = await rendererApi.syncChannelCatalog(provider, true);
       await load();
       if (!r.ok) setError(r.message ?? "模型目录刷新未成功");
@@ -363,6 +415,13 @@ export default function ChannelPage({ provider }: ChannelPageProps): React.JSX.E
         emptyText={signedIn ? "暂无账号" : "未接入账号"}
         footer={creditsError ? <p className="chan-hint warn-line">{creditsError}</p> : null}
       />
+      {/* 插件渠道:账号靠插件的登录流程接入(2026-12-13 L1)。
+          ⚠️ 这一段**只对插件渠道渲染** —— 原生渠道的账号一律由 Agent 写库,
+          面板只读展示(2026-11-08 用户定案),不该在这里给原生渠道开登录入口。 */}
+      {isPlugin ? (
+        <PluginAccountAccess providerId={provider} onChanged={() => void load()} />
+      ) : null}
+
       {!page ? (
         <div className="chan-card">
           <p className="chan-empty">加载中…</p>
@@ -375,11 +434,18 @@ export default function ChannelPage({ provider }: ChannelPageProps): React.JSX.E
           <article className="chan-card">
             {/* 2026-12-07 定案(修正):渠道子组件关闭/未装载时,模型目录按组件状态
                 **屏蔽**(库行保留,不是删库)。目录空 = 该渠道被屏蔽,打开子组件
-                即恢复 —— 不引导点「刷新模型列表」(拉回来也会被屏蔽,反而误导)。 */}
+                即恢复 —— 不引导点「刷新模型列表」(拉回来也会被屏蔽,反而误导)。
+                ⚠️ 插件渠道没有子组件 —— 目录空就是「还没拉过」,引导点拉模型。 */}
             {page.models.length === 0 ? (
-              <p className="chan-hint warn-line">
-                模型目录为空 —— 子组件已关闭/未装载,模型已屏蔽；打开子组件即恢复
-              </p>
+              isPlugin ? (
+                <p className="chan-hint warn-line">
+                  模型目录为空 —— 点「从插件拉模型列表」把插件的模型登记进来
+                </p>
+              ) : (
+                <p className="chan-hint warn-line">
+                  模型目录为空 —— 子组件已关闭/未装载,模型已屏蔽；打开子组件即恢复
+                </p>
+              )
             ) : null}
             <ModelTable
               rows={draft}
@@ -396,7 +462,11 @@ export default function ChannelPage({ provider }: ChannelPageProps): React.JSX.E
                     disabled={catalogBusy}
                     onClick={() => void refreshModels()}
                   >
-                    {catalogBusy ? "刷新中…" : "刷新模型列表"}
+                    {catalogBusy
+                      ? "刷新中…"
+                      : isPlugin
+                        ? "从插件拉模型列表"
+                        : "刷新模型列表"}
                   </button>
                 </header>
               }
