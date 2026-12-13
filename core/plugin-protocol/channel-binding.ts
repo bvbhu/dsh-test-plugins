@@ -83,8 +83,72 @@ export interface ChannelPluginBinding {
   pluginProvider: string;
   /** 错误分类/请求装饰要用的连接器 vendorId。 */
   vendor: string;
-  /** `explicit` = 渠道行配置里点名；`registry` = 按已知表自动认领。 */
-  via: "explicit" | "registry";
+  /**
+   * 怎么认出来的：
+   * - `explicit` = 渠道行配置里点名；
+   * - `registry` = 按已知表（渠道名 → CN 版插件 id）自动认领；
+   * - `direct`   = 传进来的 provider id **本身就是**已配置的插件 provider
+   *   （用户直接用插件 id 建了 provider 行，没有「渠道名」这一层）。
+   */
+  via: "explicit" | "registry" | "direct";
+}
+
+/**
+ * 从 `plugin.providers` 的原始 JSON 里取出**已配置**的 provider id 列表。
+ *
+ * 为什么放在 core 而不是面板：判定「哪个插件已配置」是纯逻辑，面板与装配层都要
+ * 同一份口径；坏 JSON / 非对象一律给空数组（= 未配置 → 走原生路径，不报错）。
+ */
+export function configuredPluginIdsOf(raw: string | null | undefined): string[] {
+  if (typeof raw !== "string" || raw.trim() === "") return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return [];
+  return Object.keys(parsed as Record<string, unknown>)
+    .map((k) => k.trim())
+    .filter((k) => k !== "");
+}
+
+/**
+ * 按 **provider id**（不是渠道名）解析绑定 —— 面板/派发点在手的永远是 provider id。
+ *
+ * 三档，顺序固定：
+ *   ① 显式绑定（渠道行的 `plugin` 字段）且该 id 已配置 → 用它；
+ *   ② 传进来的 id **本身就是**已配置的插件 provider → 直接绑定（`direct`）；
+ *   ③ 按已知表把渠道名映射到 CN 版插件 id。
+ *
+ * 全不命中 → `undefined` = 走原生路径（**行为不变**，这是本模块最重要的约束）。
+ */
+export function bindingForProviderId(
+  providerId: string,
+  configuredIds: readonly string[],
+  explicit?: string,
+): ChannelPluginBinding | undefined {
+  const known = new Set(configuredIds);
+  const id = providerId.trim();
+  const explicitId = explicit?.trim() ?? "";
+  if (explicitId !== "" && known.has(explicitId)) {
+    // 渠道名字段保留 providerId（调用方拿它读凭据/日志），插件 id 用显式值。
+    return {
+      channel: id,
+      pluginProvider: explicitId,
+      vendor: vendorOfPluginProvider(explicitId),
+      via: "explicit",
+    };
+  }
+  if (known.has(id)) {
+    return {
+      channel: vendorOfPluginProvider(id),
+      pluginProvider: id,
+      vendor: vendorOfPluginProvider(id),
+      via: "direct",
+    };
+  }
+  return resolveChannelPluginBinding(id, configuredIds);
 }
 
 /**

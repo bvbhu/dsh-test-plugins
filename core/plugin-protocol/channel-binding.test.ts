@@ -12,9 +12,11 @@ import { describe, expect, it } from "vitest";
 
 import {
   bindingConfigErrorOf,
+  bindingForProviderId,
   CAPABILITY_LABELS,
   catalogEntriesOf,
   CHANNEL_PLUGIN_PROVIDERS,
+  configuredPluginIdsOf,
   credentialProviderOf,
   epochSecondsOf,
   hookSurfaceOf,
@@ -76,6 +78,57 @@ describe("账号作用域（credential 表读哪个 provider 键）", () => {
 
   it("未绑定按渠道名读（原生路径，行为不变）", () => {
     expect(credentialProviderOf(undefined, "trae")).toBe("trae");
+  });
+});
+
+describe("configuredPluginIdsOf（plugin.providers 的键）", () => {
+  it("正常 JSON → 键列表", () => {
+    expect(configuredPluginIdsOf('{"trae-cn":{"spec":"x"},"astudio":{"spec":"y"}}')).toEqual([
+      "trae-cn",
+      "astudio",
+    ]);
+  });
+
+  it("空值 / 坏 JSON / 非对象 → 空数组（= 未配置 → 原生路径）", () => {
+    expect(configuredPluginIdsOf(null)).toEqual([]);
+    expect(configuredPluginIdsOf(undefined)).toEqual([]);
+    expect(configuredPluginIdsOf("")).toEqual([]);
+    expect(configuredPluginIdsOf("{not json")).toEqual([]);
+    expect(configuredPluginIdsOf("[1,2]")).toEqual([]);
+    expect(configuredPluginIdsOf('"str"')).toEqual([]);
+  });
+});
+
+describe("bindingForProviderId（派发点按 provider id 判定）", () => {
+  it("① 显式绑定优先（渠道行点名）", () => {
+    const b = bindingForProviderId("trae", ["trae-cn", "trae-global"], "trae-global");
+    expect(b).toMatchObject({ channel: "trae", pluginProvider: "trae-global", vendor: "trae", via: "explicit" });
+  });
+
+  it("② provider id 本身就是已配置插件 id → direct", () => {
+    const b = bindingForProviderId("trae-cn", ["trae-cn"]);
+    expect(b).toMatchObject({ pluginProvider: "trae-cn", vendor: "trae", via: "direct" });
+  });
+
+  it("③ 渠道名按已知表自动认领（只 CN 版）", () => {
+    expect(bindingForProviderId("minimax", ["minimax-code"])).toMatchObject({
+      pluginProvider: "minimax-code",
+      via: "registry",
+    });
+    expect(bindingForProviderId("minimax", ["minimax-code-global"])).toBeUndefined();
+  });
+
+  it("未配置任何插件 → undefined（调用方走原生）", () => {
+    expect(bindingForProviderId("trae", [])).toBeUndefined();
+    expect(bindingForProviderId("unknown-channel", ["trae-cn"])).toBeUndefined();
+  });
+
+  it("显式绑定但未配置 → 回落已知表/未绑定，不硬认领", () => {
+    // 显式写了 trae-global，但只配了 trae-cn → 走 ③ 读到 trae-cn。
+    expect(bindingForProviderId("trae", ["trae-cn"], "trae-global")).toMatchObject({
+      pluginProvider: "trae-cn",
+      via: "registry",
+    });
   });
 });
 

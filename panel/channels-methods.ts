@@ -33,6 +33,7 @@ import {
   traeCheckinStatus,
   wbCheckinStatus,
 } from "@as-one/core/src/connectors/checkin.js";
+import type { ChannelPluginBinding } from "@as-one/core/src/plugin-protocol/channel-binding.js";
 import { invalidateCheckinCache } from "./checkin-cache.js";
 import { claimTargetsOf, pickRepresentativeAccount } from "./checkin-select.js";
 import { codeartsIdeCheckin } from "@as-one/core/src/connectors/codearts-ide.js";
@@ -575,6 +576,144 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
     return { probed, written, message, missing: [], errors, quota };
   }
 
+  // ── 插件渠道签到（2026-12-14，channel 试点）──────────────────────────────
+  /**
+   * 该 provider 是否由插件驱动（宿主注入的 `ctx.pluginChannelOf` 判定）。
+   * 未绑定 / 未注入 → `undefined`，调用方继续原生逻辑（行为逐字不变）。
+   */
+  const pluginBindingOf = (pid: string): ChannelPluginBinding | undefined => {
+    if (pid === "") return undefined;
+    try {
+      return ctx.pluginChannelOf?.(pid);
+    } catch {
+      return undefined;
+    }
+  };
+
+  /**
+   * 插件渠道的签到状态 → `ChannelCheckin`（只读）。
+   *
+   * 三态：`undefined` = 不是插件渠道（走原生）；否则给出扁平契约。
+   * **不伪造**：插件说 `done` 才 `checked_in=true`；`failed` 进 error；
+   * `ineligible`/`inactive` 进 reason；没有钩子 → `supported:false`。
+   */
+  const pluginCheckinStatusOf = async (pid: string): Promise<ChannelCheckin | undefined> => {
+    const binding = pluginBindingOf(pid);
+    if (binding === undefined) return undefined;
+    const auth = ctx.pluginAuth;
+    if (auth === undefined) return undefined;
+    const base: ChannelCheckin = {
+      supported: true,
+      active: null,
+      checked_in: null,
+      did_checked_in: null,
+      daily_credit: null,
+      extra_credits: null,
+      streak_days: null,
+      reason: null,
+      error: null,
+    };
+    let result;
+    try {
+      result = await auth.pluginCheckin(binding.pluginProvider, false);
+    } catch (err) {
+      return { ...base, error: err instanceof Error ? err.message : String(err) };
+    }
+    if (result.supported === false) {
+      return {
+        ...base,
+        supported: false,
+        reason: `插件 ${binding.pluginProvider} 不支持签到（无 auth.checkin 钩子）`,
+      };
+    }
+    if (!result.ok) return { ...base, error: result.error ?? "插件签到查询失败" };
+    switch (result.outcome) {
+      case "claimed":
+        return {
+          ...base,
+          active: true,
+          checked_in: true,
+          did_checked_in: true,
+          daily_credit: result.credit ?? null,
+          streak_days: result.streak ?? null,
+          ...(result.message ? { message: result.message } : {}),
+        };
+      case "done":
+        return {
+          ...base,
+          active: true,
+          checked_in: true,
+          did_checked_in: false,
+          streak_days: result.streak ?? null,
+          ...(result.message ? { message: result.message } : {}),
+        };
+      case "ineligible":
+        return { ...base, reason: result.message ?? "该插件账号不参与签到" };
+      case "inactive":
+        return { ...base, active: false, reason: result.message ?? "该插件当前没有签到活动" };
+      case "captcha":
+        return { ...base, active: true, checked_in: false, reason: result.message ?? "签到需要人机验证" };
+      case "failed":
+        return { ...base, error: result.message ?? "插件签到失败" };
+      default:
+        // 插件没给 outcome（只给 message）：如实放 reason，不猜「已签/未签」。
+        return { ...base, reason: result.message ?? "插件未返回签到状态" };
+    }
+  };
+
+  /**
+   * 插件渠道的签到领取 → `ApiResult`（与原生 checkinClaim 同形）。
+   *
+   * ⚠️ 已知语义差异：magpie 的 `auth.checkin` **没有 claim 参数**，插件自己决定
+   * 领不领。所以 `confirm=false`（干跑）在这里**也只能调钩子** —— 面板文案据
+   * `confirm` 注明「插件侧无干跑，本次已调用其签到钩子」，绝不谎称没调用。
+   */
+  const pluginCheckinClaimOf = async (
+    pid: string,
+    confirm: boolean,
+  ): Promise<ApiResult | undefined> => {
+    const binding = pluginBindingOf(pid);
+    if (binding === undefined) return undefined;
+    const auth = ctx.pluginAuth;
+    if (auth === undefined) return undefined;
+    let result;
+    try {
+      result = await auth.pluginCheckin(binding.pluginProvider, true);
+    } catch (err) {
+      return { ok: false, provider: pid, message: err instanceof Error ? err.message : String(err) };
+    }
+    if (result.supported === false) {
+      return {
+        ok: false,
+        provider: pid,
+        message: `插件 ${binding.pluginProvider} 不支持签到（无 auth.checkin 钩子）`,
+      };
+    }
+    if (!result.ok) {
+      return { ok: false, provider: pid, message: result.error ?? "插件签到失败" };
+    }
+    const claimed = result.outcome === "claimed";
+    const already = result.outcome === "done";
+    // 幂等重跑：插件说 done（今天已签）不是失败 —— 与原生 already 同口径。
+    const ok = claimed || already || result.outcome === "ineligible" || result.outcome === "inactive";
+    const parts: string[] = [];
+    if (claimed) parts.push("已签到");
+    else if (already) parts.push("今日已签");
+    if (result.credit !== undefined && result.credit > 0) parts.push(`积分 ${result.credit}`);
+    if (result.message) parts.push(result.message);
+    const message =
+      parts.join(" · ") ||
+      (result.outcome === "failed" ? "签到失败" : "插件未返回签到结果");
+    return {
+      ok,
+      provider: pid,
+      ...(confirm ? {} : { dryRun: true }),
+      message: confirm ? message : `干跑：插件侧无干跑语义，本次已调用其签到钩子；${message}`,
+      ...(claimed ? { claimed: 1 } : {}),
+      ...(already ? { already: 1 } : {}),
+    };
+  };
+
   // ── 面板方法(self 引用 methods.checkinClaim 继续有效)──
   const methods = {
     /**
@@ -1077,6 +1216,13 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
         ...over,
       });
 
+      // ── 插件分支（2026-12-14）：绑定命中就走插件 auth.checkin ──
+      // ⚠️ 必须在 `checkinSupported(protocol)` 之前：插件渠道 protocol 恒为
+      // `"plugin"`，先判能力会直接把「插件明明有 auth.checkin」短路成「不支持」。
+      // 未绑定 / 宿主没注入 pluginAuth → undefined → 继续原生判定（行为不变）。
+      const pluginStatus = await pluginCheckinStatusOf(pid);
+      if (pluginStatus !== undefined) return pluginStatus;
+
       if (!pdef || !checkinSupported(protocol)) {
         return flat({ supported: false, reason: pid ? "该渠道不支持签到" : "渠道为空,不支持签到" });
       }
@@ -1294,6 +1440,11 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
       const protocol = pdef?.protocol?.toLowerCase() ?? "";
       const confirm = _confirm === true;
       const fail = (message: string): ApiResult => ({ ok: false, provider: pid, message });
+
+      // ── 插件分支（2026-12-14）：绑定命中就走插件 auth.checkin ──
+      // 与 checkinStatus 同款：必须先于 `checkinSupported(protocol)`。
+      const pluginClaim = await pluginCheckinClaimOf(pid, confirm);
+      if (pluginClaim !== undefined) return pluginClaim;
 
       if (!pdef || !checkinSupported(protocol)) {
         return fail(pid ? "该渠道不支持签到" : "渠道为空,不支持签到");

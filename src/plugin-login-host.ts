@@ -41,10 +41,12 @@ import {
   type PluginMethodsResult,
   type PluginModelCapability,
   type PluginModelsResult,
+  type PluginCheckinResult,
 } from "@as-one/core/src/plugin-protocol/login.js";
 import type { CredentialVault } from "@as-one/core/src/config/credentials.js";
 import { normalizeExpiresSeconds } from "@as-one/core/src/config/types.js";
 import { normalizeUsageWindows } from "@as-one/core/src/plugin-protocol/normalize.js";
+import { descriptorOf } from "@as-one/core/src/plugin-protocol/normalize.js";
 import type {
   PluginActionResult,
   PluginUsageAction,
@@ -189,6 +191,13 @@ export interface PluginLoginHost {
   pluginUsage(providerId: string): Promise<PluginUsageResult>;
   /** 调 auth.action 执行额度卡上的动作（L3）。 */
   pluginAction(providerId: string, actionId: string): Promise<PluginActionResult>;
+  /**
+   * 调 auth.checkin（2026-12-14）—— 插件渠道的签到状态/领取。
+   *
+   * `claim=false` 只读（面板「已签/待签」）；`claim=true` 真领取。
+   * 插件没有钩子时返回 `{ok:true, supported:false}`（**能力缺失，不是失败**）。
+   */
+  pluginCheckin(providerId: string, claim: boolean): Promise<PluginCheckinResult>;
 }
 
 interface SessionRecord {
@@ -762,7 +771,16 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
       // 插件渠道在库里窗口永远是 null、视觉永远是 0。这里按条目形状收窄出来，
       // 交给面板写库；**插件没声明就不写键**，让宿主走「补空不覆盖」。
       const capabilities = pluginModelCapabilitiesOf(value, ids);
-      return { ok: true, providerId, models: ids, ...(capabilities ? { capabilities } : {}) };
+      // 逐模型方言（2026-12-14）：与网关的 pluginFamilyForOf 同一来源 ——
+      // 都从插件的 `models[m].provider.npm` 推。只在插件声明了才进表。
+      const families = descriptorOf(providerId, { models: value }).modelFamilies;
+      return {
+        ok: true,
+        providerId,
+        models: ids,
+        ...(capabilities ? { capabilities } : {}),
+        ...(Object.keys(families).length > 0 ? { families: { ...families } } : {}),
+      };
     },
 
     /**
@@ -876,6 +894,78 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
       return {
         ok: true,
         providerId,
+        ...(message ? { message } : {}),
+      };
+    },
+
+    /**
+     * 签到（2026-12-14）—— 调插件的 `auth.checkin(getAuth, provider)`。
+     *
+     * ⚠️ magpie 契约里 checkin **没有 claim 参数**：插件自己判断今天签过没、
+     * 自己决定领不领（`host.js:4284-4337` 的六态 outcome 就是为此设计的）。
+     * 所以 `claim=false`（只读）在本路径上等于**也调一次钩子**—— 只能说清
+     * 「不真领取」这件事实由 panel 侧措辞承担，宿主不能假装「没调用」。
+     * 这是与原生渠道（trae 有独立 status/claim 端点）**已知的语义差异**，
+     * 写在这里防止后来者误以为漏了分支。
+     *
+     * 没有钩子 → `{ok:true, supported:false}`：能力缺失不是失败。
+     */
+    async pluginCheckin(providerId: string, claim: boolean): Promise<PluginCheckinResult> {
+      if (!providerId) return { ok: false, error: "providerId 不能为空" };
+      if (deps.bunHostOf?.(providerId)) {
+        // Bun 子进程宿主目前只有 loader RPC（BunPluginHost 未实现 checkin），
+        // 如实报「不支持」，不假装签到了。
+        return { ok: false, providerId, error: "该插件运行在 Bun 子进程里，签到暂不支持" };
+      }
+      const hooks = deps.hooksOf(providerId);
+      const authHooks = hooks?.auth as { checkin?: unknown } | undefined;
+      const checkinFn = typeof authHooks?.checkin === "function" ? authHooks.checkin : null;
+      if (!checkinFn) {
+        return { ok: true, providerId, supported: false };
+      }
+      const account = await accountSnapshotOf(providerId);
+      const providerObj = { id: providerId, ...(authHooks as Record<string, unknown>) };
+      // 与 pluginUsage 同款：钩子可能长时间打上游，用独立超时。
+      const outcome = await callPlugin(
+        "checkin",
+        (signal) => checkinFn(async () => account, providerObj, { signal }),
+        undefined,
+        t.actionMs,
+      );
+      if (!outcome.ok) return { ok: false, providerId, supported: true, error: outcome.error };
+      const raw = outcome.value as
+        | {
+            outcome?: unknown;
+            credit?: unknown;
+            streak?: unknown;
+            message?: unknown;
+            signIn?: unknown;
+          }
+        | null
+        | undefined;
+      const outcomeWord =
+        raw?.outcome === "claimed" ||
+        raw?.outcome === "done" ||
+        raw?.outcome === "ineligible" ||
+        raw?.outcome === "inactive" ||
+        raw?.outcome === "captcha" ||
+        raw?.outcome === "failed"
+          ? raw.outcome
+          : undefined;
+      const credit = typeof raw?.credit === "number" && Number.isFinite(raw.credit) ? raw.credit : undefined;
+      const streak = typeof raw?.streak === "number" && Number.isFinite(raw.streak) ? raw.streak : undefined;
+      const message =
+        typeof raw?.message === "string" && raw.message.trim() !== "" ? raw.message.trim() : undefined;
+      // `claim=false` 但插件实际已签 → 面板按 done 显示「今日已签」；
+      // `claim=true` 也返回 done 时同样如实（幂等重跑不是失败）。
+      void claim;
+      return {
+        ok: true,
+        providerId,
+        supported: true,
+        ...(outcomeWord ? { outcome: outcomeWord } : {}),
+        ...(credit !== undefined ? { credit } : {}),
+        ...(streak !== undefined ? { streak } : {}),
         ...(message ? { message } : {}),
       };
     },

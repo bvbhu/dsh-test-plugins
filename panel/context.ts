@@ -19,11 +19,13 @@ import type { InflightLedger as RouterLedger } from "@as-one/core/src/router/inf
 import type { HealthRegistry as RouterHealthRegistry } from "@as-one/core/src/router/health.js";
 import type { KeyProvider } from "@as-one/core/src/gateway/types.js";
 import type {
+  PluginCheckinResult,
   PluginLoginResult,
   PluginMethodsResult,
   PluginModelsResult,
   PluginReloadResult,
 } from "@as-one/core/src/plugin-protocol/login.js";
+import type { ChannelPluginBinding } from "@as-one/core/src/plugin-protocol/channel-binding.js";
 import type { PluginActionResult, PluginUsageResult } from "./plugin-auth.js";
 import type { CommandPanelReadOk } from "./types.js";
 
@@ -214,5 +216,22 @@ export interface PanelContext {
     pluginAction(providerId: string, actionId: string): Promise<PluginActionResult>;
     /** 重读 plugin.providers 并重载插件（不重启 DSH）。 */
     pluginReload(): Promise<PluginReloadResult>;
+    /**
+     * 调 auth.checkin（2026-12-14）—— 插件渠道的签到状态/领取。
+     *
+     * `claim=false` 只读、`claim=true` 真领取；插件没有钩子时
+     * `{ok:true, supported:false}`（能力缺失 ≠ 失败）。
+     */
+    pluginCheckin(providerId: string, claim: boolean): Promise<PluginCheckinResult>;
   };
+  /**
+   * 渠道 → 插件绑定判定（2026-12-14，channel 试点派发点用）。
+   *
+   * 宿主注入：它同时知道 `plugin.providers` 里配了哪些 id、渠道行的显式绑定
+   * （`plugin` 字段）以及插件是否真的加载成功 —— 这三样面板都拿不到，也不该拿。
+   *
+   * 返回 `undefined` = **未绑定**（走原生连接器路径，行为逐字不变）。
+   * 未注入（纯面板测试 / 老装配点）时同样按未绑定处理。
+   */
+  pluginChannelOf?: (provider: string) => ChannelPluginBinding | undefined;
 }

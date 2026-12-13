@@ -26,6 +26,10 @@
 // 类型（最小本地形状）
 // ===========================================================================
 
+// 线族类型与 normalize.ts 共用同一份定义（2026-12-14 接渠道派发点时补）：
+// 目录条目要带逐模型方言，面板与网关必须读同一个 union，避免两处各写一份。
+import type { PluginFamily } from "./normalize.js";
+
 /** 会话状态。`polling` = 宿主正在等插件钩子返回（authorize 进行中，或
  *  oauth+auto 的 callback 进行中），用户此刻无需输入任何东西。 */
 export type LoginSessionState =
@@ -530,11 +534,49 @@ export interface PluginModelsResult {
    * 「补空不覆盖」语义（见 panel/channels-sync.ts 的 nextDeclaredCapability）。
    */
   capabilities?: Record<string, PluginModelCapability>;
+  /**
+   * 模型 id → 线族（2026-12-14，渠道派发点用）。
+   *
+   * 只在插件**逐模型声明了 npm** 时才出现（workbuddy 的 Claude 段走
+   * `@ai-sdk/anthropic`）。面板据此在目录条目上标方言，网关据此选 URL 与编解码器
+   * —— 两边必须同一份来源，否则「目录显示 anthropic、请求发成 chat」。
+   *
+   * 缺键 = 该模型没有覆盖（回落 provider 级 / 手动配置）。
+   */
+  families?: Record<string, PluginFamily>;
   error?: string;
 }
 
 /**
- * pluginReload 面板方法的返回（2026-12-13）。
+ * 插件签到结果（`pluginCheckin`，2026-12-14）。
+ *
+ * 为什么要有这一层：`panel/channels-methods.ts` 的 `checkinStatus` / `checkinClaim`
+ * 用 `checkinSupported(protocol)` 判定，而插件渠道的 protocol 恒为 `"plugin"`
+ * → 被判「不支持签到」，可插件明明有 `auth.checkin` 钩子。这里把插件的返回
+ * 如实收窄成面板能用的形状，**不伪造**「已签/待签」。
+ *
+ * 字段语义对齐 magpie（host.js:4284-4337）：
+ * - `outcome` 六态：`claimed` 今天签到了 / `done` 今天已完成（幂等重跑）/
+ *   `ineligible` 不适用（如 API Key 账号）/ `inactive` 无活动 / `captcha` 要人机 /
+ *   `failed` 失败（原因在 error）。
+ * - `supported: false` = **该插件不支持签到**（没有钩子），面板必须显示「不支持」
+ *   而不是「没签」。
+ */
+export interface PluginCheckinResult {
+  ok: boolean;
+  providerId?: string;
+  /** false = 插件没有 auth.checkin 钩子（不是失败，是没这个能力）。 */
+  supported?: boolean;
+  outcome?: "claimed" | "done" | "ineligible" | "inactive" | "captcha" | "failed";
+  /** 本次领取到的积分（插件给才有）。 */
+  credit?: number;
+  streak?: number;
+  /** 插件给的人话说明（面板直接显示）。 */
+  message?: string;
+  error?: string;
+}
+
+/** pluginReload 面板方法的返回（2026-12-13）。
  *
  * 为什么需要它：插件配置写在 setting 表，而 `createPluginHost` 只在 `setupAsOne`
  * 时跑一次 —— 改完配置不重启进程就永远读不到（实测：写 `plugin.providers` 后

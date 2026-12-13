@@ -62,7 +62,11 @@ import { rerouteSettingsFrom } from "./reroute.js";
 import { listModelEntries, providersWithCredentials, resolveModelEntry } from "./models.js";
 // magpie / OpenCode 插件宿主（用户 m02230 定案「都做」）：读 setting 表 → 动态
 // import 插件 → 解析 hooks，给网关注入同步 getter；无配置时不加载任何插件。
-import { createPluginHost } from "./plugin-host.js";
+import { createPluginHost, PLUGIN_PROVIDERS_KEY } from "./plugin-host.js";
+import {
+  bindingForProviderId,
+  configuredPluginIdsOf,
+} from "@as-one/core/src/plugin-protocol/channel-binding.js";
 import { createPluginLoginHost } from "./plugin-login-host.js";
 import type {
   PluginLoginResult,
@@ -79,6 +83,8 @@ import type {
   PluginActionResult,
   PluginUsageResult,
 } from "@as-one/panel/src/plugin-auth.js";
+import type { PluginCheckinResult } from "@as-one/core/src/plugin-protocol/login.js";
+import type { ChannelPluginBinding } from "@as-one/core/src/plugin-protocol/channel-binding.js";
 
 /** sensenova key 自愈结果(与 `@as-one/panel` 的 `PanelBundle["snRepairKey"]` 同形)。 */
 export interface SensenovaKeyRepairResult {
@@ -240,7 +246,16 @@ export interface AsOneRuntime {
     pluginAction(providerId: string, actionId: string): Promise<PluginActionResult>;
     /** 重读 `plugin.providers` 并重载插件（不重启 DSH，2026-12-13）。 */
     pluginReload(): Promise<PluginReloadResult>;
+    /** 签到（`auth.checkin`，2026-12-14）—— 插件渠道无协议级签到，只能走钩子。 */
+    pluginCheckin(providerId: string, claim: boolean): Promise<PluginCheckinResult>;
   };
+  /**
+   * 渠道 → 插件绑定判定（2026-12-14，channel 试点派发点）。
+   *
+   * panel-host 转发到 `ctx.pluginChannelOf`；未挂载/未绑定时 undefined →
+   * 面板的额度/目录/签到三处派发点走原生路径（行为逐字不变）。
+   */
+  pluginChannelOf?: (provider: string) => ChannelPluginBinding | undefined;
   startedAtMs: number;
   /**
    * sensenova key 自愈的**注册口** —— 面板构造完之后由 `panel-host.ts` 挂上来。
@@ -615,9 +630,19 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
    * 传 `undefined` = 注销(行卸载时用,见 channel-row-factory 的 ctx.effect)。
    */
   const channelLive = new Map<string, () => boolean>();
+  /**
+   * 渠道 → 显式插件绑定（live 读，2026-12-14）。
+   *
+   * 为什么要单独一张表：`channelLive` 只存 `enabled` 的 getter，而渠道行的
+   * `plugin` 字段同样是 Volatile（设置页改完免重启），但它是**另一个字段** ——
+   * 塞进同一个 getter 会让「开关」与「绑定」互相绑死。这里存一个现读函数，
+   * 由 `pluginChannelOf` 在每次派发时取当前值。
+   */
+  const channelPlugin = new Map<string, () => string>();
   const setChannelLive = (provider: string, live: unknown): void => {
     if (live === null || live === undefined) {
       channelLive.delete(provider);
+      channelPlugin.delete(provider);
       // 行卸载:集合项**保留**(持久化在 setting 表,重启后仍屏蔽),只更新 live map。
       // 注销 = 该渠道关闭 → 必须重投影注册表,否则内存索引还留着它的模型,
       // 「关掉子组件」只关了判据没关目录(2026-12-07 屏蔽定案的关键时序)。
@@ -647,6 +672,18 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
     // 必须注册一个**每次现读**的包装:取一次快照会让设置页拨动后永远读到装配时
     // 那一刻的值(免重启语义直接失效)。
     channelLive.set(provider, () => Boolean(source.enabled));
+    // 插件绑定字段（2026-12-14）：同款「每次现读」，缺字段/坏值 = 空串 = 未绑定。
+    const pluginOf = source as { pluginProvider?: unknown };
+    channelPlugin.set(provider, () => {
+      try {
+        const v = typeof pluginOf.pluginProvider === "function"
+          ? (pluginOf.pluginProvider as () => unknown)()
+          : pluginOf.pluginProvider;
+        return typeof v === "string" ? v.trim() : "";
+      } catch {
+        return "";
+      }
+    });
     // 设置页拨动 enabled 不会重新 apply 行(getter 每次现读),所以 live map 的
     // 值没变 —— 但 syncRegistry 重投影后 maskedSnapshot 会按**当前** live 值
     // 重新判定,开/关即时生效。
@@ -989,6 +1026,33 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
     },
   });
 
+  /**
+   * 渠道 → 插件绑定（2026-12-14，channel 试点派发点）。
+   *
+   * 供两处使用：网关的 `UpstreamRuntime.pluginChannelOf`（本轮不用它选方言，方言
+   * 走 familyOf/familyOfModel）与面板的 `ctx.pluginChannelOf`（额度/目录/签到三处
+   * 派发点按它决定走插件还是原生）。定义成闭包一次，避免两处各写一遍判定。
+   */
+  const pluginChannelOf = (provider: string): ChannelPluginBinding | undefined => {
+    try {
+      const configured = configuredPluginIdsOf(settingOf(db, PLUGIN_PROVIDERS_KEY) ?? null);
+      if (configured.length === 0) return undefined;
+      // ⚠️ 只有**声明为 plugin 协议**的 provider 才走插件派发（2026-12-14 加固）。
+      // 为什么：已知表会自动把渠道名映射到 CN 插件 id（`trae` → `trae-cn`），
+      // 若用户只是「装了插件但还没切」——原生 `trae` 行仍是 protocol=trae ——
+      // 自动认领会把面板的额度/目录/签到悄悄切到插件路径（凭据还在原生 id 下，
+      // 结果是「本来能显示的额度变成空」）。协议就是切换开关，别再猜。
+      if ((registry.getProvider(provider)?.protocol ?? "").toLowerCase() !== "plugin") return undefined;
+      const binding = bindingForProviderId(provider, configured, channelPlugin.get(provider)?.());
+      if (binding === undefined) return undefined;
+      // 插件没加载成功（配置错/加载抛错）→ 回落原生，绝不把渠道搞失效。
+      if (pluginHost.hooksOf(binding.pluginProvider) === undefined) return undefined;
+      return binding;
+    } catch {
+      return undefined;
+    }
+  };
+
   const resolveUpstream = buildResolveUpstream({
     scheduler,
     router,
@@ -1015,6 +1079,15 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
     // Messages、其余模型走 chat，并在 models[<id>].provider.npm 逐模型声明。
     // 只按 provider 选 → Claude 模型被发去 /chat/completions（上游 500）。
     pluginModelFamilyOf: (provider, model) => pluginHost.familyOfModel(provider, model),
+    /**
+     * 渠道 → 插件绑定（2026-12-14，channel 试点派发点）。
+     *
+     * 顺序（与 core/plugin-protocol/channel-binding.ts 的文档一致）：
+     *   显式绑定（渠道行 `plugin`）→ provider id 本身即插件 id → 已知表自动认领。
+     * **插件必须真的加载成功**，否则返回 undefined → 面板/网关回落原生路径
+     * （「装了个坏插件」不该把还能用的生产渠道搞失效）。
+     */
+    pluginChannelOf,
     routes: () => rerouteSettingsFrom((key) => settingOf(db, key)),
     // 逻辑模型级输出上限(成员链最小值)—— `max_tokens` 钳制要用。
     // 唯一真源 = db(不读 registry:面板删掉的模型不该还参与钳制)。
@@ -1161,6 +1234,12 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
       /** 动作按钮（L3）：走插件的 auth.action 钩子，只回 message。 */
       pluginAction: (providerId, actionId) => pluginLoginHost.pluginAction(providerId, actionId),
       /**
+       * 签到（2026-12-14）：走插件的 auth.checkin 钩子。
+       * 插件渠道 protocol 恒为 `"plugin"`，`checkinSupported(protocol)` 恒 false ——
+       * 没有这条，插件明明有签到钩子也会被面板判成「不支持签到」。
+       */
+      pluginCheckin: (providerId, claim) => pluginLoginHost.pluginCheckin(providerId, claim),
+      /**
        * 插件重载（2026-12-13）：配置写在 setting 表，但 createPluginHost 只在
        * setupAsOne 跑一次 —— 没有这个入口，改完 plugin.providers 不重启进程就
        * 永远读不到（实测「插件已装好却一直报未加载」）。
@@ -1177,6 +1256,11 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
     /** 渠道开关判定(只认 DSH 子组件 live 值;见 `channelEnabledOf`)。 */
     isChannelEnabled: channelEnabledOf,
     setChannelLive,
+    /**
+     * 渠道 → 插件绑定(2026-12-14):面板的额度/目录/签到三处派发点按它决定走
+     * 插件还是原生。未绑定/插件未加载 → undefined → 原生路径(行为逐字不变)。
+     */
+    pluginChannelOf,
     /**
      * 手动清空渠道模型目录(真删库,运维/面板入口)—— 2026-12-07 修正定案后
      * **不再**由行卸载调用:卸载只注销 live 源,目录改走 maskedSnapshot 屏蔽。

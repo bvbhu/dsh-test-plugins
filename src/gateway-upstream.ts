@@ -62,6 +62,7 @@ import {
   createPluginFetch,
   type PluginBridgeHooks,
 } from "@as-one/core/src/connectors/plugin-bridge.js";
+import type { ChannelPluginBinding } from "@as-one/core/src/plugin-protocol/channel-binding.js";
 import { DEFAULT_FACTOR, RetryPolicy } from "@as-one/core/src/scheduler/backoff.js";
 import { internalSwitch } from "./compact-trigger.js";
 import type { RerouteSettings } from "./reroute.js";
@@ -218,6 +219,14 @@ export interface UpstreamRuntime {
   pluginAccountOf?: (provider: string, secret: string | null) => Record<string, unknown> | undefined;
   /** 插件模型 id 改写表（避免把 as-one 的 provider/ 前缀发给上游）。 */
   pluginModelMapOf?: (provider: string) => Record<string, string> | ((model: string) => string | undefined) | undefined;
+  /**
+   * 渠道 → 插件绑定（2026-12-14，channel 试点派发点用；面板经 runtime 取）。
+   *
+   * 由装配层（setup.ts）实现，判定「该 provider 是否已由插件驱动」：
+   * 显式绑定 → 已知表自动认领 → 且插件真的加载成功。
+   * 返回 `undefined` = 未绑定 → 面板/网关走原生路径（行为逐字不变）。
+   */
+  pluginChannelOf?: (provider: string) => ChannelPluginBinding | undefined;
   /**
    * 「这个 sensenova 账号的 API key 不灵了」的通知(**不阻塞**,fire-and-forget)。
    *

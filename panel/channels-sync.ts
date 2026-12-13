@@ -38,6 +38,11 @@ import type {
   QuotaSnapshot,
 } from "@as-one/core/src/collector/quota.js";
 import { credentialKey } from "@as-one/core/src/config/credentials.js";
+import {
+  credentialProviderOf,
+  quotaSnapshotOf,
+  type ChannelPluginBinding,
+} from "@as-one/core/src/plugin-protocol/channel-binding.js";
 import { astudioProbeQuota } from "@as-one/core/src/connectors/astudio-usage.js";
 import { parseModelEntries } from "@as-one/core/src/gateway/model-catalog.js";
 import { wallNow } from "@as-one/core/src/scheduler/engine.js";
@@ -180,8 +185,153 @@ export function createChannelsSyncDomain(
     const h = Number.isFinite(hours) && hours > 0 ? hours : 24;
     return h * 3600 * 1000;
   };
+
+  // ── 插件渠道的派发（2026-12-14，channel 试点）──────────────────────────────
+  /**
+   * 该 provider 是不是由插件驱动 —— 命中则返回绑定，否则 `undefined`。
+   *
+   * 判定**全在宿主**（`ctx.pluginChannelOf` 注入）：它同时知道
+   * `plugin.providers` 配了哪些 id、渠道行显式绑定了谁、插件是否加载成功。
+   * 面板只消费结果，因此「未绑定 / 未配置 / 老装配点没注入」三种情况天然都落到
+   * `undefined` → 走原生分支（**行为逐字不变**，这是本任务第一硬约束）。
+   */
+  const pluginBindingOf = (pid: string): ChannelPluginBinding | undefined => {
+    if (pid === "") return undefined;
+    try {
+      return ctx.pluginChannelOf?.(pid);
+    } catch {
+      // 判定异常一律按「未绑定」处理：宁可走原生，也不让面板整页 500。
+      return undefined;
+    }
+  };
+
+  /** 额度的失败快照（与原生分支同形：真值全 null + 真实原因）。 */
+  const failedSnapshotOf = (credentialKeyValue: string, why: unknown): QuotaSnapshot => ({
+    credentialKey: credentialKeyValue,
+    remaining: null,
+    limit: null,
+    expires_at: null,
+    fetched_at: Math.floor(Date.now() / 1000),
+    packs: [],
+    error: why instanceof Error ? why.message : String(why),
+  });
+
+  /**
+   * 插件渠道的额度：调 `auth.usage` → `quotaSnapshotOf`。
+   *
+   * 返回三态（调用方靠它区分「插件路径」与「原生路径」）：
+   * - `undefined` = **不是插件渠道**（或宿主没注入能力）→ 调用方继续原生逻辑；
+   * - `QuotaSnapshot` = 插件路径的结果（成功，或带 error 的失败快照）；
+   * - `null` = 插件确实绑定了但读不到（等价原生「没有密钥」的口径）。
+   *
+   * ⚠️ 账号标识用 `credentialProviderOf(binding, pid)`：插件 provider id
+   * （`trae-cn`）与 as-one 的 vendorId（`trae`）不同名，凭据作用域必须跟插件走，
+   * 否则额度写进 `trae/xxx`、调度按 `trae-cn/xxx` 查 —— 永远读不到。
+   */
+  const pluginQuotaSnapshotOf = async (
+    pid: string,
+    username: string,
+  ): Promise<QuotaSnapshot | null | undefined> => {
+    const binding = pluginBindingOf(pid);
+    if (binding === undefined) return undefined; // 未绑定 → 原生
+    const auth = ctx.pluginAuth;
+    if (auth === undefined) return undefined; // 老装配点没有插件能力 → 原生（不报错）
+    const scope = credentialProviderOf(binding, pid);
+    const key = credentialKey(scope, username);
+    try {
+      const result = await auth.pluginUsage(binding.pluginProvider);
+      if (!result.ok) {
+        // 钩子缺失 / 超时 / 插件抛错：如实记 error，不伪造数字，也不假装成功。
+        return failedSnapshotOf(key, result.error ?? "插件额度读取失败");
+      }
+      const mapped = quotaSnapshotOf(result.windows ?? [], {
+        credentialKey: key,
+        fetchedAt: Math.floor(Date.now() / 1000),
+        ...(result.error !== undefined ? { error: result.error } : {}),
+      });
+      // 插件的 usage 不带「积分包」（magpie 契约没有这个结构）→ packs 恒空；
+      // error 的缺省口径与原生一致（null = 没出错）。
+      const snapshot: QuotaSnapshot = {
+        credentialKey: mapped.credentialKey,
+        remaining: mapped.remaining,
+        limit: mapped.limit,
+        expires_at: mapped.expires_at,
+        fetched_at: mapped.fetched_at,
+        packs: [],
+        error: mapped.error ?? null,
+      };
+      chQuotaCache.set(key, { fetchedAtMs: Date.now(), snapshot });
+      try {
+        // 与原生分支同款：到期一变立刻让调度记忆化失效（否则要等 300s）。
+        ctx.scheduler.invalidate();
+      } catch {
+        /* 失效失败不影响读数 */
+      }
+      return snapshot;
+    } catch (err) {
+      return failedSnapshotOf(key, err);
+    }
+  };
+
+  /** 插件目录：`provider.models` → `CatalogResult`（逐模型方言随条目带走）。 */
+  const pluginCatalogResultOf = async (
+    pid: string,
+    username: string,
+  ): Promise<CatalogResult | undefined> => {
+    const binding = pluginBindingOf(pid);
+    if (binding === undefined) return undefined; // 未绑定 → 原生
+    const auth = ctx.pluginAuth;
+    if (auth === undefined) return undefined; // 老装配点 → 原生（不报错）
+    const result = await auth.pluginModels(binding.pluginProvider);
+    if (!result.ok) {
+      // 与原生 chCatalogFetch 的失败口径一致：抛错，由调用方转 ApiResult.message。
+      throw new Error(result.error ?? "插件目录读取失败");
+    }
+    const capabilities = result.capabilities ?? {};
+    const families = result.families ?? {};
+    const entries: CatalogEntry[] = (result.models ?? []).map((id) => {
+      const cap = capabilities[id] ?? {};
+      const name = typeof cap.name === "string" && cap.name !== "" ? cap.name : id;
+      // 逐模型方言是**附加信息**（CatalogEntry 没有这个字段，mergeCatalog 也不读它）；
+      // 面板/网关按需读，供「目录里显示 anthropic」这类展示用。
+      const family = families[id];
+      const entry: CatalogEntry & { family?: string } = {
+        id,
+        name,
+        vision: cap.vision === true,
+        context_window: typeof cap.context === "number" ? cap.context : null,
+        max_output: typeof cap.maxOutput === "number" ? cap.maxOutput : null,
+        rate: null,
+        // origin=config：这些名字是**插件声明的**（不是 as-one 亲手拉的远程目录），
+        // 归到「配置声明」比冒充 `remote` 更诚实。
+        origin: "config",
+        // 插件给的是模型清单本身，不对「chat 端点认不认」再表态 → 视为可调用。
+        callable: true,
+      };
+      if (family !== undefined) entry.family = family;
+      return entry;
+    });
+    const catalogResult: CatalogResult = {
+      provider: pid,
+      entries,
+      source: entries.length > 0 ? "api" : "empty",
+      fetched_at: Math.floor(Date.now() / 1000),
+      warnings: [],
+    };
+    chCatalogCache.set(`${pid}/${username}`, { fetchedAtMs: Date.now(), result: catalogResult });
+    return catalogResult;
+  };
   /** 单账号额度探针(trae/workbuddy/minimax/codearts;其他渠道不支持 → null)。失败记 error,不抛。 */
   const chQuotaFetch = async (pid: string, username: string): Promise<QuotaSnapshot | null> => {
+    // ── 插件分支（2026-12-14，channel 试点）：绑定命中就走插件 auth.usage ──
+    // ⚠️ 必须在**原生判定之前**：插件渠道的 provider id 可能是 `trae-cn`，
+    // 它不在 CH_QUOTA_PROVIDERS 里，先判原生会直接 return null（due-first 拿不到
+    // 到期 → 退化成数组序，正是切换后最危险的静默劣化）。
+    // 未绑定 / 未注入 → pluginQuotaSnapshotOf 返回 undefined → 继续走下面原生逻辑
+    // （**一行不改**，生产渠道行为逐字不变）。
+    const pluginSnap = await pluginQuotaSnapshotOf(pid, username);
+    if (pluginSnap !== undefined) return pluginSnap;
+
     const key = credentialKey(pid, username);
     if (!CH_QUOTA_PROVIDERS.has(pid)) return null;
     // ⚠️ sensenova 走**装配层注入的探针**(2026-12-12):它的额度是控制台
@@ -368,6 +518,10 @@ export function createChannelsSyncDomain(
   const chCatalogGate = new Map<string, number>();
   const chCatalogInflight = new Map<string, Promise<CatalogResult>>();
   const chCatalogFetch = async (pid: string, username: string): Promise<CatalogResult> => {
+    // 插件分支先行（2026-12-14）：命中则目录来自插件 provider.models。
+    // 未绑定 → undefined → 下面原生逻辑一行不改。
+    const pluginResult = await pluginCatalogResultOf(pid, username);
+    if (pluginResult !== undefined) return pluginResult;
     const account = await catalogAccountOf(pid, username);
     if (account === null) throw new Error(`${pid}/${username} 没有可用密钥`);
     const pdef = ctx.registry.getProvider(pid);

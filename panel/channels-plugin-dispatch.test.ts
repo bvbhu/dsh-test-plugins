@@ -1,0 +1,486 @@
+/**
+ * 插件渠道的三处派发点（2026-12-14，channel 试点的最后一块）。
+ *
+ * 覆盖任务书 `docs/plugin-channel-dispatch-task.md` 要求的五类：
+ *   ① 插件渠道 `chQuotaFetch` → QuotaSnapshot（expires_at / remaining 映射）
+ *   ② 插件渠道 `chCatalogFetch` → 目录（逐模型方言字段）
+ *   ③ 插件**未配置** → 回落原生（断言与改动前一致）
+ *   ④ 原生渠道回归：trae / workbuddy / sensenova 三家 quota 结果不变
+ *   ⑤ 插件渠道签到 status / claim（假 `auth.checkin`）
+ *
+ * 纪律：零真实网络（探针全部 vi.mock 或走 127.0.0.1:9），零真实插件
+ * （`pluginAuth` / `pluginChannelOf` 是本地假实现）。
+ */
+import { describe, expect, it, vi } from "vitest";
+
+const state = vi.hoisted(() => ({
+  traeCalled: 0,
+  workbuddyCalled: 0,
+}));
+
+vi.mock("@as-one/core/src/collector/quota.js", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return {
+    ...actual,
+    probe_trae_quota: async () => {
+      state.traeCalled += 1;
+      return {
+        credentialKey: "trae/u",
+        remaining: 111,
+        limit: 222,
+        expires_at: 1_900_000_000,
+        fetched_at: 1_800_000_000,
+        packs: [],
+        error: null,
+      };
+    },
+    probe_workbuddy_quota: async () => {
+      state.workbuddyCalled += 1;
+      return {
+        credentialKey: "workbuddy/u",
+        remaining: 7,
+        limit: 30,
+        expires_at: null,
+        fetched_at: 1_800_000_001,
+        packs: [],
+        error: null,
+      };
+    },
+  };
+});
+
+import { QuotaHub } from "@as-one/core/src/datahub/quota.js";
+import type { PanelContext } from "./context.js";
+import { createChannelsSyncDomain } from "./channels-sync.js";
+import { createChannelsDomain } from "./channels.js";
+
+/** 插件 provider id → 绑定的假实现（模拟 setup.ts 的 pluginChannelOf）。 */
+function makeCtx(options: {
+  binding?: { pluginProvider: string; vendor: string };
+  pluginAuth?: PanelContext["pluginAuth"];
+}): PanelContext {
+  return {
+    db: {
+      setting: { get: () => null, set: () => undefined },
+      provider: { get: () => undefined },
+      credential: { get: async () => null },
+    },
+    registry: {
+      getProvider: () => ({ protocol: "plugin", baseUrl: "http://127.0.0.1:9" }),
+      listProviders: () => [],
+      getAccount: () => null,
+      listAccounts: () => [],
+    },
+    vault: { get: async () => null, list: async () => [] },
+    scheduler: { invalidate: () => {} },
+    ...(options.binding ? { pluginChannelOf: () => options.binding } : {}),
+    ...(options.pluginAuth ? { pluginAuth: options.pluginAuth } : {}),
+  } as unknown as PanelContext;
+}
+
+function makeSync(ctx: PanelContext) {
+  return createChannelsSyncDomain(ctx, {
+    chQuotaCache: new QuotaHub(),
+    chQuotaGate: new Map<string, number>(),
+    chQuotaInflight: new Map(),
+  });
+}
+
+const pluginAuthWith = (over: Partial<NonNullable<PanelContext["pluginAuth"]>>): NonNullable<PanelContext["pluginAuth"]> =>
+  ({
+    pluginMethods: async () => ({ ok: false }),
+    pluginLogin: async () => ({ ok: false }),
+    pluginLoginCallback: async () => ({ ok: false }),
+    pluginLoginCancel: async () => ({ ok: false }),
+    pluginModels: async () => ({ ok: false }),
+    pluginUsage: async () => ({ ok: false }),
+    pluginAction: async () => ({ ok: false }),
+    pluginReload: async () => ({ ok: false }),
+    pluginCheckin: async () => ({ ok: true, supported: false }),
+    ...over,
+  }) as NonNullable<PanelContext["pluginAuth"]>;
+
+describe("① 插件渠道 chQuotaFetch → QuotaSnapshot", () => {
+  it("auth.usage 的窗口按 quotaSnapshotOf 映射（剩余/总额/最早到期）", async () => {
+    const sync = makeSync(
+      makeCtx({
+        binding: { pluginProvider: "trae-cn", vendor: "trae" },
+        pluginAuth: pluginAuthWith({
+          pluginUsage: async (providerId) => ({
+            ok: true,
+            providerId,
+            windows: [
+              { name: "5h", used: 25, amount: 750, limit: 1000, unit: "req", resetsAt: 1_900_000_000_000 },
+              { name: "7d", used: 10, amount: 900, limit: 1000, unit: "req", resetsAt: 1_950_000_000_000 },
+            ],
+          }),
+        }),
+      }),
+    );
+    const snap = await sync.chQuotaFetch("trae-cn", "u");
+    expect(snap).not.toBeNull();
+    expect(snap).toMatchObject({
+      // 账号标识跟**插件 provider id** 走（凭据作用域），不是 vendorId `trae`。
+      credentialKey: "trae-cn/u",
+      remaining: 1650,
+      limit: 2000,
+      expires_at: 1_900_000_000,
+      packs: [],
+      error: null,
+    });
+  });
+
+  it("只有百分比时折算 0-100（via quotaSnapshotOf 同口径）", async () => {
+    const sync = makeSync(
+      makeCtx({
+        binding: { pluginProvider: "minimax-code", vendor: "minimax" },
+        pluginAuth: pluginAuthWith({
+          pluginUsage: async () => ({ ok: true, windows: [{ name: "plan", used: 70 }] }),
+        }),
+      }),
+    );
+    const snap = await sync.chQuotaFetch("minimax-code", "u");
+    expect(snap).toMatchObject({ remaining: 30, limit: 100, expires_at: null });
+  });
+
+  it("插件 usage 报错时如实记 error，不伪造数字", async () => {
+    const sync = makeSync(
+      makeCtx({
+        binding: { pluginProvider: "astudio", vendor: "astudio" },
+        pluginAuth: pluginAuthWith({
+          pluginUsage: async () => ({ ok: false, error: "登录已失效" }),
+        }),
+      }),
+    );
+    const snap = await sync.chQuotaFetch("astudio", "u");
+    expect(snap).toMatchObject({ remaining: null, limit: null, error: "登录已失效" });
+  });
+
+  it("插件自报 error（ok:true 但读不全）也带进快照", async () => {
+    const sync = makeSync(
+      makeCtx({
+        binding: { pluginProvider: "workbuddy", vendor: "workbuddy" },
+        pluginAuth: pluginAuthWith({
+          pluginUsage: async () => ({ ok: true, windows: [], error: "额度接口超时" }),
+        }),
+      }),
+    );
+    const snap = await sync.chQuotaFetch("workbuddy", "u");
+    expect(snap?.error).toBe("额度接口超时");
+  });
+});
+
+describe("② 插件渠道 chCatalogFetch → 目录（带逐模型方言）", () => {
+  it("provider.models 的模型与能力/方言映射成 CatalogResult", async () => {
+    const sync = makeSync(
+      makeCtx({
+        binding: { pluginProvider: "workbuddy", vendor: "workbuddy" },
+        pluginAuth: pluginAuthWith({
+          pluginModels: async (providerId) => ({
+            ok: true,
+            providerId,
+            models: ["glm-5.3", "claude-opus-5"],
+            capabilities: {
+              "glm-5.3": { name: "GLM 5.3", context: 200000, maxOutput: 8192, vision: false },
+              "claude-opus-5": { name: "Claude Opus 5", context: 262144, maxOutput: 32768, vision: true },
+            },
+            families: { "claude-opus-5": "anthropic" },
+          }),
+        }),
+      }),
+    );
+    const result = await sync.chCatalogFetch("workbuddy", "u");
+    expect(result.source).toBe("api");
+    expect(result.provider).toBe("workbuddy");
+    expect(result.entries).toHaveLength(2);
+    const glm = result.entries[0]!;
+    expect(glm).toMatchObject({
+      id: "glm-5.3",
+      name: "GLM 5.3",
+      context_window: 200000,
+      max_output: 8192,
+      vision: false,
+      origin: "config",
+      callable: true,
+    });
+    // 逐模型方言是附加字段（CatalogEntry 本身没有），面板据此显示 anthropic。
+    expect((result.entries[1] as { family?: string }).family).toBe("anthropic");
+  });
+
+  it("插件目录为空 → source=empty（不冒充拉到了）", async () => {
+    const sync = makeSync(
+      makeCtx({
+        binding: { pluginProvider: "trae-cn", vendor: "trae" },
+        pluginAuth: pluginAuthWith({
+          pluginModels: async () => ({ ok: true, models: [] }),
+        }),
+      }),
+    );
+    const result = await sync.chCatalogFetch("trae-cn", "u");
+    expect(result).toMatchObject({ source: "empty", entries: [] });
+  });
+
+  it("插件目录调用失败 → 抛错（与原生 chCatalogFetch 同口径）", async () => {
+    const sync = makeSync(
+      makeCtx({
+        binding: { pluginProvider: "trae-cn", vendor: "trae" },
+        pluginAuth: pluginAuthWith({
+          pluginModels: async () => ({ ok: false, error: "插件未加载" }),
+        }),
+      }),
+    );
+    await expect(sync.chCatalogFetch("trae-cn", "u")).rejects.toThrow(/插件未加载/);
+  });
+});
+
+describe("③ 插件未配置 → 回落原生（与改动前逐字一致）", () => {
+  it("没有 pluginChannelOf → trae 走原生探针（结果与原生完全一致）", async () => {
+    state.traeCalled = 0;
+    const ctx = makeCtx({});
+    // 原生路径要读凭据：补一个带 secret 的 vault。
+    (ctx as unknown as { vault: unknown }).vault = {
+      get: async () => ({
+        provider: "trae",
+        username: "u",
+        secret: "tok",
+        refresh_secret: null,
+        expires_at: null,
+        raw: {},
+      }),
+    };
+    const sync = makeSync(ctx);
+    const snap = await sync.chQuotaFetch("trae", "u");
+    expect(state.traeCalled).toBe(1);
+    expect(snap).toMatchObject({
+      credentialKey: "trae/u",
+      remaining: 111,
+      limit: 222,
+      expires_at: 1_900_000_000,
+    });
+  });
+
+  it("pluginChannelOf 返回 undefined（插件未配置/未加载）→ 仍走原生", async () => {
+    state.workbuddyCalled = 0;
+    const ctx = makeCtx({});
+    (ctx as unknown as { pluginChannelOf: unknown }).pluginChannelOf = () => undefined;
+    (ctx as unknown as { vault: unknown }).vault = {
+      get: async () => ({
+        provider: "workbuddy",
+        username: "u",
+        secret: "tok",
+        refresh_secret: null,
+        expires_at: null,
+        raw: {},
+      }),
+    };
+    const sync = makeSync(ctx);
+    const snap = await sync.chQuotaFetch("workbuddy", "u");
+    expect(state.workbuddyCalled).toBe(1);
+    expect(snap).toMatchObject({ remaining: 7, limit: 30 });
+  });
+
+  it("宿主没注入 pluginAuth → 即使绑定了也不报错，回落原生", async () => {
+    state.traeCalled = 0;
+    const ctx = makeCtx({ binding: { pluginProvider: "trae-cn", vendor: "trae" } });
+    (ctx as unknown as { vault: unknown }).vault = {
+      get: async () => ({
+        provider: "trae-cn",
+        username: "u",
+        secret: "tok",
+        refresh_secret: null,
+        expires_at: null,
+        raw: {},
+      }),
+    };
+    const sync = makeSync(ctx);
+    // 插件能力缺失 → 原生分支；`trae-cn` 不在 CH_QUOTA_PROVIDERS → null（诚实没读到）。
+    await expect(sync.chQuotaFetch("trae-cn", "u")).resolves.toBeNull();
+  });
+});
+
+describe("④ 原生渠道回归：quota 结果与改动前一致", () => {
+  it("trae / workbuddy 两家的原生探针结果原样返回", async () => {
+    state.traeCalled = 0;
+    state.workbuddyCalled = 0;
+    const ctx = makeCtx({});
+    (ctx as unknown as { vault: unknown }).vault = {
+      get: async (pid: string) => ({
+        provider: pid,
+        username: "u",
+        secret: "tok",
+        refresh_secret: null,
+        expires_at: null,
+        raw: {},
+      }),
+    };
+    const sync = makeSync(ctx);
+    const trae = await sync.chQuotaFetch("trae", "u");
+    const wb = await sync.chQuotaFetch("workbuddy", "u");
+    expect(state.traeCalled).toBe(1);
+    expect(state.workbuddyCalled).toBe(1);
+    expect(trae).toEqual({
+      credentialKey: "trae/u",
+      remaining: 111,
+      limit: 222,
+      expires_at: 1_900_000_000,
+      fetched_at: 1_800_000_000,
+      packs: [],
+      error: null,
+    });
+    expect(wb).toEqual({
+      credentialKey: "workbuddy/u",
+      remaining: 7,
+      limit: 30,
+      expires_at: null,
+      fetched_at: 1_800_000_001,
+      packs: [],
+      error: null,
+    });
+  });
+
+  it("sensenova 走装配层注入的探针（不受插件分支影响）", async () => {
+    let called = 0;
+    const ctx = makeCtx({});
+    (ctx as unknown as { pluginChannelOf: unknown }).pluginChannelOf = () => undefined;
+    const sync = createChannelsSyncDomain(ctx, {
+      chQuotaCache: new QuotaHub(),
+      chQuotaGate: new Map<string, number>(),
+      chQuotaInflight: new Map(),
+      probeSensenovaQuota: async () => {
+        called += 1;
+        return {
+          credentialKey: "sensenova/u",
+          remaining: 5,
+          limit: 10,
+          expires_at: null,
+          fetched_at: 1,
+          packs: [],
+          error: null,
+        };
+      },
+    });
+    const snap = await sync.chQuotaFetch("sensenova", "u");
+    expect(called).toBe(1);
+    expect(snap).toMatchObject({ remaining: 5, limit: 10 });
+  });
+
+  it("不在额度表里的原生渠道仍返回 null（行为不变）", async () => {
+    const sync = makeSync(makeCtx({}));
+    await expect(sync.chQuotaFetch("sensenova", "u")).resolves.toBeNull();
+    await expect(sync.chQuotaFetch("openai", "u")).resolves.toBeNull();
+  });
+});
+
+describe("⑤ 插件渠道签到（auth.checkin）", () => {
+  function checkinCtx(pluginCheckin: NonNullable<PanelContext["pluginAuth"]>["pluginCheckin"]) {
+    const ctx = makeCtx({
+      binding: { pluginProvider: "trae-cn", vendor: "trae" },
+      pluginAuth: pluginAuthWith({ pluginCheckin }),
+    });
+    (ctx as unknown as { registry: unknown }).registry = {
+      getProvider: () => ({ protocol: "plugin", baseUrl: null }),
+      listProviders: () => [],
+      getAccount: () => null,
+      listAccounts: () => [],
+    };
+    (ctx as unknown as { db: unknown }).db = {
+      setting: { get: () => null, set: () => undefined },
+      provider: { get: () => undefined },
+      credential: { get: () => null, list: () => [] },
+    };
+    (ctx as unknown as { vault: unknown }).vault = {
+      get: async () => null,
+      list: async () => [],
+      secret: async () => null,
+    };
+    return createChannelsDomain(ctx, {
+      realModelMap: () => new Map(),
+      modelViewOf: () => undefined,
+      stripMemberFromLogicalModels: () => 0,
+    });
+  }
+
+  it("status：插件说 claimed → 已签 + 积分", async () => {
+    const domain = checkinCtx(async () => ({
+      ok: true,
+      supported: true,
+      outcome: "claimed",
+      credit: 50,
+      streak: 3,
+    }));
+    const st = await domain.methods.checkinStatus("trae-cn");
+    expect(st).toMatchObject({ supported: true, checked_in: true, daily_credit: 50, streak_days: 3 });
+  });
+
+  it("status：插件说 done → 今日已签（不是失败）", async () => {
+    const domain = checkinCtx(async () => ({ ok: true, supported: true, outcome: "done" }));
+    const st = await domain.methods.checkinStatus("trae-cn");
+    expect(st).toMatchObject({ supported: true, checked_in: true, did_checked_in: false });
+  });
+
+  it("status：插件无 checkin 钩子 → supported:false + 明确原因（不冒充能力）", async () => {
+    const domain = checkinCtx(async () => ({ ok: true, supported: false }));
+    const st = await domain.methods.checkinStatus("trae-cn");
+    expect(st.supported).toBe(false);
+    expect(String(st.reason)).toContain("不支持签到");
+  });
+
+  it("status：插件 failed → error 如实带上", async () => {
+    const domain = checkinCtx(async () => ({ ok: true, supported: true, outcome: "failed", message: "网络超时" }));
+    const st = await domain.methods.checkinStatus("trae-cn");
+    expect(st.error).toBe("网络超时");
+    expect(st.checked_in).toBeNull();
+  });
+
+  it("claim：claimed → ok + 已领取；done → ok + already（幂等重跑不是失败）", async () => {
+    const claimed = await checkinCtx(async () => ({
+      ok: true,
+      supported: true,
+      outcome: "claimed",
+      credit: 20,
+    })).methods.checkinClaim("trae-cn", true);
+    expect(claimed.ok).toBe(true);
+    expect(claimed.claimed).toBe(1);
+
+    const already = await checkinCtx(async () => ({ ok: true, supported: true, outcome: "done" }))
+      .methods.checkinClaim("trae-cn", true);
+    expect(already.ok).toBe(true);
+    expect(already.already).toBe(1);
+  });
+
+  it("claim：未签到（failed）→ ok:false（不把失败包装成成功）", async () => {
+    const res = await checkinCtx(async () => ({
+      ok: true,
+      supported: true,
+      outcome: "failed",
+      message: "上游 500",
+    })).methods.checkinClaim("trae-cn", true);
+    expect(res.ok).toBe(false);
+    expect(res.message).toContain("500");
+  });
+
+  it("claim：干跑明确写明「插件侧无干跑，已调用钩子」", async () => {
+    const res = await checkinCtx(async () => ({ ok: true, supported: true, outcome: "done" }))
+      .methods.checkinClaim("trae-cn", false);
+    expect(res.message).toContain("干跑");
+    expect(res.message).toContain("已调用");
+  });
+
+  it("未绑定插件的渠道仍走原来的「不支持签到」短路（protocol=plugin 但没绑定）", async () => {
+    const ctx = makeCtx({});
+    (ctx as unknown as { registry: unknown }).registry = {
+      getProvider: () => ({ protocol: "plugin", baseUrl: null }),
+      listProviders: () => [],
+      getAccount: () => null,
+      listAccounts: () => [],
+    };
+    const domain = createChannelsDomain(ctx, {
+      realModelMap: () => new Map(),
+      modelViewOf: () => undefined,
+      stripMemberFromLogicalModels: () => 0,
+    });
+    const st = await domain.methods.checkinStatus("some-plugin");
+    expect(st.supported).toBe(false);
+    expect(String(st.reason)).toContain("不支持签到");
+  });
+});
