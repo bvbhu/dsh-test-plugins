@@ -3962,7 +3962,7 @@ body {
 .chan-page .dot.bad { background: var(--bad); }
 .chan-page .dot.off { background: var(--dim); }
 
-/* ── 统一账号状态行(Trae / WorkBuddy / Qoder / SenseNova 四处共用) ──────────
+/* ── 统一账号状态行(Trae / WorkBuddy / SenseNova 等处共用) ──────────
    版式由用户 2026-10-30 定案:一个账号一个框(多账号就多个框,不合并),
    框内左「用户名」、右「剩余积分/到期」;   刷新按钮 2026-10-30 第二轮上移到**子标题行右端**(见 ModelsPage.tsx),
    账号带里只剩账号框,所以不再需要 `.acct-band` 的右侧栏。   SenseNova 一个账号要摆两三个池徽章放不下就换行 ——宁可让框变高,
@@ -3997,7 +3997,7 @@ body {
    不套徽章底色;nowrap 保证「重置 + 时间」不会被拆成两行。 */
 .acct-inline { white-space: nowrap; }
 
-/* 模型表的只读列(Qoder 这类未登记行不摆输入框) */
+/* 模型表的只读列(未登记行不摆输入框) */
 .plain-cell { color: var(--text); font-size: 12px; font-variant-numeric: tabular-nums; }
 
 /* 渠道页主按钮(ProviderCard 同款;不改动既有.btn) */

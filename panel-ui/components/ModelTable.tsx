@@ -55,7 +55,7 @@ export interface ModelTableProps {
    *
  * 给「目录即上游、勾选才登记 real_model」的页面用:未勾选的行在库里根本没有
  * 对应记录,摆一个能改的输入框等于骗人 —— 改完没地方存。启用列仍可点。
- * ※ Qoder 页用它:能力值由上游目录自愈(见 healQoderWindows),没有逐字段保存
+ * ※ 部分渠道用它:能力值由上游目录自愈,没有逐字段保存
  *   接口;但**勾选保存走与其它渠道相同的 onEdit / onCommit 实时保存契约**。
  */
   plainColumns?: boolean;
@@ -137,7 +137,7 @@ export function ModelTable({
               <tr key={row.id ?? i} className={cls}>
                 <td>
                   {/* 上游不可用但**已勾选**的行仍要允许取消 —— 否则上游一翻脸,
-                      用户就永远摘不掉它(Qoder 的 available 来自上游 enable)。 */}
+                      用户就永远摘不掉它(available 来自上游 enable)。 */}
                   <input
                     type="checkbox"
                     aria-label={`启用:${row.id}`}

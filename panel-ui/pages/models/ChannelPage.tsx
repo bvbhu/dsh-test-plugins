@@ -1,8 +1,8 @@
 /**
  * 渠道页(Trae / WorkBuddy)—— 1:1 复刻 `ProviderCard.vue` 的数据与交互,
- * 版式按用户 2026-10-30 定案统一(与 Qoder / SenseNova 三处同形):
+ * 版式按用户 2026-10-30 定案统一(与 SenseNova 同形):
  *
- * ⭐ 两段式(卡序固定,与 Qoder / SenseNova 同形):
+ * ⭐ 两段式(卡序固定,与 SenseNova 同形):
  *   ① 账号状态 —— **一个账号一行**(`components/AccountRows.tsx`):
  *      左 = 用户名(只写名字,不写「workbuddy/」这类渠道前缀,已加粗);
  *      右 = 「剩余积分 N」+「最近到期 TIME」。
@@ -59,10 +59,6 @@ export interface ChannelPageProps {
   /** minimax(2026-11-07 渠道合并页):走同一套三段式,但目录是内置名单、
    *  无本机客户端段、凭据走 bridge 导入脚本(见 fetch_minimax_catalog)。
    *
-   * qoder(2026-11-15 用户定案「直接移除独立页面,重写为统一页面」):原本有
-   * 独立的 QoderPage + `qoder.models` 偏好勾选,现在与其它渠道共用本页 ——
-   * 勾选真源统一为 `real_model` 表,目录走 `CH_CATALOG_PROVIDERS` 里的 qoder
-   * 通路,保存走同一条 `setChannelModel` 单行 upsert。
    *
    * astudio(2026-12-12 AStudio 渠道接入):与其它渠道共用同一套三段式,
    * provider 联合类型收紧枚举,不放宽成 string。
@@ -79,7 +75,6 @@ export type ChannelProviderId =
   | "trae"
   | "workbuddy"
   | "minimax"
-  | "qoder"
   | "codearts"
   | "astudio"
   | (string & {});
@@ -89,7 +84,6 @@ const NATIVE_PROVIDERS = new Set<string>([
   "trae",
   "workbuddy",
   "minimax",
-  "qoder",
   "codearts",
   "astudio",
 ]);
@@ -368,7 +362,7 @@ export default function ChannelPage({ provider }: ChannelPageProps): React.JSX.E
   }
 
   /** 实时保存单行 —— 用户 2026-10-31 定案「如果你可以设计成实时保存,则删除所有页面的
-   *  保存按钮(统一)」,四页(Trae / WorkBuddy / Qoder / SenseNova)同一口径。
+   *  保存按钮(统一)」,各渠道同一口径。
    *
    *  ⚠️ 必须用 `setChannelModel`(**单行 upsert**)而不是 `setChannelModels`:
    *  后者是整批替换语义(清单外 = 删行),一次只发一行会把用户没在看的模型全删掉。

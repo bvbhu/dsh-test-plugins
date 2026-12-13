@@ -26,12 +26,6 @@ import { MINIMAX_BASE_CN, MINIMAX_BASE_GLOBAL } from "@as-one/core/src/connector
 import { MINIMAX_LLM_PATH } from "@as-one/core/src/connectors/minimax.js";
 import { anthropicMessagesUrl } from "@as-one/core/src/connectors/anthropic.js";
 import {
-  QODER_DEFAULT_HEADERS,
-  QODER_REGION_CONFIGS,
-  type QoderRegion,
-} from "@as-one/core/src/connectors/qoder-wire.js";
-import { regionOfCreds } from "@as-one/core/src/connectors/qoder.js";
-import {
   CODEARTS_BASE_CN,
   CODEARTS_CHAT_PATH,
   codeartsIdentityHeaders,
@@ -153,56 +147,11 @@ export async function runSensenova(
 }
 
 /**
- * Qoder 专用:走连接器`runWithAccount` 打一次上游(cosy 模板 + 按 body 签名)。
- *
- * 与普通 fetch 的差别比 sensenova 更大:Qoder 的**请求体由连接器自己组**
- * (固定模板 + 每请求签名覆盖 body),所以网关这层只看得到合成的 Response ——
- * 它是一段本地 SSE(已翻译成 OpenAI chunk),`iterUpstreamChunks` 按 openai
- * 口径消费即可。真正的错误在合成流的注释行与 `QoderUpstreamError` 里。
- */
-export async function runQoder(
-  peer: Peer,
-  body: Record<string, unknown>,
-  model: string,
-  signal: AbortSignal,
-): Promise<{ res: Response; runtime: PoolRuntime }> {
-  const connector = peer.connector as unknown as {
-    runWithAccount(
-      url: string,
-      body: Record<string, unknown>,
-      model: string,
-      creds: Record<string, unknown>,
-      signal?: AbortSignal,
-    ): Promise<{ res: Response; runtime: PoolRuntime }>;
-    recordSpendFor(username: string, usage: unknown, ttftMs: number): void;
-  };
-  if (connector === undefined || typeof connector.runWithAccount !== "function") {
-    throw new UpstreamError(UpstreamErrorKind.Auth, "Qoder 连接器未注册(protocol=qoder)", {
-      statusCode: 500,
-    });
-  }
-  /**
-   * 模型键取 `body.model`(= 端点真名),`model` 参数只作兜底。
-   *
-   * Qoder 连接器把这个值**逐字**写进 `model_config.key` 发给上游,上游只认裸
-   * 模型键(`qfmodel`):收到 `qoder/qfmodel`(客户端的直连名)或 `auto`(逻辑
-   * 模型名)一律回 `403 code:112 + pricingUrl` —— 报文长得像「欠费」,实际是
-   * 「没有这个模型」,非常容易被误判成额度用完。
-   *
-   * 网关已经在 `bodyForProtocol` 里把 `body.model` 换成了端点真名,所以这里以
-   * 它为准;调用方传错名字(2026-11-02 实测:两处调用都传了 `req.model`)不会
-   * 再把请求打死。
-   */
-  const key = typeof body["model"] === "string" && body["model"] !== "" ? body["model"] : model;
-  return connector.runWithAccount(peer.url, body, key, peer.creds, signal);
-}
-
-/**
  * CodeArts 出站头：identity 头 + **按 body 现算的签名**（`SDK-HMAC-SHA256`）。
  *
  * 为什么要在这里现算，而不是在 `preparePeer` 的 `decorateRequest` 里：
  * 签名覆盖「`CanonicalURI` + 请求体哈希」，而 `preparePeer` 时 body 还没定稿。
- * 与 qoder 同一套路 —— 连接器不签名，网关在真正发请求前签。
+ * 连接器不签名，网关在真正发请求前签。
  *
  * ⚠️ identity 头**不参与签名**（只签 `host` + `x-sdk-date` [+ `x-security-token`]）：
  * `Agent-Type` / `X-Language` 进 SignedHeaders 会 `401 APIG.0301`。
@@ -297,13 +246,6 @@ export async function preparePeer(
     const fallback = mmRegion === "global" ? MINIMAX_BASE_GLOBAL : MINIMAX_BASE_CN;
     const base = (baseUrl || fallback).replace(/\/+$/, "");
     url = `${base}${MINIMAX_LLM_PATH}`;
-  } else if (protocol === "qoder") {
-    // Qoder:base_url 可被用户覆盖(自建反代),缺省取区域 cosy 网关;
-    // 路径固定是 chatPath(base_url 只写到 host)。
-    const qRegion: QoderRegion = regionOfCreds(creds, "qoder");
-    const cfg = QODER_REGION_CONFIGS[qRegion];
-    const base = (baseUrl || cfg.gateway).replace(/\/+$/, "");
-    url = `${base}${cfg.chatPath}`;
   } else if (protocol === "anthropic") {
     // 自建 Anthropic Messages 渠道:base 写到 `/v1` 或只写 host,两种都收。
     //
@@ -360,12 +302,6 @@ export async function preparePeer(
     }
   }
 
-  if (protocol === "qoder") {
-    // ⚠️ 不能走 getToken:Qoder 的 getToken 会真打一次上游拉目录(浪费额度 +
-    // 多一次网络往返),而真正的签名头由连接器在 runWithAccount 里按 body 生成。
-    headers = { ...QODER_DEFAULT_HEADERS };
-    return { url, headers, connector: connectorRef, creds };
-  }
   if (protocol === "codearts") {
     // ⚠️ 同理:CodeArts 的签名覆盖 URL + body 哈希,只有 body 定稿后才知道签谁。
     // 这里**只回空头**(避免错误地发一个没有 Authorization 的请求造成 401 噪音);

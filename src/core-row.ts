@@ -47,7 +47,7 @@ function resolveDirs(): { dataDir: string; dbPath: string; logDir: string } {
  * 2. **没有有效数据时** —— 每个请求调度前用 {@link evaluateQuotaFreshness}
  *    判一次（只读内存，廉价），无效才再刷，受节流约束。
  *
- * 为什么要借面板的 `syncAllQuota`：额度探针（trae/workbuddy/minimax/qoder）
+ * 为什么要借面板的 `syncAllQuota`：额度探针（trae/workbuddy/minimax）
  * 全部活在 `@as-one/panel` 里，`src/` 不该反过来实现一遍 —— 那必然和面板分叉。
  * 面板宿主已经建好（`createPanelHost` 在 `setupAsOne` 之后），这里只是拿它的
  * 方法当刷新器。
@@ -63,7 +63,7 @@ function createQuotaWarmup(
     if (panel === null) {
       // 与 `buildPanelRoutes` 内部用的是**同一个** runtime，但各自建一份 host
       // 会让 chQuotaCache（模块级）被两个实例共享 —— 那没问题（缓存本来就是
-      // 模块级单例）；两份 host 的 `qoderQuotaRefresh` 闭包各自引用同一 runtime，
+      // 模块级单例）；两份 host 的额度刷新闭包各自引用同一 runtime，
       // 覆盖面一致（`CH_QUOTA_PROVIDERS` 是模块级常量，含 codearts）。
       const { createPanelHost } = await import("./panel-host.js");
       panel = createPanelHost(runtime, {}).panel as unknown as {
@@ -178,7 +178,7 @@ export function apply(ctx: Context): void {
       runtime.attachQuotaGate(warmup);
 
       // 用户 m08547 指向的 issue #3 原因 C：DSH 客户端模型选择器只在收到
-      // `llm/models-updated` / `llm/adapters-updated` 时重拉缓存。面板 Qoder 勾选
+      // `llm/models-updated` / `llm/adapters-updated` 时重拉缓存。面板模型勾选
       // 写库后要发一次事件，否则新端点要等无关刷新才出现在全局选择器里。
       // 挂在 runtime 上而不是让 panel-host 直接 import 宿主 ctx：核心行才有宿主
       // ctx，面板宿主只依赖 runtime。provider 用 AS_ONE_PROVIDER 的字面量同值

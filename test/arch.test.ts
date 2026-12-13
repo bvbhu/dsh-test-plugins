@@ -32,7 +32,6 @@ const ROWS = [
   "channel-workbuddy-row.ts",
   "channel-sensenova-row.ts",
   "channel-minimax-row.ts",
-  "channel-qoder-row.ts",
   "channel-codearts-row.ts",
   "channel-astudio-row.ts",
 ] as const;

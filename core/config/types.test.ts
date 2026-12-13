@@ -91,7 +91,7 @@ describe("normalizeExpiresSeconds", () => {
 
 describe("常量导出", () => {
   it("协议集合与缺省", () => {
-    // 第五个协议是 As One 自己加的(qoder 走 cosy 协议,不是 OpenAI 兼容上游);
+    // 协议枚举登记上游请求族(每种协议有自己的请求体/签名);
     // 第六个 minimax 目前只承载签到 + 额度,聊天转发尚未接入;
     // 第七个 codearts 是华为云码道(B 族 SDK-HMAC-SHA256 签名网关)。
     // 第八个 plugin 是 magpie / OpenCode 插件桥(用户 m02230 定案「都做」)。
@@ -104,7 +104,6 @@ describe("常量导出", () => {
       "workbuddy",
       "trae",
       "sensenova",
-      "qoder",
       "minimax",
       "codearts",
       "astudio",

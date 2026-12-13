@@ -12,7 +12,7 @@ export const DEFAULT_GATEWAY_PORT = 4000;
 
 // magpie / OpenCode 插件桥也作为 provider 协议登记（用户 m02230 定案「都做」）：
 // 只是多一种请求站口，模型/凭据/调度仍按 endpoint 管理。
-export const KNOWN_PROTOCOLS = ["openai", "anthropic", "workbuddy", "trae", "sensenova", "qoder", "minimax", "codearts", "astudio", "plugin"] as const;
+export const KNOWN_PROTOCOLS = ["openai", "anthropic", "workbuddy", "trae", "sensenova", "minimax", "codearts", "astudio", "plugin"] as const;
 
 /**
  * 请求日志记录档位 —— 逐字对齐既有中文说明。
@@ -37,9 +37,6 @@ export const KIND_BY_PROTOCOL: Record<string, "channel" | "endpoint"> = {
   workbuddy: "channel",
   trae: "channel",
   sensenova: "channel",
-  // Qoder 是 PAT 账号池(一个 PAT 一条凭据、还要做每日签到与额度读数),
-  // 归 "channel" 而不是 "endpoint"。
-  qoder: "channel",
   // MiniMax 有签到/额度/内置模型目录,同样是渠道;2026-11-08 接通聊天转发后
   // 仍是渠道 → 只是多了一条 `/mavis/api/v1/llm/v1/messages` 的站站路径。
   minimax: "channel",
@@ -90,7 +87,7 @@ export const CH_QUOTA_PROVIDERS = new Set(["trae", "workbuddy", "minimax", "code
  * 实测 200 / 12 个模型)。以前它不在这个集合里,`runCatalogSegment` 直接判
  * 「该渠道没有 upstream_catalog 的能力声明」返回,渠道页一直挂红条。
  */
-export const CH_CATALOG_PROVIDERS = new Set(["trae", "workbuddy", "sensenova", "minimax", "qoder", "codearts", "astudio"]);
+export const CH_CATALOG_PROVIDERS = new Set(["trae", "workbuddy", "sensenova", "minimax", "codearts", "astudio"]);
 
 /**
  * 策略机器键 → 显示名 —— 逐字对齐既有的 `_STRATEGY_LABELS`。
@@ -789,9 +786,6 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
       { value: "notify-intervention", label: "干预通知" },
     ],
   },
-  // Qoder 手动到期（用户 m05365 定案）：不再新增 Qoder 专用设置项 —— 直接复用
-  // 现有「调度优先级」P2 档（`scheduler.rules_p2`）里 provider=qoder 规则的到期日。
-  // 读取见 panel/qoder.ts 的 manualExpiryFromTierRules。
   //
   // ── Markdown 长图字体路径（用户 2026-12-06 m25767 定案：「字体放数据目录，
   // 然后字体路径也做设置项，c2落地」）────────────────────────────────

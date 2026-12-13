@@ -34,7 +34,7 @@ export function normalizeUsageInts(usage: Record<string, unknown> | null | undef
   const prompt = toIntOrZero(usage?.prompt_tokens);
   const completion = toIntOrZero(usage?.completion_tokens);
   /**
-   * `total_tokens` 上游可以不给(qoder 的 `response_meta.usage` 就只报
+   * `total_tokens` 上游可以不给(有的上游（`response_meta.usage`）只报
    * prompt/completion 两项),缺省时按 OpenAI 口径补成两者之和。
    *
    * 之前这里直接 `toIntOrZero(→ 0)`,于是非流式聚合出来的

@@ -294,10 +294,10 @@ describe("setupAsOne", () => {
     const dbPath = join(dir, "as-one.db");
 
     // stub 不是六个渠道之一(不受开关管辖,恒启用)→ 用它当「非渠道 provider」
-    // 的对照;qoder 是渠道(有 channel-qoder 行,受 live 开关管辖)。
+    // 的对照;astudio 是渠道(有 channel-astudio 行,受 live 开关管辖)。
     const seed = openDatabase(dbPath);
     for (const [id, base] of [
-      ["qoder", "http://127.0.0.1:9"],
+      ["astudio", "http://127.0.0.1:9"],
       ["stub", "http://127.0.0.1:9"],
     ] as const) {
       seed.provider.insert({ id, base_url: base, protocol: "openai", env_prefix: null });
@@ -325,27 +325,27 @@ describe("setupAsOne", () => {
     const rt = await setupAsOne({ dbPath, env: {} });
 
     // 初始:两个渠道的目录都在注册表(setup 时行未装载?—— setupAsOne 不登记
-    // live 源,渠道行由 DSH 装载时才 setChannelLive;这里先手动登记 qoder 开启)。
-    rt.setChannelLive("qoder", () => true);
-    expect(rt.registry.getRealModel("qoder", "m-qoder")).toBeDefined();
+    // live 源,渠道行由 DSH 装载时才 setChannelLive;这里先手动登记 astudio 开启)。
+    rt.setChannelLive("astudio", () => true);
+    expect(rt.registry.getRealModel("astudio", "m-astudio")).toBeDefined();
     expect(rt.registry.getRealModel("stub", "m-stub")).toBeDefined();
 
     // ① 渠道关闭(行卸载 → setChannelLive(undefined)):registry 重投影摘掉
-    //    qoder 的 real_model;DB 行**保留**(屏蔽不是删库)。
-    rt.setChannelLive("qoder", undefined);
-    expect(rt.registry.getRealModel("qoder", "m-qoder")).toBeNull();
-    expect(rt.db.realModel.listByProvider("qoder")).toHaveLength(1);
+    //    astudio 的 real_model;DB 行**保留**(屏蔽不是删库)。
+    rt.setChannelLive("astudio", undefined);
+    expect(rt.registry.getRealModel("astudio", "m-astudio")).toBeNull();
+    expect(rt.db.realModel.listByProvider("astudio")).toHaveLength(1);
     // 非渠道 provider 的模型不受影响(白名单外一律不动)。
     expect(rt.registry.getRealModel("stub", "m-stub")).toBeDefined();
 
     // ② 重开:setChannelLive 恢复 → registry 重投影 → 模型立刻回来(免重启)。
-    rt.setChannelLive("qoder", () => true);
-    expect(rt.registry.getRealModel("qoder", "m-qoder")).toBeDefined();
+    rt.setChannelLive("astudio", () => true);
+    expect(rt.registry.getRealModel("astudio", "m-astudio")).toBeDefined();
 
     // ③ 再关:可逆、无残留。
-    rt.setChannelLive("qoder", undefined);
-    expect(rt.registry.getRealModel("qoder", "m-qoder")).toBeNull();
-    expect(rt.db.realModel.listByProvider("qoder")).toHaveLength(1);
+    rt.setChannelLive("astudio", undefined);
+    expect(rt.registry.getRealModel("astudio", "m-astudio")).toBeNull();
+    expect(rt.db.realModel.listByProvider("astudio")).toHaveLength(1);
 
     rt.dispose();
   });

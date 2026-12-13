@@ -20,7 +20,7 @@
  *
  * | 协议 | 关闭取值 | 依据(2026-11-08) |
  * |---|---|---|
- * | `openai` 兼容 / `sensenova` / `workbuddy` / `qoder` | `none` | OpenAI 口径;实测 low~max 之外 `none` 也被接受 |
+ * | `openai` 兼容 / `sensenova` / `workbuddy` | `none` | OpenAI 口径;实测 low~max 之外 `none` 也被接受 |
  * | `minimax` | **不发** | Anthropic Messages 自适应思考:`thinking:{type:"disabled"}` 与 `effort:"none"` 均被 400 拒(`requires adaptive thinking`),关不掉 |
  * | `trae` | `none`(实际不会走到) | 目录 `reasoning_effort_config.options` = light/high/extra_high,无关闭档 → 目录侧 `allows_off=false`,钳制阶段已退到最低档 |
  *

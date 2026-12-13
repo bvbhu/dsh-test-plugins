@@ -47,7 +47,6 @@ import { number_of } from "./quota.js";
 // re-export 不会把名字带进本模块作用域,所以本地还要再 import 一份。
 import { reasoning_allows_off_of, reasoning_efforts_of, reasoning_field_of } from "../gateway/model-catalog.js";
 import { MINIMAX_MODELS } from "../connectors/minimax-models.js";
-import { QoderClient } from "../connectors/qoder.js";
 import {
   CODEARTS_BASE_CN,
   CODEARTS_MODELS_PATH,
@@ -193,7 +192,7 @@ function is_list(value: unknown): unknown[] {
 }
 
 /** 有上游目录通路的渠道。其余渠道的清单来自 real_model(登记),无可拉目录。 */
-export const CATALOG_PROVIDERS = ["trae", "workbuddy", "sensenova", "minimax", "qoder", "codearts", "astudio"] as const;
+export const CATALOG_PROVIDERS = ["trae", "workbuddy", "sensenova", "minimax", "codearts", "astudio"] as const;
 
 /** 目录请求超时。比额度采集**更紧**:目录只影响页面展示,不值得让「刷新」等 15 秒。 */
 export const CATALOG_TIMEOUT_MS = 8_000;
@@ -967,84 +966,6 @@ export function fetch_minimax_catalog(
 // 分流
 // ---------------------------------------------------------------------------
 
-/** qoder 目录行 → 目录行(纯函数,便于单测;真正的网络在 {@link fetch_qoder_catalog})。 */
-export function qoder_entry_of(m: {
-  key: string;
-  displayName: string;
-  enable: boolean;
-  isVl: boolean;
-  maxInputTokens?: number | undefined;
-  maxContextTokens?: number | undefined;
-  maxOutputTokens?: number | undefined;
-  /** QoderClient 已从上游 `price_factor` 解析好的积分倍率(0 = 免费,是真值)。 */
-  priceFactor?: number | undefined;
-  /** 上游 `is_free` 标记(「限时免费」等活动):true 即 0 倍,优先于 price_factor。 */
-  isFree?: boolean | undefined;
-  raw?: Record<string, unknown> | undefined;
-}): CatalogEntry {
-  const tc = record(m.raw?.["thinking_config"]);
-  const enabled = record(tc["enabled"]);
-  const effortKeys = Object.keys(record(enabled["efforts"]));
-  const efforts =
-    effortKeys.length > 0
-      ? (reasoning_efforts_of({ supported_efforts: effortKeys }) ?? [])
-      : // 有思考能力但没有档位键(或压根不思考)→ 明说「没有可选档位」
-        [];
-  return {
-    id: m.key,
-    name: m.displayName,
-    vision: m.isVl,
-    context_window: m.maxContextTokens ?? m.maxInputTokens ?? null,
-    max_output: m.maxOutputTokens ?? null,
-    // 2026-11-15 渠道页统一的回归:原独立 QoderPage 直接读 QoderCatalogRow.priceFactor
-    // 摆「倍率」列,迁到 ChannelPage 后这一列读的是 CatalogEntry.rate —— 这里原先
-    // 硬编码 null,于是 qoder 全表显示「—」。上游字段 `price_factor` 的 0 表示
-    // **免费**(不是缺失),所以 allowZero=true;优先连接器已解析的值,只给 raw 的
-    // 调用方(老测试 / 直接构造)从 raw 兜底。
-    // 2026-11-29 用户 m04241:上游 `is_free`(「限时免费」活动标记)优先 —— 活动期
-    // price_factor 可能仍报原价,is_free=true 才是 0 倍真信号,否则免费模型不显示。
-    rate: m.isFree === true ? 0 : rate_of(m.priceFactor ?? m.raw?.["price_factor"], true),
-    origin: "remote",
-    callable: m.enable,
-    reasoning_efforts: efforts,
-    // 目录里有 `disabled` 才算能关;否则「能思考但关不掉」。
-    reasoning_allows_off: tc["disabled"] === undefined ? (efforts.length > 0 ? false : null) : true,
-  };
-}
-
-/**
- * qoder 上游目录(`/algo/api/v2/model/list`,连接器负责换会话 + 签名)。
- *
- * 上游每行带 **`thinking_config`**(2026-11-08 实测 12 个模型):
- *
- * ```json
- * {"disabled":{},
- *  "enabled":{"efforts":{"xhigh":{},"low":{},"medium":{"is_default":true}},
- *             "is_default":true}}
- * ```
- *
- * - `enabled.efforts` 的**键**就是档位名(值只是 `{is_default}` 标记);
- * - 有 `disabled` 才是「能关」;`gmodel`/`kmodel` 这类没有 `disabled` 的只能思考;
- * - 没有 `thinking_config`(如 `auto` / `fast`)但 `is_reasoning=true`:恒定思考,
- *   没有档位可选 → `[]`。
- */
-export async function fetch_qoder_catalog(
-  account: CatalogAccountInput,
-  opts: { baseUrl?: string; fetchFn?: typeof fetch; timeoutMs?: number } = {},
-): Promise<CatalogResult> {
-  const client = new QoderClient("qoder", opts.fetchFn === undefined ? {} : { fetch: opts.fetchFn });
-  const models = await client.fetchModels(
-    account.token,
-    AbortSignal.timeout(opts.timeoutMs ?? CATALOG_TIMEOUT_MS),
-  );
-  return {
-    provider: "qoder",
-    entries: models.map((m) => qoder_entry_of(m)),
-    source: "api",
-    fetched_at: Math.floor(Date.now() / 1000),
-    warnings: [],
-  };
-}
 
 // ---------------------------------------------------------------------------
 // codearts（B 族 AK/SK 签名网关）
@@ -1307,7 +1228,6 @@ export async function fetch_catalog(
   if (provider === "trae") return fetch_trae_catalog(account, opts);
   if (provider === "workbuddy") return fetch_workbuddy_catalog(account, opts);
   if (provider === "sensenova") return fetch_sensenova_catalog(account, opts);
-  if (provider === "qoder") return fetch_qoder_catalog(account, opts);
   // codearts B 族(AK/SK 签名网关):/v1/model/builtin + Agent-Type: PromptCenter。
   if (provider === "codearts") return fetch_codearts_catalog(account, opts);
   // astudio 模型网关目录：Bearer modelBearerToken + 风控头。

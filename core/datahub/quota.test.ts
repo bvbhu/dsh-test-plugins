@@ -29,7 +29,7 @@ describe("quotaRollupOf", () => {
   });
 
   it("全是 null 时 remaining/expires_at 保持 null（不谎报 0）", () => {
-    const r = quotaRollupOf([snap({ credentialKey: "qoder/a" })]).get("qoder")!;
+    const r = quotaRollupOf([snap({ credentialKey: "astudio/a" })]).get("astudio")!;
     expect(r.remaining).toBeNull();
     expect(r.expires_at).toBeNull();
   });

@@ -49,13 +49,6 @@ import type {
   MetricsSnapshot,
   ModelProvider,
   ProviderPage,
-  QoderAccountRow,
-  QoderCampaignView,
-  QoderCatalogRow,
-  QoderCheckinView,
-  QoderCreditsView,
-  QoderErrorView,
-  QoderStatus,
   QuotaRead,
   RequestLogContentMode,
   RequestLogStatus,
@@ -102,13 +95,6 @@ export type {
   MetricsSnapshot,
   ModelProvider,
   ProviderPage,
-  QoderAccountRow,
-  QoderCampaignView,
-  QoderCatalogRow,
-  QoderCheckinView,
-  QoderCreditsView,
-  QoderErrorView,
-  QoderStatus,
   QuotaRead,
   RequestLogContentMode,
   RequestLogStatus,
@@ -653,51 +639,6 @@ export function createPanelApi(): PanelRendererApi {
     },
     async sensenovaRemoveAccount(account: string) {
       return call<ApiResult>("sensenovaRemoveAccount", account);
-    },
-    // Qoder(cosy 协议;qoder 国内 / qoder-global 国际)。region 用字符串透传,
-    // 主进程按区域分派;未知区域由面板域自己拒绝并给文案。
-    async getQoderAccounts() {
-      return call<{ accounts: QoderAccountRow[]; count: number }>("getQoderAccounts");
-    },
-    async getQoderStatus() {
-      return call<QoderStatus>("getQoderStatus");
-    },
-    async getQoderModels(region?: string) {
-      return call<QoderCatalogRow[]>("getQoderModels", region);
-    },
-    async qoderRefreshCatalog(region?: string) {
-      return call<ApiResult>("qoderRefreshCatalog", region);
-    },
-    async qoderSetModelEnabled(region: string, key: string, enabled: boolean) {
-      return call<ApiResult>("qoderSetModelEnabled", region, key, enabled);
-    },
-    async qoderCredits(region: string, account?: string) {
-      return call<QoderCreditsView[]>("qoderCredits", region, account);
-    },
-    async qoderCheckin(region: string, account?: string) {
-      return call<QoderCheckinView[]>("qoderCheckin", region, account);
-    },
-    async qoderCampaigns(region: string, account?: string) {
-      return call<{ campaigns: QoderCampaignView[]; error: string | null }>(
-        "qoderCampaigns",
-        region,
-        account,
-      );
-    },
-    async qoderAddAccount(region: string, name: string, pat: string) {
-      return call<ApiResult>("qoderAddAccount", region, name, pat);
-    },
-    async qoderRemoveAccount(region: string, name: string) {
-      return call<ApiResult>("qoderRemoveAccount", region, name);
-    },
-    async qoderSetAccountEnabled(region: string, name: string, enabled: boolean) {
-      return call<ApiResult>("qoderSetAccountEnabled", region, name, enabled);
-    },
-    async qoderProbeChat(region: string, name?: string) {
-      return call<ApiResult>("qoderProbeChat", region, name);
-    },
-    async qoderRecentErrors() {
-      return call<{ errors: QoderErrorView[] }>("qoderRecentErrors");
     },
     // 数据目录
     async getDataDir() {

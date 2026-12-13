@@ -57,7 +57,7 @@ describe("defineChannelRow(渠道子组件行工厂)", () => {
     const setChannelLive = vi.fn();
     const dbSet = vi.fn();
     const fake = fakeCtx({ setChannelLive, dbSet });
-    const row = defineChannelRow("qoder", "Qoder");
+    const row = defineChannelRow("astudio", "AStudio");
     const config = {
       enabled: { get: () => flag },
     } as unknown as ChannelRowConfig;
@@ -65,14 +65,14 @@ describe("defineChannelRow(渠道子组件行工厂)", () => {
     row.apply(fake.ctx, config);
 
     // ① live 服务(服务名与 CHANNEL_ROWS 同源约定)
-    const service = fake.provided.get("asOneChannelQoder") as AsOneChannelService;
-    expect(service.provider).toBe("qoder");
-    expect(service.label).toBe("Qoder");
+    const service = fake.provided.get("asOneChannelAstudio") as AsOneChannelService;
+    expect(service.provider).toBe("astudio");
+    expect(service.label).toBe("AStudio");
     expect(service.enabled).toBe(true);
 
     // ② 登记给 core runtime(行 → core 单向)
     expect(setChannelLive).toHaveBeenCalledTimes(1);
-    expect(setChannelLive.mock.calls[0]?.[0]).toBe("qoder");
+    expect(setChannelLive.mock.calls[0]?.[0]).toBe("astudio");
     expect(setChannelLive.mock.calls[0]?.[1]).toBe(service);
 
     // ③ 镜像一次都没写(旧实现 apply 时先写一次、之后每秒漂移写一次)
@@ -107,7 +107,7 @@ describe("defineChannelRow(渠道子组件行工厂)", () => {
   });
 
   it("渠道行名与 patch 行一致(改名会静默丢掉开关)", () => {
-    for (const provider of ["trae", "workbuddy", "sensenova", "minimax", "qoder", "codearts", "astudio"]) {
+    for (const provider of ["trae", "workbuddy", "sensenova", "minimax", "codearts", "astudio"]) {
       expect(defineChannelRow(provider, provider).name).toBe(`@bvbhu/as-one/channel-${provider}`);
     }
   });

@@ -14,7 +14,7 @@
  * | deepseek-official | deepseek-account | **改写**(同一把官方 key,统一取 DSH 侧的名字) |
  * | stepfun | stepfun | 保持(step-5-preview) |
  * | clawbrain | clawbrain | 保持(clawbrain-pro) |
- * | sensenova / trae / qoder / minimax / maas / opencsg / openrouter / hyperai | 自己 | 保持 |
+ * | sensenova / trae / minimax / maas / opencsg / openrouter / hyperai | 自己 | 保持 |
  *
  * 依据(workbuddy_yn → hyperai):2026-10-29 ~ 10-31 共 23 次请求,只跑
  * `deepseek-v4.1-flash`;上游同为 ai.hyperai.icu;时间上 hyperai 的最后一次用量是
@@ -57,7 +57,6 @@ const KEEP = [
   "clawbrain",
   "sensenova",
   "trae",
-  "qoder",
   "minimax",
   "maas",
   "opencsg",

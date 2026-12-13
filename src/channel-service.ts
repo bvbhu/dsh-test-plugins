@@ -17,7 +17,7 @@
 
 /** 单个渠道的总开关服务(每个渠道各一个,名见 {@link channelServiceName})。 */
 export interface AsOneChannelService {
-  /** provider 主键(trae / workbuddy / sensenova / minimax / qoder / codearts / astudio)。 */
+  /** provider 主键(trae / workbuddy / sensenova / minimax / codearts / astudio)。 */
   readonly provider: string;
   /** 展示名(设置页与日志用)。 */
   readonly label: string;
@@ -39,7 +39,6 @@ export const CHANNEL_ROWS: ReadonlyArray<{
   { provider: "workbuddy", label: "WorkBuddy", serviceName: "asOneChannelWorkbuddy" },
   { provider: "sensenova", label: "SenseNova", serviceName: "asOneChannelSensenova" },
   { provider: "minimax", label: "MiniMax", serviceName: "asOneChannelMinimax" },
-  { provider: "qoder", label: "Qoder", serviceName: "asOneChannelQoder" },
   { provider: "codearts", label: "CodeArts", serviceName: "asOneChannelCodearts" },
   { provider: "astudio", label: "AStudio", serviceName: "asOneChannelAstudio" },
 ];

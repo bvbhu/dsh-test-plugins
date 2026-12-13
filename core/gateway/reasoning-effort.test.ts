@@ -148,7 +148,7 @@ describe("resolveReasoningEffort:最近档位钳制(比较用 rank,发原文)", 
 });
 
 describe("统一映射:表里存上游拼写,出口就是那行原文(不再有按协议的翻译表)", () => {
-  it("workbuddy / qoder 表 {low,medium,high,xhigh}:max → xhigh", () => {
+  it("workbuddy 表 {low,medium,high,xhigh}:max → xhigh", () => {
     const table = ["low", "medium", "high", "xhigh"];
     expect(resolveReasoningEffort("max", table).value).toBe("xhigh");
     expect(resolveReasoningEffort("high", table).value).toBe("high");

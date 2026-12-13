@@ -3,7 +3,7 @@
  *
  * ## 为什么在这个槽位
  *
- * 用户 2026-11-01 定案:位置**严格对齐 dsh-connect 系列**(qoder / trae / workbuddy
+ * 用户 2026-11-01 定案:位置**严格对齐 dsh-connect 系列**(trae / workbuddy 等
  * 把积分读数放在 `conversation.input.left`)—— 就是输入框卡片里那一行工具条,
  * 不是输入框上方、也不是面板里。选的正是同一个槽位:它是 **list 型**、
  * 会话作用域,多插件可以并排各占一格,不存在 `single` 槽位的互相顶替问题

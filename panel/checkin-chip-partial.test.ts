@@ -78,7 +78,7 @@ describe("全部签到的摘要", () => {
   });
 
   it("有失败 → 点名失败渠道", () => {
-    expect(summarize(2, ["Qoder"], true)).toBe("签到完成 2 个渠道;失败:Qoder");
+    expect(summarize(2, ["AStudio"], true)).toBe("签到完成 2 个渠道;失败:AStudio");
   });
 
   it("一个渠道都没跑(全无凭据)→ 说清楚,不摆空摘要", () => {

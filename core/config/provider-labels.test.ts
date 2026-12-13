@@ -14,7 +14,7 @@ import {
 
 describe("providerDisplayName", () => {
   it("已知渠道返回人话名", () => {
-    expect(providerDisplayName("qoder")).toBe("Qoder");
+    expect(providerDisplayName("astudio")).toBe("AStudio");
     expect(providerDisplayName("trae")).toBe("Trae");
     expect(providerDisplayName("workbuddy")).toBe("WorkBuddy");
     expect(providerDisplayName("minimax")).toBe("MiniMax");

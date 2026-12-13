@@ -1052,13 +1052,13 @@ describe("Scheduler.策略选择", () => {
   });
 
   it("无到期概念的渠道:due-first 不抖成随机,按链序稳定排列(全部到期未知)", () => {
-    // sensenova / qoder / openai 兼容 / minimax 的额度没有「到期日」概念,
+    // sensenova / astudio / openai 兼容 / minimax 的额度没有「到期日」概念,
     // expiry 恒 null。due-first 下它们全落 T3 的「未知」段 —— 必须保持**链序**,
     // 不能每次重算都换顺序(那等于退化成 random,还会破坏 prompt cache 亲和)。
     const repo = new InMemoryRepo();
     const members: Array<[string, string]> = [
       ["sensenova", "deepseek-v4-flash"],
-      ["qoder", "qwen3-coder"],
+      ["astudio", "qwen3-coder"],
       ["openai", "gpt-5"],
       ["minimax", "minimax-m2"],
     ];

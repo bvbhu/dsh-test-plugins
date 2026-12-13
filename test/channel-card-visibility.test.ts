@@ -1,5 +1,5 @@
 /**
- * 渠道页可见性判据(纯函数)的单测 —— 2026-12-06 用户定案「qoder 关闭后渠道页仍显示」。
+ * 渠道页可见性判据(纯函数)的单测 —— 2026-12-06 用户定案「渠道关闭后渠道页仍显示」。
  *
  * panel-ui 没有前端渲染测基建(无 jsdom / React 测试),所以把这条判据抽成纯函数
  * (panel-ui/pages/models/channel-card-visibility.ts)再就地单测:静态读源码钉不住
@@ -17,7 +17,7 @@ describe("isChannelCardVisible(渠道页卡片可见性)", () => {
   });
 
   it("渠道被关(子组件行没装载 → enabled:false) → 即使有凭据也不显示", () => {
-    // 这就是 qoder 的 bug:账号是真有的,但用户把 channel-qoder 子组件关了。
+    // 这就是当年的 bug:账号是真有的,但用户把对应渠道子组件关了。
     expect(isChannelCardVisible({ enabled: false, accounts })).toBe(false);
   });
 

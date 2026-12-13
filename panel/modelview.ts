@@ -106,7 +106,7 @@ export function serializeReasoningEfforts(
  * - `registry.listRealModels()` 已由 `maskedSnapshot()` 摘掉关闭渠道的行(✅);
  * - `db.realModel.list()` 无条件把**全部**行覆盖回来(❌)。
  *
- * 于是 qoder 子组件关掉后,注册表摘了、db 又加回来,`getDeployments` /
+ * 于是渠道子组件关掉后,注册表摘了、db 又加回来,`getDeployments` /
  * 逻辑模型档位 / `/v1/models` 全都还看得见它,`live` 也照算 `true`
  * (端点由 `registry.listAccounts()` 推导,而账号本就不受渠道屏蔽)。
  *

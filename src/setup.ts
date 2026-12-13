@@ -138,12 +138,12 @@ export interface AsOneRuntime {
    * 开关就是子组件本身 —— 子组件行 apply 过且其 `enabled` 为真 = 渠道开;
    * 行被关/卸载 = 该渠道关闭。**不再**有 `setting` 表 `channel.enabled.<provider>`
    * 这份镜像(旧的第二真源会让已关闭的渠道因为镜像里还是 `1` 而「复活」,
-   * 例如 qoder 关了渠道页还在)。
+   * 例如渠道关了渠道页还在)。
    *
    * 2026-12-07 修正:「受开关管辖」不再硬编码六个渠道 —— 只有**真正装过渠道行**
    * 的 provider 才进 governed 集合(持久化在 setting 表 `channel.governed`,
    * apply 时写入、卸载时保留),从未装过行的 provider(codearts / minimax /
-   * sensenova / trae / workbuddy 在只装了 qoder 行的 profile 里)恒启用。
+   * sensenova / trae / workbuddy 在只装了别的渠道行的 profile 里)恒启用。
    * 此前硬编码白名单正是「As One 没有这个模型:codearts/…」故障的根因。
    */
   isChannelEnabled(provider: string): boolean;
@@ -469,7 +469,7 @@ class LiveAccountOverlay extends Map<string, boolean> {
   /**
    * 删掉一个覆盖 = 回到「跟随 registry 默认值」。
    *
-   * 覆盖掉 `Map.delete` 是为了**连库一起删**:qoder 删账号走的是
+   * 覆盖掉 `Map.delete` 是为了**连库一起删**:删账号走的是
    * `accountOverlay.delete()`,只删内存的话重启后那条覆盖还躺着(指向一个
    * 不存在的账号),属于同一类「内存与库不同步」的老毛病。
    */
@@ -496,8 +496,8 @@ class LiveAccountOverlay extends Map<string, boolean> {
  * 库里的旧行**保留但不读**(不做迁移删除:删数据是单向操作,而它们现在已经
  * 无任何读取方,留着只是历史痕迹;哪天要清理可以直接 `delete from setting
  * where k like 'channel.enabled.%'`)。旧实现的坑记在这里,免得日后有人又把它
- * 「救回来」:行被用户关掉(qoder 就是这样)后镜像仍写着 `1`,回退分支就把已关
- * 渠道「复活」成启用 —— 渠道页于是照旧显示 Qoder 一行。
+ * 「救回来」:行被用户关掉后镜像仍写着 `1`,回退分支就把已关
+ * 渠道「复活」成启用 —— 渠道页于是照旧显示该渠道一行。
  */
 
 function settingOf(db: AsOneDatabase, key: string): string | null {
@@ -581,7 +581,7 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
   //     `setChannelLive` 把它的 getter 登记进来(行 → core 单向,R1 规则允许);
   //     行没装载(用户关掉该子组件 / 没装上)= 该渠道关闭。**没有 db 镜像**:
   //     旧实现每秒把 live 值写进 `setting.channel.enabled.*`,行关了镜像仍在,
-  //     回退分支就把已关渠道「复活」(qoder 就是这样一直在渠道页显示)。
+  //     回退分支就把已关渠道「复活」(一直有渠道在渠道页显示)。
   /**
    * live 源登记口:渠道行(子组件)apply 时注册。两种形状都收 ——
    * - `() => boolean` 函数(测试/其它调用方);
@@ -635,7 +635,7 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
    * 受子组件开关管辖的渠道集合(2026-12-07 修正定案,修「As One 没有这个模型」故障)。
    *
    * 故障因果:此前把六个渠道**硬编码**成白名单(channelGoverned = CHANNEL_ROWS),
-   * 但当前 desktop profile 的 cordis.patch.yml **只装了 as-one-channel-qoder
+   * 但当前 desktop profile 的 cordis.patch.yml **只装了 as-one-channel-trae
    * 一行** —— codearts / minimax / sensenova / trae / workbuddy 五个渠道根本
    * 没有子组件行,被判「行缺席 = 关闭」→ 模型从内存注册表被摘 → 请求报
    * 「As One 没有这个模型:codearts/deepseek-v4.1-flash-1017」(DB 数据完好)。

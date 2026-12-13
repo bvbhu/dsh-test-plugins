@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 import { offWireValue } from "./reasoning-wire.js";
 
 describe("offWireValue:关闭思考在各协议里的写法", () => {
-  it("OpenAI 口径(含 sensenova / workbuddy / qoder)写 none", () => {
-    for (const p of ["openai", "sensenova", "workbuddy", "qoder", "some-future-vendor"]) {
+  it("OpenAI 口径(含 sensenova / workbuddy)写 none", () => {
+    for (const p of ["openai", "sensenova", "workbuddy", "some-future-vendor"]) {
       expect(offWireValue(p)).toBe("none");
     }
   });

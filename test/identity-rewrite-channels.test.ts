@@ -1,15 +1,3 @@
-/**
- * 出站身份文本改写：qoder 与 workbuddy 两个渠道（2026-11-26 用户定案）。
- *
- * 背景：qoder 的 `10605` 与 workbuddy 的 `11128` 都会命中宿主身份句/品牌短语，
- * 且命中后重试无效。处置是**出站前整段重写**（同一张 `HOST_IDENTITY_REWRITES`
- * 表），发出去的报文里不存在宿主身份句；user / tool 原文不动。
- *
- * 这里钉三件事：
- *   1. qoder 的 `bodyForProtocol` 真的改写了 system 与 assistant 文本；
- *   2. user 消息（用户自己的文字）保持原样；
- *   3. workbuddy 路径行为不变。
- */
 
 import { describe, expect, it } from "vitest";
 import { rewriteHostIdentityText } from "@as-one/core/src/connectors/workbuddy-gate.js";
@@ -38,21 +26,8 @@ function request(model: string): UpstreamRequest {
 const messagesOf = (body: Record<string, unknown>) =>
   body.messages as Array<{ role: string; content: unknown }>;
 
-describe("qoder 出站改写（2026-11-26）", () => {
-  it("system 与 assistant 里的宿主身份句被整段重写，user 原文不动", () => {
-    const body = bodyForProtocol("qoder", "qoder", request("dfmodel"), {});
-    const messages = messagesOf(body);
-    const system = String(messages[0]?.content ?? "");
-    const assistant = String(messages[2]?.content ?? "");
 
-    expect(system.toLowerCase()).not.toContain("deepseek harness");
-    expect(system).not.toContain("You are an AI agent powered by");
-    expect(system.toLowerCase()).not.toContain("tokens prefixed with @ are paths the user explicitly referenced.");
-    expect(assistant.toLowerCase()).not.toContain("deepseek harness");
-    // 用户自己的文字不动 —— 改写只针对宿主身份文本
-    expect(String(messages[1]?.content)).toContain("DeepSeek Harness");
-  });
-
+describe("出站身份改写（2026-11-26）", () => {
   it("改写幂等：同一段文本重写两次不再变化", () => {
     const once = rewriteHostIdentityText(DSH_SYSTEM);
     expect(rewriteHostIdentityText(once)).toBe(once);

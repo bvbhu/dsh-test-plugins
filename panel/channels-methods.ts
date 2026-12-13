@@ -189,27 +189,6 @@ export interface ChannelsMethodsDeps {
   rawStrOf: (raw: Record<string, unknown>, key: string) => string | null;
   /** 渠道凭据行(index 与 ChannelAccount.index 同源)。 */
   refreshAccountsOf: (pid: string) => Promise<Array<{ index: number; cred: Credential }>>;
-  /**
-   * Qoder 的额度刷新(2026-11-09 用户报「qoder 不会自动更新」)。
-   *
-   * Qoder 的积分**不走** `CH_QUOTA_PROVIDERS` 那套探针(它的读数来自
-   * `qoderCredits(region)` 这个独立方法),所以「全部刷新」以前根本不刷它 ——
-   * 卡头永远是「未采集」。
-   *
-   * 为什么是**函数返回函数**:渠道域在 `panel.ts` 里比 qoder 域先创建(顺序有
-   * 讲究:sensenova 域要拿渠道域的目录缓存),直接传 `qd.methods.qoderCredits`
-   * 会拿到 undefined。用 getter 延迟到**调用时**才解引用,创建顺序就不再是约束。
-   *
-   * 返回 `null` = 该渠道没有 qoder 域可用(不报错,按「无额度协议」处理)。
-   */
-  qoderQuotaRefresh?: () =>
-    | ((force: boolean) => Promise<{
-        probed: number;
-        written: number;
-        message: string;
-        errors: Record<string, string>;
-      } | null>)
-    | null;
   /** 刷新单飞行。 */
   refreshInFlight: Map<string, Promise<ApiResult>>;
   /** 逐渠道最近一次刷新记账。 */
@@ -798,7 +777,7 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
       };
     },
     /**
-     * 单行实时保存 —— 用户 2026-10-31 定案:四页(Trae/WorkBuddy/Qoder/SenseNova)
+     * 单行实时保存 —— 用户 2026-10-31 定案:四页(Trae/WorkBuddy/SenseNova/MiniMax)
      * 删掉「撤销 / 保存」按钮,勾选、改名、改上下文窗口、改最大输出、勾视觉**当场落库**。
      *
      * ⚠️ 与 {@link setChannelModels} 刻意分离:那个是**整批替换**(清单外 = 删行),
@@ -821,34 +800,11 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
         return { ok: true, provider: pid, count: 0, changed: [], message: "" };
       }
 
-      /**
-       * qoder 历史偏好 `qoder.models` 与统一页真源对齐。
-       *
-       * 2026-11-15 Qoder 独立页移除后,勾选真源与其它渠道一样是 `real_model`
-       * 表;但旧 RPC `qoderSetModelEnabled` 仍按 `qoder.models` 重建行(供 Agent
-       * 侧脚本使用)。每次通用保存后把偏好写成表里的事实,两套真源就不会互相
-       * 回滚。失败只记日志 —— 偏好是兼容层,不能反过来让主写入失败。
-       */
-      const done = (result: ApiResult): ApiResult => {
-        if (pid === "qoder") {
-          try {
-            const keys = ctx.db.realModel.listByProvider(pid).map((r) => r.model);
-            ctx.db.setting.set(
-              "qoder.models",
-              JSON.stringify({ version: 1, selected: { qoder: keys } }),
-            );
-          } catch (err) {
-            console.error("[as-one] qoder 勾选偏好同步失败:", err);
-          }
-        }
-        return result;
-      };
-
       // ── 取消登记 = 删这一行(先摘逻辑模型档链,再删) ──────────────────────
       if (patch.exposed === false) {
         const existed = ctx.db.realModel.get(pid, bare) !== null;
         if (!existed) {
-          return done({ ok: true, provider: pid, count: 0, changed: [], message: "" });
+          return { ok: true, provider: pid, count: 0, changed: [], message: "" };
         }
         const stripped = deps.stripMemberFromLogicalModels(`${pid}/${bare}`);
         ctx.db.realModel.delete(pid, bare);
@@ -859,13 +815,13 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
         }
         ctx.syncRegistry();
         const tail = stripped > 0 ? `,从逻辑模型档链连锁摘除 ${stripped} 处` : "";
-        return done({
+        return {
           ok: true,
           provider: pid,
           count: 0,
           changed: [`${pid}/${bare}`],
           message: `已取消登记 ${pid}/${bare}${tail}`,
-        });
+        };
       }
 
       // ── 登记 / 改声明字段 = 单行 upsert ────────────────────────────────
@@ -876,13 +832,13 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
         /* 同上 */
       }
       ctx.syncRegistry();
-      return done({
+      return {
         ok: true,
         provider: pid,
         count: 1,
         changed: [`${pid}/${bare}`],
         message: added ? `已登记 ${pid}/${bare}` : `已更新 ${pid}/${bare}`,
-      });
+      };
     },
     /**
      * 单模型检测(对齐 `POST /providers/{id}/check-model`)。
@@ -1567,23 +1523,6 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
     async syncChannelQuota(provider: string, force?: boolean): Promise<ApiResult> {
       const pid = String(provider ?? "");
       const forced = force !== false;
-      // ⚠️ Qoder 走独立通道(2026-11-09):它的积分不在 `CH_QUOTA_PROVIDERS`
-      // 那套探针里,`runQuotaSegment` 对它只会回 missing。这里先分流。
-      const qoderRefresh = deps.qoderQuotaRefresh?.() ?? null;
-      if (pid === "qoder" && qoderRefresh) {
-        const q = await qoderRefresh(forced);
-        if (q !== null) {
-          return {
-            ok: q.written > 0,
-            provider: pid,
-            probed: q.probed,
-            message: q.message,
-            missing: [],
-            errors: q.errors,
-            quota: { status: q.written > 0 ? "ok" : "failed", reason: q.message },
-          };
-        }
-      }
       const accounts = await refreshAccountsOf(pid);
       const quota = await runQuotaSegment(pid, forced, accounts);
       return {
@@ -1638,7 +1577,7 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
       // ⚠️ **覆盖面 = 全部非 openai 协议渠道**（2026-11-16 用户定案：
       // 「syncAllQuota，对于非 openai 供应商必须全部读到数据」）。
       //
-      // 以前只跑 `CH_QUOTA_PROVIDERS`（trae/workbuddy/minimax）+ 单独一遍 qoder，
+      // 以前只跑 `CH_QUOTA_PROVIDERS`（trae/workbuddy/minimax），
       // sensenova 和 codearts 这两个**非 openai** 渠道完全不在循环里 —— 它们的
       // 账号从来没被这轮刷新碰过，`chQuotaTableForScheduler()` 里也就没有它们的
       // 到期数据，due-first 对这两个供应商恒退化为配置序。
@@ -1675,28 +1614,6 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
           missing: quota.missing,
           errors: quota.errors,
         });
-      }
-      // ⚠️ **Qoder 单独一遍**(2026-11-09 用户报「qoder 不会自动更新」):
-      // 它的积分不在 `CH_QUOTA_PROVIDERS` 那套探针里(读数来自 `qoderCredits`),
-      // 所以上面那个循环根本刷不到它 —— 卡头永远显示「未采集」。
-      // 放在循环之后串行跑:与其它渠道一样逐账号打上游,不额外加压。
-      if (deps.qoderQuotaRefresh) {
-        const qoderRefresh = deps.qoderQuotaRefresh();
-        const q = qoderRefresh === null ? null : await qoderRefresh(forced);
-        if (q !== null) {
-          probed += q.probed;
-          written += q.written;
-          Object.assign(errorsAll, q.errors);
-          rows.push({
-            provider: "qoder",
-            probed: q.probed,
-            written: q.written,
-            quota: { status: q.written > 0 ? "ok" : "failed", reason: q.message },
-            message: q.message,
-            missing: [],
-            errors: q.errors,
-          });
-        }
       }
       // `ok` 口径（2026-11-16 用户定案）：
       //

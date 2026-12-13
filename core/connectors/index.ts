@@ -9,7 +9,6 @@ import { WorkbuddyAdapter } from "./workbuddy.js";
 import { SensenovaAdapter } from "./sensenova.js";
 import { MinimaxAdapter } from "./minimax.js";
 import { AnthropicAdapter } from "./anthropic.js";
-import { QODER_ADAPTERS } from "./qoder.js";
 import { CODEARTS_ADAPTER } from "./codearts.js";
 import { AstudioAdapter } from "./astudio.js";
 
@@ -21,8 +20,7 @@ const defaultConnectors: AuthConnector[] = [
   new SensenovaAdapter(),
   new MinimaxAdapter(),
   new AnthropicAdapter(),
-  ...QODER_ADAPTERS,
-  CODEARTS_ADAPTER as unknown as AuthConnector,
+ CODEARTS_ADAPTER as unknown as AuthConnector,
   new AstudioAdapter(),
 ];
 
@@ -68,7 +66,6 @@ export {
 } from "./minimax-llm.js";
 export type { MinimaxModelSpec, MinimaxReasoningMode } from "./minimax-models.js";
 export type { MinimaxChunkMeta } from "./minimax-llm.js";
-export { QoderAdapter, QODER_ADAPTERS, QoderClient, getQoderClient, QoderUpstreamError } from "./qoder.js";
 export {
   CodeartsAdapter,
   CODEARTS_ADAPTER,

@@ -25,7 +25,7 @@ function makeRealModelDb(
 ): {
   db: PanelContext["db"];
   rows: Map<string, Record<string, unknown>>;
-  /** setting.set 的写入记录(验 qoder 勾选偏好兼容层用)。 */
+  /** setting.set 的写入记录。 */
   writes: Map<string, string>;
 } {
   const rows = new Map<string, Record<string, unknown>>();
@@ -126,45 +126,6 @@ function setup(initial: Array<[string, string, Record<string, unknown>]> = []) {
 }
 
 const MODEL = "workbuddy/glm-5.3-flash";
-
-/**
- * Qoder 独立页移除后(2026-11-15),勾选真源统一为 `real_model` 表;但旧 RPC
- * `qoderSetModelEnabled` 仍按 `qoder.models` 偏好重建行(供 Agent 脚本用)。
- * 这里钉住「通用保存必须把偏好对齐成表里的事实」,否则两套真源会互相回滚。
- */
-describe("setChannelModel:qoder 勾选偏好兼容层", () => {
-  it("勾选 / 取消都把 qoder.models 对齐成 real_model 的事实", async () => {
-    const { methods, rows, writes } = setup();
-    const patch = {
-      id: "qoder/qfmodel",
-      name: "Qwen3.8-Flash",
-      vision: false,
-      context_window: undefined,
-      max_output: undefined,
-      exposed: true,
-    };
-    expect((await methods.setChannelModel("qoder", patch)).ok).toBe(true);
-    expect(rows.has("qoder/qfmodel")).toBe(true);
-    expect(JSON.parse(writes.get("qoder.models")!).selected.qoder).toContain("qfmodel");
-
-    await methods.setChannelModel("qoder", { ...patch, exposed: false });
-    expect(rows.has("qoder/qfmodel")).toBe(false);
-    expect(JSON.parse(writes.get("qoder.models")!).selected.qoder).not.toContain("qfmodel");
-  });
-
-  it("非 qoder 渠道不碰 qoder.models", async () => {
-    const { methods, writes } = setup();
-    await methods.setChannelModel("workbuddy", {
-      id: MODEL,
-      name: "GLM-5.3-Flash",
-      vision: false,
-      context_window: undefined,
-      max_output: undefined,
-      exposed: true,
-    });
-    expect(writes.has("qoder.models")).toBe(false);
-  });
-});
 
 describe("setChannelModel:上下文窗口/输出上限的提交契约", () => {
   it("`undefined` = 保留库里原值(UI 靠这个做「没动过的格子不提交」)", async () => {

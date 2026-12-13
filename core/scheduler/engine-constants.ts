@@ -76,7 +76,7 @@ export const DEFAULT_TTL_SECONDS = 300.0;
 /**
  * 额度过期时「该重刷哪些 provider」的兜底名单。
  *
- * ⚠️ 2026-12-12 补入 sensenova/codearts/minimax/qoder：此前只有 trae/workbuddy，
+ * ⚠️ 2026-12-12 补入 sensenova/codearts/minimax：此前只有 trae/workbuddy，
  * 于是这几个渠道的额度一旦过期就再也不会被主动重刷 —— 调度器拿着越来越旧的
  * 快照排序。sensenova 的到期又恰好是「窗口重置点」（5h/周，几小时内就变），
  * 缺了这条兜底它会在重启后排到末位、直到有人手动刷新。
@@ -91,7 +91,6 @@ export const QUOTA_REFRESH_PROVIDERS: readonly string[] = [
   "sensenova",
   "codearts",
   "minimax",
-  "qoder",
 ];
 
 // 档位(1 < 2 < 3 < 4)

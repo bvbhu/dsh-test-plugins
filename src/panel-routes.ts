@@ -97,20 +97,7 @@ export const PANEL_METHODS = [
   "sensenovaRefetchKey",
   "sensenovaAddAccount",
   "sensenovaRemoveAccount",
-  // qoder 页
-  "getQoderAccounts",
-  "getQoderStatus",
-  "getQoderModels",
-  "qoderRefreshCatalog",
-  "qoderSetModelEnabled",
-  "qoderCredits",
-  "qoderCheckin",
-  "qoderCampaigns",
-  "qoderAddAccount",
-  "qoderRemoveAccount",
-  "qoderSetAccountEnabled",
-  "qoderProbeChat",
-  "qoderRecentErrors",
+  // 渠道页
   // 插件登录（magpie auth.methods，Phase 1，用户已授权新增；实现为
   // ctx.pluginAuth 窄槽的薄转发，宿主半在 src/plugin-login-host.ts）
   "pluginMethods",
@@ -134,12 +121,12 @@ export const PANEL_METHODS = [
 /**
  * 共享 Panel 对象上的**内部方法**（非 HTTP API，勿建路由）。
  *
- * 这些是面板自身读缓存的 plumbing（qoder/sensenova 额度缓存视图），从来
+ * 这些是面板自身读缓存的 plumbing（sensenova 额度缓存视图），从来
  * 不进 `dispatchPanel` 的 switch、也不该被 HTTP 调用 —— 路由面按面板方法键
  * 派生时必须显式排除。共享包往 Panel 对象上加新方法时，守卫测试会逼你做
  * 「可分发（走 switch）还是内部（补进本表）」的决定。
  */
-export const PANEL_INTERNAL_METHODS = ["sensenovaQuotaCached", "qoderCreditsCached"] as const;
+export const PANEL_INTERNAL_METHODS = ["sensenovaQuotaCached"] as const;
 
 /** 旧对象式 body → 位置参数(只在 body 既不是数组也没有 `args` 时生效)。 */
 const LEGACY_ARGS: Record<string, (body: Record<string, unknown>) => unknown[]> = {

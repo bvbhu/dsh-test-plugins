@@ -369,7 +369,6 @@ const HOST_ENTRIES = [
   "index.js", "core.js", "subagent.js", "external-port.js", "external-usage.js",
   "bot-dsh.js", "bot-mhy.js", "bot-session-tools.js",
   "channel-trae.js", "channel-workbuddy.js", "channel-sensenova.js",
-  "channel-minimax.js", "channel-qoder.js", "channel-codearts.js", "channel-astudio.js",
 ];
 
 async function importSelfCheck() {

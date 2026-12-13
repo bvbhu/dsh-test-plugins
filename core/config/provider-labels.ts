@@ -6,7 +6,7 @@
  * 之前的人话名查询散在两处、各带一份:`packages/panel/src/panel.ts` 的
  * `checkinLabelOf`(签到页)和 `packages/panel-ui/.../ChannelsPage.tsx` 的 `CARDS`。
  * 徽标(`conversation.input.left`)也要用它。散着写必然慢慢漂移 —— 同一个
- * `qoder` 在两处写成不一样的名字,是迟早的事。所以这里收成一份,**服务端侧
+ * 同一个 provider 在两处写成不一样的名字,是迟早的事。所以这里收成一份,**服务端侧
  * 只此一处**。
  *
  * ## 设计纪律
@@ -50,7 +50,6 @@
 export const PROVIDER_DISPLAY_NAMES: Readonly<Record<string, string>> = Object.freeze({
   trae: "Trae",
   workbuddy: "WorkBuddy",
-  qoder: "Qoder",
   minimax: "MiniMax",
   sensenova: "SenseNova",
   // CodeArts 是第七种协议(签名网关),渠道页卡头/签到标签都用它;漏了就会在

@@ -5,7 +5,7 @@
  *
  * 改造前，同一份「运行期额度快照」散在 `@as-one/panel` 的三个模块级 Map：
  * `chQuotaCache`（探针结果）、`snRatioCache`（sensenova 窗口比例）、
- * qoder 的积分缓存；再经一个手工拼接的 `chQuotaTableForScheduler()` 投影给调度器。
+ * 再经一个手工拼接的 `chQuotaTableForScheduler()` 投影给调度器。
  * 数据源是同一份，但：
  *
  * - **投影逻辑只有一份、却挂在 panel 包的模块顶层** —— `src/` 侧要读只能靠

@@ -1,5 +1,5 @@
 /**
- * 子标题行「刷新」通道 —— 四个渠道子页(Trae / WorkBuddy / Qoder / SenseNova)
+ * 子标题行「刷新」通道 —— 各渠道子页(Trae / WorkBuddy / SenseNova 等)
  * 把它自己的刷新条挂到 `ModelsPage` 的子标题行右端。
  *
  * 为什么单独一个模块:壳要 import 子页,子页又要 import 壳里的 hook —— 直接互相

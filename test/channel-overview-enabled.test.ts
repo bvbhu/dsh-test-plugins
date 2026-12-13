@@ -1,8 +1,8 @@
 /**
  * 渠道页卡头的开关投影(2026-12-06 用户定案)。
  *
- * 用户的 bug 原话:「qoder 关闭后,渠道页仍显示」—— 他在 DSH 插件列表里把
- * `@bvbhu/as-one/channel-qoder` 关掉,渠道页仍有一行 Qoder。根因是渠道页的判据
+ * 用户的 bug 原话:「astudio 关闭后,渠道页仍显示」—— 他在 DSH 插件列表里把
+ * `@bvbhu/as-one/channel-astudio` 关掉,渠道页仍有一行 AStudio。根因是渠道页的判据
  * 只看账号数、开关从没进过判据,而开关本身还有一份 `setting` 表镜像在兜底。
  *
  * 现在:开关的唯一真源 = DSH 子组件行的 live `enabled`,
@@ -45,12 +45,12 @@ function seed(dbPath: string, provider: string, username: string): void {
 describe("渠道页卡头的 enabled 投影", () => {
   it("每张卡都带 enabled;从未 apply 的渠道恒启用,apply 后随 live 值变", async () => {
     const dbPath = join(makeTmpDir(), "as-one.db");
-    seed(dbPath, "qoder", "u1");
+    seed(dbPath, "astudio", "u1");
     seed(dbPath, "trae", "u1");
 
     const rt = await setupAsOne({ dbPath, env: {} });
-    // 旧实现留下的镜像行:qoder 曾被写成「开」。新语义下它不许再影响判定。
-    rt.db.setting.set("channel.enabled.qoder", "1");
+    // 旧实现留下的镜像行:astudio 曾被写成「开」。新语义下它不许再影响判定。
+    rt.db.setting.set("channel.enabled.astudio", "1");
 
     const host = createPanelHost(rt, { gatewayPort: 4000 });
     // 装配层必须把 runtime 的判定口的接进 PanelContext(漏接就整层退回「恒开」)。
@@ -59,23 +59,23 @@ describe("渠道页卡头的 enabled 投影", () => {
     const before = await host.panel.channelOverview();
     expect(before.cards.length).toBeGreaterThan(0);
     for (const card of before.cards) expect(typeof card.enabled).toBe("boolean");
-    const qoder = before.cards.find((c) => c.provider === "qoder");
-    expect(qoder).toBeDefined();
+    const astudio = before.cards.find((c) => c.provider === "astudio");
+    expect(astudio).toBeDefined();
     // 2026-12-07 修正定案:两个渠道都**从未 apply**(没装行)→ 不在 governed
     // 集合 → 恒启用。这正是 codearts 误屏蔽故障的投影侧回归点。
-    expect(qoder?.enabled).toBe(true);
+    expect(astudio?.enabled).toBe(true);
     expect(before.cards.find((c) => c.provider === "trae")?.enabled).toBe(true);
     // 有凭据照样出卡(数据层不过滤,过滤职责只在渲染层),enabled=true 让前端照画。
-    expect(qoder?.accounts.map((a) => a.label)).toEqual(["u1"]);
+    expect(astudio?.accounts.map((a) => a.label)).toEqual(["u1"]);
 
-    // 子组件装载(行 apply 时登记 live 源)→ qoder 进 governed 集合,enabled 跟 live 值变。
-    rt.setChannelLive("qoder", () => true);
+    // 子组件装载(行 apply 时登记 live 源)→ astudio 进 governed 集合,enabled 跟 live 值变。
+    rt.setChannelLive("astudio", () => true);
     const after = await host.panel.channelOverview();
-    expect(after.cards.find((c) => c.provider === "qoder")?.enabled).toBe(true);
+    expect(after.cards.find((c) => c.provider === "astudio")?.enabled).toBe(true);
     // 关掉(apply 注销 live 源)→ governed 集合保留 → enabled:false。
-    rt.setChannelLive("qoder", undefined);
+    rt.setChannelLive("astudio", undefined);
     const afterOff = await host.panel.channelOverview();
-    expect(afterOff.cards.find((c) => c.provider === "qoder")?.enabled).toBe(false);
+    expect(afterOff.cards.find((c) => c.provider === "astudio")?.enabled).toBe(false);
     // trae 从未 apply → 依然 true(逐渠道判定,不是一刀切)。
     expect(afterOff.cards.find((c) => c.provider === "trae")?.enabled).toBe(true);
 

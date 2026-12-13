@@ -60,38 +60,38 @@ function seedReal(provider: string, model: string): void {
 
 describe("realModelMapOf：关闭渠道的行不得出现（2026-12-11）", () => {
   it("不传 channelEnabled → 保持旧行为（db 行照常 overlay）", () => {
-    seedReal("qoder", "dfmodel");
+    seedReal("astudio", "dfmodel");
     const map = realModelMapOf(registry(), db);
-    expect(map.has("qoder/dfmodel")).toBe(true);
+    expect(map.has("astudio/dfmodel")).toBe(true);
   });
 
   it("channelEnabled 返回 false → 该渠道的模型从视图里消失", () => {
-    seedReal("qoder", "dfmodel");
-    seedReal("qoder", "gfmodel");
+    seedReal("astudio", "dfmodel");
+    seedReal("astudio", "gfmodel");
     seedReal("trae", "deepseek-v4.1-flash");
 
-    // 模拟「qoder 子组件行未装载 / 开关关闭」：只有 qoder 被判为关闭。
-    const map = realModelMapOf(registry(), db, undefined, (p) => p !== "qoder");
+    // 模拟「astudio 子组件行未装载 / 开关关闭」：只有 astudio 被判为关闭。
+    const map = realModelMapOf(registry(), db, undefined, (p) => p !== "astudio");
 
-    expect(map.has("qoder/dfmodel")).toBe(false);
-    expect(map.has("qoder/gfmodel")).toBe(false);
+    expect(map.has("astudio/dfmodel")).toBe(false);
+    expect(map.has("astudio/gfmodel")).toBe(false);
     // 其它渠道必须原样保留 —— 修法不能变成「一刀切全关」。
     expect(map.has("trae/deepseek-v4.1-flash")).toBe(true);
   });
 
   it("按 pid 查询时同样受渠道开关约束（渠道页/单模型视图同口径）", () => {
-    seedReal("qoder", "dfmodel");
-    const map = realModelMapOf(registry(), db, "qoder", () => false);
+    seedReal("astudio", "dfmodel");
+    const map = realModelMapOf(registry(), db, "astudio", () => false);
     expect(map.size).toBe(0);
   });
 
   it("渠道重新开启 → 模型立刻回来（不是删库，是可逆屏蔽）", () => {
-    seedReal("qoder", "dfmodel");
+    seedReal("astudio", "dfmodel");
     const closed = realModelMapOf(registry(), db, undefined, () => false);
-    expect(closed.has("qoder/dfmodel")).toBe(false);
+    expect(closed.has("astudio/dfmodel")).toBe(false);
     const reopened = realModelMapOf(registry(), db, undefined, () => true);
-    expect(reopened.has("qoder/dfmodel")).toBe(true);
+    expect(reopened.has("astudio/dfmodel")).toBe(true);
     // 库行一直在（屏蔽不写库）。
-    expect(db.realModel.get("qoder", "dfmodel")).not.toBeNull();
+    expect(db.realModel.get("astudio", "dfmodel")).not.toBeNull();
   });
 });

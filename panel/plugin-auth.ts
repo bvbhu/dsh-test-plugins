@@ -7,7 +7,7 @@
  * 宿主未注入时如实返回「能力不可用」，不抛错（面板路由 500 只会让人
  * 以为是服务坏了，明确的 ok:false 才能定位「插件半没接上」）。
  *
- * 命名风格对齐既有面板方法（sensenovaLogin/qoderCheckin 的动词后缀式）。
+ * 命名风格对齐既有面板方法（sensenovaLogin 的动词后缀式）。
  */
 
 import type {

@@ -1,6 +1,6 @@
 /**
  * 渠道子组件行的工厂 —— 六个渠道行共享的装配逻辑（用户 m11109 定案：
- * Trae / WorkBuddy / SenseNova / MiniMax / Qoder / CodeArts 各自注册成
+ * Trae / WorkBuddy / SenseNova / MiniMax / CodeArts 各自注册成
  * 一个子组件，DSH 设置页出现一个 `enabled` 开关，可单独关闭该渠道）。
  *
  * 为什么要工厂而不是六份复制:六个行的**生命周期完全同构** ——
@@ -52,7 +52,7 @@ export interface ChannelRowDefinition {
 /**
  * 构造一个渠道行定义。
  *
- * @param provider provider 主键(trae / workbuddy / sensenova / minimax / qoder / codearts)
+ * @param provider provider 主键(trae / workbuddy / sensenova / minimax / codearts)
  * @param label    展示名(设置页与日志)
  */
 export function defineChannelRow(provider: string, label: string): ChannelRowDefinition {

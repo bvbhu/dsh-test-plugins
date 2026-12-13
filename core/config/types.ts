@@ -26,7 +26,7 @@
  *
  * 该列没有 CHECK 约束:允许 ``openai | workbuddy | trae | sensenova`` 等值。
  *
- * `qoder` 是 As One 新增的第五种协议(cosy 协议):不是 OpenAI 兼容上游,
+ * 协议枚举登记上游请求族(每种协议有自己的请求体/签名/网关分叉)。
  * 请求体是固定模板 + 按 body 签名,网关必须走连接器分叉(`runWithAccount`)。
  *
  * `minimax` 是第六种(MiniMax Agent 国内版):签名头(x-signature/yy)与设备
@@ -52,7 +52,6 @@ export const PROVIDER_PROTOCOLS = [
   "workbuddy",
   "trae",
   "sensenova",
-  "qoder",
   "minimax",
   "codearts",
   "astudio",

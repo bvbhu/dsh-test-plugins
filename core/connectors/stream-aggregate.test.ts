@@ -3,9 +3,9 @@
  *
  * ## 为什么有这个文件
  *
- * 2026-11-02 实测 `qoder/qfmodel`:非流式(DSH 里走 `complete()`)返回的
+ * 2026-11-02 实测非流式(DSH 里走 `complete()`)返回的
  * `usage.total_tokens` 是 **0**,而 prompt/completion 都正常(65 / 25)。
- * 根因是 Qoder 的 `response_meta.usage` 只报前两项,上游从不给 total;
+ * 根因是有的上游 `response_meta.usage` 只报前两项,上游从不给 total;
  * `normalizeUsageInts` 又直接 `toIntOrZero(undefined) → 0`,把「没报」写成了
  * 「花了 0 个 token」。客户端按 total 计费/显示就会当成免费请求。
  *
@@ -30,7 +30,7 @@ describe("normalizeUsageInts", () => {
     expect(normalizeUsageInts({ prompt_tokens: 1, completion_tokens: 2, total_tokens: 99 }).total_tokens).toBe(99);
   });
 
-  it("total_tokens 为 0(旧版 Qoder 尾块形态)→ 仍然补和", () => {
+  it("total_tokens 为 0(旧版尾块形态)→ 仍然补和", () => {
     expect(normalizeUsageInts({ prompt_tokens: 10, completion_tokens: 5, total_tokens: 0 }).total_tokens).toBe(15);
   });
 
@@ -73,7 +73,7 @@ function chunk(partial: Record<string, unknown>): ChatCompletionChunk {
 }
 
 describe("aggregateCompletion", () => {
-  const opts = { model: "qoder/qfmodel", completionId: "chatcmpl-abc12345", created: 1 };
+  const opts = { model: "astudio/xfmodel", completionId: "chatcmpl-abc12345", created: 1 };
 
   it("尾块 usage 没有 total_tokens → 聚合结果仍带正确的 total", async () => {
     const out = await aggregateCompletion(

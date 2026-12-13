@@ -144,7 +144,7 @@ describe("getSessionCurrentRoute", () => {
 
   it("逻辑模型的人话名:`display_name` 有值用它,空/null 回退逻辑名", async () => {
     const withName = ctxWith({
-      leases: [lease({ realModelId: "qoder/qwen3-flash" })],
+      leases: [lease({ realModelId: "astudio/qwen3-flash" })],
       logicalNames: { auto: "快速档" },
     });
     await expect(
@@ -152,17 +152,17 @@ describe("getSessionCurrentRoute", () => {
     ).resolves.toMatchObject({ logical_model: "auto", logical_display_name: "快速档" });
 
     // display_name 为空串 → 服务端已回退,客户端拿到的就是逻辑名本身。
-    const blank = ctxWith({ leases: [lease({ realModelId: "qoder/qwen3-flash" })] });
+    const blank = ctxWith({ leases: [lease({ realModelId: "astudio/qwen3-flash" })] });
     await expect(
       domainOf(blank).methods.getSessionCurrentRoute("sess-1", "auto"),
     ).resolves.toMatchObject({ logical_model: "auto", logical_display_name: "auto" });
   });
 
   it("provider 人话名:已知渠道给名,未知渠道原样返回 id(不编名)", async () => {
-    const known = ctxWith({ leases: [lease({ realModelId: "qoder/qwen3-flash" })] });
+    const known = ctxWith({ leases: [lease({ realModelId: "astudio/qwen3-flash" })] });
     await expect(
       domainOf(known).methods.getSessionCurrentRoute("sess-1", "auto"),
-    ).resolves.toMatchObject({ provider: "qoder", provider_display_name: "Qoder" });
+    ).resolves.toMatchObject({ provider: "astudio", provider_display_name: "AStudio" });
 
     //:「acme」不在内建表里——与其给个好听的错名,不如原样显示 id。
     const unknown = ctxWith({ leases: [lease({ realModelId: "acme/m1" })] });
@@ -193,7 +193,7 @@ describe("getSessionCurrentRoute", () => {
 
   it("逻辑模型的 display_name 为 null → 服务端回退成逻辑名(客户端不必再兜一次)", async () => {
     const ctx = ctxWith({
-      leases: [lease({ realModelId: "qoder/qwen3-flash" })],
+      leases: [lease({ realModelId: "astudio/qwen3-flash" })],
       logicalNames: { auto: null },
     });
     const route = await domainOf(ctx).methods.getSessionCurrentRoute("sess-1", "auto");

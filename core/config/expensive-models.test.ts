@@ -42,7 +42,7 @@ describe("expensiveModelGateOf", () => {
 
   it("其他渠道的模型不受影响", () => {
     expect(expensiveModelGateOf("trae", "deepseek-v4.1-flash")).toBeNull();
-    expect(expensiveModelGateOf("qoder", "dfmodel")).toBeNull();
+    expect(expensiveModelGateOf("astudio", "dfmodel")).toBeNull();
   });
 
   it("闸门阈值:5h 窗 10%、周窗 15%", () => {

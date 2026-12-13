@@ -162,27 +162,27 @@ async function deploymentRow(ctx: PanelContext, provider: string, model: string)
 describe("模型总览冷却:所有 key 都错误才算冷却", () => {
   it("两个 key,只有一个在冷却 → 不算冷却(调度器还能挑另一把)", async () => {
     const ctx = ctxWith({
-      provider: "qoder",
+      provider: "astudio",
       model: "Qwen3.8-Flash",
       endpoints: [
         { username: "158", cooldownS: 60 },
         { username: "167", cooldownS: 0 },
       ],
     });
-    const row = await deploymentRow(ctx, "qoder", "Qwen3.8-Flash");
+    const row = await deploymentRow(ctx, "astudio", "Qwen3.8-Flash");
     expect(row?.in_cooldown).toBe(false);
   });
 
   it("两个 key 都在冷却 → 算冷却,剩余取最长那枚", async () => {
     const ctx = ctxWith({
-      provider: "qoder",
+      provider: "astudio",
       model: "Qwen3.8-Flash",
       endpoints: [
         { username: "158", cooldownS: 30 },
         { username: "167", cooldownS: 90 },
       ],
     });
-    const row = await deploymentRow(ctx, "qoder", "Qwen3.8-Flash");
+    const row = await deploymentRow(ctx, "astudio", "Qwen3.8-Flash");
     expect(row?.in_cooldown).toBe(true);
     // 真实时钟会走几十毫秒,断言区间而不是精确值
     expect(row?.cooldown_remaining_s).toBeGreaterThan(85);
@@ -215,7 +215,7 @@ describe("模型总览冷却:所有 key 都错误才算冷却", () => {
 describe("顶部统计冷却:同口径", () => {
   it("部分 key 冷却 → 该行不计入 cooldown_count", async () => {
     const ctx = ctxWith({
-      provider: "qoder",
+      provider: "astudio",
       model: "Qwen3.8-Flash",
       endpoints: [
         { username: "158", cooldownS: 60 },
@@ -223,7 +223,7 @@ describe("顶部统计冷却:同口径", () => {
       ],
     });
     const ov = createOverviewDomain(ctx, {
-      realModelMap: realModelMapOf("qoder", "Qwen3.8-Flash"),
+      realModelMap: realModelMapOf("astudio", "Qwen3.8-Flash"),
     });
     const status = await ov.methods.getStatus();
     expect(status.cooldown_count).toBe(0);
@@ -231,7 +231,7 @@ describe("顶部统计冷却:同口径", () => {
 
   it("全部 key 冷却 → 计入 cooldown_count", async () => {
     const ctx = ctxWith({
-      provider: "qoder",
+      provider: "astudio",
       model: "Qwen3.8-Flash",
       endpoints: [
         { username: "158", cooldownS: 60 },
@@ -239,7 +239,7 @@ describe("顶部统计冷却:同口径", () => {
       ],
     });
     const ov = createOverviewDomain(ctx, {
-      realModelMap: realModelMapOf("qoder", "Qwen3.8-Flash"),
+      realModelMap: realModelMapOf("astudio", "Qwen3.8-Flash"),
     });
     const status = await ov.methods.getStatus();
     expect(status.cooldown_count).toBe(1);
@@ -257,7 +257,7 @@ describe("顶部统计：分母只算有密钥的端点（2026-12-12）", () => 
   /** 三个座位，其中一个没有密钥（hasKey=false）。 */
   const mixed = () =>
     ctxWith({
-      provider: "qoder",
+      provider: "astudio",
       model: "Qwen3.8-Flash",
       endpoints: [
         { username: "158", cooldownS: 60 },
@@ -269,10 +269,10 @@ describe("顶部统计：分母只算有密钥的端点（2026-12-12）", () => 
   it("有密钥的端点全冷却 + 存在没密钥的座位 → 仍算冷却（旧实现会错报可用）", async () => {
     const ctx = mixed();
     const ov = createOverviewDomain(ctx, {
-      realModelMap: realModelMapOf("qoder", "Qwen3.8-Flash"),
+      realModelMap: realModelMapOf("astudio", "Qwen3.8-Flash"),
       accountsWithKeySync: (pid: string) =>
         ["158", "167"]
-          .filter(() => pid === "qoder")
+          .filter(() => pid === "astudio")
           .map((u) => ({ username: u, hasKey: true }))
           .concat([{ username: "blank", hasKey: false }]),
     });
@@ -283,7 +283,7 @@ describe("顶部统计：分母只算有密钥的端点（2026-12-12）", () => 
 
   it("没密钥的座位不得把分母撑大：部分冷却时仍算可用", async () => {
     const ctx = ctxWith({
-      provider: "qoder",
+      provider: "astudio",
       model: "Qwen3.8-Flash",
       endpoints: [
         { username: "158", cooldownS: 60 },
@@ -292,7 +292,7 @@ describe("顶部统计：分母只算有密钥的端点（2026-12-12）", () => 
       ],
     });
     const ov = createOverviewDomain(ctx, {
-      realModelMap: realModelMapOf("qoder", "Qwen3.8-Flash"),
+      realModelMap: realModelMapOf("astudio", "Qwen3.8-Flash"),
       accountsWithKeySync: () => [
         { username: "158", hasKey: true },
         { username: "167", hasKey: true },
@@ -305,14 +305,14 @@ describe("顶部统计：分母只算有密钥的端点（2026-12-12）", () => 
 
   it("缺注入 accountsWithKeySync（老宿主/旧单测）→ 回退 registry 全量，行为不变", async () => {
     const ctx = ctxWith({
-      provider: "qoder",
+      provider: "astudio",
       model: "Qwen3.8-Flash",
       endpoints: [
         { username: "158", cooldownS: 60 },
         { username: "167", cooldownS: 60 },
       ],
     });
-    const ov = createOverviewDomain(ctx, { realModelMap: realModelMapOf("qoder", "Qwen3.8-Flash") });
+    const ov = createOverviewDomain(ctx, { realModelMap: realModelMapOf("astudio", "Qwen3.8-Flash") });
     const status = await ov.methods.getStatus();
     expect(status.cooldown_count).toBe(1);
   });

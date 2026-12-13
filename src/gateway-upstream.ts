@@ -429,7 +429,6 @@ import {
   postWorkbuddyWithGate,
   preparePeer,
   codeartsSignedHeaders,
-  runQoder,
   runSensenova,
   type PoolRuntime,
   type SnConnector,
@@ -457,13 +456,13 @@ import {
 /**
  * 端点协议 → **流解析**协议。
  *
- * qoder 的响应由连接器翻译成 OpenAI chunk 流(`runWithAccount` 合成的本地
+ * 插件桥的响应由连接器翻译成 OpenAI chunk 流(`runWithAccount` 合成的本地
  * SSE),所以流解析要按 openai 口径走;codearts 有自己的累计帧翻译分支
  * (gateway-upstream-stream.ts 的 codearts 分支);其它协议一一对应。
  */
 function wireProtocolOf(protocol: string): string {
-  // magpie/OpenCode 插件桥返回标准 OpenAI SSE（与 qoder 的本地合成流同口径）。
-  return protocol === "qoder" || protocol === "plugin" ? "openai" : protocol;
+  // magpie/OpenCode 插件桥返回标准 OpenAI SSE。
+  return protocol === "plugin" ? "openai" : protocol;
 }
 
 /** 工厂:gateway 每次调用(每个请求)都会调 resolveUpstream(model)。 */
@@ -685,7 +684,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
       const chainHasVision = chain.some(
         (it) => (it.endpoint as { supportsVision?: boolean }).supportsVision === true,
       );
-      // ⚠️ **有视觉端点时绝不用图像桥**(2026-11-12 用户报「qoder 原生图像模型的
+      // ⚠️ **有视觉端点时绝不用图像桥**(2026-11-12 用户报「原生图像模型的
       // 图也被桥接成文字」)。
       //
       // 旧逻辑是 `if (hardOverflow || !chainHasVision)` —— 只要图片数超过硬限
@@ -1003,20 +1002,6 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                 const sn = await runSensenova(peer, body, model, abort.signal);
                 res = sn.res;
                 snRuntime = sn.runtime;
-              } else if (item.endpoint.protocol === "qoder") {
-                // Qoder:连接器自己组体+签名,返回的是本地合成的 OpenAI SSE。
-                //
-                // ⚠️ 第三个参数必须是 `item.endpoint.model`,**不是**外层的 `model`:
-                // 那个是客户端发来的名字(逻辑模型 `auto` / 真实模型直连
-                // `qoder/qfmodel`),而 Qoder 连接器把它逐字写进
-                // `model_config.key` 发给上游。上游只认**裸模型键**,收到
-                // `qoder/qfmodel` 会回 `403 code:112 + pricingUrl`(看着像欠费,
-                // 其实是「没有这个模型」),请求必挂。`body` 里的 model 已经是
-                // 端点的真名,连接器却不用它 —— 只有一个入参能纠正这件事。
-                snConnector = connector as unknown as SnConnector;
-                const q = await runQoder(peer, body, item.endpoint.model, abort.signal);
-                res = q.res;
-                snRuntime = q.runtime;
               } else if (item.endpoint.protocol === "plugin") {
                 // magpie / OpenCode 插件桥（用户 m02230 定案「都做」）：
                 // 签名完全交给插件 auth.loader().fetch；as-one 仍保留选路/并发/
@@ -1054,7 +1039,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                 });
               } else {
                 // 派单延迟（任务卡 Q）：此刻是「请求真正发出」—— 排队/租约/选路
-                // 已结束，fetch 即将发出。sensenova/qoder 的真正发出在各自
+                // 已结束，fetch 即将发出。sensenova 的真正发出在各自
                 // run* 调用处（见上面两个分支）。
                 dispatchMs = Math.round(performance.now() - t0);
                 const sendHeaders =
@@ -1638,14 +1623,6 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                 const sn = await runSensenova(peer, body, model, abort.signal);
                 res = sn.res;
                 snRuntime = sn.runtime;
-              } else if (protocol === "qoder") {
-                // Qoder:同流式分支(合成 SSE,complete 侧再聚合)。
-                // ⚠️ 模型键必须是 `item.endpoint.model`(理由见 stream() 同位置注释):
-                // 传客户端的名字会让上游按「不存在的模型」回 403 code:112。
-                snConnector = connector as unknown as SnConnector;
-                const q = await runQoder(peer, body, item.endpoint.model, abort.signal);
-                res = q.res;
-                snRuntime = q.runtime;
               } else if (protocol === "plugin") {
                 // 非流式同 stream 分支：只替换请求出口，响应仍走下游 OpenAI 直读。
                 const hooks = runtime.pluginHooksOf?.(item.endpoint.provider);

@@ -87,7 +87,7 @@ describe("channelOverview：枚举插件渠道", () => {
     expect(noAcct?.accounts).toEqual([]);
 
     // ⑤ 原生渠道的卡不受影响(回归)。
-    expect(ov.cards.find((c) => c.provider === "qoder")).toBeDefined();
+    expect(ov.cards.find((c) => c.provider === "astudio")).toBeDefined();
 
     rt.dispose();
   });

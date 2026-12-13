@@ -43,11 +43,11 @@ export interface AsOneRowConfigEntrySpec {
  * 输入框卡片里的工具行(`conversation.input.left`,list 型、会话作用域)。
  *
  * 用它而不是 `conversation.input.dock`:dock 渲染在输入框**外面**(上方),
- * 用户 2026-11-01 明确否掉该位置;dsh-connect 系列(qoder / trae / workbuddy)
+ * 用户 2026-11-01 明确否掉该位置;dsh-connect 系列(trae / workbuddy 等)
  * 的积分读数就在这条工具行里,徽标跟着走才叫"同一个位置"。
  *
  * ⚠️ 不要改用 `conversation.input.model.label`:那是 **single** 槽位(最低
- * priority 独占,已被 dsh-connect-qoder 占着),我们进去要么被它顶掉、要么
+ * priority 独占,已被 dsh-connect 的同类插件占着),我们进去要么被它顶掉、要么
  * 顶掉它 —— 两条路都会让另一方的徽标消失。list 槽位各占一格,不打架。
  */
 export interface AsOneInputEntrySpec {

@@ -873,7 +873,7 @@ export async function* translateStream(
     for (;;) {
       // ⚠️ DSH 停止会话的**主动**检查(用户 2026-11-06「终止会话不要等过久」)。
       // `for await` 的问题是它阻塞在 `await next()` 上 —— 本地合成流
-      // (sensenova/qoder 由连接器内存拼块)若在等上游数据,循环体里的检查
+      // (sensenova 由连接器内存拼块)若在等上游数据,循环体里的检查
       // 永远轮不到。这里用 Promise.race 让 abort 与「取下一块」赛跑:
       // 命中 abort 立即抛,不等生成器吐完。
       const next: Promise<IteratorResult<ChatCompletionChunk>> =

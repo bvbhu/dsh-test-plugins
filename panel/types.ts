@@ -158,7 +158,7 @@ export interface SessionCurrentRoute {
   /** `real_model.name` 人话展示名(如 `Qwen3.8-Flash`);库里没有则 null。 */
   display_name: string | null;
   /**
-   * provider 的人话展示名(如 `Qoder`),来源是唯一映射
+   * provider 的人话展示名(如 `Trae`),来源是唯一映射
    * `@as-one/core/src/config/provider-labels.ts` —— 客户端**不要**再自己建表。
    *
    * 查不到(未知 provider)时填 `provider` 本身:宁可显示 id,不可编名。
@@ -691,7 +691,7 @@ export interface ChannelCheckin {
  * 单个渠道的签到状态(总览页「每日签到」卡的一行)。
  *
  * 与 `ChannelCheckin` 的区别:这是**跨渠道聚合视图**,一个渠道一行;
- * `checkedIn`/`pending` 是账号维度计数(qoder 需要逐个账号查活动,
+ * `checkedIn`/`pending` 是账号维度计数(逐个账号查活动时给真数,
  * trae/workbuddy 用代表账号的状态推断),拿不到就给 null 而不是编数。
  */
 export interface CheckinChannelStatus {
@@ -704,7 +704,7 @@ export interface CheckinChannelStatus {
    * `checkedIn` / `pending` 是否为**精确的逐账号计数**。
    *
    * trae/workbuddy 的签到状态是「代表账号」一次性查出来的,不知道其余账号,
-   * 所以 false —— 界面不得把 1 说成「已签 1/N」;qoder 是逐账号查活动,true。
+   * 所以 false —— 界面不得把 1 说成「已签 1/N」;逐账号查活动的渠道才给 true。
    */
   countExact: boolean;
   /** 今日已签到账号数;null = 无法判定。 */
@@ -737,8 +737,8 @@ export interface CheckinOverview {
 /**
  * 渠道页卡头聚合(2026-11-07 合并页定案)。
  *
- * ⚠️ **只读缓存,绝不打上游** —— 渠道页把 Trae/WorkBuddy/Qoder/SenseNova/MiniMax
- * 合并成卡片列表后,卡头要"余额常显";若每次进页都真拉五个渠道的上游,签到/风控
+ * ⚠️ **只读缓存,绝不打上游** —— 渠道页把 Trae/WorkBuddy/SenseNova/MiniMax
+ * 合并成卡片列表后,卡头要"余额常显";若每次进页都真拉这四个渠道的上游,签到/风控
  * 敏感接口会被无谓触发。缓存里没有的显示「未采集」,展开卡片/点刷新才有真数。
  */
 export interface ChannelOverviewAccount {
@@ -748,7 +748,7 @@ export interface ChannelOverviewAccount {
   left: number | null;
   /** 最近到期(epoch 毫秒);null = 未知。 */
   expiresAtMs: number | null;
-  /** 到期值是否为估算(minimax 发放明细推算等给 false,qoder 签到档估算给 true)。 */
+  /** 到期值是否为估算(minimax 发放明细推算等给 false,签到档推算给 true)。 */
   expiresEstimated: boolean;
   /** 该账号额度读数时间(epoch 毫秒);0 = 从没拉过。 */
   fetchedAtMs: number;
@@ -762,7 +762,7 @@ export interface ChannelOverviewCard {
    *
    * 2026-12-06 用户定案:开关就是子组件本身,不做 `setting` 表镜像。行未装载
    * (用户关掉该子组件)= `false` —— 此时渠道页**不渲染这张卡**(否则就是用户
-   * 报的那个 bug:qoder 子组件已关,渠道页还挂着一行 Qoder)。
+   * 报的那个 bug:子组件已关,渠道页还挂着一行该渠道)。
    */
   enabled: boolean;
   /** 渠道有凭据(卡头状态点)。 */
@@ -1862,173 +1862,7 @@ export interface RendererApi {
   sensenovaAddAccount(username: string, password?: string, apiKey?: string): Promise<ApiResult>;
   /** 删除账号(删凭据行;页面返回该渠道删了几个模型端点)。 */
   sensenovaRemoveAccount(account: string): Promise<ApiResult>;
-  // Qoder(cosy 协议,双区域 qoder 国内 / qoder-global 国际)
-  /** 账号池:两个区域的全部账号(vault 里 provider = 区域名的 PAT 凭据)。 */
-  getQoderAccounts(): Promise<{ accounts: QoderAccountRow[]; count: number }>;
-  /** 区域状态:上游地址、账号数、目录条数、最近错误原文。 */
-  getQoderStatus(): Promise<QoderStatus>;
-  /** 模型目录(带勾选状态;无缓存时自动拉一次)。 */
-  getQoderModels(region?: string): Promise<QoderCatalogRow[]>;
-  /** 强制刷新目录(绕过 5 分钟缓存)。 */
-  qoderRefreshCatalog(region?: string): Promise<ApiResult>;
-  /** 勾选/取消一个模型(本地偏好,落 setting 表的 `qoder.models`)。 */
-  qoderSetModelEnabled(region: string, key: string, enabled: boolean): Promise<ApiResult>;
-  /** 积分/额度读数(逐账号;失败时 ok=false 并带错误文案)。 */
-  qoderCredits(region: string, account?: string): Promise<QoderCreditsView[]>;
-  /** 每日签到(幂等三态:claimed / already-claimed / unavailable)。 */
-  qoderCheckin(region: string, account?: string): Promise<QoderCheckinView[]>;
-  /** 上游活动列表(签到活动的来源,含标题/文案)。 */
-  qoderCampaigns(
-    region: string,
-    account?: string,
-  ): Promise<{ campaigns: QoderCampaignView[]; error: string | null }>;
-  /** 添加账号(存 PAT 并立刻用上游校验)。 */
-  qoderAddAccount(region: string, name: string, pat: string): Promise<ApiResult>;
-  /** 删除账号。 */
-  qoderRemoveAccount(region: string, name: string): Promise<ApiResult>;
-  /** 启用/停用账号(写 accountOverlay,与其它供应商一致)。 */
-  qoderSetAccountEnabled(region: string, name: string, enabled: boolean): Promise<ApiResult>;
-  /** 链路探针:真发一次最小 chat 流,只读首帧。 */
-  qoderProbeChat(region: string, name?: string): Promise<ApiResult>;
-  /** 最近的上游错误原文(双区域合并,新的在前,最多 8 条)。 */
-  qoderRecentErrors(): Promise<{ errors: QoderErrorView[] }>;
   // 数据目录
   getDataDir(): Promise<DataDirInfo>;
 }
 
-// ---------------------------------------------------------------------------
-// Qoder 面板数据(独立管理页)
-// ---------------------------------------------------------------------------
-
-/** 账号池一行。 */
-export interface QoderAccountRow {
-  region: string;
-  account: string;
-  enabled: boolean;
-  hasPat: boolean;
-  /**
-   * PAT 开头 8 位(如 `pt-12345…`);没存 PAT 时为 null。
-   *
-   * 用户 2026-10-31 定案:账号配置表精简成三列「账号 / API key(显示开头)/ 删除」,
-   * 于是这里只给**前缀提示**:整串 PAT 永不回显(它等同于密码)。
-   */
-  patHint: string | null;
-  uid: string | null;
-  userType: string | null;
-  /** epoch 秒。 */
-  expiresAt: number | null;
-  models: number;
-  /** 该区域最近一次上游错误原文(截断到 2KB),null = 没有错误。 */
-  lastError: string | null;
-}
-
-/** 上游最近错误(面板「最近错误原文」栏)。 */
-export interface QoderErrorView {
-  atMs: number;
-  region: string;
-  status: number;
-  kind: string;
-  body: string;
-}
-
-/** 单区域状态。 */
-export interface QoderRegionStatus {
-  region: string;
-  label: string;
-  gateway: string;
-  openapi: string;
-  accounts: number;
-  enabledAccounts: number;
-  catalogModels: number;
-  catalogFetchedAtMs: number | null;
-  catalogError: string | null;
-  lastError: QoderErrorView | null;
-  requiresDeviceRisk: boolean;
-}
-
-export interface QoderStatus {
-  checkedAtMs: number;
-  regions: QoderRegionStatus[];
-}
-
-/** 模型目录一行(含本地勾选)。 */
-export interface QoderCatalogRow {
-  region: string;
-  key: string;
-  displayName: string;
-  /** 本地勾选(页面复选框)。 */
-  selected: boolean;
-  /** 上游 `enable` 字段。 */
-  upstreamEnabled: boolean;
-  isDefault: boolean;
-  isReasoning: boolean;
-  isVl: boolean;
-  isFree: boolean;
-  priceFactor: number | null;
-  /** 默认档上下文窗口(上游 `max_input_tokens`)。 */
-  maxInputTokens: number | null;
-  /**
-   * **最大档**上下文窗口(上游 `context_config` 里 `token_count` 的最大值)。
-   * 用户 2026-10-31 指出:页面显示 200000 而上游还能给 1M —— 摆最大值才有意义。
-   * 上游没给 `context_context` 时为 null(渲染层回落到 `maxInputTokens`)。
-   */
-  maxContextTokens: number | null;
-  maxOutputTokens: number | null;
-}
-
-export interface QoderQuotaView {
-  total: number | null;
-  used: number | null;
-  remaining: number | null;
-  percentage: number | null;
-}
-
-/** 积分/额度读数。 */
-export interface QoderCreditsView {
-  region: string;
-  account: string;
-  ok: boolean;
-  error: string | null;
-  userType: string | null;
-  /** epoch 秒。 */
-  expiresAt: number | null;
-  userQuota: QoderQuotaView | null;
-  addOnQuota: (QoderQuotaView & { detailUrl: string | null }) | null;
-  orgResourcePackage: {
-    used: number | null;
-    cap: number | null;
-    remaining: number | null;
-    percentage: number | null;
-    available: boolean;
-  } | null;
-  isQuotaExceeded: boolean;
-}
-
-/** 签到结果(逐账号)。 */
-export interface QoderCheckinView {
-  region: string;
-  account: string;
-  status: "claimed" | "already-claimed" | "unavailable";
-  amount: number | null;
-  validityDays: number | null;
-  /** epoch 毫秒。 */
-  nextRefreshAtMs: number | null;
-  message: string;
-}
-
-/** 活动(签到活动就在其中)。 */
-export interface QoderCampaignView {
-  campaignId: string;
-  campaignKey?: string;
-  actionType: string;
-  claimStatus: string;
-  amount: number | undefined;
-  validityDays: number | undefined;
-  startAt: number | undefined;
-  endAt: number | undefined;
-  campaignUrl: string | undefined;
-  content: Record<
-    string,
-    { title?: string; description?: string; detailUrl?: string; buttonText?: string }
-  >;
-}

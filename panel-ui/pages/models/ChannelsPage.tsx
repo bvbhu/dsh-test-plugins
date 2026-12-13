@@ -1,8 +1,8 @@
 /**
- * 「渠道」合并页:Trae / WorkBuddy / MiniMax / Qoder / SenseNova / CodeArts / AStudio 折叠卡
+ * 「渠道」合并页:Trae / WorkBuddy / MiniMax / SenseNova / CodeArts / AStudio 折叠卡
  * (2026-11-08 用户定案:WorkBuddy **重新显性化**)。
  *
- * 卡序:**恢复隐藏前的原顺序** —— Trae → WorkBuddy → MiniMax → Qoder → SenseNova,
+ * 卡序:**恢复隐藏前的原顺序** —— Trae → WorkBuddy → MiniMax → SenseNova,
  * 2026-11-16 追加 CodeArts(接在最后,不动老渠道的肌肉记忆位置);
  * 2026-12-12 尾部追加 AStudio(同为新渠道,沿用「尾部追加」惯例,不打乱老渠道位置)。
  * 为什么不把 WorkBuddy 挪到最后(风险最高的一档):这个顺序是渠道接入历史
@@ -18,7 +18,7 @@
  *   - ⚠️ 2026-11-08 刷新语义**彻底拆开**(用户定案),三个入口各管一件事:
  *       ① 「全部刷新」(页面顶部**常显**,也由进入页面自动触发)= **只刷积分余额**
  *          —— trae/workbuddy/minimax 走 `syncAllQuota`,sensenova 走
- *          `sensenovaRefresh(force, { catalog: false })`,qoder 走 `qoderCredits`;
+ *          `sensenovaRefresh(force, { catalog: false })`;
  *       ② 「全部签到」= 只签到(显式动作,失败/已签如实汇总);
  *       ③ 「刷新模型列表」= **各卡片模型目录自己的按钮**(内嵌页里),只拉目录落库。
  *     展开卡片**不再**自动拉目录 —— 那会让「我只是想看看」也打一轮上游。
@@ -39,15 +39,14 @@ import {
 } from "@as-one/panel/src/checkin-chip-format.js";
 import ChannelPage from "./ChannelPage";
 import { isChannelCardVisible } from "./channel-card-visibility";
-/* Qoder 独立页已移除(2026-11-15):五个渠道统一走 ChannelPage。 */
+/* 2026-11-15 起所有渠道统一走 ChannelPage（无独立子页）。 */
 import SenseNovaPage from "./SenseNovaPage";
 
-/** 卡序(2026-11-08 恢复):Trae → WorkBuddy → MiniMax → Qoder → SenseNova → CodeArts → AStudio。 */
+/** 卡序(2026-11-08 恢复):Trae → WorkBuddy → MiniMax → SenseNova → CodeArts → AStudio。 */
 const CARDS = [
   { provider: "trae", label: "Trae" },
   { provider: "workbuddy", label: "WorkBuddy" },
   { provider: "minimax", label: "MiniMax" },
-  { provider: "qoder", label: "Qoder" },
   { provider: "sensenova", label: "SenseNova" },
   { provider: "codearts", label: "CodeArts" },
   // ⚠️ 2026-12-12:尾部追加 AStudio,沿用新渠道不打乱老渠道肌肉记忆的惯例。
@@ -74,17 +73,13 @@ const NATIVE_PROVIDER_IDS = new Set<string>(CARDS.map((c) => c.provider));
  *
  * ⚠️ 2026-11-25:补回 `codearts` —— 后端 2026-11-16 已把 B 族 AK/SK 加入
  * `CHECKIN_PROVIDERS`,首页概览和「全部签到」都显示/执行它;渠道页这里漏配
- * 导致「首页有 CodeArts 签到、渠道页没有」。qoder 仍保留在 chip 白名单:
- * 手动签到入口保留,只是自动签到不再触发(见 panel/panel.ts 用户定案)。
  *
  * ⚠️ 2026-12-12:补入 `astudio` —— 后端 `core/connectors/checkin.ts` 的
  * `CHECKIN_PROVIDERS` 已含 astudio(每日签到实测可领 100 积分),渠道页这里漏配
  * 就会重演「首页有、渠道页没有」的老 bug。
  */
-const CHECKIN_PROVIDERS = new Set(["trae", "workbuddy", "minimax", "qoder", "codearts", "astudio"]);
+const CHECKIN_PROVIDERS = new Set(["trae", "workbuddy", "minimax", "codearts", "astudio"]);
 
-/** Qoder 的区域键(只接国内版;积分接口按区域取账号池)。 */
-const QODER_REGION = "qoder";
 
 /**
  * epoch 毫秒 → 卡头用的**紧凑**到期时间(2026-11-07 用户定案)。
@@ -256,8 +251,7 @@ export default function ChannelsPage(): React.JSX.Element {
    * 三条额度通路各不相同,所以不是一次 `syncAllQuota` 能覆盖的:
    *   - trae / workbuddy / minimax → `syncAllQuota(true)`(`CH_QUOTA_PROVIDERS`);
    *   - sensenova → `sensenovaRefresh(true, { catalog: false })`(只刷池,不拉目录);
-   *   - qoder → `qoderCredits(region)`(逐个账号读积分)。
-   * 全部 `allSettled`:某一家挂了不该拦着另外两家刷新(这与「全部签到」的fail-soft 同一条纪律)。
+     * 全部 `allSettled`:某一家挂了不该拦着另外两家刷新(这与「全部签到」的fail-soft 同一条纪律)。
    * 目录与签到**一律不碰** —— 它们各有自己的按钮。
    */
   const refreshAll = React.useCallback(async (force: boolean) => {
@@ -266,17 +260,11 @@ export default function ChannelsPage(): React.JSX.Element {
     setNote("");
     const failed: string[] = [];
     try {
-      // 自动触发(force=false)不碰 qoder:它的积分接口没有冷却闸门,进一次页面
-      // 就打一轮上游太吵;卡头读的是 `qoderCreditsCached` 的缓存,本来就有数。
       const calls: Array<Promise<unknown>> = [
         rendererApi.syncAllQuota(force),
         rendererApi.sensenovaRefresh(force, { catalog: false }),
       ];
       const labels = ["额度", "SenseNova 积分池"];
-      if (force) {
-        calls.push(rendererApi.qoderCredits(QODER_REGION));
-        labels.push("Qoder 积分");
-      }
       const results = await Promise.allSettled(calls);
       results.forEach((r, i) => {
         if (r.status === "rejected") {
@@ -284,8 +272,7 @@ export default function ChannelsPage(): React.JSX.Element {
           return;
         }
         // ⚠️ 装配层对「该渠道没有额度能力」是**返回值 ok:false + 诚实 message**,
-        // 不 throw —— 只看 rejected 会把这类失败静默吞掉。qoder 返回的是数组
-        // (逐账号积分),没有 ok 字段,这里按形状跳过。
+        // 不 throw —— 只看 rejected 会把这类失败静默吞掉。
         const v = r.value as { ok?: boolean; message?: string } | unknown[] | null;
         if (v !== null && !Array.isArray(v) && v.ok === false) {
           failed.push(`${labels[i]}:${v.message ?? "未刷新"}`);
@@ -342,7 +329,7 @@ export default function ChannelsPage(): React.JSX.Element {
   /**
    * **只显示「开着且配了凭据」的渠道**(判据见 `channel-card-visibility.ts`,
    * 那里有「为什么必须是这两个条件」的历史依据:开关 = DSH 子组件行,
-   * qoder 关掉还显示就是只看账号数没看开关)。
+   * 渠道关掉还显示就是只看账号数没看开关)。
    *
    * ⚠️ 首帧 `ov` 还没到时 `cardById` 是空的 —— 此时**先不渲染任何卡**
    * (宁可短暂空白,也不要闪出 5 张空卡再消失)。
@@ -462,7 +449,7 @@ export default function ChannelsPage(): React.JSX.Element {
                 ) : (
                   // `key` 里带 `quotaTick`:点过「全部刷新」后重挂一次,
                   // 让内嵌页重新读本地库(它读的是落库后的积分,不重读就还是旧数)。
-                  // 2026-11-15:Qoder 独立页已移除,与其它渠道一样走 ChannelPage。
+                  // 与其它渠道一样走 ChannelPage。
                   // 2026-12-13 L1:插件渠道也走 ChannelPage(它自己判断要不要显示
                   // 「接入账号」区),不为插件单开页面。
                   <ChannelPage key={`${spec.provider}:${quotaTick}`} provider={spec.provider} />

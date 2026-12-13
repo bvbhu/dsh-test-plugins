@@ -3392,7 +3392,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                 放弃改动
               </button>
               {/* Bot 设置页保存文案按用户 2026-12-01 定案改为「保存本页设置」；
-                  Qoder 手动到期已改在 P2 调度优先级页配置，不再需要调度页双按钮。 */}
+                  手动到期已改在 P2 调度优先级页配置，不再需要调度页双按钮。 */}
               {/* Bot / Yunzai 两页共用 bot 设置草稿与 saveBot() 写通道
                   （2026-12-06：yunzai 设置拆到独立页后，保存按钮必须同样走 saveBot）。 */}
               {activeTab === "bot" || activeTab === "yunzai" ? (

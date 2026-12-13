@@ -12,7 +12,7 @@
 //   src/channel-workbuddy-row.ts → lib/channel-workbuddy.js (workbuddy channel sub-row)
 //   src/channel-sensenova-row.ts → lib/channel-sensenova.js (sensenova channel sub-row)
 //   src/channel-minimax-row.ts  → lib/channel-minimax.js  (minimax channel sub-row)
-//   src/channel-qoder-row.ts    → lib/channel-qoder.js    (qoder channel sub-row)
+//   （示例行）src/channel-xxx-row.ts    → lib/channel-xxx.js    (channel sub-row)
 //   src/channel-codearts-row.ts → lib/channel-codearts.js (codearts channel sub-row)
 //
 // `splitting: true` lets esbuild factor modules imported by several rows into
@@ -72,7 +72,6 @@ const entries = [
   { entry: "src/channel-workbuddy-row.ts", out: "channel-workbuddy.js" },
   { entry: "src/channel-sensenova-row.ts", out: "channel-sensenova.js" },
   { entry: "src/channel-minimax-row.ts", out: "channel-minimax.js" },
-  { entry: "src/channel-qoder-row.ts", out: "channel-qoder.js" },
   { entry: "src/channel-codearts-row.ts", out: "channel-codearts.js" },
   { entry: "src/channel-astudio-row.ts", out: "channel-astudio.js" },
 ];

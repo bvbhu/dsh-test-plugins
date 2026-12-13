@@ -28,7 +28,6 @@ import { createChannelsDomain } from "./channels.js";
 import { createSensenovaDomain } from "./sensenova.js";
 import { createModelsDomain } from "./models.js";
 import { createOverviewDomain } from "./overview.js";
-import { createQoderDomain } from "./qoder.js";
 import { createPluginAuthDomain } from "./plugin-auth.js";
 import { getCachedCheckin, setCachedCheckin, invalidateCheckinCache } from "./checkin-cache.js";
 import type {
@@ -271,45 +270,6 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
     realModelMap,
     modelViewOf,
     stripMemberFromLogicalModels,
-    /**
-     * Qoder 额度刷新(2026-11-09 用户报「qoder 不会自动更新」)。
-     *
-     * 用 getter 延迟解引用:`qd` 在下面才创建(顺序有讲究),直接传引用会是
-     * undefined;而调用发生在用户点「刷新」时,那时 `qd` 早就就位了。
-     *
-     * 行为:逐账号打上游拉积分(`qoderCredits` 内部已有单飞与冷却),
-     * 结果写进 qoder 域的 `lastCredits` —— 卡头 `channelOverview` 读的就是它。
-     */
-    qoderQuotaRefresh: () => async (force: boolean) => {
-      try {
-        const rows = await qd.methods.qoderCredits("qoder");
-        let written = 0;
-        let failed = 0;
-        const errors: Record<string, string> = {};
-        for (const r of rows) {
-          if (r.error) {
-            failed += 1;
-            errors[`qoder/${r.account}`] = r.error;
-          } else {
-            written += 1;
-          }
-        }
-        const probed = rows.length;
-        const message =
-          probed === 0
-            ? "qoder 下没有账号,跳过额度"
-            : `已刷新 ${written}/${probed} 个账号的积分` +
-              (failed > 0 ? `,${failed} 个失败` : "");
-        return { probed, written, message, errors };
-      } catch (e) {
-        return {
-          probed: 0,
-          written: 0,
-          message: `qoder 额度刷新失败:${errTextOf(e)}`,
-          errors: { qoder: errTextOf(e) },
-        };
-      }
-    },
   });
 
   // 自动刷新 tick（用户 2026-12-02 定案：refresh 应该自动进行）：每 10 分钟扫一遍
@@ -350,10 +310,6 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
   // 被没密钥的座位撑大后头部会永远报「冷却 0」。
   const od = createOverviewDomain(ctx, { realModelMap, accountsWithKeySync: chd.accountsWithKeySync });
 
-  // Qoder 域(第七刀):独立管理页的数据面。账号池真源是 vault;账号启停与
-  // 模型勾选都进 setting 表(account.enabled / qoder.models),内存只是缓存。
-  const qd = createQoderDomain(ctx);
-
   // 模型域(第六刀):逻辑模型 / 部署与暴露 / 供应商侧读写。
   // 三个共享闭包走 deps —— 它们也被渠道域与 sensenova 域用,只留一份在这里。
   const md = createModelsDomain(ctx, {
@@ -375,7 +331,6 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
   // 签到总览 / 一键全部签到(总览页「每日签到」卡)。
   //
   // 真源分散在两个域:trae/workbuddy 在渠道域(checkinStatus/checkinClaim),
-  // qoder 在 qoder 域(活动 CLAIM_BENEFIT 的 claimStatus + qoderCheckin)。
   // 这里只做**聚合**,不自己打上游。
   const errTextOf = (err: unknown): string => {
     if (err instanceof Error) return `${err.constructor.name}: ${err.message}`.slice(0, 300);
@@ -600,7 +555,7 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
     //
     // 以前 trae 走上面的「代表账号」通道(checkinStatus 只查第一个带令牌的账号),
     // 所以 2 个账号时 `checkedIn` 只有 0/1、`countExact:false` —— 页面显示
-    // 「Trae 已签」,看不出是 1 个还是 2 个账号签了。改成与 minimax/qoder
+    // 「Trae 已签」,看不出是 1 个还是 2 个账号签了。改成与 minimax
     // 同一口径:逐账号查,`countExact:true`,前端就能显示 `已签 2/2`。
     //
     // ⚠️ 签到是**账号级幂等**的(trae 侧实测:`checked_in` 恒按账号返回),
@@ -803,9 +758,9 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
   // ── 渠道页卡头聚合(2026-11-07 合并页定案)──────────────────────────────
   //
   // **只读缓存,绝不打上游**:卡头"余额常显"的数据源是各域的运行期缓存
-  // (chQuotaCache / qoderCreditsCached / sensenovaQuotaCached)。缓存没命中
+  // (chQuotaCache / sensenovaQuotaCached)。缓存没命中
   // 就显示「未采集」,展开卡片后由页面自己的刷新走真取数。
-  // 五个渠道固定顺序:Trae → MiniMax → Qoder → SenseNova → WorkBuddy(隐藏)。
+  // 四个渠道固定顺序:Trae → MiniMax → SenseNova → WorkBuddy(隐藏)。
   //
   // 每张卡带 `enabled`:来自 DSH 子组件的 live 开关(2026-12-06 用户定案:开关就是
   // 子组件,不做 `setting` 表镜像)。**已关闭的渠道照样出卡但 `enabled:false`**,由
@@ -889,36 +844,6 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
       });
     }
 
-    // Qoder:qoderCredits 的运行期缓存(账号行里读到的那份)
-    {
-      const cached = qd.methods.qoderCreditsCached();
-      const accounts: ChannelOverviewAccount[] = cached.map((c) => ({
-        label: c.account,
-        left:
-          c.userQuota?.remaining != null || c.addOnQuota?.remaining != null
-            ? (c.userQuota?.remaining ?? 0) + (c.addOnQuota?.remaining ?? 0)
-            : null,
-        expiresAtMs: c.expiresAt !== null ? c.expiresAt * 1000 : null,
-        // qoder 的到期是签到积分 FIFO 阶梯**估算**(2026-11-05 定案)
-        expiresEstimated: true,
-        fetchedAtMs: 0,
-      }));
-      // 从没拉过额度也要按凭据行出行(显示「未采集」),整卡不能因为缓存空就消失。
-      if (accounts.length === 0) {
-        for (const acc of ctx.registry.listAccounts("qoder")) {
-          const [, username] = splitRef(acc.credentialRef);
-          accounts.push({ label: username, left: null, expiresAtMs: null, expiresEstimated: true, fetchedAtMs: 0 });
-        }
-      }
-      cards.push({
-        provider: "qoder",
-        label: checkinLabelOf("qoder"),
-        enabled: ctx.isChannelEnabled("qoder"),
-        signedIn: accounts.length > 0,
-        accounts,
-        note: null,
-      });
-    }
 
     // SenseNova:2026-11-08 重新设计 —— 卡头与展开页共用 generalPoolSummary。
     // 以前这里读 quota.remaining(= 活动积分 + 7d 余量,如 914,851),展开页读
@@ -993,7 +918,6 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
     ...snn.methods,
     ...md.methods,
     ...od.methods,
-    ...qd.methods,
     // 插件登录(magpie auth.methods):转发宿主窄槽,未注入时如实报能力不可用。
     ...pauth.methods,
 
@@ -1071,11 +995,6 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
           parts.push(`${checkinLabelOf(pid)}:${errTextOf(e)}`);
         }
       }
-
-      // ⚠️ 2026-11-24 用户定案:**不再自动签 qoder**。
-      // 上游已取消免费用户的每日签到活动(见 docs/ban-watch.md 2026-11-21/11-24)，
-      // 每天跑一次只会一直报「没有签到活动」，徒增噪音。手动入口(qoderCheckin
-      // RPC / 渠道页)保留，不再由「全部签到」触发。
 
       // ⚠️ 真签到动作后必须打掉日缓存(2026-11-07 缓存引入):否则下面重读
       // 拿到的还是「签之前」的缓存,「签完还显示未签」就回来了。
@@ -1372,30 +1291,6 @@ export function dispatchPanel(panel: Panel, method: string, args: unknown[]): Pr
       );
     case "sensenovaRemoveAccount":
       return panel.sensenovaRemoveAccount(String(a[0] ?? ""));
-    // Qoder(cosy 协议,双区域)。region 一律先过字符串化,未知区域由域内拒绝。
-    case "getQoderAccounts": return panel.getQoderAccounts();
-    case "getQoderStatus": return panel.getQoderStatus();
-    case "getQoderModels":
-      return panel.getQoderModels(a[0] === undefined || a[0] === null ? undefined : String(a[0]));
-    case "qoderRefreshCatalog":
-      return panel.qoderRefreshCatalog(a[0] === undefined || a[0] === null ? undefined : String(a[0]));
-    case "qoderSetModelEnabled":
-      return panel.qoderSetModelEnabled(String(a[0] ?? ""), String(a[1] ?? ""), Boolean(a[2]));
-    case "qoderCredits":
-      return panel.qoderCredits(String(a[0] ?? ""), a[1] === undefined || a[1] === null ? undefined : String(a[1]));
-    case "qoderCheckin":
-      return panel.qoderCheckin(String(a[0] ?? ""), a[1] === undefined || a[1] === null ? undefined : String(a[1]));
-    case "qoderCampaigns":
-      return panel.qoderCampaigns(String(a[0] ?? ""), a[1] === undefined || a[1] === null ? undefined : String(a[1]));
-    case "qoderAddAccount":
-      return panel.qoderAddAccount(String(a[0] ?? ""), String(a[1] ?? ""), String(a[2] ?? ""));
-    case "qoderRemoveAccount":
-      return panel.qoderRemoveAccount(String(a[0] ?? ""), String(a[1] ?? ""));
-    case "qoderSetAccountEnabled":
-      return panel.qoderSetAccountEnabled(String(a[0] ?? ""), String(a[1] ?? ""), Boolean(a[2]));
-    case "qoderProbeChat":
-      return panel.qoderProbeChat(String(a[0] ?? ""), a[1] === undefined || a[1] === null ? undefined : String(a[1]));
-    case "qoderRecentErrors": return panel.qoderRecentErrors();
     // 数据目录
     case "getDataDir": return panel.getDataDir();
     // 旧兼容(保留,防止旧调用点炸)

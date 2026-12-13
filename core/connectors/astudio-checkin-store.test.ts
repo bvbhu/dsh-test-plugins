@@ -1,6 +1,6 @@
 /**
  * AStudio 签到流水落库单测：raw_json.astudio_checkin 幂等写入。
- * 用内存假 DB（与 qoder-checkin-store.test.ts 同口径），零真实 DB/网络。
+ * 用内存假 DB（同族 checkin-store 的同口径），零真实 DB/网络。
  */
 import { describe, it, expect } from "vitest";
 import {

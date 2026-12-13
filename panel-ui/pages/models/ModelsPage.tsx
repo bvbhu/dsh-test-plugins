@@ -3,7 +3,7 @@
  *
  * 子标题顺序(2026-11-07 合并定案):
  *   逻辑模型 → 模型总览 → 渠道 → 兼容供应商
- * 「渠道」页把原 Trae / MiniMax / Qoder / SenseNova 四个子页合成折叠卡列表:
+ * 「渠道」页把原 Trae / MiniMax / SenseNova 四个子页合成折叠卡列表:
  *   卡头常显余额(读运行期缓存),展开才渲染模型目录与配置(只在打开时拉取)。
  *   WorkBuddy 从导航隐藏(渠道/签到能力仍在,不再单列)。
  *
@@ -53,7 +53,7 @@ export function ModelsPage({ initialSub = "logical", action = null }: ModelsPage
     setSubAction(spec);
   }, []);
 
-  /** 切子页时先清掉上一个子页的动作,避免「Trae 的刷新按钮点下去刷新 Qoder」。 */
+  /** 切子页时先清掉上一个子页的动作,避免「A 渠道的刷新按钮点下去刷新 B 渠道」。 */
   const select = React.useCallback((key: string) => {
     setSubAction(null);
     setSub(key);

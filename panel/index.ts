@@ -22,7 +22,6 @@ export * from "./utils.js";
 export * from "./modelcatalog.js";
 export * from "./modelview.js";
 export * from "./refresh.js";
-export * from "./qoder.js";
 export * from "./sensenova.js";
 export * from "./channels.js";
 export * from "./channels-methods.js";

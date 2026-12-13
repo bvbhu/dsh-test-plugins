@@ -123,23 +123,6 @@ export interface ChannelsDomainDeps {
   modelViewOf: (provider: string, model: string) => ModelView | undefined;
   /** 从所有逻辑模型 members 里摘掉某个真实模型,返回摘掉的条数。 */
   stripMemberFromLogicalModels: (targetRealModelId: string) => number;
-  /**
-   * Qoder 额度刷新(2026-11-09 用户报「qoder 不会自动更新」)。
-   *
-   * Qoder 的积分**不走** `CH_QUOTA_PROVIDERS` 那套探针(读数来自 `qoderCredits`),
-   * 所以「全部刷新」以前根本不刷它 —— 卡头永远「未采集」。
-   *
-   * 为什么是**函数返回函数**:渠道域比 qoder 域先创建(顺序有讲究),直接传
-   * `qd.methods.qoderCredits` 会拿到 undefined;用 getter 延迟到调用时才解引用。
-   */
-  qoderQuotaRefresh?: () =>
-    | ((force: boolean) => Promise<{
-        probed: number;
-        written: number;
-        message: string;
-        errors: Record<string, string>;
-      } | null>)
-    | null;
 }
 
 /** 领域产物:17 个面板方法 + 被别的域引用的闭包/共享缓存。 */
@@ -1414,9 +1397,6 @@ export function createChannelsDomain(
       realModelMap: deps.realModelMap,
       modelViewOf: deps.modelViewOf,
       stripMemberFromLogicalModels: deps.stripMemberFromLogicalModels,
-      // Qoder 额度刷新口子(2026-11-09):原样透传,渠道域不自己解引用 ——
-      // 装配层用 getter 延迟绑定,创建顺序不再是约束。
-      qoderQuotaRefresh: deps.qoderQuotaRefresh,
       // 27 个渠道域闭包(与 assembly-channels-methods.ts 的 ChannelsMethodsDeps 对齐)
       chQuotaCache,
       accountsWithKey,

@@ -351,7 +351,7 @@ export function requireCodeartsKeys(creds: ConnectorCredentials | undefined): {
  *
  * ⚠️ 与 trae/workbuddy 的差别：**`decorateRequest` 只返回未签名的 identity 头**。
  * 签名依赖请求体与 URL，只能在实际发送前由网关调用 `signCodeartsRequest` 生成
- * （与 qoder 同一套路：连接器不在这里签名）。
+ * （连接器不在这里签名）。
  */
 export class CodeartsAdapter {
   readonly vendorId = "codearts";

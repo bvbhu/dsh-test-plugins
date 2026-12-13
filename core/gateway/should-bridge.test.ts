@@ -1,5 +1,5 @@
 /**
- * `shouldBridgeImages`(2026-11-12 用户报「qoder 原生图像模型的图也走了图像桥」)。
+ * `shouldBridgeImages`(2026-11-12 用户报「原生图像模型的图也走了图像桥」)。
  *
  * ## 旧 bug
  *

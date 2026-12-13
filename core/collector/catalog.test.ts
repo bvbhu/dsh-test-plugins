@@ -29,7 +29,6 @@ import {
   parse_trae_wire_model,
   parse_workbuddy_model,
   prefer_stronger,
-  qoder_entry_of,
   reasoning_efforts_of,
   SENSENOVA_CATALOG_BASE,
   SENSENOVA_MODELS_PATH,
@@ -76,8 +75,8 @@ const ACCOUNT = {
 // ---------------------------------------------------------------------------
 
 describe("catalog_supported", () => {
-  it("列七个渠道(minimax 是本地内置名单,也算可拉目录;qoder 有 model/list;codearts 走 B 族签名网关;astudio 走模型网关目录)", () => {
-    expect(CATALOG_PROVIDERS).toEqual(["trae", "workbuddy", "sensenova", "minimax", "qoder", "codearts", "astudio"]);
+  it("只认登记过的上游目录渠道", () => {
+    expect(CATALOG_PROVIDERS).toEqual(["trae", "workbuddy", "sensenova", "minimax", "codearts", "astudio"]);
   });
   it("大小写/空白不敏感", () => {
     expect(catalog_supported(" Trae ")).toBe(true);
@@ -1159,88 +1158,4 @@ describe("思考档位:从上游目录里读(2026-11-08)", () => {
     expect(e?.reasoning_efforts).toEqual([]);
   });
 
-  it("qoder 行:thinking_config.enabled.efforts 的键就是档位", () => {
-    // 真实形状(qmodel_38max 一类):只有 xhigh/low/medium,且有 disabled
-    const e = qoder_entry_of({
-      key: "qmodel_38max",
-      displayName: "Qmodel 38 Max",
-      enable: true,
-      isVl: true,
-      maxContextTokens: 1_000_000,
-      raw: {
-        thinking_config: {
-          disabled: {},
-          enabled: { efforts: { xhigh: {}, low: {}, medium: { is_default: true } }, is_default: true },
-        },
-      },
-    });
-    expect(e.reasoning_efforts).toEqual(["low", "medium", "xhigh"]);
-    expect(e.reasoning_allows_off).toBe(true);
-    expect(e.context_window).toBe(1_000_000);
-  });
-
-  it("qoder 行:没有 disabled → 能思考但关不掉", () => {
-    const e = qoder_entry_of({
-      key: "gmodel",
-      displayName: "G",
-      enable: true,
-      isVl: false,
-      raw: {
-        thinking_config: { enabled: { efforts: { high: { is_default: true }, low: {}, max: {} } } },
-      },
-    });
-    expect(e.reasoning_efforts).toEqual(["low", "high", "max"]);
-    expect(e.reasoning_allows_off).toBe(false);
-  });
-
-  it("qoder 行:没有 thinking_config(auto/fast)→ 没有可选档位", () => {
-    const e = qoder_entry_of({ key: "auto", displayName: "Auto", enable: true, isVl: true, raw: {} });
-    expect(e.reasoning_efforts).toEqual([]);
-    expect(e.reasoning_allows_off).toBeNull();
-  });
-
-  // 2026-11-15:统一页的「倍率」列读 CatalogEntry.rate。原独立 QoderPage 直接读
-  // QoderCatalogRow.priceFactor,qoder_entry_of 却把 rate 写死 null,迁移后全表「—」。
-  it("qoder 行:上游 price_factor 进 rate(渠道页倍率列)", () => {
-    const e = qoder_entry_of({
-      key: "qmodel_38max",
-      displayName: "Qmodel 38 Max",
-      enable: true,
-      isVl: false,
-      priceFactor: 0.79,
-      raw: { price_factor: 0.79 },
-    });
-    expect(e.rate).toBe(0.79);
-  });
-
-  it("qoder 行:price_factor=0 是「免费」真值,不能当缺失显示成「—」", () => {
-    const e = qoder_entry_of({
-      key: "free", displayName: "Free", enable: true, isVl: false, priceFactor: 0,
-    });
-    expect(e.rate).toBe(0);
-  });
-
-  // 2026-11-29 用户 m04241:「限时免费」活动期上游 price_factor 可能仍报原价,
-  // is_free=true 才是 0 倍真信号 —— 否则免费模型不显示(issue 提到的症状)。
-  it("qoder 行:is_free=true 优先于 price_factor,按免费展示", () => {
-    const e = qoder_entry_of({
-      key: "dfmodel", displayName: "DeepSeek-Flash", enable: true, isVl: false,
-      isFree: true, priceFactor: 0.1, raw: { price_factor: 0.1 },
-    });
-    expect(e.rate).toBe(0);
-  });
-
-  it("qoder 行:只给 raw 时从 price_factor 兜底(字符串数值也认)", () => {
-    const e = qoder_entry_of({
-      key: "m", displayName: "M", enable: true, isVl: false, raw: { price_factor: "2" },
-    });
-    expect(e.rate).toBe(2);
-  });
-
-  it("qoder 行:倍率缺失/非法/负数一律 null", () => {
-    const base = { key: "m", displayName: "M", enable: true, isVl: false };
-    expect(qoder_entry_of({ ...base, raw: {} }).rate).toBeNull();
-    expect(qoder_entry_of({ ...base, priceFactor: -1, raw: { price_factor: "x" } }).rate).toBeNull();
-    expect(qoder_entry_of({ ...base, priceFactor: Number.NaN }).rate).toBeNull();
-  });
 });

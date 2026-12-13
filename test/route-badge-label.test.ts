@@ -16,16 +16,16 @@ import type { SessionCurrentRoute } from "@as-one/panel-ui";
 
 import { labelOf, logicalLabelOf, providerLabelOf } from "../src/client/routeBadge.js";
 
-/** 本次需求的原始场景:`qoder(Auto → Qwen3.8-Flash)`。 */
+/** 本次需求的原始场景:`astudio(Auto → Qwen3.8-Flash)`。 */
 function route(over: Partial<SessionCurrentRoute> = {}): SessionCurrentRoute {
   return {
     logical_model: "auto",
     logical_display_name: "Auto",
-    real_model_id: "qoder/qwen3.8-flash",
-    provider: "qoder",
+    real_model_id: "astudio/qwen3.8-flash",
+    provider: "astudio",
     model: "qwen3.8-flash",
     display_name: "Qwen3.8-Flash",
-    provider_display_name: "Qoder",
+    provider_display_name: "AStudio",
     is_logical: true,
     in_flight: true,
     ...over,
@@ -56,8 +56,8 @@ describe("徽标文案(`labelOf`)", () => {
     expect(
       labelOf(
         route({
-          logical_model: "qoder/qwen3.8-flash",
-          logical_display_name: "qoder/qwen3.8-flash",
+          logical_model: "astudio/qwen3.8-flash",
+          logical_display_name: "astudio/qwen3.8-flash",
           is_logical: false,
         }),
       ),
@@ -71,7 +71,7 @@ describe("徽标文案(`labelOf`)", () => {
 
 describe("供应商标签(`providerLabelOf`)", () => {
   it("已知渠道显示人话名", () => {
-    expect(providerLabelOf(route())).toBe("Qoder");
+    expect(providerLabelOf(route())).toBe("AStudio");
     expect(providerLabelOf(route({ provider: "sensenova", provider_display_name: "SenseNova" }))).toBe(
       "SenseNova",
     );
@@ -82,7 +82,7 @@ describe("供应商标签(`providerLabelOf`)", () => {
   });
 
   it("老宿主没传 `provider_display_name` → 退回 `provider` id", () => {
-    expect(providerLabelOf(route({ provider_display_name: null }))).toBe("qoder");
+    expect(providerLabelOf(route({ provider_display_name: null }))).toBe("astudio");
   });
 });
 

@@ -430,7 +430,7 @@ export default function SenseNovaPage(): React.JSX.Element {
   }
 
   /** 实时保存单行 —— 用户 2026-10-31 定案「能实时保存则删除所有页面的保存按钮」,
-   *  Trae / WorkBuddy / Qoder / SenseNova 四页同一口径。
+   *  各渠道同一口径。
    *
    *  语义:勾上 = 登记(单行 upsert `real_model`),取消 = **删掉那一行**(「勾选即真值」)。
    *  ⚠️ 必须用 `setChannelModel`(单行)而不是 `setChannelModels`(整批替换):

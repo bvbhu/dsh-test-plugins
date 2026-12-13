@@ -31,7 +31,7 @@
  * ## 出参是「表里的原文」,不是规范名
  *
  * 档位表(`real_model.supported_reasoning_efforts`)存的是**上游自己的拼写** ——
- * workbuddy/qoder 顶端叫 `xhigh`、trae 叫 `light`/`extra_high`,都是目录原样落库。
+ * workbuddy 顶端叫 `xhigh`、trae 叫 `light`/`extra_high`,都是目录原样落库。
  * 所以钳制的产物必须是**那一行原文**,直接写进报文;这里**不做任何改名**,
  * 也就不需要「规范档位 → 各协议取值」的翻译表。
  * 规范阶梯只用于**排序与比较**,是算法内部的东西,不出口。

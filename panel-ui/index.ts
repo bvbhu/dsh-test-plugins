@@ -32,5 +32,5 @@ export { default as LogicalModelsPage } from "./pages/models/LogicalModelsPage";
 export { default as DeploymentsPage } from "./pages/models/DeploymentsPage";
 export { default as ChannelPage } from "./pages/models/ChannelPage";
 export { default as SenseNovaPage } from "./pages/models/SenseNovaPage";
-/* QoderPage 已移除(2026-11-15):Qoder 与其它渠道共用 ChannelPage。 */
+/* 2026-11-15 起所有渠道共用 ChannelPage（无独立子页）。 */
 export { default as ProvidersPage } from "./pages/models/ProvidersPage";
