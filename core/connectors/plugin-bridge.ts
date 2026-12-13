@@ -145,24 +145,55 @@ export async function resolveHooks(
   }
   if (mod && typeof mod === "object") {
     const o = mod as Record<string, unknown>;
-    // 为什么把 o.server 排除：magpie 把具名导出函数都当插件，但 `server` 是
-    // page 宿主专用（host.js:1764-1781）——调用它真的会启动 HTTP 服务，且丢失
-    // close 句柄（docs/magpie-host-design.md §1 差距矩阵、§6 第 1 条）。
-    // 显式列 default 保留优先级，其余具名函数按导出顺序兜底。
+    // 顶层导出对象里已有 auth（极少数插件）→ 直接当 hooks。
+    if (o.auth && typeof o.auth === "object") return o as PluginBridgeHooks;
+
+    // 显式列 default 保留优先级；`default` 本身也可能是 {id, server} 形状的对象，
+    // 那种情况下工厂在 `default.server` 上（见下方 serverOf）。
     const candidates: unknown[] = [o.default];
     // 兜底扫其余具名函数：社区约定「入口只导出一个函数，辅助函数放 _internal」，
     // 所以按导出顺序试通常只会命中真正的插件工厂（docs §0.1）。
     candidates.push(...Object.values(o).filter((v) => typeof v === "function"));
-    // 顶层导出对象里已有 auth（极少数插件）→ 直接当 hooks。
-    if (o.auth && typeof o.auth === "object") return o as PluginBridgeHooks;
     for (const candidate of candidates) {
-      if (typeof candidate !== "function" || candidate === o.server) continue;
+      if (typeof candidate !== "function") continue;
       const hooks = await call(candidate as (...args: unknown[]) => unknown);
-      // 保持向后兼容：现有只返回 auth 的插件走同一条 call()，行为逐字不变。
+      if (hooks) return hooks;
+    }
+
+    // `server` 单独处理（2026-12-13）：magpie 里 `server` 有两种含义 ——
+    // ① **page 插件**的 HTTP 服务宿主（返回 `{fetch, close}`，调用会真的起服务
+    //    且丢失 close 句柄，docs §1 差距矩阵、§6 第 1 条）——必须跳过；
+    // ② **provider 插件**的工厂（如 magpie-workrally 的
+    //    `export default { id, server }`，`server()` 返回 {config, auth, provider}）
+    //    ——必须调用。
+    //
+    // 所以不能像旧实现那样无条件跳过 `server`（那会让 workrally 这类插件完全
+    // 加载不了），改成**先看返回值形状**：只有含 auth/provider/config 任一才采纳。
+    const serverFn = serverOf(o);
+    if (serverFn) {
+      const hooks = await call(serverFn);
       if (hooks) return hooks;
     }
   }
   throw new Error("[plugin-bridge] 插件导出既不是函数也不是带 auth/provider/config 的对象");
+}
+
+/**
+ * 取 `server` 工厂（可能是顶层导出，也可能在 `default` 上）。
+ *
+ * 两种真实形态都见过：
+ * - `export function server() {...}` → 顶层；
+ * - `export default { id, server }` → default 对象里（magpie-workrally 实测）。
+ */
+function serverOf(o: Record<string, unknown>): ((...args: unknown[]) => unknown) | null {
+  const top = o.server;
+  if (typeof top === "function") return top as (...args: unknown[]) => unknown;
+  const def = o.default;
+  if (def && typeof def === "object" && !Array.isArray(def)) {
+    const inner = (def as Record<string, unknown>).server;
+    if (typeof inner === "function") return inner as (...args: unknown[]) => unknown;
+  }
+  return null;
 }
 
 /** 调一次插件 loader，拿到 baseURL/apiKey/headers/fetch。 */

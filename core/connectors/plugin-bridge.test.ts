@@ -91,25 +91,43 @@ describe("resolveHooks", () => {
     expect(typeof hooks.auth?.loader).toBe("function");
   });
 
-  it("不再调用 o.server：page 插件的 server 是宿主专用，误调会真的启动服务", async () => {
-    // 用一个会抛错的假 server 验证：若 resolveHooks 仍把它当候选，测试必失败。
-    const poisonedServer = () => {
-      throw new Error("server 被误调用：page 插件不应在 as-one 里启动");
-    };
+  it("page 插件的 server 不被采纳：返回值没有 auth/provider/config 时丢弃", async () => {
+    // 2026-12-13 语义调整：`server` 在 magpie 里有两种含义 —— page 插件的 HTTP
+    // 服务宿主（返回 {fetch, close}）与 provider 工厂（返回 {config, auth, provider}）。
+    // 旧实现无条件跳过 server（workrally 这类插件因此完全加载不了）；现在改成
+    // **调用后看返回值形状**，page 形状必须被丢弃。
+    const pageServer = () => ({
+      fetch: async () => new Response(""),
+      close: () => {},
+    });
     const hooks = await resolveHooks({
-      server: poisonedServer,
+      server: pageServer,
       createPlugin: async () => fakeHooks,
     });
+    // 关键断言：拿到的是 createPlugin 的钩子，不是 page server 的返回值。
     expect(typeof hooks.auth?.loader).toBe("function");
+    expect(hooks).toBe(fakeHooks);
   });
 
-  it("只有 server 导出且 server 会抛错时不吞掉错误，明确报缺钩子", async () => {
-    const poisonedServer = () => {
-      throw new Error("server 被误调用");
-    };
-    await expect(resolveHooks({ server: poisonedServer })).rejects.toThrow(
+  it("只有 page 形状的 server 导出 → 明确报缺钩子（不静默接受）", async () => {
+    const pageServer = () => ({ fetch: async () => new Response(""), close: () => {} });
+    await expect(resolveHooks({ server: pageServer })).rejects.toThrow(
       /没有返回|既不是函数/,
     );
+  });
+
+  it("provider 形状的 server 被采纳（magpie-workrally: export default {id, server}）", async () => {
+    // 真机实测形态：默认导出是对象，工厂在 default.server 上。
+    const providerHooks = { config: () => {}, auth: { loader: async () => ({}) }, provider: { id: "x" } };
+    const mod = { default: { id: "workrally", server: () => providerHooks } };
+    expect(await resolveHooks(mod)).toBe(providerHooks);
+  });
+
+  it("server 抛错时如实抛出，不吞成「找不到钩子」", async () => {
+    const poisoned = () => {
+      throw new Error("server 内部炸了");
+    };
+    await expect(resolveHooks({ server: poisoned })).rejects.toThrow(/server 内部炸了/);
   });
 
   it("只返回 provider/config 的插件也能解析（magpie 具名导出规则）", async () => {

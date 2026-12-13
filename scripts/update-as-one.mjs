@@ -402,14 +402,42 @@ function chunkSetCheck() {
  * 代理注入）明明写进了仓库 `lib/`，运行时却死活不生效，排查方向全跑偏到代码上。
  * `chunkSetCheck` 只比名字与数量，这种情况它看不出来。
  *
- * 做法：对 `lib/` 下每个文件比 (size, mtimeMs)。mtime 比内容哈希便宜得多，
- * 而 robocopy 复制会保留源端时间戳 —— 只要两边大小或时间对不上，就是没同步。
- * ⚠️ 用「有差异就报错」而不是自动重拷：脚本的职责是**发现**问题；悄悄重拷会
- * 把「为什么没同步」这个根因再次藏起来。
+ * **第二次踩到（同一天）**：这次是 chunk **文件名全变了**（`chunk-DO7EF2GW` →
+ * 安装态仍是旧的 `chunk-LKAVNORI`），而 `chunkSetCheck` 排在 `replaceInstalled()`
+ * 之后、`process.exit(1)` 却没能拦住安装完成 —— 脚本仍然打印「更新完成」并触发
+ * HMR，用户看到的是「装好了但功能不生效」。根因是 robocopy 在某些情况下静默
+ * 不删旧文件（复现不了，但两次事故都指向同一现象）。
+ *
+ * 所以这里**不再只报警**：发现不一致就**强制重拷一次**（删掉安装态多余的 lib
+ * 文件，再整目录复制），重拷后仍不一致才 fail。理由 —— 「自动重拷」的风险是
+ * 掩盖根因，但「不重拷」的风险是**用户拿着错的产物以为更新成功**，后者更糟；
+ * 而且每次重拷都会打日志，根因仍然可见。
  */
 function contentCheck() {
   const repoLib = path.join(REPO, "lib");
   const instLib = path.join(INSTALLED, "lib");
+  const diff = diffLib(repoLib, instLib);
+  if (diff.length === 0) {
+    const count = fs.readdirSync(repoLib).filter((f) => fs.statSync(path.join(repoLib, f)).isFile()).length;
+    say(`lib/ 内容一致（${count} 个文件 size+mtime 全对得上）`);
+    return;
+  }
+  say(`⚠ lib/ 与仓库不一致（${diff.length} 个），强制重拷一次：`);
+  for (const one of diff.slice(0, 8)) say(`    ${one}`);
+  if (diff.length > 8) say(`    …另有 ${diff.length - 8} 个`);
+  resyncLib(repoLib, instLib);
+  const after = diffLib(repoLib, instLib);
+  if (after.length > 0) {
+    say(`✗ 重拷后仍不一致（${after.length} 个）：`);
+    for (const one of after.slice(0, 10)) say(`    ${one}`);
+    say("  → 安装态不可信，请手动比对 lib/ 或重跑本脚本。");
+    process.exit(1);
+  }
+  say(`✓ 重拷后一致（${fs.readdirSync(repoLib).length} 个文件）`);
+}
+
+/** 逐文件比对两边的 (size, mtimeMs)；返回人读得懂的不一致清单。 */
+function diffLib(repoLib, instLib) {
   const names = fs.readdirSync(repoLib).filter((f) => fs.statSync(path.join(repoLib, f)).isFile());
   const bad = [];
   for (const name of names) {
@@ -421,21 +449,37 @@ function contentCheck() {
     }
     const sa = fs.statSync(a);
     const sb = fs.statSync(b);
-    // 大小必须相等；时间允许 2s 抖动（robocopy/FAT 精度）。
     if (sa.size !== sb.size) {
       bad.push(`${name}（大小 ${sa.size} vs ${sb.size}）`);
     } else if (Math.abs(sa.mtimeMs - sb.mtimeMs) > 2000) {
       bad.push(`${name}（时间戳不同）`);
     }
   }
-  if (bad.length > 0) {
-    say(`✗ lib/ 内容未同步（${bad.length} 个文件与仓库不一致）：`);
-    for (const one of bad.slice(0, 10)) say(`    ${one}`);
-    if (bad.length > 10) say(`    …另有 ${bad.length - 10} 个`);
-    say("  → 安装态跑的是旧字节，新功能不会生效。请重跑本脚本；仍失败就手动比对。");
-    process.exit(1);
+  // 安装态多出来的文件（典型：上一次构建的孤儿 chunk）也算不一致。
+  const repoSet = new Set(names);
+  for (const extra of fs.readdirSync(instLib)) {
+    if (!repoSet.has(extra) && fs.statSync(path.join(instLib, extra)).isFile()) {
+      bad.push(`${extra}（安装态多余的旧文件）`);
+    }
   }
-  say(`lib/ 内容一致（${names.length} 个文件 size+mtime 全对得上）`);
+  return bad;
+}
+
+/** 强行把仓库 lib/ 覆盖到安装态：先删多余文件，再整目录复制。 */
+function resyncLib(repoLib, instLib) {
+  fs.mkdirSync(instLib, { recursive: true });
+  const repoSet = new Set(fs.readdirSync(repoLib));
+  for (const name of fs.readdirSync(instLib)) {
+    if (!repoSet.has(name) && fs.statSync(path.join(instLib, name)).isFile()) {
+      fs.unlinkSync(path.join(instLib, name));
+      say(`    删除旧产物：${name}`);
+    }
+  }
+  for (const name of repoSet) {
+    const src = path.join(repoLib, name);
+    if (!fs.statSync(src).isFile()) continue;
+    fs.copyFileSync(src, path.join(instLib, name));
+  }
 }
 
 function markerCheck() {
