@@ -38,6 +38,8 @@ import {
 import { familyOfNpm } from "@as-one/core/src/plugin-protocol/normalize.js";
 import type { WireFamily } from "@as-one/core/src/wire/index.js";
 import { BunPluginHost, findBunExecutable } from "./plugin-bun-host.js";
+// 插件出口代理（2026-12-13）：注入到插件工厂的 options.fetch（见 withProxyFetchOptions）。
+import { pluginProxyFetch } from "./plugin-proxy.js";
 
 /** setting 表键：插件 provider 配置（JSON）。 */
 export const PLUGIN_PROVIDERS_KEY = "plugin.providers";
@@ -232,6 +234,26 @@ function resolveEntry(spec: string, baseDir: string): string {
 }
 
 /** 加载一个插件模块并解析 hooks；失败只 warn，由调用方决定是否跳过该 provider。 */
+/**
+ * 把代理 fetch 合进插件工厂的 `options`（2026-12-13）。
+ *
+ * 为什么不能只注入 `PluginUpstreamDeps.fetch`：插件常常在工厂里
+ * `const fetchImpl = options?.fetch ?? fetch` 取自己的实现，再让 `loader()` 返回
+ * 一个自建 fetch —— 那条路径绕过桥的 deps.fetch，代理就白配了（DuckAI
+ * `index.mjs:280` 实测如此）。工厂第二参是唯一能把「函数」送进插件的通道。
+ *
+ * 无代理 / 拿不到 undici → 原样返回 config.options（**行为逐字不变**）。
+ * 用户已显式给了 `options.fetch` 时不覆盖（插件作者/用户的自定义优先）。
+ */
+async function withProxyFetchOptions(
+  options: Record<string, unknown> | undefined,
+): Promise<Record<string, unknown>> {
+  const base = options ?? {};
+  if (typeof base.fetch === "function") return base;
+  const proxyFetch = await pluginProxyFetch();
+  if (proxyFetch === undefined) return base;
+  return { ...base, fetch: proxyFetch };
+}
 async function loadOne(
   config: PluginProviderConfig,
   baseDir: string,
@@ -246,7 +268,14 @@ async function loadOne(
       const mod = (await import(/* @vite-ignore */ pathToFileURL(entry).href)) as unknown;
       // OpenCode/magpie 插件工厂第二参就是 plugins.json 里的 options；as-one 用
       // plugin.providers.<id>.options 承载，纯配置即可驱动大多数 provider 插件。
-      return { hooks: await resolveHooks(mod, config.options) };
+      //
+      // ⚠️ 代理 fetch 必须走 **options.fetch**，不能只塞 PluginUpstreamDeps.fetch
+      // （2026-12-13 真机踩到）：不少插件（DuckAI `index.mjs:280`）在工厂里
+      // `options.fetch ?? fetch` 取自己的 fetchImpl，然后 `loader()` 返回一个自建
+      // fetch —— 那条路径完全绕过桥的 deps.fetch，代理就白配了。
+      // 工厂第二参是函数能传进去的唯一通道（setting 表存不了函数）。
+      const withProxy = await withProxyFetchOptions(config.options);
+      return { hooks: await resolveHooks(mod, withProxy) };
     } catch (err) {
       nodeError = err;
       if (runtime === "node") throw err;

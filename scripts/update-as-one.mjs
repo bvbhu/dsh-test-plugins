@@ -391,6 +391,51 @@ function chunkSetCheck() {
     process.exit(1);
   }
   say(`chunk 集合一致（${repoChunks.length} 个）`);
+  contentCheck();
+}
+
+/**
+ * 内容一致性检查（2026-12-13 加）。
+ *
+ * 为什么只查 chunk 文件名不够：真机踩到过一次「文件名集合完全一致、文件数也
+ * 都是 80，但安装态跑的是**上一次构建**的字节」—— 于是新功能（pluginReload /
+ * 代理注入）明明写进了仓库 `lib/`，运行时却死活不生效，排查方向全跑偏到代码上。
+ * `chunkSetCheck` 只比名字与数量，这种情况它看不出来。
+ *
+ * 做法：对 `lib/` 下每个文件比 (size, mtimeMs)。mtime 比内容哈希便宜得多，
+ * 而 robocopy 复制会保留源端时间戳 —— 只要两边大小或时间对不上，就是没同步。
+ * ⚠️ 用「有差异就报错」而不是自动重拷：脚本的职责是**发现**问题；悄悄重拷会
+ * 把「为什么没同步」这个根因再次藏起来。
+ */
+function contentCheck() {
+  const repoLib = path.join(REPO, "lib");
+  const instLib = path.join(INSTALLED, "lib");
+  const names = fs.readdirSync(repoLib).filter((f) => fs.statSync(path.join(repoLib, f)).isFile());
+  const bad = [];
+  for (const name of names) {
+    const a = path.join(repoLib, name);
+    const b = path.join(instLib, name);
+    if (!fs.existsSync(b)) {
+      bad.push(`${name}（安装态缺失）`);
+      continue;
+    }
+    const sa = fs.statSync(a);
+    const sb = fs.statSync(b);
+    // 大小必须相等；时间允许 2s 抖动（robocopy/FAT 精度）。
+    if (sa.size !== sb.size) {
+      bad.push(`${name}（大小 ${sa.size} vs ${sb.size}）`);
+    } else if (Math.abs(sa.mtimeMs - sb.mtimeMs) > 2000) {
+      bad.push(`${name}（时间戳不同）`);
+    }
+  }
+  if (bad.length > 0) {
+    say(`✗ lib/ 内容未同步（${bad.length} 个文件与仓库不一致）：`);
+    for (const one of bad.slice(0, 10)) say(`    ${one}`);
+    if (bad.length > 10) say(`    …另有 ${bad.length - 10} 个`);
+    say("  → 安装态跑的是旧字节，新功能不会生效。请重跑本脚本；仍失败就手动比对。");
+    process.exit(1);
+  }
+  say(`lib/ 内容一致（${names.length} 个文件 size+mtime 全对得上）`);
 }
 
 function markerCheck() {
