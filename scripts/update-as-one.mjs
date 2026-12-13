@@ -64,6 +64,20 @@ const DO_PUSH = !has("--no-push");
 const EXPECT_MARKER = argOf("--expect", "");
 const VERBOSE = has("--verbose") || has("-v");
 const say = (s = "") => process.stdout.write(`${s}\n`);
+
+/**
+ * 中止：打印人类可读原因 + **机器可读终态标记**，然后退出 1（2026-12-13）。
+ *
+ * 为什么要有 `UPDATE_ABORTED <reason>`：调用方（我、脚本、CI）习惯把输出
+ * `grep` 过滤后再判断结果，而过滤词一旦不匹配，**中止与成功在眼里完全一样**
+ * —— 真机上连续三次把「守卫拦脏树、什么都没装」误判成「装完了但功能不生效」，
+ * 排查方向全跑去代码。所以每个中止路径都在最后一行打固定前缀，过滤后仍在。
+ */
+function abort(reason, detail = "") {
+  if (detail) say(detail);
+  say(`UPDATE_ABORTED ${reason}`);
+  process.exit(1);
+}
 const debug = (s = "") => {
   if (VERBOSE) process.stderr.write(`[debug] ${s}\n`);
 };
@@ -91,13 +105,28 @@ function ensureRepoReady() {
     .filter((line) => !line.startsWith("?? .update-backup/"))
     .join("\n");
   if (status.trim() !== "") {
-    say(`✗ 仓库工作区不干净，先提交或清理：\n${status}`);
-    process.exit(1);
+    // ⚠️ 这是**正确**的守卫（AGENTS.md：改完必须先 commit 再安装），不要放宽。
+    // 但提示要把「什么都没装」说清楚：2026-12-13 真机上它连拦三次，每次都
+    // 被误读成「装好了但没生效」，因为中止信息被输出过滤吃掉了。
+    abort(
+      "dirty-tree",
+      [
+        "✗ 仓库工作区不干净 —— **本次什么都没安装**（安装态仍是旧的）。",
+        "  先 git add -A && git commit，再重跑本脚本。",
+        "  未提交的改动：",
+        status
+          .split("\n")
+          .map((l) => `    ${l}`)
+          .join("\n"),
+      ].join("\n"),
+    );
   }
   const branch = git(REPO, ["rev-parse", "--abbrev-ref", "HEAD"]).trim();
   if (branch !== "main") {
-    say(`✗ 当前分支是 ${branch}，脚本要求 main（远程安装源是 main:dsh-as-one）。`);
-    process.exit(1);
+    abort(
+      "not-main",
+      `✗ 当前分支是 ${branch}，脚本要求 main（远程安装源是 main:dsh-as-one）。`,
+    );
   }
   say(`仓库 HEAD：${repoHead()}`);
 }
@@ -109,15 +138,27 @@ function build() {
   }
   say("构建（pnpm build）…");
   try {
-    execFileSync("pnpm", ["--config.verify-deps-before-run=false", "build"], {
-      cwd: REPO,
-      stdio: "inherit",
-      windowsHide: true,
-      shell: true,
-    });
+    // ⚠️ 不要用 `shell: true`（2026-12-13）：Node 20+ 会对
+    // 「shell:true + 带参数的 args」发 DEP0190 弃用警告写到 stderr。
+    // 而调用方（尤其是 PowerShell 包装）常把**任何 stderr 输出**当成错误，
+    // 于是**成功**的更新也会显示成失败 —— 真机上连续三次把「守卫拦脏树」
+    // 误判成「robocopy 静默失败」，根因就是这里：成功/失败在 stderr 上长得一样。
+    // Windows 上 pnpm 是 .cmd shim，用 cmd.exe /c 跑即可，不碰 shell:true。
+    const r =
+      process.platform === "win32"
+        ? spawnSync("cmd.exe", ["/d", "/s", "/c", "pnpm --config.verify-deps-before-run=false build"], {
+            cwd: REPO,
+            stdio: "inherit",
+            windowsHide: true,
+          })
+        : spawnSync("pnpm", ["--config.verify-deps-before-run=false", "build"], {
+            cwd: REPO,
+            stdio: "inherit",
+            windowsHide: true,
+          });
+    if (r.status !== 0) throw new Error(`构建退出码 ${r.status ?? "?"}`);
   } catch {
-    say("✗ 构建失败，中止（lib/ 产物不完整时绝不能替换安装态）。");
-    process.exit(1);
+    abort("build-failed", "✗ 构建失败，中止（lib/ 产物不完整时绝不能替换安装态）。");
   }
 }
 
@@ -135,22 +176,19 @@ function pushAndVerify() {
   try {
     remote = remoteHead();
   } catch (err) {
-    say(`✗ 读远程头失败：${err.message}`);
-    process.exit(1);
+    abort("remote-head-failed", `✗ 读远程头失败：${err.message}`);
   }
   if (remote !== local) {
     say(`推送 ${local} → origin/dsh-as-one …`);
     try {
       git(REPO, ["push", "origin", "main:dsh-as-one"]);
     } catch (err) {
-      say(`✗ 推送失败：${err.message}`);
-      process.exit(1);
+      abort("push-failed", `✗ 推送失败：${err.message}`);
     }
     remote = remoteHead();
   }
   if (remote !== local) {
-    say(`✗ 远程头 ${remote} ≠ 本地 ${local}，中止（安装态必须装远程已发布的 commit）。`);
-    process.exit(1);
+    abort("remote-head-mismatch", `✗ 远程头 ${remote} ≠ 本地 ${local}，中止（安装态必须装远程已发布的 commit）。`);
   }
   say(`远程头核对一致：${remote}`);
   return remote;
@@ -187,8 +225,7 @@ function updateLockfile(commit) {
   const verify = fs.readFileSync(lock, "utf8");
   const left = verify.split(old).length - 1;
   if (left > 0) {
-    say(`✗ lockfile 替换不完整（旧 hash 仍出现 ${left} 次），中止`);
-    process.exit(1);
+    abort("lockfile-incomplete", `✗ lockfile 替换不完整（旧 hash 仍出现 ${left} 次），中止`);
   }
   say(`lockfile 同步：${old.slice(0, 7)} → ${commit.slice(0, 7)}`);
 }
@@ -204,19 +241,16 @@ function robocopyMirror(src, dest) {
     windowsHide: true,
   });
   if (r.status === null) {
-    say(`✗ robocopy 启动失败：${r.error?.message ?? "unknown"}`);
-    process.exit(1);
+    abort("robocopy-spawn", `✗ robocopy 启动失败：${r.error?.message ?? "unknown"}`);
   }
   if (r.status >= 8) {
-    say(`✗ robocopy 失败（exit ${r.status}）：${src} → ${dest}`);
-    process.exit(1);
+    abort("robocopy-failed", `✗ robocopy 失败（exit ${r.status}）：${src} → ${dest}`);
   }
 }
 
 function backupInstalled() {
   if (!fs.existsSync(INSTALLED)) {
-    say(`✗ 安装态目录不存在：${INSTALLED}`);
-    process.exit(1);
+    abort("install-dir-missing", `✗ 安装态目录不存在：${INSTALLED}`);
   }
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const dest = path.join(BACKUP_ROOT, stamp);
@@ -357,8 +391,7 @@ async function importSelfCheck() {
     }
   }
   if (bad > 0) {
-    say(`✗ 行入口自检 ${bad} 个失败，回滚备份：${path.join(BACKUP_ROOT, fs.readdirSync(BACKUP_ROOT).sort().reverse()[0])}`);
-    process.exit(1);
+    abort("entry-selfcheck", `✗ 行入口自检 ${bad} 个失败，回滚备份：${path.join(BACKUP_ROOT, fs.readdirSync(BACKUP_ROOT).sort().reverse()[0])}`);
   }
   say(`行入口自检 ALL_OK（${HOST_ENTRIES.length} 个）`);
 }
@@ -387,8 +420,7 @@ function chunkSetCheck() {
     repoChunks.length === instChunks.length &&
     repoChunks.every((f) => instChunks.includes(f));
   if (!same) {
-    say(`✗ chunk 集合不一致：仓库 ${repoChunks.length} 个 / 安装态 ${instChunks.length} 个`);
-    process.exit(1);
+    abort("chunk-set-mismatch", `✗ chunk 集合不一致：仓库 ${repoChunks.length} 个 / 安装态 ${instChunks.length} 个`);
   }
   say(`chunk 集合一致（${repoChunks.length} 个）`);
   contentCheck();
@@ -428,10 +460,14 @@ function contentCheck() {
   resyncLib(repoLib, instLib);
   const after = diffLib(repoLib, instLib);
   if (after.length > 0) {
-    say(`✗ 重拷后仍不一致（${after.length} 个）：`);
-    for (const one of after.slice(0, 10)) say(`    ${one}`);
-    say("  → 安装态不可信，请手动比对 lib/ 或重跑本脚本。");
-    process.exit(1);
+    abort(
+      "lib-content-mismatch",
+      [
+        `✗ 重拷后仍不一致（${after.length} 个）：`,
+        ...after.slice(0, 10).map((one) => `    ${one}`),
+        "  → 安装态不可信，请手动比对 lib/ 或重跑本脚本。",
+      ].join("\n"),
+    );
   }
   say(`✓ 重拷后一致（${fs.readdirSync(repoLib).length} 个文件）`);
 }
@@ -490,8 +526,7 @@ function markerCheck() {
     { encoding: "utf8", windowsHide: true },
   );
   if (!hits.trim()) {
-    say(`✗ 未在安装态 lib/ 找到标记「${EXPECT_MARKER}」`);
-    process.exit(1);
+    abort("marker-missing", `✗ 未在安装态 lib/ 找到标记「${EXPECT_MARKER}」`);
   }
   say(`标记「${EXPECT_MARKER}」已命中`);
 }
@@ -533,6 +568,11 @@ async function main() {
     say("✓ 更新完成：无法比对安装态 commit（lockfile 未解析），已尝试触发 HMR 热载；若未生效请重启 DSH 桌面版。");
   }
   say("注意：lockfile 已同步到新 commit，profile 里 pnpm install/update 不会再把安装态装回旧版。");
+  // 机器可读的终态标记（2026-12-13）：调用方常把输出 `Select-String`/`grep`
+  // 过滤后再看，一旦过滤词不匹配，**成功与失败在眼里完全一样**（真机上连续
+  // 三次把守卫中止误判成「安装完成但没生效」）。所以最后一行固定打这个标记：
+  // 过滤后仍然可见，一眼判定本次到底装没装。
+  say(`UPDATE_OK ${new Date().toISOString()} scope=${scope}`);
 }
 
 /**
@@ -581,7 +621,9 @@ async function triggerHmr() {
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   main().catch((err) => {
-    say(`✗ ${err instanceof Error ? err.message : String(err)}`);
-    process.exit(1);
+    // 未预料到的异常也走同一个终态标记 —— 调用方只需认 `UPDATE_OK` /
+    // `UPDATE_ABORTED`，不用去猜退出码（PowerShell 会把任何 stderr 当成失败，
+    // 退出码在那边根本不可信）。
+    abort("unexpected", `✗ ${err instanceof Error ? err.message : String(err)}`);
   });
 }
