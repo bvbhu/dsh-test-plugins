@@ -17,7 +17,7 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "@as-one/core/src/db/database.js";
@@ -114,12 +114,15 @@ describe("渲染层判据:原生渠道隐藏无凭据卡,插件渠道不受该�
     // 死锁回归:插件的 provider 行是**登录时**才补建的(ensureProvider 在
     // pluginLogin 里调用)—— 只看 provider 行的话,第一次登录前渠道页就没有这张卡,
     // 用户永远走不到接入入口。所以渠道卡还要认 setting 表 `plugin.providers`。
-    const dbPath = join(makeTmpDir(), "as-one.db");
+    //
+    // ⚠️ spec 必须指向**真实存在的路径**:2026-12-13 定案「入口不存在的配置项
+    // 不出卡」(见下方残留用例),所以这里造一个真目录冒充插件入口。
+    const dir = makeTmpDir();
+    const entry = join(dir, "fake-plugin");
+    mkdirSync(entry, { recursive: true });
+    const dbPath = join(dir, "as-one.db");
     const db = openDatabase(dbPath);
-    db.setting.set(
-      "plugin.providers",
-      JSON.stringify({ workrally: { spec: "github:Johorion/magpie-workrally" } }),
-    );
+    db.setting.set("plugin.providers", JSON.stringify({ workrally: { spec: entry } }));
     db.close();
 
     const rt = await setupAsOne({ dbPath, env: {} });
@@ -131,6 +134,42 @@ describe("渲染层判据:原生渠道隐藏无凭据卡,插件渠道不受该�
     expect(card?.enabled).toBe(true);
     expect(card?.signedIn).toBe(false);
     expect(card?.accounts).toEqual([]);
+
+    rt.dispose();
+  });
+
+  it("配置残留:spec 指向的目录已不存在 → 不出卡(删插件没清配置)", async () => {
+    // 2026-12-13 用户定案:渠道页是「能用的渠道」清单,不是配置表的镜子。
+    // 真机场景:删掉 phanthycode 插件目录后,plugin.providers 里还留着它的 spec,
+    // 旧实现会凭空出一张空壳卡(展开才报「插件未加载」),既误导又占位。
+    const dbPath = join(makeTmpDir(), "as-one.db");
+    const db = openDatabase(dbPath);
+    db.setting.set(
+      "plugin.providers",
+      JSON.stringify({ gone: { spec: "C:/definitely/not/exists/magpie-gone" } }),
+    );
+    db.close();
+
+    const rt = await setupAsOne({ dbPath, env: {} });
+    const host = createPanelHost(rt, { gatewayPort: 4000 });
+
+    const ov = await host.panel.channelOverview();
+    expect(ov.cards.find((c) => c.provider === "gone")).toBeUndefined();
+
+    rt.dispose();
+  });
+
+  it("provider 行已在(登录过)时,即使配置清掉了也照样出卡", async () => {
+    // 反方向的守:判据是「协议=plugin 的 provider 行 ∪ 有效配置项」,**先并前一项**。
+    // 已经登录过的插件不能被配置清理顺手抹掉(凭据和模型都还在用)。
+    const dbPath = join(makeTmpDir(), "as-one.db");
+    seedPluginProvider(dbPath, "keepme");
+
+    const rt = await setupAsOne({ dbPath, env: {} });
+    const host = createPanelHost(rt, { gatewayPort: 4000 });
+
+    const ov = await host.panel.channelOverview();
+    expect(ov.cards.find((c) => c.provider === "keepme")).toBeDefined();
 
     rt.dispose();
   });

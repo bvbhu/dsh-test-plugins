@@ -10,6 +10,7 @@
  */
 
 import type { CredentialVault } from "@as-one/core/src/config/credentials.js";
+import { existsSync } from "node:fs";
 import { providerDisplayName } from "@as-one/core/src/config/provider-labels.js";
 import { CHECKIN_PROVIDERS, checkinSupported } from "@as-one/core/src/connectors/checkin.js";
 import { codeartsIdeCheckin } from "@as-one/core/src/connectors/codearts-ide.js";
@@ -750,15 +751,21 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
    * 插件渠道的 provider id 清单(2026-12-13 L1)。
    *
    * = registry 里 protocol="plugin" 的 provider **∪** setting 表 `plugin.providers`
-   * 里配置了、但**还没建 provider 行**的插件。
+   * 里配置了、且**入口实际存在**的插件。
    *
    * ⚠️ 为什么要并上后者(这是死锁,不并就永远走不到「接入账号」):
    *   插件的 provider 行是**登录时**才补建的(src/plugin-login-host.ts 的
    *   `ensureProvider`,在 `pluginLogin` 里调用)—— 也就是说「有 provider 行」等价于
    *   「已经登录过」。而渠道页的插件卡正是**接入账号的入口**:只看 provider 行的话,
    *   第一次登录前渠道页根本没有这张卡,用户永远走不到登录入口(鸡生蛋)。
-   *   配置里有的插件一律出卡;插件没加载成功时,展开后 `pluginMethods` 会如实报
-   *   「插件未加载」,不编造。
+   *
+   * ⚠️ 为什么配置项还要**验入口存在**(2026-12-13 用户定案):
+   *   配置是用户/代理手写的,插件删了目录却没清配置是常见残留。只验「有 spec 字段」
+   *   会凭空出一张空壳卡(实测:删掉 phanthycode 目录后渠道页仍出它的卡,展开才报
+   *   「插件未加载」),既误导又占位置。所以入口不存在的配置项**直接不出卡** ——
+   *   渠道页是「能用的渠道」的清单,不是「配置表里写了什么」的镜子。
+   *   注:只按 spec 路径判存在(目录或文件均可,与 plugin-host 的 resolveEntry 同款
+   *   两态),不 import 宿主半的解析逻辑,避免 panel → src 的反向依赖。
    *
    * 配置来源:setting 表 `plugin.providers`(与 src/plugin-host.ts 的
    * PLUGIN_PROVIDERS_KEY 同一键;面板包不 import 宿主半,故此处写常量)。
@@ -777,6 +784,8 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
             if (!value || typeof value !== "object" || Array.isArray(value)) continue;
             const spec = (value as { spec?: unknown }).spec;
             if (typeof spec !== "string" || spec.trim() === "") continue;
+            // 入口不存在 = 插件已被删除,配置是残留 → 不出卡(见上方说明)。
+            if (!existsSync(spec.trim())) continue;
             ids.add(id);
           }
         }
