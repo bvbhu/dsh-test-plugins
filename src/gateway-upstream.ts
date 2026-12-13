@@ -437,6 +437,10 @@ import {
 import { iterUpstreamChunks } from "./gateway-upstream-stream.js";
 // 插件线族（2026-12-13）：`pluginFamilyOf` 的签名用，类型只在编译期存在。
 import type { WireFamily } from "@as-one/core/src/wire/index.js";
+// 插件出口代理（2026-12-13）：**只给插件渠道**用 —— Node fetch 不读系统代理，
+// 而 duck.ai 等站按出口 IP 做地区限制。既有渠道（trae/workbuddy/sensenova/…）
+// 各有成熟直连实现，用户定案「其他渠道尽量保持直连不走代理」，故不在此注入。
+import { pluginProxyFetch } from "./plugin-proxy.js";
 import {
   counterForModel,
   describeMaskedOverflow,
@@ -1036,6 +1040,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                   provider: creds,
                   baseURL: item.endpoint.baseUrl ?? undefined,
                   modelMap: runtime.pluginModelMapOf?.(item.endpoint.provider),
+                  fetch: await pluginProxyFetch(),
                 })(url, {
                   method: "POST",
                   headers: upstreamHeaders(headers),
@@ -1656,6 +1661,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                   provider: creds,
                   baseURL: item.endpoint.baseUrl ?? undefined,
                   modelMap: runtime.pluginModelMapOf?.(item.endpoint.provider),
+                  fetch: await pluginProxyFetch(),
                 })(url, {
                   method: "POST",
                   headers: upstreamHeaders(headers),
