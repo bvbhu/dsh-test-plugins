@@ -69,12 +69,17 @@ export interface PluginLoginHostDeps {
    * 确保 provider 行存在（2026-12-13）。
    *
    * 为什么必须有：`credential.provider` 是指向 `provider.id` 的外键，插件登录
-   * 直接写凭据会撞 `FOREIGN KEY constraint failed`（真机实测 DuckAI 首次登录）。
-   * provider 行本来只由 `upsertModelProvider`（面板保存）创建 —— 插件渠道没有
-   * 「保存供应商」这一步，所以登录前要补建。
+   * 直接写凭据会撞 `FOREIGN KEY constraint failed`（真机实测 SCNet 首次登录）。
+   *
+   * ⚠️ 这行是**内部行**，不是用户手工建的供应商（用户 2026-12-13 定案
+   * 「provider 应由插件本身管理」）：
+   * - 它只在 `plugin.providers` 配了该插件时由登录流程补建；
+   * - `protocol` 固定 `"plugin"`，而「兼容供应商」页只列 `openai`（见
+   *   `panel/models.ts` 的 `getModelProviders`），所以它**不会出现在任何列表**；
+   * - 插件被移除后这行没有引用方，没有副作用。
    *
    * 幂等：已存在就不动（不覆盖用户改过的 base_url/protocol）。实现由宿主注入
-   * （core 不碰 DB），protocol 用 `"plugin"`、base_url 留空由插件 loader 决定。
+   * （core 不碰 DB）。
    */
   ensureProvider: (provider: string) => void;
   /** 超时注入（测试用毫秒级值跑超时分支；缺省为分钟级默认值）。 */

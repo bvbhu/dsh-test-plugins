@@ -721,13 +721,18 @@ export function createModelsDomain(ctx: PanelContext, deps: ModelsDomainDeps): M
     },
     async getModelProviders(): Promise<ModelProvider[]> {
       const provIds = new Set<string>();
-      // plugin 也是 OpenAI 兼容出口（magpie 插件桥，用户 m02230 定案「都做」）：
-      // 不列出来用户就没法在供应商页登记插件 provider 的模型。
+      // ⚠️ 只列 `openai` 协议（手工/半自动接入的兼容供应商）。
+      //
+      // 为什么**排除** `plugin`（2026-12-13 用户定案「provider 应由插件本身管理」）：
+      // 插件渠道的 provider 由插件自己的 `config` 钩子声明（`cfg.provider[id]`），
+      // 生命周期归插件 —— 不该让它混进「兼容供应商」页当成用户手工建的供应商，
+      // 否则用户会在那里看到自己从没建过的 `duckai` 并以为数据脏了。
+      // 插件渠道的模型登记走 `pluginModels` + `setChannelModels`，不走这一页。
       for (const p of ctx.registry.listProviders()) {
-        if (p.protocol === "openai" || p.protocol === "plugin") provIds.add(p.id);
+        if (p.protocol === "openai") provIds.add(p.id);
       }
       for (const row of ctx.db.provider.list()) {
-        if (row.protocol === "openai" || row.protocol === "plugin") provIds.add(row.id);
+        if (row.protocol === "openai") provIds.add(row.id);
       }
       const out: ModelProvider[] = [];
       for (const id of [...provIds].sort()) {
