@@ -378,6 +378,51 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
       }
       const entry = methodEntry as Record<string, unknown>;
 
+      /**
+       * `ask()` 多步问答（2026-12-13，magpie HOOKS.md「陷阱 5」）。
+       *
+       * 契约：`ask(inputs)` 每次返回**下一个问题**，问完返回 `null`；
+       * magpie 用它把「邀请码 → 主登录」这类问题串起来。`prompts` 是静态列表
+       * （面板渲染靠它），`ask` 才是真正驱动流程的那个。
+       *
+       * 为什么必须调：phanthycode 的 `ask` 会解析邀请源并写 `pendingInviteSource`，
+       * `authorize` 读这个副作用包登录 URL —— 不先跑 ask 等于没问过。
+       * 它把「邀请码可留空」写在 message 里（空串 = 自动），所以宿主也不能
+       * 把空输入拦成「缺字段」。
+       *
+       * ⚠ `ask` 可能是 async（phanthycode 是 `async ask(inputs)`）—— 必须 await。
+       * 抛错如实转成会话错误，不静默继续（否则会带着半截 inputs 去 authorize）。
+       * 返回非 null = 插件还想问下一轮：Phase 1 面板没有多轮问答 UI，如实报
+       * 「还需输入 X」而不是假装成功。
+       */
+      const askFn = typeof entry.ask === "function" ? entry.ask : undefined;
+      if (askFn) {
+        let next: unknown;
+        try {
+          next = await Promise.resolve(
+            (askFn as (inputs: Record<string, unknown>) => unknown)(session.inputs),
+          ).catch((err: unknown) => {
+            throw err;
+          });
+        } catch (err) {
+          session.state = "failed";
+          session.error = `插件 ask() 异常：${err instanceof Error ? err.message : String(err)}`;
+          return settle(record);
+        }
+        if (next !== null && next !== undefined) {
+          const promptMsg =
+            next && typeof next === "object" && typeof (next as { message?: unknown }).message === "string"
+              ? String((next as { message: string }).message)
+              : "";
+          session.state = "failed";
+          session.error =
+            promptMsg !== ""
+              ? `插件需要更多输入：${promptMsg}（多轮问答待 Phase 2）`
+              : "插件需要更多输入，但当前不支持多轮问答";
+          return settle(record);
+        }
+      }
+
       // ── Bun 子进程插件：函数过不了 stdio，authorize 在子进程里跑 ──
       if (bun) {
         const outcome = await callPlugin(

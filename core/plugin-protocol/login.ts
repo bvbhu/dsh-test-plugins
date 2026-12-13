@@ -201,10 +201,16 @@ export function validatePrompts(method: unknown, inputs: Record<string, unknown>
     }
     const message = typeof raw.message === "string" && raw.message.trim() ? raw.message : key;
     const value = inputs[key];
-    const missing =
-      value === undefined ||
-      value === null ||
-      (typeof value === "string" && value.trim() === "");
+    // ⚠ **字段不存在**才算未填；**空字符串是合法输入**（2026-12-13 修）。
+    //
+    // 旧实现把 `""` 也判成未填，于是 phanthycode 的「邀请码（可留空：自动用
+    // 最新账号）」永远过不去 —— 插件自己明说留空是合法值（它按
+    // `hasOwnProperty` 判「问过没有」，空串=自动）。这是**协议语义**：
+    // magpie 也说「the inputs go only to a method that asks something」，
+    // 判据是「有没有回答过」，不是「答案非空」。
+    //
+    // 需要非空的插件在 `prompts[].validate` 里自己拦（那是它的一言堂）。
+    const missing = value === undefined || value === null;
     if (missing) {
       return { ok: false, error: `请填写「${message}」` };
     }
