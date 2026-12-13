@@ -120,6 +120,8 @@ interface Fixture {
   secretPresence: Map<string, boolean>;
   /** registry.listAccounts 的替身：syncRegistry 没跑过之前必须返回空（顺序钉）。 */
   registrySynced: () => boolean;
+  /** ensureProvider 的调用记录（断言落库前补建了 provider 行）。 */
+  ensureProviderCalls: string[];
 }
 
 /** 每个用例独立宿主 + 独立 vault —— provider 用例间互不串味。 */
@@ -133,6 +135,8 @@ function makeFixture(
   // 「注册表里的账号」影子：vault.put 落一行就登记一行（真实 registry 是重投影后
   // 从库里读，这里用同步影子等价模拟 —— listAccounts 是同步签名）。
   const accountsInRegistry: string[] = [];
+  /** ensureProvider 被调用过的 provider（断言「落库前补建 provider 行」）。 */
+  const ensureProviderCalls: string[] = [];
   vault.onChange((events) => {
     for (const e of events) {
       if (e.type === "put" && e.provider === providerId && !accountsInRegistry.includes(e.username)) {
@@ -151,9 +155,20 @@ function makeFixture(
     // ⚠️ 顺序钉（2026-12-13 修复的回归钉）：syncRegistry 之前返回空 —— 若有人把
     // 顺序反了（先探测再 syncRegistry），presence 永远写不进去，下面的断言必红。
     listAccounts: (pid) => (pid === providerId && registrySynced ? accountsInRegistry : []),
+    // provider 行补建（credential.provider 外键）：记一次调用即可 —— 真实实现
+    // 是幂等 insert，这里只要证明「落库前确实调了」。
+    ensureProvider: (pid) => {
+      if (pid === providerId) ensureProviderCalls.push(pid);
+    },
     timeouts: overrides.timeouts ?? { authorizeMs: 60, callbackMs: 60, modelsMs: 500, authMethodsMs: 500 },
   });
-  return { host, vault, secretPresence, registrySynced: () => registrySynced };
+  return {
+    host,
+    vault,
+    secretPresence,
+    registrySynced: () => registrySynced,
+    ensureProviderCalls,
+  };
 }
 
 describe("createPluginLoginHost（假插件钩子，零网络）", () => {
@@ -171,6 +186,9 @@ describe("createPluginLoginHost（假插件钩子，零网络）", () => {
     // 成功后密钥在场必须刷新 —— 否则账号进不了调度链（404「未知模型」）。
     expect(f.registrySynced()).toBe(true);
     expect(f.secretPresence.get("demo/demo")).toBe(true);
+    // provider 行必须在落库前补建：credential.provider 是外键，不补必撞
+    // FOREIGN KEY constraint failed（真机首次登录 DuckAI 实测）。
+    expect(f.ensureProviderCalls).toContain("demo");
   });
 
   it("oauth+code：authorize 回重定向 → awaiting_code → 粘码 → 落库（access/refresh/expires）", async () => {

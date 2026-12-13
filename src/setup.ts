@@ -949,6 +949,14 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
         .listAccounts(provider)
         .map((a) => a.credentialRef.slice(provider.length + 1))
         .filter((u) => u !== ""),
+    /**
+     * 补建 provider 行（2026-12-13）：`credential.provider` 外键要求它先存在，
+     * 而插件渠道没有「保存供应商」这一步。幂等 —— 已存在不覆盖既有字段。
+     */
+    ensureProvider: (provider) => {
+      if (db.provider.get(provider)) return;
+      db.provider.insert({ id: provider, base_url: null, protocol: "plugin", env_prefix: null });
+    },
   });
 
   const resolveUpstream = buildResolveUpstream({

@@ -65,6 +65,18 @@ export interface PluginLoginHostDeps {
   secretPresence: Map<string, boolean>;
   /** 该 provider 已知账号名（registry.listAccounts 的窄投影，重探测在场表用）。 */
   listAccounts: (provider: string) => string[];
+  /**
+   * 确保 provider 行存在（2026-12-13）。
+   *
+   * 为什么必须有：`credential.provider` 是指向 `provider.id` 的外键，插件登录
+   * 直接写凭据会撞 `FOREIGN KEY constraint failed`（真机实测 DuckAI 首次登录）。
+   * provider 行本来只由 `upsertModelProvider`（面板保存）创建 —— 插件渠道没有
+   * 「保存供应商」这一步，所以登录前要补建。
+   *
+   * 幂等：已存在就不动（不覆盖用户改过的 base_url/protocol）。实现由宿主注入
+   * （core 不碰 DB），protocol 用 `"plugin"`、base_url 留空由插件 loader 决定。
+   */
+  ensureProvider: (provider: string) => void;
   /** 超时注入（测试用毫秒级值跑超时分支；缺省为分钟级默认值）。 */
   timeouts?: PluginLoginTimeouts;
 }
@@ -207,6 +219,13 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
   ): Promise<{ username: string } | { error: string }> => {
     const existing = await existingAccountsOf(providerId);
     const key = accountKeyOf(providerId, result, existing);
+    // 先补建 provider 行（credential.provider 是外键）——否则首次登录必撞
+    // FOREIGN KEY constraint failed。幂等，已存在不动。
+    try {
+      deps.ensureProvider(providerId);
+    } catch (err) {
+      return { error: `provider 行创建失败：${err instanceof Error ? err.message : String(err)}` };
+    }
     try {
       await deps.vault.put({
         provider: providerId,
