@@ -32,6 +32,7 @@ dsh plugin --profile <name> add github:bvbhu/dsh-test-plugins#dsh-as-one
 
 - 通过 `ctx.llm.registerAdapter` 把网关的逻辑模型嵌进 DSH 原生模型选择器。
 - 对外网关面 `/v1/*` 由 `external-port` 行**自起 `node:http`** 监听 `gateway.host`:`gateway.port`（默认 `127.0.0.1:4000`），不挂宿主 `webServer`；端口/主机启动时快照一次，改动后重载插件生效。
+- **网关鉴权 key = 环境变量 `ONE_API_KEY`**（`core/gateway/auth.ts`，可用 `Authorization: Bearer` / `X-API-Key` / `?key=` 三种方式传）。**未设置时放行**并只打一次告警；设置后缺 key / 错 key → 401 `{"detail":"缺少或错误的网关 key"}`。该变量由 DSH 进程启动时注入，不落 `as-one.db`、不写 setting 表；改它需重启 DSH（这是唯一需要重启的配置变更）。
 - 多账号调度、冷却、路由与健康检查由 `core/` 承担。
 - 上下文整形交由宿主 `compaction-basic`；插件只在内部切换模型时触发一次压缩。
 - 图像桥只使用 `route.vision` 指定的视觉模型；解析结果附带「能否完成任务」的
