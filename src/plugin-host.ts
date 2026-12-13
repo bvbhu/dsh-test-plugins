@@ -60,12 +60,33 @@ export const PLUGIN_PROVIDERS_KEY = "plugin.providers";
  * ⚠️ 每次现调（不缓存）：config 钩子是纯同步赋值、开销可忽略；缓存反而会在
  * 插件热重载后留下脏值。抛错一律吞掉 —— 方言推导失败不该让渠道彻底不可用。
  */
-function providerNpmOf(hooks: PluginBridgeHooks, provider: string): string | null {
+/**
+ * 调插件的 `config` 钩子，取出该 provider 声明的 npm 包名（2026-12-13）。
+ *
+ * ⚠️ **必须 await**（2026-12-13 修）：magpie 的 config 钩子**允许是 async**
+ * （phanthycode `index.mjs:194` 就是 `config: async (cfg) => {...}`）—— 同步
+ * 调用拿到 Promise 时 `cfg.provider` 还是空的，方言推导永远落空。旧实现同步
+ * 调用，phanthycode 因此被打成 chat 族、请求发去 /chat/completions → 上游 500。
+ *
+ * 返回值语义：
+ * - `string`：拿到的包名；
+ * - `null`：插件没有 config 钩子、没给 npm、或钩子抛错 —— 调用方按「推不出」
+ *   处理（退回 chat），**不要**编一个默认值。
+ *
+ * 因为是 async，调用点只能在加载期（loadOne/reload 的 async 上下文）跑一次
+ * 并缓存进 LoadedPlugin；同步的 `familyOf()` 读缓存 —— UpstreamRuntime 的
+ * 钩子签名是同步的，不能现调 async config。
+ */
+async function providerNpmOf(hooks: PluginBridgeHooks, provider: string): Promise<string | null> {
   const config = (hooks as { config?: unknown }).config;
   if (typeof config !== "function") return null;
   try {
     const cfg: Record<string, unknown> = {};
-    (config as (c: Record<string, unknown>) => unknown).call(hooks, cfg);
+    const out = (config as (c: Record<string, unknown>) => unknown).call(hooks, cfg);
+    // async config（magpie 契约允许）：等它写完 cfg 再读。
+    if (out && typeof (out as Promise<unknown>).then === "function") {
+      await (out as Promise<unknown>);
+    }
     const providers = cfg.provider;
     if (!providers || typeof providers !== "object") return null;
     const one = (providers as Record<string, unknown>)[provider];
@@ -139,6 +160,31 @@ interface LoadedPlugin {
   hooks: PluginBridgeHooks;
   /** 走 Bun 时才有：close/refresh 要收子进程与临时脚本目录。 */
   bunHost?: BunPluginHost;
+  /**
+   * 加载期算好的线族（2026-12-13）：async config 钩子只能在 async 上下文跑
+   * （见 providerNpmOf 的注释），UpstreamRuntime 的 familyOf 是同步签名 ——
+   * 所以加载时算一次缓存在这，同步读。`undefined` = 手动兜底也没有、
+   * npm 推不出 → 调用方按 chat 走。
+   */
+  family?: WireFamily;
+}
+
+/**
+ * 加载期算线族 → 装进 LoadedPlugin 的字段（2026-12-13）。
+ *
+ * 为什么放加载期：config 钩子可能是 async（见 providerNpmOf），只能在 async
+ * 上下文跑；`familyOf()` 是同步签名（UpstreamRuntime 钩子），读这里的缓存。
+ * 推不出（没 config 钩子 / 没写 npm / npm 认不出）→ 不带 family 字段，
+ * `familyOf` 返回 undefined → 网关按 chat 走（与改动前行为一致）。
+ */
+async function familyEntryOf(
+  provider: string,
+  hooks: PluginBridgeHooks,
+): Promise<{ family?: WireFamily }> {
+  const npm = await providerNpmOf(hooks, provider);
+  if (npm === null) return {};
+  const family: PluginFamily | null = familyOfNpm(npm);
+  return family === null ? {} : { family };
 }
 
 /** 从 setting 表读配置；坏 JSON / 空值 → 空对象（插件特性默认关闭）。 */
@@ -341,6 +387,7 @@ export async function createPluginHost(
           config,
           hooks: one.hooks,
           ...(one.bunHost ? { bunHost: one.bunHost } : {}),
+          ...(await familyEntryOf(provider, one.hooks)),
         });
       } catch (err) {
         // 插件加载失败不阻塞网关其它 provider —— 该 provider 的 plugin 请求
@@ -370,6 +417,7 @@ export async function createPluginHost(
           config,
           hooks: one.hooks,
           ...(one.bunHost ? { bunHost: one.bunHost } : {}),
+          ...(await familyEntryOf(provider, one.hooks)),
         });
         loadedIds.push(provider);
       } catch (err) {
@@ -393,12 +441,9 @@ export async function createPluginHost(
       // ① 手动兜底优先：插件没写 npm、或 npm 认不出时由配置指定方言。
       const explicit = one.config.family;
       if (explicit !== undefined) return explicit;
-      // ② 正路：插件 `config` 钩子写的 `cfg.provider[id].npm`（AI SDK 包名）。
+      // ② 正路：加载期由 async config 钩子算好缓存的线族（providerNpmOf）。
       //    这是 magpie 唯一声明方言的地方（无 api_style 字段），见设计文档 §2.2。
-      const npm = providerNpmOf(one.hooks, provider);
-      if (npm === null) return undefined;
-      const family: PluginFamily | null = familyOfNpm(npm);
-      return family ?? undefined;
+      return one.family;
     },
     accountOf: (provider, secret) => {
       const config = configs.get(provider);

@@ -245,11 +245,23 @@ export function pluginRequestBody(req: UpstreamRequest, modelMap?: PluginModelMa
  * 对齐 magpie `gateway.go:12802-12815` 的 pathOf：chat → /chat/completions、
  * responses → /responses、anthropic → /v1/messages。仍保留「已经拼好完整路径
  * 就不再追加」的兼容（插件 loader 有时直接给完整端点）。
+ *
+ * ⚠️ anthropic 的 `/v1` 去重（2026-12-13 修）：AI SDK 惯例里 anthropic 的
+ * baseURL **自带 `/v1`**（如 `https://code.phanthy.com/v1`，phanthycode
+ * `index.mjs:518`），SDK 只往上拼 `/messages`。旧实现一律拼 `/v1/messages`
+ * → `…/v1/v1/messages` 双 v1，上游 404/500（phanthycode 真机实测 500 空响应）。
+ * 现在 base 已以 `/v1` 结尾（或 `…/v1/`）时改拼 `/messages`。
  */
 export function pluginUrlOf(base: string, family: PluginFamily = "chat"): string {
   const trimmed = base.replace(/\/+$/, "");
-  const suffix =
-    family === "anthropic" ? "/v1/messages" : family === "responses" ? "/responses" : "/chat/completions";
+  if (family === "anthropic") {
+    // base 已含 /v1（SDK 惯例）→ 只补 /messages；否则补完整 /v1/messages。
+    const suffix = /\/v1$/.test(trimmed) ? "/messages" : "/v1/messages";
+    if (!trimmed) return suffix;
+    if (trimmed.endsWith(suffix)) return trimmed;
+    return `${trimmed}${suffix}`;
+  }
+  const suffix = family === "responses" ? "/responses" : "/chat/completions";
   if (!trimmed) return suffix;
   if (trimmed.endsWith(suffix)) return trimmed;
   return `${trimmed}${suffix}`;

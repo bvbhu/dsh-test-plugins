@@ -177,7 +177,7 @@ describe("pluginUrlOf（方言分派）", () => {
   it("按 family 拼 magpie pathOf 对应的端点，chat 封装与旧行为逐字一致", () => {
     expect(pluginUrlOf("https://x/v1/", "chat")).toBe("https://x/v1/chat/completions");
     expect(pluginUrlOf("https://x/v1", "responses")).toBe("https://x/v1/responses");
-    expect(pluginUrlOf("https://x/v1/", "anthropic")).toBe("https://x/v1/v1/messages");
+    expect(pluginUrlOf("https://x/v1/", "anthropic")).toBe("https://x/v1/messages");
     // 已是对应家庭的完整端点时不重复追加。
     expect(pluginUrlOf("https://x/v1/responses", "responses")).toBe("https://x/v1/responses");
     expect(pluginChatUrl("https://x/v1/")).toBe("https://x/v1/chat/completions");
@@ -250,7 +250,7 @@ describe("createPluginUpstream 的方言分派", () => {
     });
     const chunks: ChatCompletionChunk[] = [];
     for await (const c of upstream.stream(fakeRequest)) chunks.push(c);
-    expect(seenUrl).toBe("https://x/v1/v1/messages");
+    expect(seenUrl).toBe("https://x/v1/messages");
     expect(seenBody).toMatchObject({ model: "demo-model", stream: true, max_tokens: 4096 });
     expect(seenBody).not.toHaveProperty("reasoning_effort");
     expect(chunks.map((c) => c.choices[0]?.delta?.content ?? "").join("")).toBe("你好");
@@ -378,5 +378,18 @@ describe("createPluginUpstream", () => {
       retryable: true,
       raw: { status: 429 },
     });
+  });
+});
+
+describe("pluginUrlOf anthropic /v1 ȥ�أ�2026-12-13 �ޣ�", () => {
+  it("base �Ѻ� /v1��SDK ������phanthycode ʵ�⣩�� ֻƴ /messages����˫ v1", () => {
+    expect(pluginUrlOf("https://code.phanthy.com/v1", "anthropic")).toBe("https://code.phanthy.com/v1/messages");
+    expect(pluginUrlOf("https://code.phanthy.com/v1/", "anthropic")).toBe("https://code.phanthy.com/v1/messages");
+  });
+  it("base ���� /v1 �� ƴ /v1/messages", () => {
+    expect(pluginUrlOf("https://api.anthropic.com", "anthropic")).toBe("https://api.anthropic.com/v1/messages");
+  });
+  it("��ƴ�õ������˵㲻��׷��", () => {
+    expect(pluginUrlOf("https://x.com/v1/messages", "anthropic")).toBe("https://x.com/v1/messages");
   });
 });
