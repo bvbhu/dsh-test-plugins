@@ -62,7 +62,7 @@ import { rerouteSettingsFrom } from "./reroute.js";
 import { listModelEntries, providersWithCredentials, resolveModelEntry } from "./models.js";
 // magpie / OpenCode 插件宿主（用户 m02230 定案「都做」）：读 setting 表 → 动态
 // import 插件 → 解析 hooks，给网关注入同步 getter；无配置时不加载任何插件。
-import { createPluginHost, PLUGIN_PROVIDERS_KEY } from "./plugin-host.js";
+import { createPluginHost, PLUGIN_PROVIDERS_KEY, type PluginCredentialRow } from "./plugin-host.js";
 import {
   bindingForProviderId,
   configuredPluginIdsOf,
@@ -994,7 +994,32 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
   // magpie 插件宿主（用户 m02230 定案「都做」）：setupAsOne 是 async，先 await
   // 预载全部插件，再给网关注入同步 getter（UpstreamRuntime 钩子是同步签名）。
   // 配置在 setting 表 `plugin.providers`，没有配置就是空宿主、零开销。
-  const pluginHost = await createPluginHost(db, { baseDir: dataDir });
+  //
+  // `credentialsOf`（2026-12-14，修 trae 出站事故）：让宿主能按 secret 精确匹配出
+  // OAuth 账号交给插件 getAuth()。**不注入的话** accountOf 只认显式配置 →
+  // 网关兜底 {type:"api", key} → trae 这类只认 type:"oauth" 的插件 loader 返回 {} →
+  // baseURL 空 → URL 变相对路径 `/chat/completions` → `Failed to parse URL`。
+  // 凭据真源是 vault，只在这里接线，宿主文件本身不 import vault（保持分层）。
+  const pluginHost = await createPluginHost(db, {
+    baseDir: dataDir,
+    credentialsOf: async (provider) => {
+      const rows = await vault.list(provider);
+      // 摘要不含 secret，所以逐行 get 拿完整凭据（账号数是个位数，开销可忽略）。
+      const out: PluginCredentialRow[] = [];
+      for (const summary of rows) {
+        const cred = await vault.get(provider, summary.username);
+        if (!cred) continue;
+        out.push({
+          username: cred.username,
+          secret: cred.secret,
+          refreshSecret: cred.refreshSecret,
+          expiresAt: cred.expiresAt,
+          raw: cred.raw,
+        });
+      }
+      return out;
+    },
+  });
 
   /**
    * 插件登录宿主（2026-12-13，magpie `auth.methods` Phase 1）。

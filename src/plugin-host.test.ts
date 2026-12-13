@@ -66,7 +66,7 @@ describe("createPluginHost", () => {
     expect(host.hooksOf("demo")).toBeUndefined();
     expect(host.modelMapOf("demo")).toBeUndefined();
     expect(host.configOf("demo")).toBeUndefined();
-    expect(host.accountOf("demo", "sk-test-secret")).toBeUndefined();
+    expect(await host.accountOf("demo", "sk-test-secret")).toBeUndefined();
     host.close();
   });
 
@@ -191,11 +191,11 @@ describe("createPluginHost", () => {
       "provider-d": { spec: writeFakePlugin("provider-d"), account: { type: "api", key: "sk-test-fixed" } },
     });
     const host = await createPluginHost(db, { baseDir: dir });
-    expect(host.accountOf("provider-c", "sk-test-secret")).toEqual({
+    expect(await host.accountOf("provider-c", "sk-test-secret")).toEqual({
       type: "api",
       key: "sk-test-secret",
     });
-    expect(host.accountOf("provider-d", "sk-test-secret")).toEqual({
+    expect(await host.accountOf("provider-d", "sk-test-secret")).toEqual({
       type: "api",
       key: "sk-test-fixed",
     });
@@ -377,6 +377,117 @@ describe("线族解析优先级（family / modelFamilies）", () => {
     expect(host.familyOfModel("p", "m1")).toBeUndefined();
     // 合法项保留，空模型名丢弃。
     expect(host.familyOfModel("p", "m2")).toBe("anthropic");
+    host.close();
+  });
+});
+
+describe("accountOf：按 secret 从 credential 组装插件账号（2026-12-14 修 trae 出站事故）", () => {
+  const oauthRow = {
+    username: "trae-cn",
+    secret: "sk-test-access",
+    refreshSecret: "sk-test-refresh",
+    expiresAt: 1_800_000_000,
+    raw: { uid: "uid-1", accountId: "acc-1", deviceId: "dev-1", devicePrivateKey: "pk-1" },
+  };
+
+  it("OAuth 型：type=oauth，access/refresh/deviceId 全都给到（trae fromAuth 只认这些）", async () => {
+    const host = await createPluginHost(db, {
+      baseDir: dir,
+      credentialsOf: async (provider) => (provider === "trae-cn" ? [oauthRow] : []),
+    });
+    const account = await host.accountOf("trae-cn", "sk-test-access");
+    expect(account).toBeDefined();
+    // ⚠️ type 必须是 oauth：给 api 会让 trae 的 fromAuth() 返回 null → baseURL 空。
+    expect(account?.type).toBe("oauth");
+    expect(account?.access).toBe("sk-test-access");
+    expect(account?.refresh).toBe("sk-test-refresh");
+    expect(account?.expires).toBe(1_800_000_000);
+    // raw 展开：deviceId / devicePrivateKey 是 trae 签名的必需字段。
+    expect(account?.deviceId).toBe("dev-1");
+    expect(account?.devicePrivateKey).toBe("pk-1");
+    expect(account?.uid).toBe("uid-1");
+    host.close();
+  });
+
+  it("api 型（无 refresh）：type=api，key/access/cookie 同值", async () => {
+    const host = await createPluginHost(db, {
+      baseDir: dir,
+      credentialsOf: async () => [
+        { username: "acc", secret: "sk-test-key", refreshSecret: null, expiresAt: null, raw: {} },
+      ],
+    });
+    const account = await host.accountOf("p", "sk-test-key");
+    expect(account?.type).toBe("api");
+    expect(account?.key).toBe("sk-test-key");
+    expect(account?.access).toBe("sk-test-key");
+    expect(account?.cookie).toBe("sk-test-key");
+    expect(account?.refresh).toBeUndefined();
+    host.close();
+  });
+
+  it("多账号：按 secret 精确命中，绝不取第一条（防串号）", async () => {
+    const rows = [
+      { username: "acc-a", secret: "sk-a", refreshSecret: "r-a", expiresAt: null, raw: { uid: "uid-a" } },
+      { username: "acc-b", secret: "sk-b", refreshSecret: "r-b", expiresAt: null, raw: { uid: "uid-b" } },
+    ];
+    const host = await createPluginHost(db, { baseDir: dir, credentialsOf: async () => rows });
+    // 传 B 的 secret 必须拿到 B 的账号，不能是 A。
+    const b = await host.accountOf("p", "sk-b");
+    expect(b?.username).toBe("acc-b");
+    expect(b?.access).toBe("sk-b");
+    expect(b?.uid).toBe("uid-b");
+    const a = await host.accountOf("p", "sk-a");
+    expect(a?.username).toBe("acc-a");
+    expect(a?.uid).toBe("uid-a");
+    host.close();
+  });
+
+  it("secret 匹配不到 / 无凭据 / secret 为空 → undefined（交网关兜底，不报错）", async () => {
+    const host = await createPluginHost(db, {
+      baseDir: dir,
+      credentialsOf: async () => [
+        { username: "acc", secret: "sk-real", refreshSecret: null, expiresAt: null, raw: {} },
+      ],
+    });
+    expect(await host.accountOf("p", "sk-unknown")).toBeUndefined();
+    expect(await host.accountOf("p", null)).toBeUndefined();
+    expect(await host.accountOf("p", "")).toBeUndefined();
+    host.close();
+  });
+
+  it("未注入 credentialsOf 时只认显式配置（与改动前行为一致）", async () => {
+    setConfig({ p: { spec: writeFakePlugin("no-vault"), account: { type: "api", key: "sk-explicit" } } });
+    const host = await createPluginHost(db, { baseDir: dir });
+    expect(await host.accountOf("p", "sk-other")).toEqual({ type: "api", key: "sk-explicit" });
+    // 无显式配置 + 无注入 → undefined（网关兜底）。
+    expect(await host.accountOf("q", "sk-other")).toBeUndefined();
+    host.close();
+  });
+
+  it("显式 config.account 优先于 credential 组装（优先级 ①）", async () => {
+    setConfig({ p: { spec: writeFakePlugin("explicit-wins"), account: { type: "api", key: "sk-explicit" } } });
+    const host = await createPluginHost(db, {
+      baseDir: dir,
+      credentialsOf: async () => [
+        { username: "acc", secret: "sk-explicit", refreshSecret: "r", expiresAt: null, raw: { uid: "x" } },
+      ],
+    });
+    const account = await host.accountOf("p", "sk-explicit");
+    // 显式配置说 api → 即使凭据里有 refresh 也不擅自改成 oauth。
+    expect(account?.type).toBe("api");
+    expect(account?.key).toBe("sk-explicit");
+    expect(account?.refresh).toBeUndefined();
+    host.close();
+  });
+
+  it("读凭据抛错 → 回落 undefined，不阻断请求", async () => {
+    const host = await createPluginHost(db, {
+      baseDir: dir,
+      credentialsOf: async () => {
+        throw new Error("vault down");
+      },
+    });
+    expect(await host.accountOf("p", "sk-any")).toBeUndefined();
     host.close();
   });
 });

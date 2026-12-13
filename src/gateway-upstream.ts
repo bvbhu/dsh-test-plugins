@@ -215,8 +215,19 @@ export interface UpstreamRuntime {
    * **绝不猜**：插件没声明的模型不进覆盖表。
    */
   pluginModelFamilyOf?: (provider: string, model: string) => WireFamily | undefined;
-  /** 插件 loader 用的账号快照（默认用凭据 secret 造 api 型账号）。 */
-  pluginAccountOf?: (provider: string, secret: string | null) => Record<string, unknown> | undefined;
+  /**
+   * 插件 `getAuth()` 的账号快照（2026-12-14 改 async）。
+   *
+   * 为什么必须能 await：无显式 `config.account` 时要去 credential 表按 secret
+   * 组装 OAuth 账号（trae 只认 `{type:"oauth", access, refresh, deviceId…}`）。
+   * 旧的同步签名逼得装配层只能读显式配置 → 网关兜底成 `{type:"api", key}` →
+   * 插件 loader 返回 `{}` → baseURL 空 → URL 变相对路径 `/chat/completions`。
+   * 优先级见 `PluginHost.accountOf`：显式配置 > credential 按 secret 匹配 > 兜底。
+   */
+  pluginAccountOf?: (
+    provider: string,
+    secret: string | null,
+  ) => Promise<Record<string, unknown> | undefined> | Record<string, unknown> | undefined;
   /** 插件模型 id 改写表（避免把 as-one 的 provider/ 前缀发给上游）。 */
   pluginModelMapOf?: (provider: string) => Record<string, string> | ((model: string) => string | undefined) | undefined;
   /**
@@ -1059,7 +1070,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                   );
                 }
                 const secret = creds.apiKey;
-                const account = runtime.pluginAccountOf?.(item.endpoint.provider, typeof secret === "string" ? secret : null) ?? {
+                const account = (await runtime.pluginAccountOf?.(item.endpoint.provider, typeof secret === "string" ? secret : null)) ?? {
                   type: "api",
                   key: typeof secret === "string" ? secret : undefined,
                 };
@@ -1687,7 +1698,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                   );
                 }
                 const secret = creds.apiKey;
-                const account = runtime.pluginAccountOf?.(item.endpoint.provider, typeof secret === "string" ? secret : null) ?? {
+                const account = (await runtime.pluginAccountOf?.(item.endpoint.provider, typeof secret === "string" ? secret : null)) ?? {
                   type: "api",
                   key: typeof secret === "string" ? secret : undefined,
                 };

@@ -123,7 +123,21 @@ export interface PluginProviderConfig {
 /** 同步 getter 集合 —— 注入 UpstreamRuntime 的三个钩子由它支撑。 */
 export interface PluginHost {
   hooksOf(provider: string): PluginBridgeHooks | undefined;
-  accountOf(provider: string, secret: string | null): Record<string, unknown> | undefined;
+  /**
+   * 插件 `getAuth()` 收到的账号快照（2026-12-14 改为 async，修 trae 出站事故）。
+   *
+   * **为什么必须是 async**：无显式 `config.account` 时要去 credential 表按 secret
+   * 组装 OAuth 账号（trae 只认 `{type:"oauth", access, refresh, deviceId...}`），
+   * 而 vault 的读是异步的。旧签名是同步、且**只读显式配置** → 网关照旧兜底成
+   * `{type:"api", key}` → 插件 loader 返回 `{}` → baseURL 空 → URL 变成相对路径
+   * `/chat/completions` → `Failed to parse URL`（用户实机事故）。
+   *
+   * 优先级（用户 2026-12-14 定案，**写死**）：
+   * ① 显式 `plugin.providers.<id>.account`（用户明确填的，最高）
+   * ② credential 表按 secret 精确匹配组装（OAuth/api 自动判型，raw 展开）
+   * ③ `undefined` → 调用方（网关）兜底 `{type:"api", key:secret}`
+   */
+  accountOf(provider: string, secret: string | null): Promise<Record<string, unknown> | undefined>;
   modelMapOf(provider: string): PluginModelMap | undefined;
   configOf(provider: string): PluginProviderConfig | undefined;
   /**
@@ -159,6 +173,83 @@ export interface PluginHost {
    */
   reload(): Promise<{ loaded: string[]; failed: Record<string, string> }>;
   close(): void;
+}
+
+/**
+ * 凭据快照（宿主注入，2026-12-14）—— 网关出站组装插件账号用。
+ *
+ * 为什么用注入位而不是直接 import vault：`plugin-host.ts` 是装配层，但它**不持有**
+ * `CredentialVault`（vault 由 setup 建、还要做密钥在场探测等宿主级动作）。
+ * 直接 import 会把「谁是凭据真源」耦合进来，也会让这个文件在 core 侧不可测。
+ * 注入一个只读快照函数，边界最小、测试也好造假。
+ *
+ * 形状对齐 `vault.get()` 的 `Credential`（`core/config/types.ts:185-194`）：
+ * 只需要组装账号用到的五个字段。
+ */
+export interface PluginCredentialRow {
+  username: string;
+  secret: string | null;
+  refreshSecret: string | null;
+  expiresAt: number | null;
+  /** raw_json 解析后的附加载荷（uid/accountId/deviceId/devicePrivateKey…）。 */
+  raw: Record<string, unknown>;
+}
+
+/**
+ * 按 provider id 列出该渠道的全部凭据行（含 secret）。
+ *
+ * 为什么给「列全部」而不是「按 secret 查一个」：网关只知道 secret，不知道
+ * username；而 secret 是**不透明**的（可能是 apiKey / access / cookie），
+ * 只能拿它去逐行比对。比对放在本文件（纯逻辑），宿主只负责把行取出来。
+ */
+export type PluginCredentialLister = (provider: string) => Promise<PluginCredentialRow[]>;
+
+/**
+ * 由凭据行组装插件 `getAuth()` 收到的账号对象（2026-12-14，修 trae 出站事故）。
+ *
+ * 形状对齐 `src/plugin-login-host.ts:327-347` 的 `accountSnapshotOf`（面板那条路
+ * 能列 101 个模型就是靠它），差别只有多账号匹配方式（见 {@link resolveAccountFromRows}）。
+ *
+ * 为什么同一个 secret 同时塞进 `key`/`access`/`cookie`：不同插件读不同字段
+ * （trae 的 `fromAuth()` 读 `access`，workrally 的 `cookieHeader()` 优先 `cookie`）。
+ * 落库只有一个 `secret` 列，所以读出来全给，让插件自己挑 —— 比宿主猜「这家是哪种」
+ * 可靠。
+ */
+function accountFromRow(row: PluginCredentialRow): Record<string, unknown> {
+  const secret = typeof row.secret === "string" ? row.secret : "";
+  return {
+    // OAuth 型（有 refresh）与 api 型的分界与 accountSnapshotOf 一致：
+    // trae/minimax 这类 OAuth 插件只认 type:"oauth"，给 api 会让它返回 null。
+    type: row.refreshSecret ? "oauth" : "api",
+    key: secret,
+    access: secret,
+    cookie: secret,
+    username: row.username,
+    ...(row.refreshSecret ? { refresh: row.refreshSecret } : {}),
+    ...(row.expiresAt ? { expires: row.expiresAt } : {}),
+    // raw 展开在最后：登录落库的 uid/accountId/deviceId/devicePrivateKey 都在这里，
+    // 插件 fromAuth() 直接读这些字段。
+    ...(row.raw && typeof row.raw === "object" ? row.raw : {}),
+  };
+}
+
+/**
+ * 从凭据行里**按 secret 精确匹配**出这一条账号（2026-12-14）。
+ *
+ * ⚠️ 为什么不能像面板 `accountSnapshotOf` 那样取 `rows[0]`：网关的 secret 来自
+ * **具体那条凭据行**（router 选中哪个账号就是哪个），取第一条会把 A 账号的 token
+ * 当作 B 的账号发出去 —— 轻则串号计费，重则 A 的登录态被用到 B 的请求上。
+ *
+ * 匹配不到（secret 为 null、或该账号的 secret 与传进来的不一致）→ `undefined`，
+ * 让调用方走「网关兜底 api 型」老路径（行为与改动前一致，不会更糟）。
+ */
+export function resolveAccountFromRows(
+  rows: readonly PluginCredentialRow[],
+  secret: string | null,
+): Record<string, unknown> | undefined {
+  if (typeof secret !== "string" || secret === "") return undefined;
+  const hit = rows.find((row) => row.secret === secret);
+  return hit ? accountFromRow(hit) : undefined;
 }
 
 interface LoadedPlugin {
@@ -405,12 +496,18 @@ async function loadOne(
 /**
  * 创建插件宿主。setupAsOne 是 async，可在此 await 预载全部插件，
  * 之后给网关的就是同步 getter（UpstreamRuntime 的钩子签名是同步的）。
+ *
+ * `credentialsOf`（2026-12-14）：注入位，由 `src/setup.ts` 用 vault 接线。
+ * 为什么用注入而不是直接 import vault：本文件不该知道凭据真源是谁（见
+ * {@link PluginCredentialLister} 注释）；不注入时 `accountOf` 只认显式配置
+ * （与改动前行为一致），测试也据此保持可造。
  */
 export async function createPluginHost(
   db: AsOneDatabase,
-  opts: { baseDir?: string } = {},
+  opts: { baseDir?: string; credentialsOf?: PluginCredentialLister } = {},
 ): Promise<PluginHost> {
   const baseDir = opts.baseDir ?? process.cwd();
+  const credentialsOf = opts.credentialsOf;
   const loaded = new Map<string, LoadedPlugin>();
   const configs = new Map<string, PluginProviderConfig>();
 
@@ -509,14 +606,32 @@ export async function createPluginHost(
       const declared = one.modelFamilies?.[model];
       return declared;
     },
-    accountOf: (provider, secret) => {
+    accountOf: async (provider, secret) => {
       const config = configs.get(provider);
-      if (!config?.account) return undefined;
-      // 显式 account 优先；api 型账号缺 key 时用凭据 secret 兜底（不写日志）。
-      if (config.account.type === "api" && !config.account.key && !config.account.apiKey) {
-        return { ...config.account, type: "api", key: secret ?? undefined };
+      // ① 显式配置优先（用户明确填的账号形状，最高优先级）。
+      //    api 型缺 key 时用凭据 secret 补上（老行为，不写日志）。
+      if (config?.account) {
+        if (config.account.type === "api" && !config.account.key && !config.account.apiKey) {
+          return { ...config.account, type: "api", key: secret ?? undefined };
+        }
+        return config.account;
       }
-      return config.account;
+      // ② 没有显式配置 → 去 credential 表按 secret 精确匹配组装（2026-12-14）。
+      //    这是 trae/minimax 这类 OAuth 插件的唯一活路：它们只认
+      //    {type:"oauth", access, refresh, deviceId, devicePrivateKey}，
+      //    而网关兜底的 {type:"api", key} 会让 loader 返回 {} → baseURL 空 →
+      //    URL 变成相对路径 /chat/completions（用户实机事故）。
+      if (credentialsOf) {
+        try {
+          const rows = await credentialsOf(provider);
+          const resolved = resolveAccountFromRows(rows, secret);
+          if (resolved) return resolved;
+        } catch {
+          // 读凭据失败不阻断请求：回落 ③ 网关兜底（与改动前行为一致，不会更糟）。
+        }
+      }
+      // ③ 交给调用方兜底 {type:"api", key:secret}。
+      return undefined;
     },
     refresh,
     reload,

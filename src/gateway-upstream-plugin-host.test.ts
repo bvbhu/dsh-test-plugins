@@ -127,3 +127,125 @@ describe("端到端：插件模块 → 宿主 → 网关 → chunks", () => {
     pluginHost.close();
   });
 });
+
+/**
+ * 回归：**OAuth 插件出站 URL 必须是绝对地址**（2026-12-14 trae 实机事故）。
+ *
+ * 事故链（用户实测 `Failed to parse URL from /chat/completions`）：
+ *   accountOf 只读显式 config.account → 网关兜底 `{type:"api", key}` →
+ *   trae 的 fromAuth() 只认 `{type:"oauth", access, refresh, deviceId…}` →
+ *   loader 返回 `{}` → baseURL 空 → pluginUrlOf("") = "/chat/completions" → 解析失败。
+ *
+ * 这条测试用**模拟 trae 的真实 loader**（只认 oauth、缺字段就返回 {}）钉死整条链：
+ * 账号来自 credential 表（按 secret 匹配）→ loader 拿到 oauth → 拼出绝对 URL。
+ */
+describe("端到端：OAuth 插件（trae 形态）出站 URL 必须是绝对地址", () => {
+  /** 模拟 trae 插件：fromAuth 只认 oauth，缺 access/refresh 就返回 {}。 */
+  function writeOAuthPlugin(): string {
+    const file = join(dir, "trae-like.mjs");
+    writeFileSync(
+      file,
+      [
+        `export default async () => ({`,
+        `  auth: {`,
+        `    loader: async (getAuth) => {`,
+        `      const a = await getAuth();`,
+        `      // trae 的 fromAuth() 口径：非 oauth 或没有 access 一律不认。`,
+        `      if (!a || a.type !== "oauth" || !a.access) return {};`,
+        `      return {`,
+        `        baseURL: "https://trae-cn.example/v1",`,
+        `        headers: { "x-trae-device": String(a.deviceId ?? "") },`,
+        `        fetch: async (input) => {`,
+        `          // 把收到的 URL 回显出来，供断言绝对地址。`,
+        `          return new Response(JSON.stringify({ seenUrl: String(input) }), {`,
+        `            status: 200,`,
+        `            headers: { "content-type": "application/json" },`,
+        `          });`,
+        `        },`,
+        `      };`,
+        `    },`,
+        `  },`,
+        `});`,
+        ``,
+      ].join("\n"),
+      "utf8",
+    );
+    return file;
+  }
+
+  it("loader 拿到 oauth 账号后，createPluginFetch 拼出绝对 URL（不含 Failed to parse 路径）", async () => {
+    const spec = writeOAuthPlugin();
+    db.setting.set(PLUGIN_PROVIDERS_KEY, JSON.stringify({ "trae-cn": { spec } }));
+
+    // 凭据来自 credential 表的形态：OAuth 型（有 refreshSecret）+ raw 里的设备字段。
+    const pluginHost = await createPluginHost(db, {
+      baseDir: dir,
+      credentialsOf: async (provider) =>
+        provider === "trae-cn"
+          ? [
+              {
+                username: "trae-cn",
+                secret: "sk-test-access",
+                refreshSecret: "sk-test-refresh",
+                expiresAt: 1_800_000_000,
+                raw: { deviceId: "dev-e2e", devicePrivateKey: "pk-e2e", uid: "uid-e2e" },
+              },
+            ]
+          : [],
+    });
+
+    const { createPluginFetch } = await import("@as-one/core/src/connectors/plugin-bridge.js");
+    const hooks = pluginHost.hooksOf("trae-cn");
+    expect(hooks).toBeDefined();
+    const account = (await pluginHost.accountOf("trae-cn", "sk-test-access")) ?? {};
+    // 前置：组装出来的确实是 oauth 账号（否则后面的断言证明不了问题已修）。
+    expect(account.type).toBe("oauth");
+
+    const fetchFn = createPluginFetch({
+      hooks: hooks!,
+      account,
+      family: "chat",
+      modelMap: undefined,
+    });
+    const res = await fetchFn("", {
+      method: "POST",
+      body: JSON.stringify({ model: "m", messages: [], stream: false }),
+    });
+    const body = (await res.json()) as { seenUrl: string };
+    // ⚠️ 本次事故的直接回归点：必须是**绝对 URL**。
+    expect(body.seenUrl).toEqual("https://trae-cn.example/v1/chat/completions");
+    expect(body.seenUrl.startsWith("/")).toBe(false);
+    expect(body.seenUrl).not.toContain("Failed to parse");
+
+    pluginHost.close();
+  });
+
+  it("反证：没有 credential 可组装时，URL 退化成相对路径并抛 Failed to parse（即事故形态）", async () => {
+    const spec = writeOAuthPlugin();
+    db.setting.set(PLUGIN_PROVIDERS_KEY, JSON.stringify({ "trae-cn": { spec } }));
+    // 不注入 credentialsOf：accountOf 返回 undefined，网关兜底 api 型。
+    const pluginHost = await createPluginHost(db, { baseDir: dir });
+    const { createPluginFetch } = await import("@as-one/core/src/connectors/plugin-bridge.js");
+    const hooks = pluginHost.hooksOf("trae-cn");
+    const account = (await pluginHost.accountOf("trae-cn", "sk-test-access")) ?? {
+      type: "api",
+      key: "sk-test-access",
+    };
+    expect(account.type).toBe("api");
+
+    const fetchFn = createPluginFetch({ hooks: hooks!, account, family: "chat" });
+    // 插件认不出 api 型 → loader 返回 {} → baseURL 空 → pluginUrlOf("") 给相对路径
+    // → undici 当场抛 `Failed to parse URL from /chat/completions`。
+    //
+    // ⚠️ 这条用例的价值正是「复现事故」：它证明上一条用例的绝对 URL 断言不是
+    // 空断言 —— 修之前这里必然抛，修之后（注入 credentialsOf）上一态变成绝对地址。
+    await expect(
+      fetchFn("", {
+        method: "POST",
+        body: JSON.stringify({ model: "m", messages: [], stream: false }),
+      }),
+    ).rejects.toThrow(/Failed to parse URL from \/chat\/completions/);
+
+    pluginHost.close();
+  });
+});
