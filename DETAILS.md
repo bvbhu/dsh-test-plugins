@@ -22,7 +22,9 @@ dsh plugin --profile <name> add github:bvbhu/dsh-test-plugins#dsh-as-one
 **`as-one.db` 是网关/渠道状态的唯一真源**：模型库、凭据、日统计、设置、`bot_setting` 都在这个库里。
 
 - 设置项在面板「设置」页读写，存 `setting` 表；保存后**下一个请求**即生效，不用重载。
-- 账号启停、Qoder 模型勾选、网关端口/主机（`gateway.port` / `gateway.host`）同样落 `setting` 表，重启后仍然记得。
+- 账号启停、渠道模型勾选、网关端口/主机（`gateway.port` / `gateway.host`）同样落 `setting` 表，重启后仍然记得。
+  （Qoder 渠道的代码已于 2026-12-13 按用户定案移除，**只保留 `credential` 表里的凭据行**；
+  它的 `real_model` 遗留行靠 `channel.governed` 里的 `"qoder"` 判为「装过行但当前无行 = 关闭」而被屏蔽。）
 - **例外（文件真源）**：QQ 绑定表 `~/.as-one/bot-bindings.json`；Bot 人设/音频/提示词在 `~/.as-one/{personas,audio,prompts}`，`bot_setting` 只存路径。
 - 备份需覆盖 `as-one.db`、`bot-bindings.json` 与用到的 Bot 文件库；除此之外没有第二真源或旁路配置。
 
@@ -70,18 +72,36 @@ dsh plugin --profile <name> add github:bvbhu/dsh-test-plugins#dsh-as-one
 
 ### 调度档位（P0–P4）
 
-调度规则按档位分五个设置键（`scheduler.rules_p1` … `rules_p4`、`rules_p0`），档序 `T1 免费档` < `T2 赠送额度` < `T3 消耗档` < `T4 高峰期降级`（`core/scheduler/engine-constants.ts:55-63`）。
+调度规则按档位分五个设置键（`scheduler.rules_p1` … `rules_p4`、`rules_p0`），档序 `T1 免费档` < `T2 到期档` < `T3 无到期档` < `T4 高峰期降级`（`core/scheduler/engine-constants.ts:113-118`）。
 **档位只对 `due-first` 生效**：档位是排序第一关键字，到期时间只排同档内；其余策略不看档位，
-只把降级成员沉到链末（`core/scheduler/engine.ts:782-837`）。
+只把降级成员沉到链末（`core/scheduler/engine.ts:877-917`）。
+
+> **档位语义 2026-12-13 定案**：`T2` = **有明确到期时间**的成员（按到期升序），
+> `T3` = **没有到期信息**的成员（排本层末）。此前 T2/T3 被标成「赠送额度 / 消耗档」，
+> 但档位名与实际信息脱节 —— 有到期的成员全被标成 T3 且 T2 永远为空（赠送名单 `GRANT_TIERS`
+> 生产从未注入）。现在档位与文案由同一个 `_tierOf` 判定（`engine.ts:940-956`），不可能再脱节。
+> 想「先到期先用」只需保证成员有到期读数；拿不到到期（探针失败/上游没给）就自然落 T3，属预期。
 
 - **P1 允许只填供应商**：模型留空（设置页「— 全部模型 —」）= 该供应商全部模型进免费档，
   引擎落成 `model: "*"`（`core/scheduler/engine.ts:295-338`）；此前这类条目被静默丢弃、全家桶当成消耗档。
 - **P1 内部按成员表序排，不按到期时间**：位次取 `logical_model.members` 的顺序
   （`core/scheduler/engine.ts:434-438` `_freeRankOf`），所以**调成员顺序才能调免费档优先级**；
   设置页 P1 卡片里的行序**不决定** T1 内部先后。**P1 条目到期后不再算免费档**。
+- **P1 可以带时段**：时段内才进免费档（如 `sensenova/deepseek-flash` 的「夜」23:00–06:00）。
+  ⚠️ 带时段的 P1 **不会产生降级效果** —— 2026-12-14 修了一个真 bug：此前任何非 P0 的带时段规则
+  都登记成 `mode:"degrade"`，导致 P1 命中时段时被当成降级规则，该模型**白天命中 P4 降级、
+  夜间命中 P1 也被误判降级 ⇒ 全天沉底**。现在只有 P0/P4 进 `timeWindows`，P1 的时段改为
+  免费档门控（`_isFreeModel` 判 `isBlackout`）。
 - 实测（2026-12-03）：`scheduler.rules_p1` 行序以 `hy4flash-free` 开头，但实际 T1 首位是
   `mrouter/…` —— 与 `auto` 成员表序一致，跟规则行序无关。
+- **带 `times` 的 P0/P4 规则必须同时填 model**：引擎 `_rulesFor` 按精确 `provider+model` 匹配端点，
+  没有 model 的时段规则永远命中不了任何端点（设置页保存时已拒绝这种写法）。
+  无时段的 P0/P4 支持只填供应商（`_staticRulesFor` 里 `model === ""` 视为通配）。
 - `P2` 按到期时间排；`P3` 是基线档（无规则命中即 P3，界面无 P3 卡片）；`P0` 禁用（整条剔除）、`P4` 降级（留在链里但排到链末）。
+- **旧格式键已废弃**（2026-12-14）：`scheduler.rules` 单键与更老的三段式键
+  （`free.models` / `credit.expiry` / `time.windows`）**不再被读取**，启动时直接从
+  `setting` 表删掉（`src/setup.ts` 的 `setupAsOne` 开头，纯删不吸收）。旧库若真有规则要救，
+  用 git 历史里的 `scripts/migrate-scheduler-rules.mjs`（已删）或从备份恢复。
 
 ## 子代理
 
@@ -171,7 +191,8 @@ DSH 的子代理（subagent）是「由主会话派生出去执行任务的另�
 ### 会话创建与绑定
 
 - 面板「一键创建并绑定」= `createAndBindBotSession`：先校验位置，再复用宿主会话服务创建真实会话（工作区走真实 registry 的 `workspaceId`，普通目录走 `cwd`；标题创建后 `rename`），只把当前 route 写回 `bot-bindings.json`，不读/不提交调用方的其它 dirty 行。
-- **每次创建都必须选位置**（已存在目录）。`group-assistant`（助理档）只接受 DSH 工作区列表中的真实 workspace，普通目录或自报 workspace 都会被拒绝；`chat`（聊天档）与 `personal-assistant`（超级助理档）可选 workspace 或普通 cwd。
+- **每次创建都必须选位置**（已存在目录），工作区或普通 `cwd` 均可。
+- **行为差异不再由「档」决定**（用户 2026-12-04 m25000 定案「移除档位概念」）：同一个 bot 绑定到哪个会话，就按那个会话的 agent 预设走 —— 例如绑到「QQ 机器人」预设（`agentPreset: "bot"`）就拿到精简工具集，绑到标准预设就拿到全量工具。代码里 `BotBinding` **已无 `mode` 字段**，旧绑定文件里的 `mode` 会被静默忽略。
 - 会话创建成功但绑定保存失败时，返回的真实 `sessionId` 会保留；用 `bindBotSession({ sessionId, ... })` 重试绑定即可，**不会重复创建 DSH 会话**。
 
 ### 绑定表与两段提示词
@@ -182,10 +203,13 @@ DSH 的子代理（subagent）是「由主会话派生出去执行任务的另�
 |---|---|
 | `route` | `private:<QQ号>` 或 `group:<群号>` |
 | `session` | 会话 ID / 8 位以上唯一前缀 / 会话标题；**可为空**，空 = 该路由静默（不能唤醒、定时、跨会话） |
-| `mode` | `chat`（聊天，缺省）/ `group-assistant`（助理）/ `personal-assistant`（超级助理）；旧值 `assistant` 迁移为 `personal-assistant` |
+| `workspace` | 绑定会话的工作区短名（面板显示用，缺省由会话反查） |
 | `personaPath` | 人设文件：**缺省**=继承全局默认 `bot.persona.path`；`""`=不注入；非空=本绑定自己的文件 |
 | `modePromptPath` | 模式说明：**缺省**=内置默认；`""`=不注入模式段；`mode:<m>`=指定某个内置档位文案；非空文件名=文件内容替换内置文案 |
-| `wakeWords` / `schedule` | 聊天/助理档的群唤醒词与定时唤醒；定时只对 `chat`、`group-assistant` 生效 |
+| `wakeWords` / `schedule` | 群唤醒词与定时唤醒（`schedule` = `{ everySeconds, prompt }`） |
+
+> **没有 `mode` 字段了**：2026-12-04 用户定案删掉「档位概念」后，行为差异改由**绑定的会话预设**决定；
+> 旧绑定文件里残留的 `mode` 会被静默忽略（不报错、不迁移）。
 
 - 两段提示词**独立可配**，拼接顺序固定为「模式说明 → 人设」；文件按 mtime 缓存，**下一条消息热切换**。
 - 相对文件名按 `~/.as-one/` 解析，绝对路径原样；库内文件写相对名（如 `personas/x.md`），重命名时文件库会同步绑定引用。
