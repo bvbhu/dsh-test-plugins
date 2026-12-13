@@ -4,7 +4,7 @@
  * 两行 import 各自 resolver（公开导出）不违反行隔离——测试不是行。
  */
 import { describe, expect, it } from "vitest";
-import { resolveQqbotCredential } from "./bot-channel-row.js";
+import { resolveQqbotCredential } from "./bot-dsh-row.js";
 import { resolveConfig as resolveMhyConfig } from "./bot-mhy-row.js";
 
 /** 假 bot_setting 表：key → v，get 返回 {v} 与真实 repo 同形。 */

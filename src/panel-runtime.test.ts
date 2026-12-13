@@ -30,7 +30,7 @@ afterEach(() => {
 });
 
 describe("常量", () => {
-  it("文件名与聊天路径与 bot-chat-row 同口径", () => {
+  it("文件名与聊天路径与 bot-dsh-chat 同口径", () => {
     expect(PANEL_RUNTIME_FILENAME).toBe("panel-runtime.json");
     expect(PANEL_CHAT_PATH).toBe("/as-one/api/bot/chat");
   });

@@ -20,7 +20,7 @@ import { randomUUID } from "node:crypto";
 import { flushAckRecall } from "./bot-ack-recall.js";
 import { sendReply, wasDelivered } from "./bot-reply.js";
 
-/** 与 bot-channel-row.inboundKeyOf 同形的路由键（接回执登记）。 */
+/** 与 bot-dsh-row.inboundKeyOf 同形的路由键（接回执登记）。 */
 function ackRouteKey(route: { kind: "private" | "group"; id: string }): string {
 	return `${route.kind}:${route.id}`;
 }

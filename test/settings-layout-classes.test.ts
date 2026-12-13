@@ -336,12 +336,12 @@ describe("设置页长标签卡片布局类", () => {
     expect(panelTs).not.toContain("群号映射");
     expect(constants).not.toContain('key: "bot.channel.qqbot.groupMap"');
     // 2026-12-07 用户定案：dsh 卡「Markdown 回复」开关 UI 已移除（默认启用）；
-    // 键与后端读取保留，缺省 true 即默认启用（见 src/bot-channel-row.ts）。
+    // 键与后端读取保留，缺省 true 即默认启用（见 src/bot-dsh-row.ts，2026-12-13 四行合一）。
     expect(panelTs).not.toContain("bot.channel.qqbot.markdown");
     expect(panelTs).not.toContain("会自动降级为纯文本");
     expect(constants).toContain('key: "bot.channel.qqbot.markdown"');
-    const botChannelRowTs = readFileSync(join(here, "..", "src", "bot-channel-row.ts"), "utf8");
-    expect(botChannelRowTs).toContain('core.runtime.db.botSetting.get("bot.channel.qqbot.markdown")?.v, true');
+    const botDshRowTs = readFileSync(join(here, "..", "src", "bot-dsh-row.ts"), "utf8");
+    expect(botDshRowTs).toContain('core.runtime.db.botSetting.get("bot.channel.qqbot.markdown")?.v, true');
   });
 
   it("2026-12-06 用户截图反馈：Yunzai 页分卡（去重复标题 + 补无标题卡）", () => {

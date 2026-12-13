@@ -5,7 +5,7 @@
  * 在该协议下不转发 webServer 路由，浏览器 new Audio(url) 必然
  * MEDIA_ERR_SRC_NOT_SUPPORTED。改走面板 API 取字节，前端 new Blob 播放。
  *
- * builtin：只许 assets/sounds 下的纯文件名（防穿越，与 src/bot-notify-row.ts
+ * builtin：只许 assets/sounds 下的纯文件名（防穿越，与 src/bot-dsh-notify.ts
  * :623 同款检查）；external：expandHome + 绝对路径校验（与 :646-652 同款语义）。
  * 上限 8 MiB：更大的音频不该进 IPC/base64 通道；失败消息区分原因，前端如实透出。
  *
@@ -22,7 +22,7 @@ import type { ChimeAssetRead } from "./types.js";
 /** 试听资产字节上限：8 MiB（更大的音频不进 IPC/base64 通道）。 */
 export const CHIME_MAX_BYTES = 8 * 1024 * 1024;
 
-/** 扩展名 → MIME（与 src/bot-notify-row.ts:85 AUDIO_CONTENT_TYPES 同口径）。 */
+/** 扩展名 → MIME（与 src/bot-dsh-notify.ts:85 AUDIO_CONTENT_TYPES 同口径）。 */
 export const CHIME_AUDIO_CONTENT_TYPES: Record<string, string> = {
   ".mp3": "audio/mpeg",
   ".wav": "audio/wav",

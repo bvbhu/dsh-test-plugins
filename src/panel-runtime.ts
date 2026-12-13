@@ -22,7 +22,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { asOneHome } from "./bot-bindings.js";
 
-/** 聊天接口路径（与 bot-chat-row 的 CHAT_API_PATH 同一口径）。 */
+/** 聊天接口路径（与 bot-dsh-chat 的 CHAT_API_PATH 同一口径）。 */
 export const PANEL_CHAT_PATH = "/as-one/api/bot/chat";
 
 /** 坐标文件名（相对于 as-one 主目录）。 */

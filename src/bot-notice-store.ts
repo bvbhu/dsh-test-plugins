@@ -5,7 +5,7 @@
  * 某条通知时，回落到**最近一条完成通知对应的会话**。
  *
  * 为什么放在共享模块里：完成通知是 **bot-notify 行**发的（`sendOwner("✅ 会话完成：…")`），
- * 而 `/总结` 的回落判断在 **bot-channel-row 行**里。两行不能互相 import
+ * 而 `/总结` 的回落判断在 **bot-dsh-row 行**里。两行不能互相 import
  * （arch.test R1：行间零互 import），宿主事件里也没有通知类事件
  * （`src/context-types.ts` 只有 `asOne:bot-message` / `session/event` /
  * `as-one:bot:mhy-signin`），所以这份记录只能落在**共享纯模块**：通知行写、通道行读。

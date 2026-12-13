@@ -5,7 +5,7 @@
  * lead 契约修正（m00121/m00185）：BotTarget 用字符串 ID、status 返回
  * {connected, qq}、provide 两个服务、入站帧契约固定。
  *
- * 行文件（bot-channel-row.ts）import 本模块仅取类型；bot-chat /
+ * 行文件（bot-dsh-row.ts）import 本模块仅取类型；bot-chat /
  * bot-assistant / bot-notify 同样只 import type —— arch.test R1
  * （行间零互 import）不禁止类型模块。
  *
@@ -63,10 +63,10 @@ export interface AsOneBotFrame {
    * 入站附件（用户 2026-12-01 定案，官方机器人能力拓展）：
    * 官方 attachments[] 的投影（url / contentType / filename）；**只透传 URL 不自动下载**
    * —— 腾讯 CDN 链接是临时的，落盘会过期失效且可能很大，由下游按需自取。
-   * SnowLuma/OneBot 时代的旧通道不产生该字段（那条通道 2026-12-01 已整体移除）。
+   * 只来自 QQ 官方机器人（SnowLuma/OneBot 通道 2026-12-01 已整体移除）。
    */
   attachments?: Array<{ url: string; contentType?: string; filename?: string; kind?: string }>;
-  /** 该入站消息的官方消息 id（能力拓展：发送/撤回记账用；SnowLuma 时代旧通道省略）。 */
+  /** 该入站消息的官方消息 id（能力拓展：发送/撤回记账用）。 */
   messageId?: string;
 
   /**
@@ -242,11 +242,13 @@ export interface AsOneBotConfigService {
 }
 
 /**
- * bot-persona 行 provide 的服务：人设文件读取 + 投递前缀（用户 m05438 定案）。
+ * bot-dsh 行提供的人设服务契约：人设文件读取 + 投递前缀（用户 m05438 定案；
+ * 2026-12-13 四行合一后由 bot-dsh 提供，不再是独立行）。
  *
  * 人设内容存文件（缺省 ~/.as-one/persona.md，路径由 bot.persona.path 配置）；
- * 用户 2026-11-29 定案删除独立启停开关：路径非空即启用，运行时读文件内容作为
- * 提示词注入 chat 档投递文本。
+ * 用户 2026-11-29 定案删除独立启停开关：路径非空即启用。
+ * 实际投递的人设来自 bot.channel.qqbot.persona / bot.mhy.persona
+ * （bot-persona-inject.ts），本契约中的 personaPrefix 是兼容路径。
  * DSH 自带 dsh-persona 走全局挂载会与注册表相撞，bot 会话是已存在会话，
  * 投递时拼文本即可，故由本插件自己做注入。
  */

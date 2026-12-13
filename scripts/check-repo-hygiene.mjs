@@ -49,8 +49,13 @@ function walk(dir) {
 // 1. lib/ 完整性
 // ---------------------------------------------------------------------------
 const LIB_DIR = join(root, "lib");
-/** `lib/` 的产物基线:2026-12-06 实测 78 个。留一点余量给正常的增删。 */
-const LIB_MIN_FILES = 70;
+/**
+ * `lib/` 的产物基线:2026-12-06 实测 78 个;2026-12-13 bot 四行合一后
+ * esbuild splitting 产出的共享 chunk 变少,clean build 实测 64 个。
+ * 这条检查要拦的是「build 中途失败只剩 4 个」的事故形态,不是卡正常增删;
+ * 下限留 60,仍远高于 4,且缺 client.js/.map 会另外直接报错。
+ */
+const LIB_MIN_FILES = 60;
 const LIB_REQUIRED = ["client.js", "client.js.map"];
 
 if (!existsSync(LIB_DIR)) {

@@ -10,7 +10,7 @@
  *    N 轮）重拉；行卸载 tree-kill（Windows `taskkill /PID x /T /F`）。
  * 2. **签到**：每天 00:02（`bot.mhy.signin.time` 可覆盖）跑
  *    `plugins/xiaoyao-cvs-plugin/sign-all.mjs`（cwd = app 目录，脚本按
- *    process.cwd() 拼 import 路径），跑完 emit `as-one:bot:mhy-signin`
+ *    process.cwd() 拼 import 路径），跑完只经 asOneBotChannel 直推通知目标
  *    事件（payload {ok, summary}）给 bot-notify 行消费。
  *    **启动补签**（用户 2026-12-07 定案）：签到成功才把当天日期写进
  *    `bot.mhy.signin.lastDate`（Asia/Shanghai 本地日）；行挂载时若
@@ -23,7 +23,7 @@
  *    全是「今日已签到」（没有真实成功也没有失败）也不发通知，只记 info。
  *    通知口径（用户 2026-12-01 晚间定案 batch5 §B1/B2/B3）：
  *    - **只发主人**：`bot.owner.openid` 的私聊，走 **asOneBotChannel.send()**
- *      （dsh 机器人通道）；不再用 `bot-signin-push.ts` 的 yunzai 凭据推送
+ *      （dsh 机器人通道）；yunzai 凭据推送模块已删除
  *      （文件保留、不再调用），`bot.mhy.notify.targets` / `bot.notify.targets`
  *      都不参与签到通知；
  *    - 格式见 `bot-signin-notice.ts`（只列成功、全失败显示 ⚠️、账号间空行）；
@@ -139,12 +139,6 @@ export const SIGNIN_LAST_DATE_KEY = "bot.mhy.signin.lastDate";
  * `lastDate` 仍只在真正成功时写。
  */
 export const SIGNIN_CLAIM_KEY = "bot.mhy.signin.claim";
-
-/** 签到结果事件 payload（bot-notify 行消费）。 */
-export interface BotMhySigninPayload {
-  ok: boolean;
-  summary: string;
-}
 
 /** 本行配置（全部来自 bot_setting 表，缺省兜底）。 */
 interface MhyConfig {
@@ -917,8 +911,6 @@ export interface SigninDeps {
   readResult: () => SignResultFile | null;
   /** 发主人私聊通知（内部解决 openid 未绑定 / 通道不可用）。 */
   notify: (text: string) => Promise<void>;
-  /** emit `as-one:bot:mhy-signin`（payload 形状不变，下游依赖）。 */
-  emit: (payload: BotMhySigninPayload) => void;
   /** 写 lastDate（**只有成功才调用**）。 */
   writeLastDate: (day: string) => void;
   /** 允许抢占才调用（补签还需过判定）；返回 false → 跳过本次（不通知）。 */
@@ -965,8 +957,6 @@ export async function executeSignin(
   }
 
   const res = await deps.runScript();
-  // 自定义事件给 bot-notify 行消费（不参与认领）；payload 形状保持不变。
-  deps.emit({ ok: res.ok, summary: res.summary });
 
   const file = deps.readResult();
   const results = Array.isArray(file?.results) ? file.results : [];
@@ -1050,7 +1040,7 @@ export function apply(ctx: Context): void {
     return;
   }
   // 用户 2026-12-01 晚间定案 batch5 §B1：签到通知改由 **dsh 机器人**
-  // （asOneBotChannel）只发主人私聊；yunzai 凭据推送（bot-signin-push.ts）文件保留
+  // （asOneBotChannel）只发主人私聊；yunzai 凭据推送模块已按 2026-12-13 定案删除
   // 但不再调用，`bot.mhy.notify.targets` / `bot.notify.targets` 都不参与签到通知。
 
   ctx.effect(
@@ -1172,10 +1162,6 @@ export function apply(ctx: Context): void {
                 `[as-one] bot-mhy: 签到通知发送失败：${err instanceof Error ? err.message : String(err)}`,
               );
             }
-          },
-          emit: (payload) => {
-            // 自定义事件给 bot-notify 行消费（不参与认领）。
-            ctx.emit("as-one:bot:mhy-signin", payload satisfies BotMhySigninPayload);
           },
           /** 跨实例抢占（定时/补签都在 executeSignin 入口调用）。 */
           claim: claimOnce,

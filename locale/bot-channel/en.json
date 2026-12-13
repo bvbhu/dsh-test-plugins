@@ -1,5 +1,0 @@
-{
-  "meta": {
-    "description": "QQ Official Bot channel (gateway WebSocket for events + REST /v2 for replies); delivers to bound routes and resolves quoted replies."
-  }
-}

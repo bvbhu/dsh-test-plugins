@@ -1,5 +1,5 @@
 /**
- * 装配层模块级常量与设置表 —— 从 assembly.ts 拆出。
+ * 装配层模块级常量与设置表 —— 从 assembly.ts 拆站。
  *
  * 内容:引擎级协议/策略常量(KNOWN_PROTOCOLS / STRATEGY_LABELS / KIND_BY_PROTOCOL),请求日志档位表(REQUEST_LOG_CONTENT_MODES),客户端路径约定(LDRIVE / CLIENT_CANDIDATES / CLIENT_CHANNELS),设置页字段表(SETTING_FIELDS + SettingFieldSpec)。
  *
@@ -11,7 +11,7 @@ export const GATEWAY_HOST = "127.0.0.1";
 export const DEFAULT_GATEWAY_PORT = 4000;
 
 // magpie / OpenCode 插件桥也作为 provider 协议登记（用户 m02230 定案「都做」）：
-// 只是多一种请求出口，模型/凭据/调度仍按 endpoint 管理。
+// 只是多一种请求站口，模型/凭据/调度仍按 endpoint 管理。
 export const KNOWN_PROTOCOLS = ["openai", "anthropic", "workbuddy", "trae", "sensenova", "qoder", "minimax", "codearts", "astudio", "plugin"] as const;
 
 /**
@@ -41,13 +41,13 @@ export const KIND_BY_PROTOCOL: Record<string, "channel" | "endpoint"> = {
   // 归 "channel" 而不是 "endpoint"。
   qoder: "channel",
   // MiniMax 有签到/额度/内置模型目录,同样是渠道;2026-11-08 接通聊天转发后
-  // 仍是渠道 → 只是多了一条 `/mavis/api/v1/llm/v1/messages` 的出站路径。
+  // 仍是渠道 → 只是多了一条 `/mavis/api/v1/llm/v1/messages` 的站站路径。
   minimax: "channel",
   // CodeArts 是 AK/SK 账号池(一个 AK 一条凭据 + 每账号并发上限 3),
   // 归 "channel";推理走 `snap-access` 的签名网关,签到走 `/v1/ops/*`。
   codearts: "channel",
   // AStudio 有桌面登录态发现、签到和积分池，和 codearts 一样属于账号池渠道；
-  // 不登记会被概览当成 endpoint，渠道卡的账号/签到入口都出不来。
+  // 不登记会被概览当成 endpoint，渠道卡的账号/签到入口都站不来。
   astudio: "channel",
   plugin: "endpoint",
 };
@@ -123,7 +123,7 @@ export const CLIENT_CHANNELS: Array<{ channel: string; description: string }> = 
  * 2026-12-02 修复(`process is not defined`)：本文件原本只在宿主/node 侧被 import，
  * 所以可以直接读 `process.env`。但 `panel-ui/pages/SettingsPanel.tsx:45` 现在也
  * import 了本文件的 `BOT_SETTING_FIELDS` / `sanitizeBoundedInt`，于是 client bundle
- * 里出现了一行模块级的 `process.env.AS_ONE_CLIENT_DRIVE`（lib/client.js 里原文
+ * 里站现了一行模块级的 `process.env.AS_ONE_CLIENT_DRIVE`（lib/client.js 里原文
  * `var LDRIVE = process.env.AS_ONE_CLIENT_DRIVE || "L:"`）。浏览器 / Electron 渲染
  * 进程没有 node 的 `process` 全局，这行在 import 时直接抛 ReferenceError，**整个
  * as-one client 包注册失败** —— 表现为侧栏 as-one 入口、面板页、subagent 模型选择、
@@ -145,7 +145,7 @@ export const LDRIVE =
  *   `%LOCALAPPDATA%\TRAE`),见 CLI 帮助与社区教程;
  * - 因此 `%PROGRAMFILES%` / `%PROGRAMFILES(X86)%` / `%LOCALAPPDATA%` 都要试。
  *
- * `%...%` 由 `probeClientPath` 运行期展开;展开不出来的根整条跳过。
+ * `%...%` 由 `probeClientPath` 运行期展开;展开不站来的根整条跳过。
  * `source` 回流到页面的 `source` 字段(命中哪一类根)。
  */
 export const CLIENT_INSTALL_ROOTS: ReadonlyArray<{ dir: string; source: string; label: string }> = [
@@ -201,7 +201,7 @@ export function sanitizeBoundedInt(raw: string, def: string, min: number, max: n
  * 设置页字段表 —— 逐字段对齐 `_SETTING_SPECS`。
  *
  * ⚠️ **这一张表就是代码里读到的设置键全集**(同款纪律):新增设置项时,
- * 先让代码真的读它,再在这里加一行 —— 顺序反了就会出现死开关。
+ * 先让代码真的读它,再在这里加一行 —— 顺序反了就会站现死开关。
  *
  * ⚠️ `min` / `max` 不是装饰:`_settings_save` 会拿它们**拒绝越界值**,
  * 缺了就等于把校验关掉(用户填 0.01 小时的刷新间隔也能存进去)。
@@ -412,7 +412,7 @@ export const SETTING_FIELDS: SettingFieldSpec[] = [
     kind: "str",
     label: "会话标题",
   },
-  // ── 出站图片压缩 ──────────────────────────────────────────────────────
+  // ── 站站图片压缩 ──────────────────────────────────────────────────────
   // 用户 2026-12-13 定案：设置页**不再暴露**图片压缩三项。
   // 压缩只对 codearts 固定开启，最长边 1568 / 总量预算 6 MiB 全部写死在
   // `src/image-compress.ts`（IMAGE_COMPRESS_DEFAULTS），不再有设置键、
@@ -452,7 +452,7 @@ export const SETTING_FIELDS: SettingFieldSpec[] = [
   // ⚠️ 2026-11 用户定案:压缩增强**不再是独立卡片**,只保留「压缩模式」一个下拉,
   // 并进「辅助请求路由」卡。其余三项全部退役:
   //   - `compaction.enabled`   → 恒启用(路由卡里选了逻辑模型就生效);
-  //   - `compaction.logicalModel` → 复用同卡的 `route.compact`(逻辑模型名,唯一真源);
+  //   - `compaction.logicalModel` → 复用同卡的 `route.compact`(逻辑模型名,一一真源);
   //   - `compaction.tiers`     → 由该逻辑模型的 members 自动推导。
   // 用户原话:「逻辑模型和压缩模式已经提供了所有信息」。
   {
@@ -462,7 +462,7 @@ export const SETTING_FIELDS: SettingFieldSpec[] = [
     label: "压缩模式",
     options: [
       // 2026-11 用户定案文案：「一次完成」强调 DSH 原生行为，
-      // 「带锚点分块-合并」「分块-合并」直接描述做法（不再出现英文 quilt）。
+      // 「带锚点分块-合并」「分块-合并」直接描述做法（不再站现英文 quilt）。
       { value: "default", label: "一次完成（DSH 默认方式）" },
       { value: "anchored", label: "带锚点分块-合并" },
       { value: "quilt", label: "分块-合并" },
@@ -487,7 +487,7 @@ export const SETTING_FIELDS: SettingFieldSpec[] = [
  *
  * 用户 m02265/m02331 定案:bot.* 键存 `bot_setting` 表(同库独立表),设置页
  * 「Bot」tab 走 getBotSettings/saveBotSettings,不再往 setting 表塞 bot 键。
- * 默认值与 src/bot-channel-row.ts / src/bot-mhy-row.ts 的 DEFAULT_* 常量逐字对齐,
+ * 默认值与 src/bot-dsh-row.ts / src/bot-mhy-row.ts 的 DEFAULT_* 常量逐字对齐,
  * 缺键时由 getBotSettings 播种并回显(与 getSettings 同语义)。
  */
 export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
@@ -548,7 +548,7 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
     label: "自动签到账号（ltuid）",
   },
   // yunzai supervisor 的只读诊断（compact-fix 在 G 项写入）：页面只展示，不提供编辑入口。
-  // 形如「未运行（启动失败：Cannot find package 'log4js'）」，空 = 还没诊断出结果。
+  // 形如「未运行（启动失败：Cannot find package 'log4js'）」，空 = 还没诊断站结果。
   {
     key: "bot.mhy.yunzai.status",
     def: "",
@@ -614,7 +614,7 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
     label: "聊天会话默认模型",
   },
   // 图片留存（用户 2026-12-02 定案）：机器人收到图片下载到 ~/.as-one/media，
-  // 两个维度各自独立、超出即删最早的：`bot.media.keep.count` 最多保留多少张
+  // 两个维度各自独立、超站即删最早的：`bot.media.keep.count` 最多保留多少张
   // （0 = 不限），`bot.media.keep.days` 最多保留多少天（0 = 不限）。
   // 清理在下一次下载成功后执行一次；页面校验用 sanitizeBoundedInt：
   // 非法/越界回落默认值，不拒绝提交。
@@ -693,7 +693,7 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
     label: "ClientSecret",
   },
   // Markdown 回复（yunzai 机器人，批 4 曾复制自 dsh 通道口径）：用户 2026-12-01 定案：
-  // yunzai 通道当前无 markdown 发送能力（唯一出站路径是 bot-signin-push.ts 的
+  // yunzai 通道当前无 markdown 发送能力（一一站站路径是 bot-signin-push.ts 的
   // { msg_type: 0, content } 纯文本，无 markdown 载荷分支），UI 暂不投影，键留作预留。
   // 留着开关但点了没反应比没有更误导；接线需后端另开任务（可复用 sendMarkdownBody）。
   {
@@ -726,7 +726,7 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
   },
   // 人设：`bot.persona.path` 不再投影到设置页（用户 2026-12-01 第三批定案，
   // 截图要求移除旧「人设」卡）。**后端仍读该键作为历史兜底**（键存在→注入，
-  // 缺失→不注入，见 src/bot-persona-row.ts），所以只在 UI 面下线，不删后端读取。
+  // 缺失→不注入，见 src/bot-dsh-persona.ts），所以只在 UI 面下线，不删后端读取。
   // 人设能力现由两处承担：bot.channel.qqbot.persona（dsh 聊天）、
   // bot.mhy.persona（yunzai 聊天）；用户 2026-12-04 m25000 定案删档位后，
   // 助理/超级助理的按模式人设与注入开关设置项也一并移除（档位概念已不存在）。
@@ -777,7 +777,7 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
     key: "bot.chime.sound.error",
     def: "error",
     kind: "str",
-    label: "提示音 · 出错轮结束（内置名或音频文件路径）",
+    label: "提示音 · 站错轮结束（内置名或音频文件路径）",
     suggestions: [
       { value: "none", label: "静音" },
       { value: "done", label: "完成音（opencode bip-bop）" },

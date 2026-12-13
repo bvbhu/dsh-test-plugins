@@ -90,16 +90,15 @@ declare module "cordis" {
   }
 
   /**
-   * bot 组的三个自定义事件（emit/on 的 keyof Events 约束）。
-   * - asOne:bot-message：bot-channel 行每收到一条 OneBot 消息帧就 emit（入站契约见
-   *   bot-channel-service.ts 的 AsOneBotFrame）；bot-chat/bot-assistant/bot-notify 订阅。
+   * bot 组的自定义事件（emit/on 的 keyof Events 约束）。
+   * - asOne:bot-message：bot-dsh 行每收到一条 QQ 官方机器人消息帧就 emit（入站契约见
+   *   bot-channel-service.ts 的 AsOneBotFrame）；bot-dsh 行内的 chat/notify 装配订阅。
    * - session/event：宿主会话事件，bot 行观察 assistant/message、turn/end 等。
-   * - as-one:bot:mhy-signin：bot-mhy 行签到跑完 emit（{ok, summary}），bot-notify 消费。
+   *   as-one:bot:mhy-signin 已按 2026-12-13 用户定案删除（零消费者）。
    */
   interface Events {
     "asOne:bot-message": (frame: unknown) => void;
     "session/event": (session: unknown, event: unknown) => void;
-    "as-one:bot:mhy-signin": (payload: { ok: boolean; summary: string }) => void;
   }
 }
 

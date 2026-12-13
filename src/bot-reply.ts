@@ -26,7 +26,7 @@ import { renderMarkdownPages } from "./md-image.js";
 import { shouldRenderReplyImage } from "./reply-image.js";
 
 /**
- * 传输层可重试失败判定（与 bot-channel-row.ts 的 isTransientNetworkError 同口径，
+ * 传输层可重试失败判定（与 bot-dsh-row.ts 的 isTransientNetworkError 同口径，
  * 用户 2026-12-09 定案）。本模块是共享模块不能 import 行文件（arch R1 行间零互
  * import），故在此内联一份纯函数；两处口径必须同步修改。
  */

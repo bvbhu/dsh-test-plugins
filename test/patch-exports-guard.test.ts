@@ -41,9 +41,9 @@ describe("cordis.patch.yml ↔ package.json exports ↔ lib/ 产物一致性（�
 
 	it("解析到 patch 行（防止正则失配时测试空跑）", () => {
 		expect(rows.length).toBeGreaterThan(0);
-		// 定案根因涉及的两行必须在覆盖范围内（bot-mode-policy 已按 m25000 删档位移除）。
-		expect(rows.map((r) => r.sub)).toContain("bot-persona");
-		expect(rows.map((r) => r.sub)).toContain("bot-chat");
+		// 用户 2026-12-13 定案：bot 四行合一，bot-dsh 必须在覆盖范围内
+		// （旧的 bot-persona / bot-chat 行已删除）。
+		expect(rows.map((r) => r.sub)).toContain("bot-dsh");
 	});
 
 	for (const { id, sub } of rows) {

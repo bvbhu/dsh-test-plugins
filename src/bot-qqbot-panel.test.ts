@@ -8,7 +8,7 @@
  * - `pickManagedPanel`（按 remark 前缀认领自己的面板，绝不碰用户手工建的）
  * - `panelErrorOf`（错误码分支）
  * - `clipPanelText` / `panelTextWidth`（**仍在用**：菜单名按显示宽度截到 10 宽，
- *   见 bot-qqbot-protocol 的 menuBody 与 bot-channel-row 的按钮标签）
+ *   见 bot-qqbot-protocol 的 menuBody 与 bot-dsh-row 的按钮标签）
  *
  * 2026-12-04 lead 真实 API 实测：平台按**显示宽度**限额（汉字 2 宽），
  * 15 汉字 desc OK / 16 汉字 → 40030013；7 汉字 name OK / 8 汉字 → 40030013。

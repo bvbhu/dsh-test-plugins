@@ -73,7 +73,7 @@ export interface IdentityStoreDeps {
 	logger?: { warn?(msg: string): void; info?(msg: string): void };
 }
 
-/** route key:与 bot-channel-row 的 inboundKey 同口径。 */
+/** route key:与 bot-dsh-row 的 inboundKey 同口径。 */
 export function identityKeyOf(kind: IdentityKind, openid: string): string {
 	return `${kind}:${openid}`;
 }

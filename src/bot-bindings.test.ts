@@ -321,7 +321,7 @@ describe("提示词前缀：模式说明按绑定 / 聊天人设按来源 bot（
 		const prevHome = process.env.AS_ONE_HOME;
 		process.env.AS_ONE_HOME = home;
 		try {
-			// 生产接线（bot-chat-row 的 promptPrefixOf）：人设段由 personaInjector 决定
+			// 生产接线（bot-dsh-chat 的 promptPrefixOf）：人设段由 personaInjector 决定
 			// 「注入一次」后以 personaSegmentOverride 传入 —— 本函数自己不读 personas 目录。
 			const injected = "【人设】\n聊天人设\n\n";
 			const opts = { settings, personasDir: personas, bot: "dsh" as const, personaSegmentOverride: injected };

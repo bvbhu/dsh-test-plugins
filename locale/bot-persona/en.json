@@ -1,5 +1,0 @@
-{
-  "meta": {
-    "description": "Prepends the persona file's text to inbound messages before delivery (global default, overridable per binding; disabled when the path is empty)."
-  }
-}

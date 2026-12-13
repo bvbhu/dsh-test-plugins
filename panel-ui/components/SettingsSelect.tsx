@@ -169,11 +169,11 @@ export interface SuggestionOption {
 }
 
 /**
- * 候选值 → 可播放 URL 的解析（与服务端 chimeSoundOf 同口径，见 src/bot-notify-row.ts:502-514）：
+ * 候选值 → 可播放 URL 的解析（与服务端 chimeSoundOf 同口径，见 src/bot-dsh-notify.ts:502-514）：
  * 内置音名 → 服务端内置音文件（走 readChimeAsset 取字节）；http(s) URL 直接用；
  * ~/绝对路径交给面板 API external 代播（expandHome 在服务端做，客户端只传原文）；
  * none/空/其它无法识别的值 → null（不出试听按钮）。
- * ⚠️ 内置名→文件名映射与服务端 BUILTIN_SOUNDS（src/bot-notify-row.ts:71-79）同源，
+ * ⚠️ 内置名→文件名映射与服务端 BUILTIN_SOUNDS（src/bot-dsh-notify.ts:71-79）同源，
  * 服务端增删内置音时需同步此处。
  */
 const BUILTIN_PREVIEW_SOUNDS: Record<string, string> = {

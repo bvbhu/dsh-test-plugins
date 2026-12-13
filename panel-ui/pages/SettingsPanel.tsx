@@ -2847,7 +2847,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                     <div className="hint">留空 = 跟随 DSH 默认模型；选了就对之后新建的聊天会话生效（已有会话不改）。</div>
                   </section>
                   {/* 图片缓存（用户 2026-12-02 定案）：bot.media.keep.count / bot.media.keep.days，
-                      src/bot-channel-row.ts 的 pruneMediaDir 读取（compact-fix 落地）。
+                      src/bot-dsh-row.ts 的 pruneMediaDir 读取（compact-fix 落地）。
                       bot tab 此前没有媒体/文件分组，就近挂在「机器人账号」卡之后；
                       保存走既有 setBotValue 草稿 + saveBot 通道，非法值回落默认。
                       2026-12-06 EditHere：标题改「图片缓存」，移除底部说明文字。 */}

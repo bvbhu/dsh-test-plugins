@@ -1,5 +1,5 @@
 {
   "meta": {
-    "description": "Provides the four session tools: search_sessions, deliver_message, send_to_session, and read_session."
+    "description": "QQ reply-channel bridge (merged into bot-dsh; this row is a no-op shell kept for the profile preset-bot reference)."
   }
 }

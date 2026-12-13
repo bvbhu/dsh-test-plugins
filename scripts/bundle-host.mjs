@@ -5,11 +5,9 @@
 //   src/subagent-row.ts   → lib/subagent.js    (subagent row, @bvbhu/as-one/subagent)
 //   src/external-port-row.ts → lib/external-port.js (external port row)
 //   src/external-usage-row.ts → lib/external-usage.js (external usage row)
-//   src/bot-channel-row.ts   → lib/bot-channel.js   (bot channel row)
-//   src/bot-mhy-row.ts       → lib/bot-mhy.js       (Yunzai host row)
-//   src/bot-chat-row.ts      → lib/bot-chat.js      (bound chat row)
-//   src/bot-session-tools.ts  → lib/bot-session-tools.js (chat/assistant shared tools)
-//   src/bot-notify-row.ts    → lib/bot-notify.js    (owner notify row)
+//   src/bot-dsh-row.ts       → lib/bot-dsh.js      (bot 四行合一：channel/chat/notify/persona + 桥接)
+//   src/bot-mhy-row.ts       → lib/bot-mhy.js      (Yunzai host row)
+//   src/bot-session-tools.ts → lib/bot-session-tools.js (空壳兼容行，profile preset-bot 仍引用)
 //   src/channel-trae-row.ts  → lib/channel-trae.js  (trae channel sub-row)
 //   src/channel-workbuddy-row.ts → lib/channel-workbuddy.js (workbuddy channel sub-row)
 //   src/channel-sensenova-row.ts → lib/channel-sensenova.js (sensenova channel sub-row)
@@ -67,12 +65,9 @@ const entries = [
   { entry: "src/subagent-row.ts", out: "subagent.js" },
   { entry: "src/external-port-row.ts", out: "external-port.js" },
   { entry: "src/external-usage-row.ts", out: "external-usage.js" },
-  { entry: "src/bot-channel-row.ts", out: "bot-channel.js" },
+  { entry: "src/bot-dsh-row.ts", out: "bot-dsh.js" },
   { entry: "src/bot-mhy-row.ts", out: "bot-mhy.js" },
-  { entry: "src/bot-chat-row.ts", out: "bot-chat.js" },
   { entry: "src/bot-session-tools.ts", out: "bot-session-tools.js" },
-  { entry: "src/bot-notify-row.ts", out: "bot-notify.js" },
-  { entry: "src/bot-persona-row.ts", out: "bot-persona.js" },
   { entry: "src/channel-trae-row.ts", out: "channel-trae.js" },
   { entry: "src/channel-workbuddy-row.ts", out: "channel-workbuddy.js" },
   { entry: "src/channel-sensenova-row.ts", out: "channel-sensenova.js" },

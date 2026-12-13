@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { apply as applyChat } from "./bot-chat-row.js";
+import { applyChatAssembly } from "./bot-dsh-chat.js";
 import { resetReplyState, setReplyChannel } from "./bot-reply.js";
 import type { Context } from "./context-types.js";
 
@@ -147,7 +147,7 @@ function run(
 		},
 		agents,
 	);
-	applyChat(ctx as unknown as Context);
+	applyChatAssembly(ctx as unknown as Context, (ctx as unknown as { get(n: string): unknown }).get("asOneBotChannel") as never, (ctx as unknown as { get(n: string): unknown }).get("asOneBotConfig") as never, undefined);
 	// 2026-12-08 工具删除后，兜底统一走 sendReply（bot-reply 单例通道）——
 	// 旧夹具只给 asOneBotChannel，必须再把同一通道接到 sendReply 才能回传。
 	setReplyChannel(

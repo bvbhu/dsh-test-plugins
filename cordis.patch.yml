@@ -26,21 +26,16 @@
       name: '@bvbhu/as-one/external-port'
     - id: as-one-external-usage
       name: '@bvbhu/as-one/external-usage'
-    # bot 组：通道先行（chat/assistant/notify 都 inject asOneBotChannel），
-    # mhy 不依赖通道可独立加载。
-    - id: as-one-bot-channel
-      name: '@bvbhu/as-one/bot-channel'
-    # 人设注入（用户 m05438）：读 bot_setting 的 bot.persona.*，provide
-    # asOneBotPersona 供 bot-chat 投递前拼人设文本（chat 档专用）。
-    - id: as-one-bot-persona
-      name: '@bvbhu/as-one/bot-persona'
+    # bot 组（用户 2026-12-13 定案：「bot 只分 bot-mhy 和 bot-dsh」走法③）：
+    # 原 channel/chat/notify/persona 四行合并为全局唯一的 bot-dsh 行，
+    # 并吸收 bot-session-tools 的回复桥接职责。bot-dsh 必须在 bot-mhy 之前
+    # （mhy inject asOneBotChannel），且绝不能同时挂进某个 preset 的 plugins，
+    # 否则会开出第二条 QQ 网关 WS → 入站消息处理两遍。
+    - id: as-one-bot-dsh
+      name: '@bvbhu/as-one/bot-dsh'
     - id: as-one-bot-mhy
       name: '@bvbhu/as-one/bot-mhy'
-    - id: as-one-bot-chat
-      name: '@bvbhu/as-one/bot-chat'
     # bot-session-tools 不再全局挂载（2026-11-28 用户定案，m04768 合并预设后
-    # 挂到单一 preset-bot）：search_sessions / deliver_message /
-    # send_to_session / read_session / qq_recent_history 只允许在 preset-bot
-    # 的 plugins 列表里注册，其他预设根本看不到这些工具，不依赖任何禁用插件。
-    - id: as-one-bot-notify
-      name: '@bvbhu/as-one/bot-notify'
+    # 挂到单一 preset-bot）：现为空壳兼容行，桥接已并入 bot-dsh。profile 侧
+    # 移除 preset-bot 的引用之前必须保留 export，删掉会让预设激活失败。
+

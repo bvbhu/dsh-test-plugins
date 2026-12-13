@@ -130,7 +130,7 @@ export function pruneGroupCache(cache: Readonly<Record<string, string>>): Record
  *
  * 旧表形态 `{QQ群号: group_openid}`：群号在新表里没有意义（新表键必须是 openid），
  * 所以只取**值**（openid），登记为「此刻活跃」。旧键本身就此废弃，不再消费。
- * 迁移后调用方应删除旧键（见 bot-channel-row），避免每次启动重跑。
+ * 迁移后调用方应删除旧键（见 bot-dsh-row），避免每次启动重跑。
  */
 export function mergeLegacyGroupMap(
   cache: Readonly<Record<string, string>>,

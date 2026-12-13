@@ -1,5 +1,0 @@
-{
-  "meta": {
-    "description": "Messages on bound QQ routes go to their bound session (no tiers; behaviour follows that session's preset)."
-  }
-}

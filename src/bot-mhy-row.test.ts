@@ -20,7 +20,6 @@ import {
   startCatchupSignin,
   SIGNIN_CLAIM_KEY,
   SIGNIN_LAST_DATE_KEY,
-  type BotMhySigninPayload,
   type SigninDeps,
   type SigninKind,
   type SignResultFile,
@@ -74,7 +73,6 @@ function makeHarness(
   deps: SigninDeps;
   runs: number;
   notified: string[];
-  emitted: BotMhySigninPayload[];
   written: string[];
   warns: string[];
   infos: string[];
@@ -82,7 +80,6 @@ function makeHarness(
   const state = {
     runs: 0,
     notified: [] as string[],
-    emitted: [] as BotMhySigninPayload[],
     written: [] as string[],
     warns: [] as string[],
     infos: [] as string[],
@@ -97,9 +94,6 @@ function makeHarness(
       options.file === undefined ? okResultFile("2026-12-07T05:00:00.000Z") : options.file,
     notify: async (text: string) => {
       state.notified.push(text);
-    },
-    emit: (payload: BotMhySigninPayload) => {
-      state.emitted.push(payload);
     },
     writeLastDate: (day: string) => {
       state.written.push(day);
@@ -332,7 +326,6 @@ describe("acquireSigninClaim（跨实例当天执行权抢占）", () => {
     await executeSignin(h.deps, "scheduled", atShanghai(2026, 12, 8, 0, 17));
     expect(h.runs).toBe(0);
     expect(h.notified).toHaveLength(0);
-    expect(h.emitted).toHaveLength(0);
     expect(h.written).toHaveLength(0);
     expect(h.infos.some((m) => m.includes("已被抢占"))).toBe(true);
   });
@@ -357,12 +350,11 @@ describe("acquireSigninClaim（跨实例当天执行权抢占）", () => {
 describe("executeSignin（定时与补签共用的执行函数）", () => {
   const now = atShanghai(2026, 12, 7, 13, 0);
 
-  it("⑥ 成功 → 写 lastDate=今天（上海本地日）+ emit + 通知", async () => {
+  it("⑥ 成功 → 写 lastDate=今天（上海本地日）+ 通知", async () => {
     const h = makeHarness({ ok: true, file: okResultFile("2026-12-07T05:00:00.000Z") });
     const res = await executeSignin(h.deps, "scheduled", now);
     expect(res.ok).toBe(true);
     expect(h.written).toEqual(["2026-12-07"]);
-    expect(h.emitted).toEqual([{ ok: true, summary: "签到完成：1 个通行证" }]);
     expect(h.notified[0]).toContain("米游社 309046837");
     expect(h.notified[0]).not.toContain("补签");
   });

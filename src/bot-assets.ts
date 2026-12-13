@@ -254,7 +254,7 @@ export type SeedBundledPersonasResult =
 	| { ok: true; /** 实际复制进文件库的文件名（不含目录）。 */ seeded: string[] }
 	| { ok: false; /** 失败原因（宿主只告警，不抛断激活）。 */ message: string };
 
-/** 资产目录缺省：本文件位于 lib/（安装态）或 src/（开发态），上溯两级到包根 assets/personas（与 src/bot-notify-row.ts:51 同模式）。 */
+/** 资产目录缺省：本文件位于 lib/（安装态）或 src/（开发态），上溯两级到包根 assets/personas（与 src/bot-dsh-notify.ts:51 同模式）。 */
 function bundledPersonaAssetDir(): string {
 	return join(dirname(fileURLToPath(import.meta.url)), "..", "assets", "personas");
 }

@@ -13,9 +13,8 @@
  * - 绑定级 `personaPath`（老机制）仍最高优先：由 bindingPromptPrefixOf 处理，
  *   本模块在绑定显式配置人设时不介入（返回空段，避免双份人设）。
  *
- * 用户 2026-12-04 m25000 定案「移除档位概念」：原来助理/超级助理档按
- * `bot.mode.assistant.persona` / `bot.mode.super.persona` + `bot.mode.*.personaInject`
- * 开关选人设，这部分整段删除（设置项一并移除）；本模块只剩「聊天人设 + 注入一次」。
+ * 人设按会话来源（dsh / yunzai）和绑定会话的预设区分；旧 bot.mode.* 键已按
+ * 用户 2026-12-04 m25000 定案删除，旧绑定文件里的 mode 字段静默忽略。
  */
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";

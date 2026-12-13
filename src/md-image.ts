@@ -86,7 +86,7 @@ let fontPathsProvider: MdFontPathsProvider | undefined;
  * 注册字体路径读取器（设置项 `bot.md.font.regular` / `bot.md.font.bold`）。
  *
  * 为什么要这条单例通道：真源仍在 `bot_setting` 表，但 `src/bot-reply.ts` 没有 db 访问，
- * 而 `/总结` 渲染在 `src/bot-channel-row.ts`（有 `core.runtime.db.botSetting`）。
+ * 而 `/总结` 渲染在 `src/bot-dsh-row.ts`（有 `core.runtime.db.botSetting`）。
  * 这里只把「读设置」这件事交给有 db 的那一侧，两个渲染点共用同一个读取器。
  */
 export function setMdFontPathsProvider(next: MdFontPathsProvider | undefined): void {
@@ -433,7 +433,7 @@ export function makeCanvasMeasure(ctx: CanvasContext, cjkFamily: string, monoFam
 /**
  * token 原子化（用户 m21120 定案：数字串/路径/ID 必须整体换行，不得从中间劈开）。
  * 连续 ASCII「标识符」字符（[A-Za-z0-9._:\-/+#@%&=?]）合成一个不可分 token：
- * `1796217914971.9214:1653`、`chunk-4KIR6U37`、`src/bot-channel-row.ts`、
+ * `1796217914971.9214:1653`、`chunk-4KIR6U37`、`src/bot-dsh-row.ts`、
  * `https://a.b/c?d=1` 都不会被拆；中文仍按字断，空白独立。
  * 用显式正则而不是 \w —— \w 不含 . : / - 等，会把 `179621...:1653` 从冒号处劈开。
  */

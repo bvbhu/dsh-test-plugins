@@ -1,5 +1,0 @@
-{
-  "meta": {
-    "description": "QQ 官方机器人通道（网关 WebSocket 收事件 + REST /v2 发消息），按绑定路由投递并解析回复引用。"
-  }
-}

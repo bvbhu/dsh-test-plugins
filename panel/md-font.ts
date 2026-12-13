@@ -35,7 +35,7 @@ export const MD_FONT_SETTING_KEYS = ["bot.md.font.regular", "bot.md.font.bold"] 
  * 写入前把 `~` 展开成绝对路径。
  *
  * 为什么入库的是绝对路径而不是 `~/.as-one/fonts/x.ttf`：
- * 提示音音源存 `~` 形式，是因为消费方（src/bot-notify-row.ts）同仓库、必然会展开；
+ * 提示音音源存 `~` 形式，是因为消费方（src/bot-dsh-notify.ts）同仓库、必然会展开；
  * 字体路径的消费方是 runtime 的字体注册段（另一处改动），跨模块再让人记着
  * 展开 `~` 就多一个「面板说文件在、渲染却没换字体」的坑。面板侧展开一次，
  * 入库即可直接用，换机器失效的风险也最小（路径本来就是本机路径）。

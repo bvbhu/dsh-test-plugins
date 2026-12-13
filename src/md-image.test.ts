@@ -57,10 +57,10 @@ describe("md-image 纯函数", () => {
     expect(joined).toContain("1796217914971.9214:1653");
     expect(joined).not.toMatch(/9214:16\n53/);
     // 路径 / ID 同理：ASCII 标识符字符合成不可分 token。
-    const path = "见 src/bot-channel-row.ts:1142 与 chunk-4KIR6U37 两处";
+    const path = "见 src/bot-dsh-row.ts:1142 与 chunk-4KIR6U37 两处";
     const plines = wrapRuns([{ text: path }], 400, measureWidth, 17);
     const pjoined = plines.map((r) => r.map((x) => x.text).join("")).join("\n");
-    expect(pjoined).toContain("src/bot-channel-row.ts:1142");
+    expect(pjoined).toContain("src/bot-dsh-row.ts:1142");
     expect(pjoined).toContain("chunk-4KIR6U37");
   });
 
