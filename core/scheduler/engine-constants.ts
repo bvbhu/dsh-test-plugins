@@ -32,8 +32,8 @@ export const ORDER_STRATEGIES: ReadonlySet<string> = new Set([
  * 反而天天用永不过期的号。五个策略仍是全量可选（设置页「调度规则」卡），
  * 改的是**没有显式配置时**的缺省值。
  *
- * 语义（见 engine.ts `_order` 的 due-first 分支）：
- * T1 免费名单序 → T2 赠送额度 → T3 消耗档（到期升序，**到期未知排本层末**）→ T4 降级。
+ * 语义（见 engine.ts `_order` 的 due-first 分支，2026-12-13 用户定案「明确排序语义」）：
+ * T1 免费名单序 → T2 有到期（到期升序）→ T3 无到期 → T4 降级。
  */
 export const DEFAULT_STRATEGY: StrategyName = "due-first";
 /**
@@ -98,19 +98,27 @@ export const FREE_TIER = 1;
 export const GRANT_TIER = 2;
 export const CONSUME_TIER = 3;
 export const DEGRADED_TIER = 4;
+/**
+ * 档位显示名(2026-12-13 用户定案「明确排序语义」后的口径):
+ *
+ * - T1 免费档:P1 规则命中(带时段的 P1 只在时段内生效)。
+ * - **T2 到期档:有明确到期时间**(配额快照 / provider 聚合 / 静态 P2 任一来源),
+ *   按到期升序 —— 「先用快到期的」。旧名「T2 赠送额度」源于 GRANT_TIERS 赠送
+ *   名单注入,但生产环境从未注入过(恒 false),那个概念已随 2026-12-13 定案移除。
+ * - **T3 无到期档:没有任何到期信息**(读到 null / 键不存在),排 T2 之后。
+ *   旧名「T3 消耗档」—— 但实测「有到期」的也全落 T3(档位名与实际信息脱节),
+ *   故掰正为按到期信息命名。
+ * - T4 降级:命中 P4/时段降级规则,沉链末。
+ */
 export const TIER_NAMES: Record<number, string> = {
   1: "T1 免费档",
-  2: "T2 赠送额度",
-  3: "T3 消耗档",
+  2: "T2 到期档",
+  3: "T3 无到期档",
   4: "T4 高峰期降级(排末)",
 };
-/** 赠送档名单(空 = 无赠送档;测试可注入替换)。 */
-export let GRANT_TIERS: ReadonlyArray<readonly [string, string]> = [];
-
-/** 测试/运行时注入赠送档名单(import 的 let 绑定不可直接赋值)。 */
-export function setGrantTiers(entries: ReadonlyArray<readonly [string, string]>): void {
-  GRANT_TIERS = entries;
-}
+// (GRANT_TIERS / setGrantTiers 赠送档名单注入已随 2026-12-13 档位语义定案移除:
+//  生产环境从未注入过 —— 模块级清单只有 engine.test.ts 调过,`isGrantTier()` 恒
+//  false。新语义下 T2 = 有明确到期时间,「赠送名单」概念不再参与档位判定。)
 
 /**
  * 免费档名单(仅模块级 is_free_model 用;Scheduler 用 config 的 free_models)。
@@ -195,8 +203,9 @@ export const CONFIG_DEFAULT_RULES: Rule[] = [];
  * (retry.logical_cooldown);要单独收紧某供应商就在设置页「冷却」卡里加一条。
  */
 export const CONFIG_DEFAULT_COOLDOWN_OVERRIDES: Record<string, number> = {};
-export const CONFIG_DEFAULTS_JSON = JSON.stringify({ rules: CONFIG_DEFAULT_RULES });
 export const COOLDOWN_DEFAULTS_JSON = JSON.stringify(CONFIG_DEFAULT_COOLDOWN_OVERRIDES);
+// (CONFIG_DEFAULTS_JSON 已随 2026-12-13 删除 `scheduler.rules` 单键回落一并移除 ——
+//  它唯一的用途是「5 键全空时回落旧单键的缺省 JSON」。)
 
 /**
  * 命名时段配置的设置键(2026-11 用户定案)。

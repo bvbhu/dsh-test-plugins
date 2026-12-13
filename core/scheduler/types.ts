@@ -60,7 +60,7 @@ export type StrategyName =
   | "least-busy"
   | "balanced";
 
-/** 档位层号:T1 免费 < T2 赠送额度 < T3 消耗 < T4 高峰期降级。 */
+/** 档位层号:T1 免费 < T2 有到期 < T3 无到期 < T4 高峰期降级(2026-12-13 定案)。 */
 export type Tier = 1 | 2 | 3 | 4;
 
 // ---------------------------------------------------------------------------
@@ -119,6 +119,14 @@ export interface FreeEntry {
   provider: string;
   model: string;
   expiresAt: string | null;
+  /**
+   * 免费档的生效时段(2026-12-13 P1 时段语义修正):带时段的 P1 规则 =
+   * **时段内**该模型进免费档,时段外不免费(也不降级 —— P1 从不产生降级,
+   * 此前把 P1 的时段段误登记成 degrade,导致 sensenova/deepseek-flash
+   * 白天黑夜全天沉底)。缺省(无时段 P1)= 恒免费,与旧行为一致。
+   * 多段 OR 语义,与 timeWindows 的时段判定同一套 `isBlackout`。
+   */
+  windows?: BlackoutWindow[];
 }
 
 /** 派生视图:时段规则(一律全局生效,logical="*")。 */

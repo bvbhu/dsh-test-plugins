@@ -103,11 +103,9 @@ export function parseMembersColumn(raw: string | null | undefined): ChainMember[
 /** ``setting.scheduler.rules_p<priority>`` 各键的 ``v`` 列 → 合并规则数组(键名即档位)。 */
 export function parseSchedulerRulesFromDb(db: AsOneDatabase): SchedulerRule[] {
   const out: SchedulerRule[] = [];
-  let any = false;
   for (const p of RULES_PRIORITY_KEYS) {
     const row = db.setting.get(rulesKeyOf(p));
     if (row === null || row === undefined || !row.v) continue;
-    any = true;
     let parsed: unknown;
     try {
       parsed = JSON.parse(row.v);
@@ -119,28 +117,9 @@ export function parseSchedulerRulesFromDb(db: AsOneDatabase): SchedulerRule[] {
       out.push({ ...r, priority: p } as SchedulerRule);
     }
   }
-  if (any) return out;
-  // 迁移期兼容:5 个档位键全空 → 回落旧 scheduler.rules 单键。
-  const legacyRow = db.setting.get("scheduler.rules");
-  return parseSchedulerRulesColumn(legacyRow?.v ?? null);
-}
-
-/** ``setting.scheduler.rules`` 的 ``v`` 列 → 规则数组(旧单键格式,仅迁移期/兼容)。 */
-export function parseSchedulerRulesColumn(raw: string | null | undefined): SchedulerRule[] {
-  if (!raw) return [];
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return [];
-  }
-  // 落库形态是 ``{"rules": [...]}``(setting 表形态);也容忍裸数组。
-  const container = Array.isArray(parsed)
-    ? parsed
-    : parsed && typeof parsed === "object" && Array.isArray((parsed as { rules?: unknown }).rules)
-      ? (parsed as { rules: unknown[] }).rules
-      : [];
-  return validRules(container) as SchedulerRule[];
+  // (2026-12-13:旧 `scheduler.rules` 单键回落已移除 —— 5 个档位键是唯一真源,
+  //  库里的残留旧键由装配层启动时直接删除。全空 = 无规则。)
+  return out;
 }
 
 /** 真实模型行 → 定义。 */

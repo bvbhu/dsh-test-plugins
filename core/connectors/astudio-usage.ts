@@ -10,6 +10,7 @@
  * ③ client-popups/complete 带 {popupId,instanceKey} 领取（实测 +100 分）。
  */
 import { QuotaError, type QuotaAccountInput, type QuotaPack, type QuotaSnapshot } from "../collector/quota.js";
+import { credentialKey } from "../config/credentials.js";
 import { CheckinCredentialError, CheckinError } from "./checkin.js";
 import {
   ASTUDIO_AGENT_BASE,
@@ -210,8 +211,17 @@ export async function astudioProbeQuota(
     usageGet(ASTUDIO_POINTS_BALANCE_PATH, { ...opts, cookies }),
     usageGet(ASTUDIO_MEMBERSHIP_PATH, { ...opts, cookies }),
   ]);
-  const id = account.uid || cookies.accountId;
-  return parse_astudio_points(balance, membership, `astudio:${id}`, Math.floor(Date.now() / 1000));
+  const id = account.username || account.uid || cookies.accountId;
+  // ⚠️ 2026-12-13 修(用户报「渠道页显示到期 03-15,调度器 expires_at=null」):
+  // credentialKey 必须与其它渠道**同形**(`provider/username`,口径见
+  // core/config/credentials.ts)。此前这里用 `astudio:${id}`(冒号),于是:
+  //  1) 调度器按 `quotaKey(row)` = `astudio/<username>` 查不到这一行;
+  //  2) provider 级聚合用 `key.split("/")[0]` 推 provider —— 冒号键没有斜杠,
+  //     推出来是 `astudio:<id>`,裸 `astudio` 聚合行也不存在 ⇒ 连 provider
+  //     级回落也读不到。
+  // 结果:渠道页(读同一个快照)显示得到期,调度器却恒为 null → 落 T3 无到期档。
+  // 优先用 account.username(凭据表里的 username,与调度器 credential_key[1] 同源)。
+  return parse_astudio_points(balance, membership, credentialKey("astudio", String(id ?? "")), Math.floor(Date.now() / 1000));
 }
 
 /** 兼容设计文档命名的别名。 */

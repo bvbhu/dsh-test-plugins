@@ -834,9 +834,6 @@ export function chainItemFrom(data: ChainItemSnapshot): ChainItem {
 // 设置读取(与 `get_setting("<字面量键>")` 对齐的键名)
 // ---------------------------------------------------------------------------
 
-/** `scheduler.rules` —— 旧单键(2026-10-22 拆 5 键后仅迁移期回落读取)。 */
-export const SETTING_SCHEDULER_RULES = "scheduler.rules";
-
 /** `scheduler.cooldown_overrides` —— 供应商冷却覆盖唯一入口(2026-10-21 拆出独立键)。 */
 export const SETTING_COOLDOWN_OVERRIDES = "scheduler.cooldown_overrides";
 

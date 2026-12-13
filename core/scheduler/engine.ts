@@ -2,7 +2,7 @@
  * 调度引擎 —— 移植自参考实现:
  *  - `engine.py`:`Scheduler.chain` 档位排序(六种策略全部语义)、
  *    时段规则(blackout/degrade/exclude)、积分到期、额度快照、分钟级记忆化、
- *    配额刷新节流、免费档/赠送档(GRANT_TIERS 为空,测试可注入)。
+ *    配额刷新节流、免费档(P1,含带时段的「时段内免费」语义,2026-12-13)。
  *  - `router.py`:`Planner.plan/commit/finish` 选路语义(会话亲和 pin、
  *    负载感知 least-busy/balanced 的分桶裁决、冷却、在途租约)与 InflightLedger /
  *    SessionPinTable / HealthRegistry 三个纯内存组件。
@@ -37,7 +37,6 @@ import {
   CACHEABLE_STRATEGIES,
   CONFIG_DEFAULT_COOLDOWN_OVERRIDES,
   CONFIG_DEFAULT_RULES,
-  CONFIG_DEFAULTS_JSON,
   CONFIG_TTL_SECONDS,
   CONSUME_TIER,
   DEFAULT_STRATEGY,
@@ -59,11 +58,7 @@ import {
   fmtMinute,
   formatLocal,
   isBlackout,
-  isGrantTier,
-  isRecord,
-  jsonSetting,
   key,
-  legacySectionsToRules,
   memberPair,
   normalizeStrategy,
   quotaKey,
@@ -98,7 +93,8 @@ export interface SchedulerOptions {
 function sortReason(m: ScheduledMemberData): string {
   if (m.reason) return m.reason;
   if (m.free) return "免费档(名单序)";
-  return m.expiresAt ? "积分到期" : "积分到期未知(排末)";
+  // 2026-12-13 档位语义:有到期 = T2,无到期 = T3(见 TIER_NAMES)。
+  return m.expiresAt ? "T2 到期档" : "T3 无到期档";
 }
 
 /** 命中降级规则(P4 档,或任一时段 degrade 规则)时的排序原因文案。 */
@@ -157,49 +153,12 @@ export class Scheduler {
       }
       return;
     }
-    // 全新库:优先看旧 scheduler.rules 单键迁移,没有才播缺省 5 键。
-    const legacyRaw = this.repo.getSetting("scheduler.rules");
-    if (legacyRaw !== null && legacyRaw !== undefined && legacyRaw.trim() !== "") {
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(legacyRaw);
-      } catch {
-        parsed = null;
-      }
-      const cfgObj: Record<string, unknown> = isRecord(parsed) ? parsed : {};
-      let legacyRules: Rule[] = [];
-      if ("rules" in cfgObj) legacyRules = validRules(cfgObj.rules);
-      else legacyRules = legacySectionsToRules(cfgObj);
-      this._seedRulesByPriority(legacyRules);
-    } else {
-      // 更老的三段式键(free.models / credit.expiry / time.windows)仍接受,
-      // 有则迁移、没有才播缺省 —— 与旧 _readConfig 的兜底口径一致。
-      let rows: Record<string, string> = {};
-      try {
-        rows = this.repo.settings();
-      } catch {
-        rows = {};
-      }
-      const legacy: Record<string, unknown> = {};
-      for (const [key, field] of [
-        ["free.models", "free_models"],
-        ["credit.expiry", "credit_expiry"],
-        ["time.windows", "time_windows"],
-      ] as const) {
-        const raw = rows[key];
-        if (raw === null || raw === undefined) continue;
-        try {
-          legacy[field] = JSON.parse(String(raw));
-        } catch {
-          /* warning: legacy 解析失败跳过 */
-        }
-      }
-      if (Object.keys(legacy).length > 0) {
-        this._seedRulesByPriority(legacySectionsToRules(legacy));
-      } else {
-        this._seedRulesByPriority(CONFIG_DEFAULT_RULES);
-      }
-    }
+    // 全新库(5 个档位键全空):直接播缺省(恒空,2026-10-30 用户定案)。
+    // (2026-12-13 用户定案移除旧格式迁移:此前这里先看旧 `scheduler.rules` 单键、
+    //  再看更老的三段式键(free.models / credit.expiry / time.windows)迁进 5 键
+    //  —— 现在 5 键是唯一真源,库里残留的旧键由装配层启动时直接删除,不迁移。
+    //  实测库 5 键均存在且内容完整,不存在数据丢失。)
+    this._seedRulesByPriority(CONFIG_DEFAULT_RULES);
     // 冷却覆盖独立键(2026-10-21 从 rules 拆出)。旧数据里 rules[].cooldown 由
     // 迁移脚本搬运;这里只在键缺失时播缺省,不覆盖用户已有值。
     if (this.repo.getSetting("scheduler.cooldown_overrides") === null) {
@@ -254,13 +213,11 @@ export class Scheduler {
     return cfg;
   }
   private _readConfig(): SchedulerConfig {
-    let rules: Rule[] | null = this._readRulesFromKeys();
-    if (rules === null) {
-      // 迁移期兼容:5 个档位键全空 → 回落旧 scheduler.rules 单键解析。
-      const raw = jsonSetting(this.repo.getSetting("scheduler.rules"), CONFIG_DEFAULTS_JSON);
-      const cfgObj: Record<string, unknown> = isRecord(raw) ? raw : JSON.parse(CONFIG_DEFAULTS_JSON);
-      rules = "rules" in cfgObj ? validRules(cfgObj.rules) : legacySectionsToRules(cfgObj);
-    }
+    // (2026-12-13 用户定案:5 个档位键全空 = 没有任何规则,不再回落旧
+    //  `scheduler.rules` 单键解析。null 只在「5 键全空」时出现 —— 全新库由
+    //  构造播种写成空数组,正常运行不会是 null;真出现就按无规则处理,
+    //  freeModels / creditExpiry / timeWindows / staticRules 全空。)
+    const rules = this._readRulesFromKeys() ?? [];
     const freeModels: FreeEntry[] = [];
     const creditExpiry: Record<string, string> = {};
     const creditExpiryByModel: Record<string, string> = {};
@@ -299,20 +256,29 @@ export class Scheduler {
       const windows = resolveWindows(rule.window);
       // profile 展开后可能有多段:每段都要各自登记(命中任一段即算该规则生效)。
       if (windows.length > 0 && windows.some((x) => x.times !== undefined)) {
-        for (const win of windows) {
-          if (win.times === undefined) continue;
-          timeWindows.push({
-            logical: "*",
-            provider,
-            model: model ?? "",
-            times: win.times,
-            // 2026-10-24:五个档位键都允许时段规则。
-            // 语义按档位分:priority 0 = 时段内**禁用**(整条从链里剔除),
-            // 其余档位(1/2/3/4)= 时段内**降级**(仍在链里,排到链末)。
-            mode: priority === 0 ? "exclude" : "degrade",
-            priority: typeof priority === "number" ? priority : 0,
-            weekdays: win.weekdays,
-          });
+        // 2026-12-13 修 P1 被误判降级(用户实测 sensenova/deepseek-flash 全天沉底):
+        // 带时段的规则里**只有 P0/P4 登记 timeWindows**(exclude/degrade)。
+        // 此前「非 P0 一律 degrade」把 P1 的时段段也写成 degrade —— 夜档 P1
+        // 命中时段时 `_degraded` 就把该模型判成降级,白天 P4 命中时又降一次,
+        // 时段互补 ⇒ 全天降级。
+        // P1 的时段语义是「**时段内**该模型进免费档」(登记进 freeModels.windows,
+        // 由 `_isFreeModel` 门控),不是降级;P2/P3 时段无惩罚语义,不登记。
+        if (priority === 0 || priority === 4) {
+          for (const win of windows) {
+            if (win.times === undefined) continue;
+            timeWindows.push({
+              logical: "*",
+              provider,
+              model: model ?? "",
+              times: win.times,
+              // 2026-10-24:五个档位键都允许时段规则。语义按档位分:
+              // P0 = 时段内**禁用**(整条从链里剔除),P4 = 时段内**降级**
+              //(仍在链里,排到链末);P1/P2/P3 不进本表(见上)。
+              mode: priority === 0 ? "exclude" : "degrade",
+              priority: typeof priority === "number" ? priority : 0,
+              weekdays: win.weekdays,
+            });
+          }
         }
         // ⚠️ 带时段的规则若同时是 P1/P2 语义,仍要登记档位(免费档/积分到期),
         // 否则只是加个时段就会把「免费优先」悄悄弄丢。
@@ -321,7 +287,13 @@ export class Scheduler {
         // `model && priority === 1` 要求必须点名,只填 provider 的 P1 规则被
         // 静默丢弃,再因带 expires_at 掉进下面的 P2 分支,全家桶被当成 T3。
         if (priority === 1) {
-          freeModels.push({ provider, model: model ?? "*", expiresAt: rule.expires_at ?? null });
+          freeModels.push({
+            provider,
+            model: model ?? "*",
+            expiresAt: rule.expires_at ?? null,
+            // 2026-12-13:带时段的 P1 → 时段内免费(见上面 timeWindows 注释)。
+            windows: windows.filter((x) => x.times !== undefined).map((x) => ({ weekdays: x.weekdays, times: x.times! })),
+          });
         }
         if (rule.expires_at !== undefined) {
           // 2026-11-21 修:带 model 的 P2 到期也要登记 —— 否则设置页允许的
@@ -393,26 +365,35 @@ export class Scheduler {
     return this._config().freeModels;
   }
   /**
-   * 免费档命中判定(2026-12-03 task-65 起支持通配)。
+   * 免费档命中判定(2026-12-03 task-65 起支持通配;2026-12-13 起支持时段)。
    *
    * `realModelId` 形如 "provider/model"。条目 `model === "*"` 表示该 provider
    * 全部模型(用户 m19385 定案:P1 只填 provider = 该 provider 全部模型进 P1)。
    * 拆分按**第一个** "/" —— 与 `key()` 的拼接口径一致(provider 名含 "/" 的
    * 既有假设同 creditExpiryByModel 的键形态)。
+   *
+   * 2026-12-13(带时段 P1):条目带 windows → 只在命中时段时生效;不命中的条目
+   * **跳过继续找后面的兜底条目**(OR 语义)——「点名带时段 + provider 通配」
+   * 在时段外回落到通配条目,不白白丢掉免费资格。
    */
-  private _freeEntryOf(realModelId: string): FreeEntry | null {
+  private _freeEntryOf(realModelId: string, now: number): FreeEntry | null {
     const slash = realModelId.indexOf("/");
     const provider = slash === -1 ? realModelId : realModelId.slice(0, slash);
     const model = slash === -1 ? "" : realModelId.slice(slash + 1);
     for (const e of this._freeEntries()) {
       if (e.provider !== provider) continue;
-      if (e.model === "*" || e.model === model) return e;
+      if (e.model !== "*" && e.model !== model) continue;
+      if (e.windows !== undefined && e.windows.length > 0 && !isBlackout(e.windows, now)) continue;
+      return e;
     }
     return null;
   }
   private _isFreeModel(realModelId: string, now: number): boolean {
-    const entry = this._freeEntryOf(realModelId);
+    const entry = this._freeEntryOf(realModelId, now);
     if (entry === null) return false;
+    // ⚠️ P1 从不产生降级(时段段不进 timeWindows,见 _readConfig),所以时段外
+    // 只是「回到正常档位」,不会被沉底。条目过期(expiresAt)= 该免费规则失效,
+    // 不再找别的条目(与旧行为一致)。
     if (entry.expiresAt) {
       const epoch = expiryEpoch(entry.expiresAt);
       if (epoch !== null && now >= epoch) return false;
@@ -431,8 +412,8 @@ export class Scheduler {
    * 非免费档 → 返回 entries.length(排在本档末,与旧口径一致)。
    * 免费但不在成员表(理论上不发生,`_order` 只排成员)→ 同样落末位兜底。
    */
-  private _freeRankOf(members: Pair[], realModelId: string): number {
-    if (this._freeEntryOf(realModelId) === null) return this._freeEntries().length;
+  private _freeRankOf(members: Pair[], realModelId: string, now: number): number {
+    if (this._freeEntryOf(realModelId, now) === null) return this._freeEntries().length;
     const idx = members.findIndex(([p, m]) => key(p, m) === realModelId);
     return idx === -1 ? this._freeEntries().length : idx;
   }
@@ -879,13 +860,24 @@ export class Scheduler {
   }
 
   /**
-   * due-first 档序(基础序):T1 免费(名单序)→ T2 赠送 → T3 消耗(到期升序,未知排末)
-   * → T4 降级。
+   * due-first 档序(基础序),2026-12-13 用户定案「明确排序语义」后的口径:
    *
-   * ⚠️ **到期未知(null)排本层末位**(排序键 Infinity),不是最前 —— 定案 2026-11-08:
-   * 「先到期优先」的语义是**先用快过期的**;把 null 当成「永不过期」而排最前,
-   * 等于让永远不过期的号先被用光、快过期的烂在池里(与用户 m34799「到期取最早值」
-   * 的定案也相反)。`stableBy` 是升序稳定排序,Infinity 天然落尾,并列保持配置序。
+   * **T1 免费档(P1,名单序)→ T2 有到期(到期升序)→ T3 无到期 → T4 降级。**
+   *
+   * - T2 = 有明确到期时间(配额快照 / provider 聚合 / 静态 P2 任一来源读得到);
+   * - T3 = 没有任何到期信息(读到 null / 键不存在)——「到期未知排本层末」的
+   *   旧规则天然由「T3 是最后一档 + T3 内全并列(保持配置序)」继承;
+   * - 档位判定只看**到期信息**,不再看「赠送名单」(GRANT_TIERS 生产从未注入,
+   *   isGrantTier 恒 false,已随本定案删除)。
+   *
+   * ⚠️ **到期未知(null)不排最前** —— 定案 2026-11-08:「先到期优先」的语义是
+   * **先用快过期的**;把 null 当成「永不过期」而排最前,等于让永远不过期的号
+   * 先被用光、快过期的烂在池里(与用户 m34799「到期取最早值」的定案也相反)。
+   * `stableBy` 是升序稳定排序,T3 档内无子键 → 保持配置序。
+   *
+   * ⚠️ **排序键与 reason 文案共用 `_tierOf` 一处判定**(本定案的另一半:
+   *  旧实现 :904 排序键与 :920 文案是两处独立计算,有到期的被判成
+   * 「T3 消耗档 + 带到期时间」,档位名与实际信息脱节 —— T2 永远为空)。
    */
   private _dueFirstOrder(
     members: Pair[],
@@ -893,39 +885,53 @@ export class Scheduler {
     expiry: Map<string, number>,
     now: number,
   ): { order: number[]; reasons: Map<string, string> } {
-    const UNKNOWN_EXPIRY = Number.POSITIVE_INFINITY;
     const keys: number[][] = [];
     for (let i = 0; i < members.length; i++) {
-      const mid = key(members[i]![0], members[i]![1]);
-      const hasExpiry = expiry.has(mid);
-      if (this._degraded(members[i]!, logicalName, now)) keys.push([DEGRADED_TIER, 0, Infinity]);
-      else if (this._isFreeTier(members[i]![0], members[i]![1], now))
-        keys.push([FREE_TIER, this._freeRankOf(members, mid), 0]);
-      else if (isGrantTier(members[i]![0], members[i]![1]) || hasExpiry)
-        keys.push([GRANT_TIER, 0, expiry.get(mid) ?? UNKNOWN_EXPIRY]);
-      else keys.push([CONSUME_TIER, 0, expiry.get(mid) ?? UNKNOWN_EXPIRY]);
+      const { tier, expiry: exp } = this._tierOf(members[i]!, logicalName, expiry, now);
+      if (tier === DEGRADED_TIER) keys.push([DEGRADED_TIER, 0, Infinity]);
+      else if (tier === FREE_TIER) keys.push([FREE_TIER, this._freeRankOf(members, key(members[i]![0], members[i]![1]), now), 0]);
+      // T2 时 expiry 必非 null(_tierOf 契约),?? 只是给 TS 的收窄提示。
+      else if (tier === GRANT_TIER) keys.push([GRANT_TIER, 0, exp ?? 0]);
+      else keys.push([CONSUME_TIER, 0, 0]);
     }
     const order = stableBy(keys);
     const reasons = new Map<string, string>();
     for (const src of order) {
       const mid = key(members[src]![0], members[src]![1]);
-      if (this._degraded(members[src]!, logicalName, now)) {
+      const { tier, expiry: exp } = this._tierOf(members[src]!, logicalName, expiry, now);
+      if (tier === DEGRADED_TIER) {
         reasons.set(mid, DEGRADED_REASON);
         continue;
       }
-      if (this._isFreeTier(members[src]![0], members[src]![1], now)) {
-        reasons.set(mid, `T1 免费档(名单第 ${this._freeRankOf(members, mid) + 1} 位)`);
+      if (tier === FREE_TIER) {
+        reasons.set(mid, `T1 免费档(名单第 ${this._freeRankOf(members, mid, now) + 1} 位)`);
         continue;
       }
-      const tier = isGrantTier(members[src]![0], members[src]![1]) ? GRANT_TIER : CONSUME_TIER;
-      const exp = expiry.get(mid);
-      if (exp !== undefined && exp !== null && Number.isFinite(exp)) {
-        reasons.set(mid, `${TIER_NAMES[tier]} 到期 ${formatLocal(exp)}`);
-      } else {
-        reasons.set(mid, `${TIER_NAMES[tier]} 到期未知(排本层末)`);
-      }
+      reasons.set(mid, exp === null ? `${TIER_NAMES[tier]} 到期未知` : `${TIER_NAMES[tier]} 到期 ${formatLocal(exp)}`);
     }
     return { order, reasons };
+  }
+
+  /**
+   * 档位判定(2026-12-13 定案):T2 = 有到期 / T3 = 无到期。
+   *
+   * **排序键(:_dueFirstOrder)与 reason 文案共用这一处** —— 档位与「带不带到期」
+   * 不可能再脱节。优先级(从高到低):降级 > 免费 > 到期信息。返回的 `expiry`
+   * 仅在 T2 时有意义(T3 恒 null,仅为让两处调用方共用同一形状)。
+   */
+  private _tierOf(
+    pair: Pair,
+    logicalName: string,
+    expiry: Map<string, number>,
+    now: number,
+  ): { tier: number; expiry: number | null } {
+    if (this._degraded(pair, logicalName, now)) return { tier: DEGRADED_TIER, expiry: null };
+    if (this._isFreeTier(pair[0], pair[1], now)) return { tier: FREE_TIER, expiry: null };
+    const exp = expiry.get(key(pair[0], pair[1]));
+    if (exp !== undefined && exp !== null && Number.isFinite(exp)) {
+      return { tier: GRANT_TIER, expiry: exp };
+    }
+    return { tier: CONSUME_TIER, expiry: null };
   }
 
   // (fast-due-first 的 _fastDueFirstOrder 排序方法已随策略于 2026-12-12 移除。)

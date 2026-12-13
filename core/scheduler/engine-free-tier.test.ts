@@ -165,7 +165,7 @@ describe("P1 免费档:provider 级规则(task-65,用户 m19385)", () => {
     expect(plan[0]!.reason).toContain("T3");
   });
 
-  it("⑥ 带时段的 P1 规则同样登记免费档(时段只加降级,不弄丢免费优先)", () => {
+  it("⑥ 带时段的 P1:命中时段=免费档(T1),时段外回落正常档位;不再误降级(2026-12-13 修)", () => {
     const repo = new InMemoryRepo();
     seedModel(repo, "auto", [
       ["prov", "model-a"],
@@ -176,17 +176,20 @@ describe("P1 免费档:provider 级规则(task-65,用户 m19385)", () => {
       { provider: "prov" },
     ]);
     const sched = new Scheduler(repo);
-    // 13:00 在 model-a 的时段外:两条都免费,按成员序排
+    // 13:00 在 model-a 的时段外,但 provider 级通配条目兜底 → 两条都免费,按成员序排。
     const plan = sched.planMembers("auto", { now: at(13, 0) });
     const a = plan.find((m) => m.realModelId === "prov/model-a")!;
     const b = plan.find((m) => m.realModelId === "prov/model-b")!;
     expect(a.free).toBe(true);
     expect(b.free).toBe(true);
     expect(a.reason).toBe("T1 免费档(名单第 1 位)");
-    // 10:00 命中 model-a 的时段:免费档登记不丢(free 仍真),但降级文案覆盖
+    // 10:00 命中 model-a 的时段:免费档照旧生效 —— 旧 bug 在此刻把 P1 的时段段
+    // 登记成 degrade,reason 被写成「命中降级规则」,model-a 反而沉底(2026-12-13 修)。
     const plan10 = sched.planMembers("auto", { now: at(10, 0) });
     const a10 = plan10.find((m) => m.realModelId === "prov/model-a")!;
     expect(a10.free).toBe(true);
-    expect(a10.reason).toContain("降级");
+    expect(a10.reason).toBe("T1 免费档(名单第 1 位)");
+    expect(a10.reason).not.toContain("降级");
+    expect(plan10[0]!.realModelId).toBe("prov/model-a");
   });
 });

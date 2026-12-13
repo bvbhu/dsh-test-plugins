@@ -111,7 +111,7 @@ describe("astudioProbeQuota", () => {
     });
     const snap = await astudioProbeQuota(
       {
-        credentialKey: "astudio:acct",
+        credentialKey: "astudio/acct",
         provider: "astudio",
         username: "acct",
         token: "model-jwt",
@@ -121,7 +121,10 @@ describe("astudioProbeQuota", () => {
       { fetchFn },
     );
     expect(snap.remaining).toBe(1096);
-    expect(snap.credentialKey).toBe("astudio:acct");
+    // ⚠️ 2026-12-13:credentialKey 与其它渠道同形(`provider/username`)——
+    // 冒号键会让调度器查不到这行、provider 聚合也推不出裸 `astudio` 行,
+    // 到期时间永远到不了调度器(用户报「渠道页显示 03-15,调度器 null」)。
+    expect(snap.credentialKey).toBe("astudio/acct");
     expect(calls).toHaveLength(2);
     expect((calls[0]!.init.headers as Record<string, string>).Cookie).toBe("ssoSessionId=s; account_id=acct; token=t");
     expect(probe_astudio_quota).toBe(astudioProbeQuota);
@@ -131,7 +134,7 @@ describe("astudioProbeQuota", () => {
     const { fetchFn, calls } = fakeFetch({});
     await expect(
       astudioProbeQuota(
-        { credentialKey: "astudio:a", provider: "astudio", username: "a", token: "model-jwt", extras: {} },
+        { credentialKey: "astudio/a", provider: "astudio", username: "a", token: "model-jwt", extras: {} },
         { fetchFn },
       ),
     ).rejects.toThrow(/缺少/);
@@ -146,7 +149,7 @@ describe("astudioProbeQuota", () => {
     });
     const snap = await astudioProbeQuota(
       {
-        credentialKey: "astudio:acct",
+        credentialKey: "astudio/acct",
         provider: "astudio",
         username: "acct",
         token: "model-jwt",
@@ -168,7 +171,7 @@ describe("astudioProbeQuota", () => {
     });
     const snap = await astudioProbeQuota(
       {
-        credentialKey: "astudio:acct",
+        credentialKey: "astudio/acct",
         provider: "astudio",
         username: "acct",
         token: "model-jwt",

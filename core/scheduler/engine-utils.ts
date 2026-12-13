@@ -20,7 +20,6 @@ import {
   DEFAULT_STRATEGY,
   FREE_MODEL_PREFIXES,
   FREE_TIER_ORDER,
-  GRANT_TIERS,
   SETTING_DEFAULTS,
   SETTING_WINDOW_PROFILES,
   STRING_SETTING_DEFAULTS,
@@ -134,42 +133,8 @@ export function expiryEpoch(value: string): number | null {
   return null;
 }
 
-/** [00:00, 1440) 对「可用时段」取差集 = 禁用时段(仅 legacy 迁移用)。 */
-export function complementSpans(avail: TimeSpan[]): TimeSpan[] {
-  const parsed: Array<[number, number]> = [];
-  for (const span of avail) {
-    let s: number;
-    let e: number;
-    try {
-      s = hhmm(span[0]);
-      e = hhmm(span[1]);
-    } catch {
-      continue;
-    }
-    if (s === e) continue;
-    if (s < e) parsed.push([s, e]);
-    else {
-      parsed.push([s, 1440]);
-      parsed.push([0, e]);
-    }
-  }
-  if (parsed.length === 0) return [];
-  parsed.sort((a, b) => a[0] - b[0]);
-  const merged: Array<[number, number]> = [];
-  for (const [s, e] of parsed) {
-    const last = merged[merged.length - 1];
-    if (last && s <= last[1]) last[1] = Math.max(last[1], e);
-    else merged.push([s, e]);
-  }
-  const out: TimeSpan[] = [];
-  let cur = 0;
-  for (const [s, e] of merged) {
-    if (cur < s) out.push([fmtHhmm(cur), fmtHhmm(s)]);
-    cur = Math.max(cur, e);
-  }
-  if (cur < 1440) out.push([fmtHhmm(cur), fmtHhmm(1440)]);
-  return out;
-}
+// (complementSpans「可用时段取差集 = 禁用时段」已随 2026-12-13 删除三段式
+//  legacy 迁移一并移除 —— 它唯一的调用方是 legacySectionsToRules。)
 
 /**
  * 时段黑名单判定:weekdays(1=周一..7=周日)过滤;span 右开 [start, end);
@@ -336,9 +301,8 @@ export function freeRankOf(realModelId: string): number {
   const i = FREE_TIER_ORDER.indexOf(realModelId);
   return i === -1 ? FREE_TIER_ORDER.length : i;
 }
-export function isGrantTier(provider: string, model: string): boolean {
-  return GRANT_TIERS.some(([p, m]) => p === provider && m === model);
-}
+// (isGrantTier 赠送档名单判定已随 2026-12-13 档位语义定案移除:GRANT_TIERS
+//  生产环境从未注入过,恒返回 false;新语义下 T2 = 有明确到期时间。)
 
 /** 抽象档超时 / 真实档等待预算(秒)。 */
 export function waitLimits(repo: SchedulerRepo, opts: { abstract: boolean }): number {
@@ -558,77 +522,9 @@ export function validCooldownOverrides(raw: unknown): Record<string, number> {
   return out;
 }
 
-/** 三段 legacy 配置 → 扁平 rules(free+补集 → credit_expiry → time_windows)。 */
-export function legacySectionsToRules(legacy: Record<string, unknown>): Rule[] {
-  const out: Rule[] = [];
-  const free = legacy.free_models;
-  if (Array.isArray(free)) {
-    for (const e of free) {
-      if (!isRecord(e)) continue;
-      const { provider, model } = e;
-      if (
-        typeof provider !== "string" ||
-        provider === "" ||
-        typeof model !== "string" ||
-        model === ""
-      ) {
-        continue;
-      }
-      const item: Rule = { provider, model, priority: 1 };
-      const exp = e.expires_at;
-      if (typeof exp === "string" && expiryEpoch(exp) !== null) item.expires_at = exp;
-      out.push(item);
-      const win = e.window;
-      if (Array.isArray(win) && validSpans(win)) {
-        const spans = complementSpans(win as TimeSpan[]);
-        if (spans.length > 0) {
-          out.push({ provider, model, window: { times: spans }, priority: 0 });
-        }
-      }
-    }
-  }
-  const credit = legacy.credit_expiry;
-  if (isRecord(credit)) {
-    for (const [k, v] of Object.entries(credit)) {
-      if (typeof v === "string" && expiryEpoch(v) !== null) {
-        out.push({ provider: k, expires_at: v, priority: 2 });
-      }
-    }
-  }
-  const windows = legacy.time_windows;
-  if (Array.isArray(windows)) {
-    for (const r of windows) {
-      if (!isRecord(r)) continue;
-      const { provider, model } = r;
-      if (
-        typeof provider !== "string" ||
-        provider === "" ||
-        typeof model !== "string" ||
-        model === ""
-      ) {
-        continue;
-      }
-      const times = r.times ?? r.window;
-      if (!validSpans(times)) continue;
-      const item: Rule = {
-        provider,
-        model,
-        window: { times: times as TimeSpan[] },
-        priority: r.mode === "degrade" ? 4 : 0,
-      };
-      const wd = r.weekdays;
-      if (
-        Array.isArray(wd) &&
-        wd.length > 0 &&
-        wd.every((w) => typeof w === "number" && Number.isInteger(w) && w >= 1 && w <= 7)
-      ) {
-        item.window!.weekdays = wd as number[];
-      }
-      out.push(item);
-    }
-  }
-  return out;
-}
+// (legacySectionsToRules「三段式旧配置(free_models / credit_expiry / time_windows)
+//  → 扁平 rules」已随 2026-12-13 用户定案移除:三段式键在库里不存在,5 个档位键
+//  (scheduler.rules_p0~_p4)是唯一真源;残留旧键由装配层启动时直接删除,不迁移。)
 
 /**
  * ``scheduler.cooldown_overrides`` → ``{provider: 冷却分钟}``。

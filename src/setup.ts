@@ -576,6 +576,27 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
   //    db.close() 是 release 而不是「把库关死」(用户 2026-12-06 定案)。
   const db = acquireDatabase(dbPath);
 
+  // 1.1 启动清理已废弃的调度规则旧格式键(2026-12-13 用户定案:
+  //     「启动时读旧格式 → 吸收成新格式 → 删掉旧键 → 直接按新格式数据库重启」,
+  //     落到本仓库就是 **直接删旧键** —— 5 个档位键 scheduler.rules_p0~_p4 早已
+  //     存在且内容完整,旧键内容已被它们取代,不迁移、直接丢弃)。
+  //     与 absorbLegacyAccountOverlay 同一范式:启动时清理,不做运行时兜底读取。
+  //     ⚠️ 幂等:键不存在时 DELETE 不报错;旧版实例若还在写这些键(尚未升级的
+  //     profile),它自己读的是 5 个档位键(任一存在即不走 legacy),删掉不影响
+  //     旧版;下次启动再清一次即可。
+  for (const legacyKey of [
+    "scheduler.rules",
+    "free.models",
+    "credit.expiry",
+    "time.windows",
+  ]) {
+    try {
+      db.setting.delete(legacyKey);
+    } catch {
+      /* 单键删除失败不阻断启动:下次启动再试 */
+    }
+  }
+
   // 1.5 渠道开关的 live 源登记表(用户 m11109 + 2026-12-06 定案)。
   //     **唯一真源 = DSH 子组件行自己的 `enabled`** —— 渠道行 apply 时经
   //     `setChannelLive` 把它的 getter 登记进来(行 → core 单向,R1 规则允许);

@@ -12,7 +12,6 @@ import {
   DEFAULT_STRATEGY,
   FREE_MODEL_PREFIXES,
   FREE_TIER_ORDER,
-  GRANT_TIERS,
   HealthRegistry,
   InflightLedger,
   InMemoryRepo,
@@ -24,7 +23,6 @@ import {
   expiryEpoch,
   isFreeModel,
   normalizeStrategy,
-  setGrantTiers,
   stableBy,
   waitLimits,
   wallNow,
@@ -361,7 +359,7 @@ describe("helpers", () => {
 // ---------------------------------------------------------------------------
 
 describe("Scheduler.due-first 档位排序", () => {
-  it("夜间:免费档 T1 居首,T3 到期升序,未知到期排末", () => {
+  it("夜间:免费档 T1 居首,T2 到期升序,无到期落 T3(2026-12-13 档位语义)", () => {
     const repo = new InMemoryRepo();
     seedFreeFlash(repo);
     seedLegacyRules(repo);
@@ -379,10 +377,10 @@ describe("Scheduler.due-first 档位排序", () => {
     expect(plan[0]!.free).toBe(true);
     expect(plan[1]!.free).toBe(false);
     expect(plan[0]!.reason).toBe("T1 免费档(名单第 1 位)");
-    expect(plan[1]!.reason).toContain("T3 消耗档 到期");
-    expect(plan[2]!.reason).toBe("T3 消耗档 到期 2026-11-09 00:00:00");
-    // 未知到期 → 排本层末
-    expect(plan[4]!.reason).toBe("T3 消耗档 到期未知(排本层末)");
+    expect(plan[1]!.reason).toContain("T2 到期档 到期");
+    expect(plan[2]!.reason).toBe("T2 到期档 到期 2026-11-09 00:00:00");
+    // 无到期 → T3(档内并列,保持配置序)
+    expect(plan[4]!.reason).toBe("T3 无到期档 到期未知");
     // 到期数值:longcat 10-27 早于 tokenrhythm 11-09
     expect(plan[1]!.expiresAt).toBe(expiryEpoch("2026-10-27"));
     expect(plan[1]!.expiresAt! < plan[2]!.expiresAt!).toBe(true);
@@ -583,7 +581,7 @@ describe("Scheduler.due-first 档位排序", () => {
     }
   });
 
-  it("T1 < T2 < T3:有到期的(含静态 P2)与 GRANT_TIERS 一起进 T2,未知到期排 T2 末", () => {
+  it("T1 < T2 < T3:有到期进 T2(升序),无到期落 T3(2026-12-13 档位语义)", () => {
     const repo = new InMemoryRepo();
     const members: Array<[string, string]> = [
       ["zzz", "no-expiry"],
@@ -596,24 +594,26 @@ describe("Scheduler.due-first 档位排序", () => {
     repo.setMembers("tiers", members.map(([p, m]) => ({ provider: p, model: m })));
     repo.setChain("tiers", members.map(([p, m]) => endpointRow(p, m, "u1")));
     seedLegacyRules(repo);
-    setGrantTiers([["zzz", "no-expiry"]]);
-    try {
-      const sched = new Scheduler(repo);
-      const ids = sched.chain("tiers", { now: at(3, 0) }).map((c) => c.endpoint.realModelKey);
-      // 2026-12-03 task-65(用户 m19385):免费档内部按**成员列表顺序**排,不再按
-      // 规则解析序。成员序是 step-5-preview(下标 3)在前、hy4-preview(下标 4)
-      // 在后 —— 旧口径按 P1 登记序期望 hy4 第一,已随定案更正。
-      expect(ids).toEqual([
-        "workbuddy/step-5-preview",
-        "workbuddy/hy4-preview",
-        "longcat/LongCat-2.5-Preview",
-        "tokenrhythm/glm-5.3-flash",
-        "zzz/no-expiry",
-      ]);
-    } finally {
-      setGrantTiers([]);
-    }
-    expect(GRANT_TIERS).toEqual([]);
+    // (2026-12-13 定案:T2 = 有到期(含静态 P2),T3 = 无到期。zzz/no-expiry
+    //  旧靠 GRANT_TIERS 注入进「T2 到期未知排本档末」—— 赠送名单概念已删,
+    //  现在无到期就是 T3,排在全部 T2 之后。)
+    const sched = new Scheduler(repo);
+    const ids = sched.chain("tiers", { now: at(3, 0) }).map((c) => c.endpoint.realModelKey);
+    // 2026-12-03 task-65(用户 m19385):免费档内部按**成员列表顺序**排,不再按
+    // 规则解析序。成员序是 step-5-preview(下标 3)在前、hy4-preview(下标 4)
+    // 在后 —— 旧口径按 P1 登记序期望 hy4 第一,已随定案更正。
+    expect(ids).toEqual([
+      "workbuddy/step-5-preview",
+      "workbuddy/hy4-preview",
+      "longcat/LongCat-2.5-Preview",
+      "tokenrhythm/glm-5.3-flash",
+      "zzz/no-expiry",
+    ]);
+    // 档位语义断言:longcat/tokenrhythm 有静态 P2 到期 → T2 文案;zzz 无到期 → T3。
+    const plan = sched.planMembers("tiers", { now: at(3, 0) });
+    expect(plan[2]!.reason).toBe("T2 到期档 到期 2026-10-27 00:00:00");
+    expect(plan[3]!.reason).toBe("T2 到期档 到期 2026-11-09 00:00:00");
+    expect(plan[4]!.reason).toBe("T3 无到期档 到期未知");
   });
 
   it("运行期配额到期(trae/workbuddy 探针实时值)决定 T2 顺序;撤掉配额 → 回落配置序", () => {
@@ -649,7 +649,9 @@ describe("Scheduler.due-first 档位排序", () => {
       "workbuddy/deepseek-v4.1-flash",
       "trae/deepseek-v4.1-flash",
     ]);
-    expect(plan[0]!.reason).toBe("T3 消耗档 到期 2026-11-02 00:00:00");
+    // 2026-12-13 档位语义:有运行期配额到期 = T2(不再是「T3 消耗档 + 带到期」
+    // —— 档位名与实际信息脱节正是本次要修的脱节点)。
+    expect(plan[0]!.reason).toBe("T2 到期档 到期 2026-11-02 00:00:00");
     // 反过来:trae 更早到期 → trae 先
     repo.setQuota("trae/bvbhu", { expires_at: expiryEpoch("2026-10-30")! });
     sched.invalidate();
@@ -700,7 +702,7 @@ describe("Scheduler.due-first 档位排序", () => {
     const members: Array<[string, string]> = [
       ["unknown", "m"], // 无到期 → T3
       ["opencsg", "deepseek-v4.1-flash-1017"], // P2 静态 12-01
-      ["codearts", "dynamic-expiry"], // 运行时快照 11-28,不在 GRANT_TIERS
+      ["codearts", "dynamic-expiry"], // 运行时快照 11-28
     ];
     repo.setLogicalModel("p2-expiry", { strategy: "due-first" });
     repo.setMembers("p2-expiry", members.map(([p, m]) => ({ provider: p, model: m })));
@@ -709,7 +711,6 @@ describe("Scheduler.due-first 档位排序", () => {
       { provider: "opencsg", model: "deepseek-v4.1-flash-1017", expires_at: "2026-12-01" },
     ]));
     repo.setQuota("codearts/seat-1", { expires_at: expiryEpoch("2026-11-28")! });
-    expect(GRANT_TIERS).toEqual([]);
     const sched = new Scheduler(repo);
     const plan = sched.planMembers("p2-expiry", { now: at(23, 0) });
     expect(plan.map((m) => m.realModelId)).toEqual([
@@ -717,9 +718,137 @@ describe("Scheduler.due-first 档位排序", () => {
       "opencsg/deepseek-v4.1-flash-1017", // 12-01 静态 P2
       "unknown/m", // 无到期 → T3
     ]);
-    expect(plan[0]!.reason).toBe("T3 消耗档 到期 2026-11-28 00:00:00");
-    expect(plan[1]!.reason).toBe("T3 消耗档 到期 2026-12-01 00:00:00");
-    expect(plan[2]!.reason).toBe("T3 消耗档 到期未知(排本层末)");
+    // 2026-12-13 语义:有到期 → T2 文案;无到期 → T3 文案(旧断言是
+    // 「T3 消耗档 到期 …」,档位名与信息脱节,正是本次修正点)。
+    expect(plan[0]!.reason).toBe("T2 到期档 到期 2026-11-28 00:00:00");
+    expect(plan[1]!.reason).toBe("T2 到期档 到期 2026-12-01 00:00:00");
+    expect(plan[2]!.reason).toBe("T3 无到期档 到期未知");
+  });
+
+  it("2026-12-13 档位语义红线:T1 最前、T2 按到期升序、T3 无到期、T4 最末;reason 档位与排序键同源", () => {
+    // 用户定案「明确排序语义:有明确到期时间的属于 T2,没有到期时间信息的才属于
+    // T3」。这条用例把四档各放一个成员,一次断言整条档序 + 每档 reason 文案 ——
+    // 排序键与文案共用 _tierOf,档位名不可能再与实际信息脱节。
+    const repo = new InMemoryRepo();
+    const members: Array<[string, string]> = [
+      ["nofree", "noexpiry"], // 无 P1、无到期 → T3
+      ["nofree", "later"], // 到期 12-20 → T2 次之
+      ["nofree", "sooner"], // 到期 12-15 → T2 升序在前
+      ["freeprov", "m"], // P1 免费 → T1 最前
+      ["dropme", "m"], // P4 无时段 → T4 最末
+    ];
+    repo.setLogicalModel("tier-semantics", { strategy: "due-first" });
+    repo.setMembers("tier-semantics", members.map(([p, m]) => ({ provider: p, model: m })));
+    repo.setChain("tier-semantics", members.map(([p, m]) => endpointRow(p, m, "u1")));
+    repo.setSetting("scheduler.rules_p1", JSON.stringify([{ provider: "freeprov" }]));
+    repo.setSetting("scheduler.rules_p4", JSON.stringify([{ provider: "dropme" }]));
+    // 到期用静态 P2 的 model 级条目(凭据级快照按 username 聚,三个模型共用
+    // 一个凭据会读到同一到期,分不出「有/无」)。
+    repo.setSetting("scheduler.rules_p2", JSON.stringify([
+      { provider: "nofree", model: "sooner", expires_at: "2026-12-15" },
+      { provider: "nofree", model: "later", expires_at: "2026-12-20" },
+    ]));
+    const sched = new Scheduler(repo);
+    const plan = sched.planMembers("tier-semantics", { now: at(3, 0) });
+    expect(plan.map((m) => m.realModelId)).toEqual([
+      "freeprov/m",
+      "nofree/sooner",
+      "nofree/later",
+      "nofree/noexpiry",
+      "dropme/m",
+    ]);
+    expect(plan[0]!.reason).toBe("T1 免费档(名单第 4 位)");
+    expect(plan[1]!.reason).toBe("T2 到期档 到期 2026-12-15 00:00:00");
+    expect(plan[2]!.reason).toBe("T2 到期档 到期 2026-12-20 00:00:00");
+    expect(plan[3]!.reason).toBe("T3 无到期档 到期未知");
+    expect(plan[4]!.reason).toContain("降级");
+  });
+
+  it("P1 带时段 + P4 时段互补:夜间进免费档(T1)、白天降级沉末(2026-12-13 修全天降级)", () => {
+    // 用户实测场景(sensenova/deepseek-flash):P1 挂「夜」23:00-06:00、P4 挂「日」
+    // 06:00-23:00,两档时段互补。旧实现把 P1 的时段段也登记成 degrade —— 夜间命中
+    // P1 = 被误判降级,白天命中 P4 = 真降级 ⇒ 全天沉底。修复后:夜间 = T1 免费
+    // 档正常参与排序,白天 = P4 降级沉末。
+    const repo = new InMemoryRepo();
+    const members: Array<[string, string]> = [
+      ["sensenova", "deepseek-flash"],
+      ["other", "model-b"],
+    ];
+    repo.setLogicalModel("p1-p4-complement", { strategy: "due-first" });
+    repo.setMembers("p1-p4-complement", members.map(([p, m]) => ({ provider: p, model: m })));
+    repo.setChain("p1-p4-complement", members.map(([p, m]) => endpointRow(p, m, "u1")));
+    repo.setSetting("scheduler.rules_p1", JSON.stringify([
+      { provider: "sensenova", model: "deepseek-flash", window: { times: [["23:00", "06:00"]] } },
+    ]));
+    repo.setSetting("scheduler.rules_p4", JSON.stringify([
+      { provider: "sensenova", model: "deepseek-flash", window: { times: [["06:00", "23:00"]] } },
+    ]));
+    const sched = new Scheduler(repo);
+    // 夜间 23:30(命中 P1「夜」):T1 免费档最前,reason 无「降级」字样 —— 旧 bug
+    // 在此刻也命中 P1 的时段段而被沉底,这正是要修的点。
+    const night = sched.planMembers("p1-p4-complement", { now: at(23, 30) });
+    expect(night.map((m) => m.realModelId)).toEqual(["sensenova/deepseek-flash", "other/model-b"]);
+    expect(night[0]!.free).toBe(true);
+    expect(night[0]!.reason).toBe("T1 免费档(名单第 1 位)");
+    // 白天 12:00(命中 P4「日」):降级沉末 —— P4 的降级语义不受本次修改影响。
+    const day = sched.planMembers("p1-p4-complement", { now: at(12, 0) });
+    expect(day.map((m) => m.realModelId)).toEqual(["other/model-b", "sensenova/deepseek-flash"]);
+    expect(day[1]!.reason).toContain("降级");
+    expect(day[1]!.free).toBe(false);
+    // 凌晨 02:00 也在「夜」内(跨午夜右开区间):免费档。
+    const dawn = sched.planMembers("p1-p4-complement", { now: at(2, 0) });
+    expect(dawn[0]!.realModelId).toBe("sensenova/deepseek-flash");
+    expect(dawn[0]!.free).toBe(true);
+  });
+
+  it("P1 带时段、无其它兜底:时段外不免费也不降级,按到期/无到期正常归档", () => {
+    const repo = new InMemoryRepo();
+    const members: Array<[string, string]> = [
+      ["prov", "model-a"],
+      ["prov", "model-b"],
+    ];
+    repo.setLogicalModel("p1-window-only", { strategy: "due-first" });
+    repo.setMembers("p1-window-only", members.map(([p, m]) => ({ provider: p, model: m })));
+    repo.setChain("p1-window-only", members.map(([p, m]) => endpointRow(p, m, "u1")));
+    repo.setSetting("scheduler.rules_p1", JSON.stringify([
+      { provider: "prov", model: "model-a", window: { times: [["08:00", "12:00"]] } },
+    ]));
+    const sched = new Scheduler(repo);
+    // 10:00 命中时段:T1 免费。
+    const inWindow = sched.planMembers("p1-window-only", { now: at(10, 0) });
+    expect(inWindow[0]!.realModelId).toBe("prov/model-a");
+    expect(inWindow[0]!.free).toBe(true);
+    expect(inWindow[0]!.reason).toBe("T1 免费档(名单第 1 位)");
+    // 13:00 时段外:不免费(也不降级),无到期 → T3;两个成员都无到期保持成员序。
+    const outWindow = sched.planMembers("p1-window-only", { now: at(13, 0) });
+    expect(outWindow.every((m) => !m.free)).toBe(true);
+    expect(outWindow.map((m) => m.realModelId)).toEqual(["prov/model-a", "prov/model-b"]);
+    expect(outWindow[0]!.reason).toBe("T3 无到期档 到期未知");
+  });
+
+  it("P0 带时段禁用在 P1 语义修正后仍生效(不回归)", () => {
+    const repo = new InMemoryRepo();
+    const members: Array<[string, string]> = [
+      ["fine", "m"],
+      ["bad", "m"],
+    ];
+    repo.setLogicalModel("p0-window", { strategy: "due-first" });
+    repo.setMembers("p0-window", members.map(([p, m]) => ({ provider: p, model: m })));
+    repo.setChain("p0-window", members.map(([p, m]) => endpointRow(p, m, "u1")));
+    repo.setSetting("scheduler.rules_p0", JSON.stringify([
+      // ⚠️ 时段规则的 model 必须点名 —— `_rulesFor` 按 provider+model 精确匹配,
+      // 无 model 的时段规则不生效(既有行为;P1 的 provider 通配是 task-65 特意
+      // 只加给免费档的)。真实配置(如 sensenova)的时段规则都带 model。
+      { provider: "bad", model: "m", window: { times: [["08:00", "12:00"]] } },
+    ]));
+    const sched = new Scheduler(repo);
+    // 10:00 命中禁用时段:bad 整条剔除(chain 视角)。
+    expect(sched.chain("p0-window", { now: at(10, 0) }).map((c) => c.endpoint.realModelKey)).toEqual(["fine/m"]);
+    // 13:00 时段外:恢复在链。
+    expect(sched.chain("p0-window", { now: at(13, 0) }).map((c) => c.endpoint.realModelKey)).toEqual([
+      "fine/m",
+      "bad/m",
+    ]);
   });
 
   it("凭据自身没有到期时,回落 provider 级聚合到期(多账号取最早,用户 m34799)", () => {
@@ -765,7 +894,8 @@ describe("Scheduler.due-first 档位排序", () => {
       sched.chain("wb-vs-trae2", { now: at(23, 0) }).map((c) => c.endpoint.realModelKey),
     ).toEqual(["workbuddy/deepseek-v4.1-flash", "trae/deepseek-v4.1-flash"]);
     const plan = sched.planMembers("wb-vs-trae2", { now: at(23, 0) });
-    expect(plan[0]!.reason).toBe("T3 消耗档 到期 2026-10-30 00:00:00");
+    // 2026-12-13 档位语义:读到到期(经 provider 聚合)→ T2 文案(旧断言是 T3)。
+    expect(plan[0]!.reason).toBe("T2 到期档 到期 2026-10-30 00:00:00");
   });
 });
 
@@ -994,29 +1124,26 @@ describe("Scheduler.策略选择", () => {
   });
 
   it("回归红线:档序优先级仍最高,平局裁决只在同档内生效", () => {
-    // T2 赠送档(zzz/grant,有到期)即使剩余远少于 T3 消耗档(codearts/consume,
-    // 到期未知 → hasExpiry=false 落消耗档),也排在它前面 —— 档序是第一排序键,
-    // 剩余裁决挤不掉档位。
-    setGrantTiers([["zzz", "grant"]]);
-    try {
-      const repo = new InMemoryRepo();
-      repo.setLogicalModel("tie-tiers", { strategy: "due-first" });
-      repo.setMembers("tie-tiers", [
-        { provider: "codearts", model: "consume" },
-        { provider: "zzz", model: "grant" },
-      ]);
-      repo.setChain("tie-tiers", [
-        endpointRow("codearts", "consume", "c1"),
-        endpointRow("zzz", "grant", "g1"),
-      ]);
-      // codearts 剩余多但到期未知(不写 expires_at → 不进 expiry map → T3)
-      repo.setQuota("codearts/c1", { remaining: 5000 });
-      repo.setQuota("zzz/g1", { expires_at: expiryEpoch("2026-12-17")!, remaining: 5 });
-      const chain = new Scheduler(repo).chain("tie-tiers", { now: at(3, 0), force: true });
-      expect(chain.map((c) => c.endpoint.realModelKey)).toEqual(["zzz/grant", "codearts/consume"]);
-    } finally {
-      setGrantTiers([]);
-    }
+    // T2 到期档(zzz/grant,有到期 12-17)即使剩余只有 5,也排在 T3 无到期档
+    // (codearts/consume,不写 expires_at → 读不到到期 → T3)前面 —— 档序是
+    // 第一排序键,剩余裁决挤不掉档位。
+    // (2026-12-13:旧版靠 setGrantTiers 注入「赠送档」撑这条;赠送名单概念已删,
+    //  现在纯按到期信息 —— 有到期即 T2,该用例的回归红线在新语义下原样成立。)
+    const repo = new InMemoryRepo();
+    repo.setLogicalModel("tie-tiers", { strategy: "due-first" });
+    repo.setMembers("tie-tiers", [
+      { provider: "codearts", model: "consume" },
+      { provider: "zzz", model: "grant" },
+    ]);
+    repo.setChain("tie-tiers", [
+      endpointRow("codearts", "consume", "c1"),
+      endpointRow("zzz", "grant", "g1"),
+    ]);
+    // codearts 剩余多但到期未知(不写 expires_at → 不进 expiry map → T3)
+    repo.setQuota("codearts/c1", { remaining: 5000 });
+    repo.setQuota("zzz/g1", { expires_at: expiryEpoch("2026-12-17")!, remaining: 5 });
+    const chain = new Scheduler(repo).chain("tie-tiers", { now: at(3, 0), force: true });
+    expect(chain.map((c) => c.endpoint.realModelKey)).toEqual(["zzz/grant", "codearts/consume"]);
   });
 
   it("token 到期作为最后回落:额度到期全空时 WB 号池按 credential_expires_at 升序(2026-12-02 m16865)", () => {
@@ -1521,6 +1648,25 @@ describe("配置与播种", () => {
     repo.setSetting("abstract.timeout_s", "99");
     new Scheduler(repo);
     expect(repo.getSetting("abstract.timeout_s")).toBe("99");
+  });
+
+  it("2026-12-13 legacy 移除:5 键全空 = 无规则,不再回落 scheduler.rules 单键", () => {
+    const repo = new InMemoryRepo();
+    // 旧单键有内容、5 个档位键全空(构造播种前)—— 旧实现会把它解析成规则。
+    repo.setSetting("scheduler.rules", JSON.stringify({
+      rules: [{ provider: "ghost", model: "m", expires_at: "2026-12-01" }],
+    }));
+    repo.setLogicalModel("legacy-fallback", { strategy: "due-first" });
+    repo.setMembers("legacy-fallback", [{ provider: "ghost", model: "m" }]);
+    repo.setChain("legacy-fallback", [endpointRow("ghost", "m", "u1")]);
+    new Scheduler(repo);
+    // 构造播种把 5 键写成空数组(CONFIG_DEFAULT_RULES 恒空)—— ghost 规则**没有**
+    // 被吸进去;无 P1 → 不免费。读取侧也拿不到任何规则。
+    const p1 = JSON.parse(repo.getSetting("scheduler.rules_p1")!) as unknown[];
+    expect(p1).toEqual([]);
+    const plan = new Scheduler(repo).planMembers("legacy-fallback", { now: at(3, 0) });
+    expect(plan[0]!.free).toBe(false);
+    // 单键本身引擎不再读(删它由装配层启动清理负责,InMemoryRepo 没有 delete)。
   });
 
   it("waitLimits:默认 abstract 10 / real 60,坏值回退缺省,构造播种 abstract=25", () => {

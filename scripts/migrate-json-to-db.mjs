@@ -12,9 +12,9 @@
  *   - `accounts[]`    → `credential` 表里**只建行**(username 来自 credentialRef;
  *                       密钥由 credentials.json 那一步补上)
  *   - `logicalModels[]` → `logical_model` 表(name / strategy / members JSON)
- *   - `schedulerRules[]` → setting `scheduler.rules`(窗口收进 `window` 对象、
- *                         冷却拆到 `scheduler.cooldown_overrides` —— 与
- *                         engine 的新口径一致;形状已经对就直接写)
+ *   - `schedulerRules[]` → 5 个档位键 `scheduler.rules_p0~_p4`(2026-12-13 起;
+ *                         窗口收进 `window` 对象、冷却拆到
+ *                         `scheduler.cooldown_overrides`;旧单键已废弃,不再写入)
  * - `as-one.credentials.json` → `credential` 表(secret / refresh_secret /
  *   expires_at / raw_json 原样;raw_json 统一存成 JSON 字符串)
  *
@@ -78,8 +78,9 @@ function normalizeRule(rule, cooldowns) {
   if (typeof rule.provider === "string" && rule.provider.trim() !== "") out.provider = rule.provider.trim();
   else return null;
   if (typeof rule.model === "string" && rule.model.trim() !== "") out.model = rule.model.trim();
-  if (typeof rule.expiresAt === "string" && rule.expiresAt.trim() !== "") out.expiresAt = rule.expiresAt.trim();
-  if (typeof rule.expires_at === "string" && rule.expires_at.trim() !== "") out.expiresAt = rule.expires_at.trim();
+  // ⚠️ 字段名是 expires_at(与 validRules/档位键形状一致);旧版脚本误写
+  // expiresAt(camelCase),validRules 从来没读到过它 —— 那是个历史 bug,顺手修。
+  if (typeof rule.expires_at === "string" && rule.expires_at.trim() !== "") out.expires_at = rule.expires_at.trim();
   if (Number.isInteger(rule.priority) && rule.priority >= 0) out.priority = rule.priority;
   // cooldown 是供应商级熔断,搬去独立键(与调度档位正交)。
   const cooldown = Number(rule.cooldown);
@@ -99,7 +100,7 @@ function normalizeRule(rule, cooldowns) {
   }
   if (window.times || window.weekdays) out.window = window;
   // 只有 cooldown 没有别的信息的条目,搬完冷却就该从规则里消失。
-  const meaningful = out.model !== undefined || out.expiresAt !== undefined || out.priority !== undefined || out.window !== undefined;
+  const meaningful = out.model !== undefined || out.expires_at !== undefined || out.priority !== undefined || out.window !== undefined;
   return meaningful ? out : null;
 }
 
@@ -239,21 +240,35 @@ async function main() {
       stats.credentialSecret += 1;
     }
 
-    // ── 3. 调度规则 + 冷却覆盖(拆窗口 / 拆冷却) ───────────────────────────
+    // ── 3. 调度规则 + 冷却覆盖(2026-12-13 起写 5 个档位键) ───────────────────
+    //    旧单键 `scheduler.rules` 已废弃(新版 as-one 启动时直接删该键,运行时
+    //    也不再回落读取)—— 继续写它等于写完即焚。5 个档位键
+    //    (scheduler.rules_p0~_p4)是唯一真源,键名即档位、元素不写 priority。
     const jsonRules = Array.isArray(providersDoc?.schedulerRules) ? providersDoc.schedulerRules : [];
     if (jsonRules.length > 0) {
-      const currentRaw = db.setting.get("scheduler.rules")?.v ?? "";
-      let currentRules = [];
-      try {
-        const parsed = JSON.parse(currentRaw);
-        currentRules = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.rules) ? parsed.rules : [];
-      } catch {
-        currentRules = [];
-      }
-      if (currentRules.length === 0 || args.force) {
+      const PRIORITIES = [1, 2, 3, 4, 0];
+      const hasRules = (p) => {
+        const raw = (db.setting.get(`scheduler.rules_p${p}`)?.v ?? "").trim();
+        if (!raw.startsWith("[")) return false;
+        try {
+          return JSON.parse(raw).length > 0;
+        } catch {
+          return false;
+        }
+      };
+      const existing = PRIORITIES.some(hasRules);
+      if (!existing || args.force) {
         const cooldowns = {};
         const normalized = jsonRules.map((r) => normalizeRule(r, cooldowns)).filter(Boolean);
-        db.setting.set("scheduler.rules", JSON.stringify({ rules: normalized }, null, 2));
+        const byPriority = new Map(PRIORITIES.map((p) => [p, []]));
+        for (const r of normalized) {
+          const p = Number.isInteger(r.priority) && PRIORITIES.includes(r.priority) ? r.priority : 3;
+          const { priority: _drop, ...rest } = r;
+          byPriority.get(p).push(rest);
+        }
+        for (const p of PRIORITIES) {
+          db.setting.set(`scheduler.rules_p${p}`, JSON.stringify(byPriority.get(p), null, 2));
+        }
         stats.rules = normalized.length;
         const prevCooldownsRaw = db.setting.get("scheduler.cooldown_overrides")?.v ?? "";
         let prevCooldowns = {};
@@ -267,7 +282,7 @@ async function main() {
         db.setting.set("scheduler.cooldown_overrides", JSON.stringify(merged, null, 2));
         stats.cooldowns = Object.keys(merged).length;
       } else {
-        console.log(`[migrate] scheduler.rules 库里已有 ${currentRules.length} 条 —— 保留库里的(用 --force 才覆盖)`);
+        console.log(`[migrate] 档位键(scheduler.rules_p*)库里已有规则 —— 保留库里的(用 --force 才覆盖)`);
       }
     }
 
