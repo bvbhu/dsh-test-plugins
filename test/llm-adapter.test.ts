@@ -877,15 +877,14 @@ describe("toUpstreamRequestFromOptionsAsync（出站图片压缩，用户 2026-1
     expect(async_.messages).toEqual(sync.messages);
   });
 
-  it("渠道开关关闭 → 图片原样（codearts 之外缺省关）", async () => {
+  it("渠道不是 codearts → 图片原样（用户 2026-12-13 定案：只对 codearts 固定开启）", async () => {
     const req = await toUpstreamRequestFromOptionsAsync(withImage, {
       channel: "trae",
-      getSetting: () => null,
     });
     expect(imageUrlOf(req)).toBe(pngUrl);
   });
 
-  it("渠道开关开启 + 注入编码器 → 换成 JPEG data URL", async () => {
+  it("codearts + 注入编码器 → 换成 JPEG data URL", async () => {
     const codec = {
       async transcodeToJpeg(bytes: Uint8Array) {
         // 省 80%：远高于 20% 阈值
@@ -894,7 +893,6 @@ describe("toUpstreamRequestFromOptionsAsync（出站图片压缩，用户 2026-1
     };
     const req = await toUpstreamRequestFromOptionsAsync(withImage, {
       channel: "codearts",
-      getSetting: () => null,
       codec,
       logger: { warn: () => {}, info: () => {} },
     });
@@ -903,7 +901,7 @@ describe("toUpstreamRequestFromOptionsAsync（出站图片压缩，用户 2026-1
     expect(Buffer.from(url.split(",")[1]!, "base64").byteLength).toBeLessThan(20_000);
   });
 
-  it("maxDim / maxTotalBytes 透传到压缩层（B 缺陷回归）", async () => {
+  it("默认参数写死并透传到压缩层（maxDim 1568）", async () => {
     const seen: Array<{ maxDim: number; budget?: number }> = [];
     const codec = {
       async transcodeToJpeg(bytes: Uint8Array, mime: string, o: { maxDim: number; quality: number }) {
@@ -913,35 +911,26 @@ describe("toUpstreamRequestFromOptionsAsync（出站图片压缩，用户 2026-1
     };
     await toUpstreamRequestFromOptionsAsync(withImage, {
       channel: "codearts",
-      getSetting: (k) => (k === "image.compress.maxDim" ? "512" : null),
       codec,
-      maxDim: 512, // 与设置表一致（装配层用 imageCompressConfigFrom 现读）
       logger: { warn: () => {}, info: () => {} },
     });
-    expect(seen[0]!.maxDim).toBe(512);
+    expect(seen[0]!.maxDim).toBe(1568);
   });
 
-  it("imageCompressArgsOf：从设置表现读 maxDim / maxTotalBytes（B 缺陷根因）", () => {
-    const settings = (k: string): string | null =>
-      ({ "image.compress.maxDim": "1024", "image.compress.maxTotalBytes": "2097152" })[k] ?? null;
-    const args = imageCompressArgsOf(settings, "codearts");
+  it("imageCompressArgsOf：只对 codearts 给参数，且 maxDim/maxTotalBytes 写死", () => {
+    const args = imageCompressArgsOf("codearts");
     expect(args.channel).toBe("codearts");
-    expect(args.maxDim).toBe(1024);
-    expect(args.maxTotalBytes).toBe(2097152);
+    expect(args.maxDim).toBe(1568);
+    expect(args.maxTotalBytes).toBe(6 * 1024 * 1024);
     // logger 用全局 console（同一对象引用）→ 「jimp 不可用」的进程内去重才成立。
     expect(args.logger).toBe(console);
-    // 缺省：1568 / 6 MiB
-    const defaults = imageCompressArgsOf(() => null, "codearts");
-    expect(defaults.maxDim).toBe(1568);
-    expect(defaults.maxTotalBytes).toBe(6 * 1024 * 1024);
-    // 未注入设置口 → {} = 不压缩（channel 缺失即不压）
-    expect(imageCompressArgsOf(undefined, "codearts")).toEqual({});
+    // 非 codearts → {} = 不压缩
+    expect(imageCompressArgsOf("trae")).toEqual({});
   });
 
   it("编码器缺失（codec:null）→ fail-open，图片原样", async () => {
     const req = await toUpstreamRequestFromOptionsAsync(withImage, {
       channel: "codearts",
-      getSetting: () => null,
       codec: null,
       logger: { warn: () => {}, info: () => {} },
     });
@@ -957,7 +946,6 @@ describe("toUpstreamRequestFromOptionsAsync（出站图片压缩，用户 2026-1
     };
     const req = await toUpstreamRequestFromOptionsAsync(withImage, {
       channel: "codearts",
-      getSetting: () => "1",
       codec: throwingCodec,
       logger: { warn: () => {}, info: () => {} },
     });

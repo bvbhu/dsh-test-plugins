@@ -50,6 +50,22 @@ export const CODEARTS_CLIENT_ID = "codearts-agent";
 export const CODEARTS_TIMEOUT_MS = 120_000;
 export const CODEARTS_STS_TIMEOUT_MS = 20_000;
 
+/**
+ * CodeArts 出站图片压缩（用户 2026-12-13 定案）。
+ *
+ * 设置页原有三项开关（image.compress.codearts / .maxDim / .maxTotalBytes）
+ * 已整体撤掉，压缩策略写死在连接器里：只对 codearts 开启，最长边 1568、
+ * 单请求图片总量预算 6 MiB（低于 bili 的 8 MiB 直送闸门）。
+ *
+ * 为什么不再做成设置项：这三项只有 codearts 在用，页面上的开关改完没人
+ * 校验、出了问题也难查；写死成常量后，行为与源码一眼可见。
+ */
+export const CODEARTS_IMAGE_COMPRESS = {
+  enabled: true,
+  maxDim: 1568,
+  maxTotalBytes: 6 * 1024 * 1024,
+} as const;
+
 /* ------------------------------------------------------------------ *
  * 身份头（上游据此路由 / 埋点 / 限流）
  * ------------------------------------------------------------------ */

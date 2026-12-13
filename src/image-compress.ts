@@ -4,8 +4,9 @@
  * ## 背景：为什么需要这一步
  * bili 渠道对请求体有 **8 MiB 直送闸门**，超了直接被拒；而 as-one 自己**不做**
  * 图片折叠/占位（用户已定案不做，避免与 bili 的占位机制互相干扰）。折中办法是：
- * 请求发往签名上游之前，把内联图片（data URL）就地转小 —— CodeArts 渠道缺省开启，
- * 其它渠道缺省关闭，随时可在设置页按渠道打开。
+ * 请求发往签名上游之前，把内联图片（data URL）就地转小 —— **只对 CodeArts 固定
+ * 开启，参数写死在代码里**（用户 2026-12-13 定案：设置页不再暴露这三项，避免
+ * 「改了不懂、坏了难查」）。其它渠道不压缩。
  *
  * ## 固定流程
  * 1. 解码（png / jpeg / bmp / webp）
@@ -16,8 +17,8 @@
  * 6. 任何失败 → 原样返回 + warn 一次（**fail-open**，绝不阻断请求）
  *
  * ## 字节预算
- * 压完所有图若总量仍 > `image.compress.maxTotalBytes`（缺省 6 MiB，比 bili 的
- * 8 MiB 留余量）：按**图片体积降序**继续压（降 maxDim 到 1024、质量到 0.4），
+ * 压完所有图若总量仍 > `IMAGE_COMPRESS_DEFAULTS.maxTotalBytes`（写死 6 MiB，比 bili
+ * 的 8 MiB 留余量）：按**图片体积降序**继续压（降 maxDim 到 1024、质量到 0.4），
  * 直到达标或到底；到底仍超 → warn 并放行（bili 会拒，但至少尽力）。
  * **不做**图片删除/占位（用户定案不做折叠）。
  *
@@ -25,6 +26,8 @@
  * 不新增 npm 依赖：编码器走**依赖注入**，生产环境动态 import 宿主 profile 里
  * 已有的 `jimp`；缺失/抛错一律 fail-open 原样返回。测试注入假编码器。
  */
+
+import { CODEARTS_IMAGE_COMPRESS } from "@as-one/core/src/connectors/codearts.js";
 
 /** 一次压缩任务里单个图片的编解码能力（可注入，便于测试）。 */
 export interface ImageCodec {
@@ -53,12 +56,12 @@ export interface ImageCompressOptions {
 
 /** 缺省参数（与 docs/image-compress-task.md 对齐）。 */
 export const IMAGE_COMPRESS_DEFAULTS = {
-  /** 最长边（主流视觉模型推荐 1568）。 */
-  maxDim: 1568,
+  /** 最长边（主流视觉模型推荐 1568）—— 取自 CodeArts 连接器常量。 */
+  maxDim: CODEARTS_IMAGE_COMPRESS.maxDim,
   /** 质量阶梯：从好到差逐个试。 */
   qualities: [0.85, 0.7, 0.55, 0.4] as const,
   /** 单次请求图片总量预算 6 MiB（低于 bili 8 MiB 闸门，留余量）。 */
-  maxTotalBytes: 6 * 1024 * 1024,
+  maxTotalBytes: CODEARTS_IMAGE_COMPRESS.maxTotalBytes,
   /** 省不到 20% 就不换（避免小图变大 / 无意义的质量损失）。 */
   minSavingRatio: 0.2,
   /** 预算超限后的二次压缩档位：先降尺寸，再降质量。 */
@@ -100,30 +103,21 @@ export function toJpegDataUrl(bytes: Uint8Array): string {
   return `data:image/jpeg;base64,${Buffer.from(bytes).toString("base64")}`;
 }
 
-/** 渠道是否启用压缩：`image.compress.<channel>`，缺省仅 codearts 开。 */
-export function channelEnabled(
-  channel: string,
-  getSetting?: (key: string) => string | null | undefined,
-): boolean {
-  const raw = String(getSetting?.(`image.compress.${channel}`) ?? "").trim();
-  if (raw !== "") return raw !== "0" && raw.toLowerCase() !== "false";
-  // 缺省：codearts 开（用户定案），其它渠道关。
-  return channel === "codearts";
+/**
+ * 渠道是否启用压缩：**写死只对 CodeArts 开**（用户 2026-12-13 定案）。
+ *
+ * 以前这里读 `image.compress.<channel>` 设置；设置页撤掉后不再有读取口，
+ * 直接把判据写进连接器路径 —— 少一条「设置改了但没人读」的死开关。
+ */
+export function channelEnabled(channel: string): boolean {
+  return CODEARTS_IMAGE_COMPRESS.enabled && channel === "codearts";
 }
 
-/** 从设置表现读压缩参数（每次现读，面板保存后下一个请求生效）。 */
-export function imageCompressConfigFrom(
-  getSetting?: (key: string) => string | null | undefined,
-): { maxDim: number; maxTotalBytes: number } {
-  const num = (key: string, fallback: number, min: number): number => {
-    const raw = String(getSetting?.(key) ?? "").trim();
-    if (raw === "") return fallback;
-    const n = Number(raw);
-    return Number.isFinite(n) && n >= min ? Math.floor(n) : fallback;
-  };
+/** 硬编码的压缩参数（设置页不再暴露；改这里即可，别再加设置键）。 */
+export function imageCompressDefaults(): { maxDim: number; maxTotalBytes: number } {
   return {
-    maxDim: num("image.compress.maxDim", IMAGE_COMPRESS_DEFAULTS.maxDim, 64),
-    maxTotalBytes: num("image.compress.maxTotalBytes", IMAGE_COMPRESS_DEFAULTS.maxTotalBytes, 4096),
+    maxDim: CODEARTS_IMAGE_COMPRESS.maxDim,
+    maxTotalBytes: CODEARTS_IMAGE_COMPRESS.maxTotalBytes,
   };
 }
 
@@ -380,7 +374,7 @@ function warnJimpUnavailableOnce(logger: ImageCompressOptions["logger"]): void {
  */
 export async function compressRequestImages<T>(
   request: T,
-  opts: ImageCompressOptions & { channel?: string; getSetting?: (key: string) => string | null | undefined } = {},
+  opts: ImageCompressOptions & { channel?: string } = {},
 ): Promise<{ request: T; stats: CompressStats }> {
   const stats: CompressStats = { count: 0, before: 0, after: 0 };
   const slots = collectImageSlots(request);
@@ -394,10 +388,8 @@ export async function compressRequestImages<T>(
     );
   }
 
-  // 渠道开关：调用方没给 getSetting 时按「已决定要压」（由调用方判定）。
-  if (opts.channel !== undefined && opts.getSetting !== undefined) {
-    if (!channelEnabled(opts.channel, opts.getSetting)) return { request, stats };
-  }
+  // 渠道开关：调用方没给 channel 时按「已决定要压」（由调用方判定）。
+  if (opts.channel !== undefined && !channelEnabled(opts.channel)) return { request, stats };
 
   const codec = opts.codec === undefined ? await loadJimpCodec() : opts.codec;
   if (!codec) {

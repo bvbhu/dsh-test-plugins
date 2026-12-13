@@ -10,7 +10,7 @@ import {
   compressDataUrl,
   compressRequestImages,
   fitInside,
-  imageCompressConfigFrom,
+  imageCompressDefaults,
   jimpCodecFromModule,
   parseDataUrl,
   toJpegDataUrl,
@@ -115,24 +115,16 @@ describe("toJpegDataUrl / fitInside", () => {
   });
 });
 
-describe("channelEnabled / imageCompressConfigFrom", () => {
-  it("缺省仅 codearts 开；显式值优先", () => {
+describe("channelEnabled / imageCompressDefaults", () => {
+  it("只对 codearts 开（用户 2026-12-13 定案：设置项已撤，判据写死）", () => {
     expect(channelEnabled("codearts")).toBe(true);
     expect(channelEnabled("trae")).toBe(false);
-    expect(channelEnabled("trae", (k) => (k === "image.compress.trae" ? "1" : null))).toBe(true);
-    expect(channelEnabled("codearts", (k) => (k === "image.compress.codearts" ? "0" : null))).toBe(false);
-    expect(channelEnabled("codearts", (k) => (k === "image.compress.codearts" ? "false" : null))).toBe(false);
+    expect(channelEnabled("bili")).toBe(false);
+    expect(channelEnabled("")).toBe(false);
   });
 
-  it("参数现读：缺省 1568 / 6MiB；非法回落缺省；下界钳制", () => {
-    expect(imageCompressConfigFrom()).toEqual({ maxDim: 1568, maxTotalBytes: 6 * 1024 * 1024 });
-    expect(
-      imageCompressConfigFrom((k) =>
-        ({ "image.compress.maxDim": "1024", "image.compress.maxTotalBytes": "1048576" })[k] ?? null,
-      ),
-    ).toEqual({ maxDim: 1024, maxTotalBytes: 1048576 });
-    expect(imageCompressConfigFrom((k) => (k === "image.compress.maxDim" ? "abc" : null)).maxDim).toBe(1568);
-    expect(imageCompressConfigFrom((k) => (k === "image.compress.maxDim" ? "10" : null)).maxDim).toBe(1568);
+  it("参数写死：1568 / 6MiB（不再从设置表读）", () => {
+    expect(imageCompressDefaults()).toEqual({ maxDim: 1568, maxTotalBytes: 6 * 1024 * 1024 });
   });
 });
 
@@ -280,25 +272,23 @@ describe("compressRequestImages", () => {
     expect(JSON.stringify(req)).toBe(before);
   });
 
-  it("渠道开关关闭 → 不压", async () => {
+  it("渠道不是 codearts → 不压", async () => {
     const png = pngDataUrl(20_000);
     const req = request([png]);
     const { stats } = await compressRequestImages(req, {
       codec: fakeCodec(),
       channel: "trae",
-      getSetting: () => null,
     });
     expect(stats.count).toBe(0);
     expect(imagesOf(req)[0]).toBe(png);
   });
 
-  it("渠道开关开启 → 压（codearts 缺省开）", async () => {
+  it("codearts → 压（用户 2026-12-13 定案：固定开启）", async () => {
     const png = pngDataUrl(20_000);
     const req = request([png]);
     const { stats } = await compressRequestImages(req, {
       codec: fakeCodec(),
       channel: "codearts",
-      getSetting: () => null,
     });
     expect(stats.count).toBe(1);
   });

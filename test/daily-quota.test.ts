@@ -14,6 +14,7 @@ import {
   BEIJING_OFFSET_S,
   DAY_S,
   DailyQuotaLedger,
+  FORTYTWO_V41_FLASH_FREE,
   beijingDayKey,
   nextBeijingMidnight,
 } from "@as-one/core/src/scheduler/daily-quota.js";
@@ -103,6 +104,42 @@ describe("DailyQuotaLedger", () => {
     expect(ledger.used("fortytwo", "m", utcEvening, 0)).toBe(3);
     // 北京时间下同一天也已跨天（北京 12-13 04:00）
     expect(ledger.used("fortytwo", "m", utcEvening, BEIJING_OFFSET_S)).toBe(0);
+  });
+
+  /**
+   * fortytwo 实测额度表（2026-12-13 用户截图 + 「就按 utc 算（页面的时间都是 utc）」）。
+   *
+   * 这些断言锁三件事：
+   * ① 六个数字别被后人「顺手改好看」（上游改额度时这里会红，是想要的信号）；
+   * ② `offsetS` 必须是 **0（UTC）**，不能误用 mrouter 的北京时区缺省；
+   * ③ provider/model 字串必须与 `logical_model.members` 里的写法逐字一致 ——
+   *    账本按 (provider, model) 建键，写错一个字符就等于另开一本空账。
+   */
+  it("FORTYTWO_V41_FLASH_FREE：实测额度表 + UTC 日界", () => {
+    expect(FORTYTWO_V41_FLASH_FREE.provider).toBe("fortytwo");
+    expect(FORTYTWO_V41_FLASH_FREE.model).toBe("deepseek/deepseek-v4.1-flash-1017:free");
+    // 限流三档（不进每日账本，走 backoff）
+    expect(FORTYTWO_V41_FLASH_FREE.rpm).toBe(10);
+    expect(FORTYTWO_V41_FLASH_FREE.rph).toBe(250);
+    expect(FORTYTWO_V41_FLASH_FREE.inputTokensPerHour).toBe(500_000);
+    expect(FORTYTWO_V41_FLASH_FREE.outputTokensPerHour).toBe(100_000);
+    // 额度两档
+    expect(FORTYTWO_V41_FLASH_FREE.inputTokensPerDay).toBe(3_000_000);
+    expect(FORTYTWO_V41_FLASH_FREE.outputTokensPerDay).toBe(1_000_000);
+    // 日界：UTC（不是北京时间）
+    expect(FORTYTWO_V41_FLASH_FREE.offsetS).toBe(0);
+    expect(FORTYTWO_V41_FLASH_FREE.offsetS).not.toBe(BEIJING_OFFSET_S);
+  });
+
+  it("fortytwo 用常量里的 offsetS 记账：UTC 20:00 当天计数，北京已翻页", () => {
+    const { provider, model, offsetS } = FORTYTWO_V41_FLASH_FREE;
+    const utcEvening = Date.UTC(2026, 11, 12, 20, 0) / 1000;
+    ledger.record(provider, model, utcEvening, offsetS);
+    ledger.record(provider, model, utcEvening, offsetS);
+    // 同一 UTC 天内累加
+    expect(ledger.used(provider, model, utcEvening, offsetS)).toBe(2);
+    // 换成北京时区读 → 已是新的一天（这是「日界取错」的探针）
+    expect(ledger.used(provider, model, utcEvening, BEIJING_OFFSET_S)).toBe(0);
   });
 
   it("seed 可按当天已用量播种（进程重启后不白丢计数）", () => {

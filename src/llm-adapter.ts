@@ -40,7 +40,7 @@ import type { AsOneRuntime } from "./setup.js";
 import { buildMergePrompt, cleanDigest, joinDigests, needsMerge, planCompactChunks } from "./compact-chunk.js";
 import { estimateMessagesTokens } from "./gateway-upstream-context.js";
 import { rerouteModel, type RerouteSettings } from "./reroute.js";
-import { compressRequestImages, imageCompressConfigFrom } from "./image-compress.js";
+import { compressRequestImages, imageCompressDefaults } from "./image-compress.js";
 import type { ImageCodec } from "./image-compress.js";
 import type {
   DshAttachmentService,
@@ -718,7 +718,6 @@ export async function toUpstreamRequestFromOptionsAsync(
   options: DshGenerateOptions,
   compress?: {
     channel?: string;
-    getSetting?: (key: string) => string | null | undefined;
     logger?: { info?(message: string): void; warn?(message: string): void };
     /** 测试注入编码器（生产走动态 import jimp；null = 明确禁用）。 */
     codec?: ImageCodec | null;
@@ -731,7 +730,6 @@ export async function toUpstreamRequestFromOptionsAsync(
   try {
     await compressRequestImages(request, {
       channel: compress.channel,
-      getSetting: compress.getSetting,
       logger: compress.logger,
       codec: compress.codec,
       maxDim: compress.maxDim,
@@ -1101,38 +1099,26 @@ export interface AsOneLlmAdapterOptions {
    * 真等刷新，之后 `needsRefresh()` 无效才重刷，其余直接返回）。
    */
   warmup?: { wait(): Promise<unknown> };
-  /**
-   * 出站图片压缩用的设置读取口（用户 2026-12-01 定案）。
-   * 缺省 undefined = 不压缩（保持旧行为）；装配层传 `setting` 表读口后，
-   * 按 `image.compress.<channel>` 决定是否压（codearts 缺省开）。
-   */
-  imageCompressSettings?: (key: string) => string | null;
 }
 
 /**
  * 出站图片压缩的参数袋（**纯函数导出以便单测**，见 `imageCompressArgs`）。
  *
- * 关键点（build-verify 2026-12-01 复核的 B 缺陷）：`maxDim` / `maxTotalBytes`
- * 必须从设置表现读后透传，否则两个设置项在设置页能填、后端永远用缺省值。
+ * 用户 2026-12-13 定案：设置页撤掉图片压缩三项，**只对 CodeArts 固定开启**，
+ * maxDim / maxTotalBytes 写死在连接器常量里（`core/connectors/codearts.ts` 的
+ * `CODEARTS_IMAGE_COMPRESS`）。其它渠道返回 `{}` = 不压。
  */
-export function imageCompressArgsOf(
-  settings: ((key: string) => string | null | undefined) | undefined,
-  channel: string,
-): {
+export function imageCompressArgsOf(channel: string): {
   channel?: string;
-  getSetting?: (key: string) => string | null | undefined;
   logger?: { info?(message: string): void; warn?(message: string): void };
   maxDim?: number;
   maxTotalBytes?: number;
 } {
-  if (settings === undefined) return {}; // 未注入设置口 = 不压缩（旧行为）
-  const config = imageCompressConfigFrom(settings);
+  if (channel !== "codearts") return {};
   return {
     channel,
-    getSetting: settings,
     logger: console,
-    maxDim: config.maxDim,
-    maxTotalBytes: config.maxTotalBytes,
+    ...imageCompressDefaults(),
   };
 }
 
@@ -1156,9 +1142,6 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
   private readonly reroutes: () => RerouteSettings;
   private readonly subagentFallback: ((sessionId: string | undefined, model: string) => string | undefined) | undefined;
   private readonly warmup: { wait(): Promise<unknown> } | undefined;
-  /** 出站图片压缩的设置读取口（undefined = 不压缩，保持旧行为）。 */
-  private readonly imageCompressSettings: ((key: string) => string | null) | undefined;
-
   constructor(
     private readonly rt: Pick<AsOneRuntime, "listModels" | "resolveModelEntry" | "resolveUpstream" | "onRequestDone">,
     opts: AsOneLlmAdapterOptions = {},
@@ -1169,16 +1152,15 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
     this.reroutes = opts.reroutes ?? (() => ({}));
     this.subagentFallback = opts.subagentFallback;
     this.warmup = opts.warmup;
-    this.imageCompressSettings = opts.imageCompressSettings;
   }
 
   /**
-   * 模型 → 渠道名（供 `image.compress.<channel>` 判定）。
+   * 模型 → 渠道名（供图片压缩的「只压 CodeArts」判定）。
    *
    * ModelEntry 对真实模型的 `owned_by` 就是 provider 名（见 panel/modelcatalog.ts
    * 的 `owned_by: provider`）；逻辑模型的 `owned_by` 是 "as-one"，不含渠道信息，
    * 此时回落 adapter 自己的 provider（as-one）—— 逻辑模型的实际落点是运行时
-   * 选路的结果，压缩按「逻辑模型启用的渠道开关」无法判定，故不做特殊处理。
+   * 选路的结果，压缩按渠道判定无法确定，故不做特殊处理。
    */
   private channelOf(model: string): string {
     try {
@@ -1191,11 +1173,11 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
   }
 
   /**
-   * 出站图片压缩的注入参数（未注入设置口 → `{}` = 不压缩）。
+   * 出站图片压缩的注入参数（渠道不是 codearts → `{}` = 不压缩）。
    * 具体透传口径见 {@link imageCompressArgsOf}。
    */
   private imageCompressArgs(model: string): ReturnType<typeof imageCompressArgsOf> {
-    return imageCompressArgsOf(this.imageCompressSettings, this.channelOf(model));
+    return imageCompressArgsOf(this.channelOf(model));
   }
 
   /**

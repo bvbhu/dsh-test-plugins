@@ -768,25 +768,31 @@ describe("设置页长标签卡片布局类", () => {
     }
     expect(constants).not.toContain('key: "fast.history_days"');
   });
-  it("图片压缩（image 段）在设置页有渲染入口且能进 client 产物", () => {
-    // panel/constants.ts 早已登记三键，但页面此前完全没有 image 段入口（死开关）。
-    expect(panelTs).toContain("image: {");
-    expect(panelTs).toContain('title: "图片压缩"');
-    expect(panelTs).toMatch(/section:\s*"gateway" \| "external_refresh" \| "retry" \| "ui" \| "image"/);
-    expect(panelTs).toContain('sectionCard("image")');
-    // 三键的段名推导：sectionOf 按键名前缀 → 三键都落进 image 段。
+  it("图片压缩三项已从设置页移除（用户 2026-12-13 定案：只对 codearts 固定开启，参数写死）", () => {
+    // 设置页不再有「图片压缩」卡：三键不登记、页面不渲染、样式不留。
+    expect(panelTs).not.toContain("image: {");
+    expect(panelTs).not.toContain('title: "图片压缩"');
+    expect(panelTs).not.toContain('sectionCard("image")');
+    expect(panelTs).not.toContain("image-engine-status");
+    expect(panelTs).not.toContain("压缩引擎：可用（jimp）");
+    expect(panelTs).not.toContain("≈ 6 MiB");
     const constants = readFileSync(join(here, "..", "panel", "constants.ts"), "utf8");
     for (const key of ["image.compress.codearts", "image.compress.maxDim", "image.compress.maxTotalBytes"]) {
-      expect(constants).toContain(`key: "${key}"`);
+      expect(constants).not.toContain(`key: "${key}"`);
     }
-    // 字节单位不改存储，只在卡内补 MiB 换算提示。
-    expect(panelTs).toContain("≈ 6 MiB");
-    // 运行时引擎状态（用户 2026-12-01 定案）：后端探测 jimp，页面分两态显示。
-    expect(panelTs).toContain("image_engine");
-    expect(panelTs).toContain("压缩引擎：可用（jimp）");
-    expect(panelTs).toContain("压缩引擎不可用（当前宿主未提供 jimp），出站图片将原样发送");
-    expect(panelTs).toContain("image-engine-status");
-    expect(css).toContain(".image-engine-status.is-warn");
+    expect(css).not.toContain(".image-engine-status");
+    // 判据与参数写死到压缩层（连接器路径），不再从设置表读。
+    const compressTs = readFileSync(join(here, "..", "src", "image-compress.ts"), "utf8");
+    expect(compressTs).toContain('channel === "codearts"');
+    expect(compressTs).toContain("CODEARTS_IMAGE_COMPRESS.maxDim");
+    expect(compressTs).toContain("CODEARTS_IMAGE_COMPRESS.maxTotalBytes");
+    // 参数与开关的真正落点 = CodeArts 连接器常量（用户 2026-12-13：写死到连接器）。
+    const codeartsTs = readFileSync(join(here, "..", "core", "connectors", "codearts.ts"), "utf8");
+    expect(codeartsTs).toContain("CODEARTS_IMAGE_COMPRESS");
+    expect(codeartsTs).toContain("maxTotalBytes: 6 * 1024 * 1024");
+    const adapterTs = readFileSync(join(here, "..", "src", "llm-adapter.ts"), "utf8");
+    expect(adapterTs).not.toContain("imageCompressSettings");
+    expect(adapterTs).not.toContain("image.compress.");
     // client 产物可见性：DSH 面板外壳 import { App } from "@as-one/panel-ui"，
     // panel-ui/index.ts 再导出 SettingsPage → SettingsPanel，链条缺一环页面就看不到。
     const panelHostTs = readFileSync(join(here, "..", "src", "client", "panel.tsx"), "utf8");
