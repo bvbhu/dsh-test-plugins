@@ -29,22 +29,30 @@ import { astudioCheckin, astudioProbeQuota } from "@as-one/core/src/connectors/a
  * 面板「额度」（2026-12-14 补）：复用 core 的 AStudio 积分余额探针。
  *
  * ⚠️ 额度走**计费站**，用 raw 里的 Cookie 三件套（ssoSessionId/accountId/token）。
+ *
+ * ⚠️ 快照形状是 magpie 的 auth 对象：`{ type, key, access, cookie, username, ...raw }`
+ * —— raw 的字段**摊在顶层**、没有 `secret` 键（`src/plugin-login-host.ts:393-405`）。
  */
 async function usageOf(
   getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
   hostFetch: typeof fetch,
 ): Promise<Record<string, unknown>> {
   const snapshot = await getAuth();
-  const raw = (snapshot["raw"] && typeof snapshot["raw"] === "object"
-    ? snapshot["raw"]
-    : {}) as Record<string, unknown>;
+  const raw = snapshot as Record<string, unknown>;
   const username = typeof snapshot["username"] === "string" ? snapshot["username"] : "";
   const result = await astudioProbeQuota(
     {
       credentialKey: `astudio/${username}`,
       provider: "astudio",
       username,
-      token: typeof snapshot["secret"] === "string" ? snapshot["secret"] : "",
+      token:
+        typeof snapshot["access"] === "string" && snapshot["access"] !== ""
+          ? snapshot["access"]
+          : typeof snapshot["key"] === "string"
+            ? snapshot["key"]
+            : typeof snapshot["cookie"] === "string"
+              ? snapshot["cookie"]
+              : "",
       extras: raw,
     },
     { fetchFn: hostFetch },
@@ -79,9 +87,9 @@ async function checkinOf(
   hostFetch: typeof fetch,
 ): Promise<Record<string, unknown>> {
   const snapshot = await getAuth();
-  const raw = (snapshot["raw"] && typeof snapshot["raw"] === "object"
-    ? snapshot["raw"]
-    : {}) as Record<string, unknown>;
+  // ⚠️ raw 的字段摊在快照顶层（accountSnapshotOf 展开 row.raw），
+  // 没有 `raw` 键、也没有 `secret` 键。
+  const raw = snapshot as Record<string, unknown>;
   const username = typeof snapshot["username"] === "string" ? snapshot["username"] : "";
   const result = await astudioCheckin(
     {
@@ -90,11 +98,15 @@ async function checkinOf(
       ssoSessionId: typeof raw["ssoSessionId"] === "string" ? raw["ssoSessionId"] : null,
       accountId: typeof raw["accountId"] === "string" ? raw["accountId"] : null,
       token:
-        typeof raw["cookie_token"] === "string"
+        typeof raw["cookie_token"] === "string" && raw["cookie_token"] !== ""
           ? raw["cookie_token"]
-          : typeof raw["token"] === "string"
+          : typeof raw["token"] === "string" && raw["token"] !== ""
             ? raw["token"]
-            : null,
+            : typeof snapshot["cookie"] === "string" && snapshot["cookie"] !== ""
+              ? snapshot["cookie"]
+              : typeof snapshot["access"] === "string"
+                ? snapshot["access"]
+                : null,
       extras: raw,
     },
     { fetchFn: hostFetch, confirm: true },

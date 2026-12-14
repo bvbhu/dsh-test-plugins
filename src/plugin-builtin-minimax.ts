@@ -30,14 +30,35 @@ import {
 const MINIMAX_BASE_CN = "https://agent.minimaxi.com";
 const MINIMAX_BASE_GLOBAL = "https://agent.minimax.io";
 
-/** 凭据快照 → minimax 签名账号（凭据构造的唯一真源，勿手搓字段）。 */
+/**
+ * 凭据快照 → minimax 签名账号（凭据构造的唯一真源，勿手搓字段）。
+ *
+ * ⚠️ 快照形状是 magpie 的 auth 对象：`{ type, key, access, cookie, username, ...raw }`
+ * —— **没有 `secret` 字段**（`src/plugin-login-host.ts:393-405` 的 accountSnapshotOf）。
+ * secret 同时塞在 key/access/cookie 三处，不同插件读不同字段 —— 这里三处都认。
+ */
 function minimaxAccountOfSnapshot(snapshot: Record<string, unknown>) {
   const raw = (snapshot["raw"] && typeof snapshot["raw"] === "object"
     ? snapshot["raw"]
     : {}) as Record<string, unknown>;
-  const token = typeof snapshot["secret"] === "string" ? snapshot["secret"] : "";
-  const region = typeof raw["region"] === "string" ? raw["region"] : "cn";
-  return { account: minimaxAccountOf({ token, region, extra: raw }), raw };
+  // ⚠️ raw 的字段直接摊在快照顶层（accountSnapshotOf 把 row.raw 展开在最外层），
+  // 所以 `raw` 这个键通常**不存在** —— 真数据就在快照本身。
+  const flat = snapshot as Record<string, unknown>;
+  const token =
+    typeof snapshot["access"] === "string" && snapshot["access"] !== ""
+      ? snapshot["access"]
+      : typeof snapshot["key"] === "string" && snapshot["key"] !== ""
+        ? snapshot["key"]
+        : typeof snapshot["cookie"] === "string" && snapshot["cookie"] !== ""
+          ? snapshot["cookie"]
+          : typeof snapshot["secret"] === "string"
+            ? snapshot["secret"]
+            : "";
+  const region = typeof flat["region"] === "string" ? flat["region"] : "cn";
+  return {
+    account: minimaxAccountOf({ token, region, extra: flat }),
+    raw: flat,
+  };
 }
 
 /**
@@ -55,19 +76,15 @@ async function usageOf(
   hostFetch: typeof fetch,
 ): Promise<Record<string, unknown>> {
   const snapshot = await getAuth();
+  const { account, raw } = minimaxAccountOfSnapshot(snapshot);
   const username = typeof snapshot["username"] === "string" ? snapshot["username"] : "";
-  const token = typeof snapshot["secret"] === "string" ? snapshot["secret"] : "";
-  const raw = (snapshot["raw"] && typeof snapshot["raw"] === "object"
-    ? snapshot["raw"]
-    : {}) as Record<string, unknown>;
-  const region = typeof raw["region"] === "string" ? raw["region"] : "cn";
   const result = await probe_minimax_quota(
     {
       credentialKey: `minimax/${username}`,
       provider: "minimax",
       username,
-      token,
-      region,
+      token: account.token,
+      region: account.region,
       // uuid / device_id 都在 raw 里（probe 内部 minimaxAccountOf 要用它们签名）。
       extras: raw,
     },

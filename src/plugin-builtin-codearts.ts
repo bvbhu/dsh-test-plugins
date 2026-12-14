@@ -25,7 +25,13 @@ import { probe_codearts_quota } from "@as-one/core/src/collector/quota.js";
 
 export const PLUGIN_ID = "codearts";
 
-/** CodeArts 凭据视图（从账号快照 raw 展开）。 */
+/**
+ * CodeArts 凭据视图（从账号快照展开）。
+ *
+ * ⚠️ 快照形状是 magpie 的 auth 对象：`{ type, key, access, cookie, username, ...raw }`
+ * —— raw 的字段**摊在顶层**、没有 `secret` 键（`src/plugin-login-host.ts:393-405`
+ * 的 accountSnapshotOf：同一个 secret 同时塞进 key/access/cookie）。
+ */
 interface CodeartsView {
   accessKey: string;
   secretKey: string;
@@ -113,16 +119,23 @@ function server(_input: unknown, options: Record<string, unknown> = {}): Record<
         getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
       ): Promise<Record<string, unknown>> {
         const snapshot = await getAuth();
-        const raw = (snapshot["raw"] && typeof snapshot["raw"] === "object"
-          ? snapshot["raw"]
-          : snapshot) as Record<string, unknown>;
+        // ⚠️ raw 的字段摊在快照顶层（accountSnapshotOf 展开 row.raw）。
+        const raw = snapshot as Record<string, unknown>;
         const username = typeof snapshot["username"] === "string" ? snapshot["username"] : "";
         const result = await probe_codearts_quota(
           {
             credentialKey: `${PLUGIN_ID}/${username}`,
             provider: PLUGIN_ID,
             username,
-            token: typeof snapshot["secret"] === "string" ? snapshot["secret"] : "",
+            // ⚠️ codearts 的探针从 extras 取 AK/SK，token 槽只是占位。
+            token:
+              typeof snapshot["access"] === "string" && snapshot["access"] !== ""
+                ? snapshot["access"]
+                : typeof snapshot["key"] === "string"
+                  ? snapshot["key"]
+                  : typeof snapshot["cookie"] === "string"
+                    ? snapshot["cookie"]
+                    : "",
             extras: raw,
           },
           { fetchFn: hostFetch },

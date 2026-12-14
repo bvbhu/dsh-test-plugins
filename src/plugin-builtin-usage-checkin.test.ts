@@ -46,17 +46,24 @@ async function loadPlugin(file: string): Promise<BuiltinPlugin> {
   return (mod as unknown as { default: BuiltinPlugin }).default;
 }
 
-/** 记录每次出站调用（URL + body），按渠道返回能解析的上游形状。 */
+/**
+ * 记录每次出站调用（URL + body + 头），按渠道返回能解析的上游形状。
+ */
 function recorder(
   responder: (url: string) => unknown = () => ({}),
 ): {
-  calls: Array<{ url: string; body: string }>;
+  calls: Array<{ url: string; body: string; headers: Record<string, string> }>;
   fetch: typeof fetch;
 } {
-  const calls: Array<{ url: string; body: string }> = [];
+  const calls: Array<{ url: string; body: string; headers: Record<string, string> }> = [];
   const fetchFn = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
     const u = String(url);
-    calls.push({ url: u, body: typeof init?.body === "string" ? init.body : "" });
+    calls.push({
+      url: u,
+      body: typeof init?.body === "string" ? init.body : "",
+      // ⚠️ 凭据常在**头**里（Bearer / Cookie / 签名），只看 URL+body 看不见。
+      headers: (init?.headers ?? {}) as Record<string, string>,
+    });
     return new Response(JSON.stringify(responder(u)), {
       status: 200,
       headers: { "content-type": "application/json" },
@@ -64,6 +71,35 @@ function recorder(
   }) as unknown as typeof fetch;
   return { calls, fetch: fetchFn };
 }
+
+/**
+ * **真实**的账号快照形状（magpie auth 对象）。
+ *
+ * ⚠️ 这是 2026-12-14「签到查询失败」的根因：宿主给的快照是
+ * `{ type, key, access, cookie, username, ...row.raw }` ——
+ * **没有 `secret` 键**，而且 raw 的字段是**摊在顶层**的（不是 `snapshot.raw`）。
+ * 插件里按 `snapshot.secret` / `snapshot.raw.region` 读会全部落空 ⇒ 签名用空
+ * token ⇒ 上游 401 ⇒ 面板显示「签到查询失败」。
+ */
+const REAL_SNAPSHOT_SHAPE = {
+  type: "oauth",
+  key: "tok-key",
+  access: "tok-access",
+  cookie: "tok-cookie",
+  username: "u-1",
+  // ↓ 这些是 row.raw 展开后的字段（摊在顶层）
+  region: "cn",
+  uuid: "uuid-1",
+  device_id: "dev-1",
+  user_id: "usr-1",
+  kind: "oauth",
+  accessKey: "ak-1",
+  secretKey: "sk-1",
+  domainId: "dom-1",
+  ssoSessionId: "sso-1",
+  accountId: "acc-1",
+  cookie_token: "cookie-1",
+};
 
 /**
  * codearts 积分总览的最小可解析形状。
@@ -92,12 +128,7 @@ describe("自带插件的额度 / 签到钩子（2026-12-14 渠道页显示不�
     {
       file: "plugin-builtin-minimax",
       id: "minimax",
-      account: {
-        access: "mmoat_test",
-        secret: "mmoat_test",
-        username: "1118",
-        raw: { region: "cn", uuid: "u-1", device_id: "d-1" },
-      },
+      account: REAL_SNAPSHOT_SHAPE,
       // minimax 计费：余额 + 发放明细两个接口。
       responder: (url) =>
         url.includes("credit/details")
@@ -107,33 +138,18 @@ describe("自带插件的额度 / 签到钩子（2026-12-14 渠道页显示不�
     {
       file: "plugin-builtin-workbuddy",
       id: "workbuddy",
-      account: {
-        access: "wb-token",
-        secret: "wb-token",
-        username: "1118",
-        raw: { region: "cn", uid: "u-1", domain: "copilot.tencent.com" },
-      },
+      account: REAL_SNAPSHOT_SHAPE,
     },
     {
       file: "plugin-builtin-codearts",
       id: "codearts",
-      account: {
-        access: "ak",
-        secret: "sk",
-        username: "bv_bhu",
-        raw: { accessKey: "ak", secretKey: "sk", domainId: "d-1" },
-      },
+      account: REAL_SNAPSHOT_SHAPE,
       responder: () => CODEARTS_CREDITS,
     },
     {
       file: "plugin-builtin-astudio",
       id: "astudio",
-      account: {
-        access: "model-token",
-        secret: "model-token",
-        username: "21936017021",
-        raw: { ssoSessionId: "sso", accountId: "acc", cookie_token: "cookie" },
-      },
+      account: REAL_SNAPSHOT_SHAPE,
     },
   ];
 
@@ -154,6 +170,34 @@ describe("自带插件的额度 / 签到钩子（2026-12-14 渠道页显示不�
       const result = await hooks.auth.usage!(async () => c.account);
       expect(result).toBeTruthy();
       expect(rec.calls.length).toBeGreaterThan(0);
+    });
+
+    it(`${c.id}:usage 钩子用的是真实快照里的凭据（2026-12-14 签到失败的回归）`, async () => {
+      const plugin = await loadPlugin(c.file);
+      const rec = recorder(c.responder);
+      const hooks = plugin.server({}, { fetch: rec.fetch });
+      // ⚠️ 回归点：快照里**没有 `secret` 键**、raw 字段摊在顶层。
+      // 插件若按 `snapshot.secret` 读，签名会用空 token → 上游 401 →
+      // 面板显示「签到查询失败」/「未采集」。
+      await hooks.auth.usage!(async () => c.account);
+      // 凭据可能落在 URL（query）、body 或头里（Bearer / Cookie / 签名）——
+      // 三处都看，否则签名类渠道永远「测不到」。
+      const joined = rec.calls
+        .map((c2) => `${c2.url}\n${c2.body}\n${JSON.stringify(c2.headers)}`)
+        .join("\n");
+      // 快照里出现的凭据值至少有一个真的进了出站请求。
+      // ⚠️ 各家凭据形态不同：Bearer 类（tok-access/tok-key）、AK/SK 类
+      // （ak-1/sk-1，进签名头）、Cookie 三件套类（sso-1/acc-1/cookie-1）。
+      const secrets = [
+        "tok-access",
+        "tok-key",
+        "ak-1",
+        "sk-1",
+        "sso-1",
+        "acc-1",
+        "cookie-1",
+      ];
+      expect(secrets.some((s) => joined.includes(s))).toBe(true);
     });
   }
 

@@ -62,10 +62,24 @@ const plugin: BuiltinPlugin = {
       getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
     ): Promise<{ access: string; extra: Record<string, unknown> }> => {
       const snapshot = await getAuth();
-      const access = typeof snapshot["access"] === "string" ? snapshot["access"] : typeof snapshot["key"] === "string" ? snapshot["key"] : "";
+      // ⚠️ 快照形状是 magpie 的 auth 对象：`{ type, key, access, cookie, username, ...raw }`
+      // —— raw 的字段**摊在顶层**、没有 `secret` 键（`src/plugin-login-host.ts:393-405`）。
+      // secret 同时塞在 key/access/cookie 三处，这里三处都认。
+      const pick = ["access", "key", "cookie", "secret"] as const;
+      let access = "";
+      for (const k of pick) {
+        const v = snapshot[k];
+        if (typeof v === "string" && v.trim() !== "") {
+          access = v.trim();
+          break;
+        }
+      }
       if (access.trim() === "") throw new Error(`[${PLUGIN_ID}-plugin] 账号快照里没有 access token`);
-      const raw = (snapshot["raw"] && typeof snapshot["raw"] === "object" ? snapshot["raw"] : snapshot) as Record<string, unknown>;
-      return { access: access.trim(), extra: raw };
+      // ⚠️ raw 摊在顶层 → extra 就是快照本身（`raw` 键通常不存在）。
+      const raw = (snapshot["raw"] && typeof snapshot["raw"] === "object"
+        ? snapshot["raw"]
+        : snapshot) as Record<string, unknown>;
+      return { access, extra: raw };
     };
 
     return {
