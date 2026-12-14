@@ -52,6 +52,7 @@ import { traeCheckinClaim, traeCheckinStatus } from "@as-one/core/src/connectors
 import { aggregateCompletion } from "@as-one/core/src/connectors/stream-aggregate.js";
 import { fetch_trae_catalog } from "@as-one/core/src/collector/catalog.js";
 import { probe_trae_quota } from "@as-one/core/src/collector/quota.js";
+import { resetsAtOf } from "@as-one/core/src/plugin-protocol/builtin-factory.js";
 import type { ChatCompletion, ChatCompletionChunk, UpstreamRequest } from "@as-one/core/src/gateway/types.js";
 
 /** 插件 id = provider 行 id（凭据按 credential.provider 列归属，必须一致）。 */
@@ -406,6 +407,11 @@ async function usageOf(view: TraeAccountView, hostFetch: typeof fetch): Promise<
     limit !== null && limit > 0 && remaining !== null
       ? Math.max(0, Math.min(100, Math.round(((limit - remaining) / limit) * 100)))
       : null;
+  // ⚠️ **必须带 resetsAt**（2026-12-14 修，task-28）：不带 → 面板的额度快照
+  // `expires_at` 恒 null → 「到期时间是必读项」判负 → 渠道页报「0/11 个账号
+  // 成功」、due-first 排序键全并列（退化成配置序）。口径：probe 快照的
+  // `expires_at` 是唯一来源（`earliest_expiry` 已算好「还有余额的池里最早到期」）。
+  const resetsAt = resetsAtOf(snapshot);
   return {
     windows: [
       {
@@ -413,6 +419,7 @@ async function usageOf(view: TraeAccountView, hostFetch: typeof fetch): Promise<
         used,
         amount: remaining ?? undefined,
         limit: limit ?? undefined,
+        ...(resetsAt !== undefined ? { resetsAt } : {}),
       },
     ],
     signIn: "kept",

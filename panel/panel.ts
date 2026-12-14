@@ -342,6 +342,88 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
   };
   const checkinLabelOf = (pid: string): string => providerDisplayName(pid);
 
+  /**
+   * 插件渠道的签到行（2026-12-14 修，task-28）。
+   *
+   * 返回 `null` = **不是插件渠道**（或插件没签到钩子）→ 调用方落回原生判定，
+   * 行为逐字不变。
+   *
+   * ⚠️ 为什么必须有这条支路（用户 2026-12-14 实测「签到卡片显示不全」）：
+   * 六渠道插件化后 protocol 恒为 `"plugin"`，而 `checkinSupported(protocol)`
+   * 判的是 provider **名**是否在 `CHECKIN_PROVIDERS` 里 —— 对插件渠道永远
+   * false ⇒ 签到卡里**整行消失**（Trae/MiniMax/CodeArts 只因在下方有专段才幸免）。
+   *
+   * 口径：**不伪造**「已签/待签」——插件说 `done`/`claimed` 才算已签，
+   * `failed` 进 error，`ineligible`/`inactive` 进 reason。
+   */
+  const pluginCheckinRowOf = async (
+    pid: string,
+  ): Promise<CheckinChannelStatus | null> => {
+    const binding = ctx.pluginChannelOf?.(pid);
+    if (binding === undefined) return null;
+    const auth = ctx.pluginAuth;
+    if (auth === undefined) return null;
+    const accounts = await chd.methods.getChannelAccounts(pid).catch(() => []);
+    if (accounts.length === 0) return null;
+    let result;
+    try {
+      result = await auth.pluginCheckin(binding.pluginProvider, false);
+    } catch (e) {
+      return {
+        provider: pid,
+        label: checkinLabelOf(pid),
+        supported: true,
+        accounts: accounts.length,
+        countExact: false,
+        checkedIn: null,
+        pending: null,
+        dailyCredit: null,
+        perAccountCredit: null,
+        streak: null,
+        reason: null,
+        error: errTextOf(e),
+      };
+    }
+    if (result.supported === false) return null; // 插件没有签到钩子 → 落回原生
+    if (!result.ok) {
+      return {
+        provider: pid,
+        label: checkinLabelOf(pid),
+        supported: true,
+        accounts: accounts.length,
+        countExact: false,
+        checkedIn: null,
+        pending: null,
+        dailyCredit: null,
+        perAccountCredit: null,
+        streak: null,
+        reason: null,
+        error: result.error ?? "插件签到查询失败",
+      };
+    }
+    const claimed = result.outcome === "claimed" || result.outcome === "done";
+    return {
+      provider: pid,
+      label: checkinLabelOf(pid),
+      supported: true,
+      accounts: accounts.length,
+      // ⚠️ 插件协议把「查状态/领取」压成同一个钩子（宿主不下传 claim 标志），
+      // 所以这里**拿不到逐账号结果** ⇒ countExact=false（前端不显示比例），
+      // 与原生「代表账号」通道同口径。
+      countExact: false,
+      checkedIn: claimed ? 1 : result.outcome === undefined ? null : 0,
+      pending: claimed ? 0 : result.outcome === undefined ? null : 1,
+      dailyCredit: result.credit ?? null,
+      perAccountCredit: null,
+      streak: result.streak ?? null,
+      reason:
+        result.outcome === "ineligible" || result.outcome === "inactive"
+          ? result.message ?? null
+          : null,
+      error: result.outcome === "failed" ? result.message ?? "插件签到失败" : null,
+    };
+  };
+
   const checkinOverviewImpl = async (): Promise<CheckinOverview> => {
     const channels: CheckinChannelStatus[] = [];
 
@@ -400,6 +482,22 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
       if (pid === "minimax" || pid === "trae" || pid === "codearts") continue;
       const pdef = ctx.registry.getProvider(pid);
       const protocol = pdef?.protocol?.toLowerCase() ?? "";
+      // ── 插件渠道分支（2026-12-14 修，task-28）────────────────────────────
+      //
+      // ⚠️ **必须在 `checkinSupported` 判定之前**（下面 :403 那道门判的是
+      // provider **名**是否在 CHECKIN_PROVIDERS 里，而插件渠道的 protocol 恒为
+      // `"plugin"` ⇒ 这道门对插件渠道**永远 false** ⇒ 整行 continue 不渲染。
+      // 结果：workbuddy / astudio 插件化后**签到卡整行消失**（用户截图里只剩
+      // Trae/MiniMax/CodeArts 三家 —— 那三家在下方有专段，绕过了这道门）。
+      //
+      // 这里改成：绑定到插件且插件有 `auth.checkin` 钩子 → 直接读插件的签到状态，
+      // 渲染成一行；未绑定 / 插件没钩子 → 落回原生判定（**行为逐字不变**）。
+      const pluginRow = await pluginCheckinRowOf(pid);
+      if (pluginRow !== null) {
+        const row = await cachedChannel(pid, async () => pluginRow);
+        if (row !== null) channels.push(row);
+        continue;
+      }
       if (!pdef || !checkinSupported(protocol)) {
         // ⚠️ 未配置 / 不支持签到的渠道**不再出现在概览里**(2026-11-09 用户定案
         // 「accounts === 0 直接隐藏行」):一行「不支持签到」既不提供信息,

@@ -24,6 +24,7 @@ import {
   build_astudio_model_headers,
 } from "@as-one/core/src/connectors/astudio.js";
 import { astudioCheckin, astudioProbeQuota } from "@as-one/core/src/connectors/astudio-usage.js";
+import { resetsAtOf } from "@as-one/core/src/plugin-protocol/builtin-factory.js";
 
 /**
  * 面板「额度」（2026-12-14 补）：复用 core 的 AStudio 积分余额探针。
@@ -63,6 +64,11 @@ async function usageOf(
     limit !== null && limit > 0 && remaining !== null
       ? Math.max(0, Math.min(100, Math.round(((limit - remaining) / limit) * 100)))
       : null;
+  // ⚠️ **必须带 resetsAt**（2026-12-14 修，task-28）：不带 → 面板额度快照
+  // `expires_at` 恒 null → 「到期时间是必读项」判负 → 渠道页报「0/11 个账号
+  // 成功」、due-first 排序键全并列。口径：probe 快照的 `expires_at` 是唯一来源
+  // （astudio 探针取「有余额池中最早的 NextExpireTime」）。
+  const resetsAt = resetsAtOf(result);
   return {
     windows: [
       {
@@ -70,6 +76,7 @@ async function usageOf(
         used,
         amount: remaining ?? undefined,
         limit: limit ?? undefined,
+        ...(resetsAt !== undefined ? { resetsAt } : {}),
       },
     ],
     signIn: "kept",

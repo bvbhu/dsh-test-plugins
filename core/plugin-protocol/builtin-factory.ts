@@ -111,6 +111,30 @@ function accessOf(snapshot: Record<string, unknown>): string {
 }
 
 /**
+ * probe 快照的 `expires_at` → usage 窗口的 `resetsAt`（epoch 秒）。
+ *
+ * 为什么必须有这一步（2026-12-14 修，task-28）：
+ * 自有插件的 `usage` 钩子只回 `windows:[{name,used,amount,limit}]`，
+ * **不带 `resetsAt`** ⇒ `normalizeUsageWindows`（`normalize.ts:196-202`）
+ * 收不到重置点 ⇒ `quotaSnapshotOf`（`channel-binding.ts:411-458`）算出的
+ * `expires_at` 恒 null ⇒ 面板 `runQuotaSegment` 判「到期时间是必读项」
+ * ⇒ 该账号记「已取到额度但缺到期时间」、`written` 不增 ⇒
+ * `syncAllQuota` 报「0/11 个账号成功」、due-first 排序键全并列。
+ *
+ * 口径：**以 probe 快照的 `expires_at` 为唯一来源**（不自己算窗口）——
+ * 各家 probe 已经把「还有余额的池里最早到期」算好了（`earliest_expiry`、
+ * `schedule_expiry_of` 等），插件侧再算一遍必然漂移。
+ *
+ * 返回 `undefined` = 没有到期信息（未知）—— 宁可不报也不虚报。
+ */
+export function resetsAtOf(
+  snapshot: { expires_at?: number | null },
+): number | undefined {
+  const at = snapshot.expires_at;
+  return typeof at === "number" && Number.isFinite(at) && at > 0 ? at : undefined;
+}
+
+/**
  * 通用工厂：按 spec 生成 `{ id, server() }`（magpie 插件形状）。
  *
  * `server(_input, options)` 的第二参是宿主注入的代理 fetch（`options.fetch`），
