@@ -182,16 +182,17 @@ export default function ChannelPage({ provider }: ChannelPageProps): React.JSX.E
   /** 「刷新模型列表」在跑(只拉上游目录并落库;不碰额度、不签到)。 */
   const [catalogBusy, setCatalogBusy] = React.useState(false);
   /**
-   * 插件渠道(magpie plugin 协议,2026-12-13 L1):没有 channel 行、没有签到、
-   * 没有额度探针 —— 账号靠插件的登录流程接入,目录靠插件的 provider.models 钩子。
+   * 插件渠道(magpie plugin 协议,2026-12-13 L1):没有 channel 行 —— 开关语义
+   * 不适用;账号靠插件的登录流程接入,目录靠插件的 provider.models 钩子,
+   * 额度(L2)与签到(2026-12-14)走插件的 auth.usage / auth.checkin 钩子。
    */
   const isPlugin = !NATIVE_PROVIDERS.has(provider);
   /**
    * 插件额度(L2,2026-12-13):`auth.usage` 的返回。
    *
-   * ⚠️ **不打上游**:额度查询要真打插件上游(拿账号 cookie 问额度接口),
-   * 所以不随展开自动跑 —— 与 2026-11-08「展开不自动拉目录」同一条纪律,
-   * 由用户点「刷新额度」触发。
+   * ⚠️ 额度查询要真打插件上游(拿账号登录态问额度接口),所以**挂载时只自动
+   * 刷一次**(2026-12-14 用户定案),之后由「刷新额度」按钮手动触发 ——
+   * 反复自动打上游会把额度接口当轮询用。
    */
   const [pluginUsage, setPluginUsage] = React.useState<PluginUsageResult | null>(null);
   const [usageBusy, setUsageBusy] = React.useState(false);
@@ -214,11 +215,15 @@ export default function ChannelPage({ provider }: ChannelPageProps): React.JSX.E
   // ⚠️ 2026-11-08 用户定案:**内嵌页不再自己打上游**。
   // 额度由渠道页顶部的「全部刷新」统一刷(进入页面时也只刷积分余额),
   // 模型目录由下面模型列表上的「刷新模型列表」按钮刷。挂载只读本地库。
+  // ⚠️ 2026-12-14 用户定案(推翻「额度不随展开自动跑」):插件渠道的额度
+  // (auth.usage)在**打开页面时自动刷一次** —— 它是只读查询,与「不自动拉
+  // 目录」的纪律不冲突(目录是写库动作);原生渠道仍走「全部刷新」的缓存口径。
   React.useEffect(() => {
     let alive = true;
     void (async () => {
       await load();
       if (!alive) return;
+      if (isPlugin) void loadUsage();
     })();
     return () => {
       alive = false;
@@ -272,7 +277,7 @@ export default function ChannelPage({ provider }: ChannelPageProps): React.JSX.E
     [pluginUsage],
   );
 
-  /** 查一次插件额度(用户点「刷新额度」才打上游)。 */
+  /** 查一次插件额度（打开页面自动刷一次 + 用户点「刷新额度」）。 */
   const loadUsage = React.useCallback(async () => {
     if (!isPlugin || usageBusy) return;
     setUsageBusy(true);
@@ -498,8 +503,8 @@ export default function ChannelPage({ provider }: ChannelPageProps): React.JSX.E
       {/* 插件额度与动作（L2/L3,2026-12-13）。
           ⚠️ 额度徽章挂在**账号行**上（第一行,见 accountRows）；这一块只放
           「刷新额度」按钮、动作按钮与回执。
-          ⚠️ 额度查询会真打插件上游,所以**不随展开自动跑** —— 与 2026-11-08
-          「展开不自动拉目录」同一条纪律,由用户点按钮触发。 */}
+          ⚠️ 额度查询会真打插件上游 —— 打开页面时自动刷一次(2026-12-14 用户
+          定案),此后由这个按钮手动触发。 */}
       {isPlugin ? (
         <article className="chan-card">
           <header className="chan-head">

@@ -426,13 +426,10 @@ export default function ChannelsPage(): React.JSX.Element {
               >
                 <span className={`chx-caret${open ? " open" : ""}`} aria-hidden="true" />
                 <span className="chx-name">{spec.label}</span>
-                {/* 插件渠道没有签到、也没有额度探针 —— 标一下,免得用户找签到按钮。
-                    ⚠️ 用既有 .pill 类(本任务写入范围不含 styles.css,不加新类)。 */}
-                {spec.plugin ? <span className="pill na">插件渠道</span> : null}
               </button>
               {spec.plugin ? (
-                // ⚠️ 插件渠道卡头只报**账号数**:额度窗口本轮不做(L2),
-                // 摆「未采集」会让人以为额度探测坏了 —— 插件渠道本来就没有额度。
+                // ⚠️ 插件渠道卡头只报**账号数**:逐账号额度挂在内嵌页(auth.usage
+                // 按 provider 问,口径只有一行,见 ChannelPage 的 accountRows)。
                 <span className="chx-balance">
                   {card && card.accounts.length > 0
                     ? `${card.accounts.length} 个账号`
