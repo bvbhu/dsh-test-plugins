@@ -17,9 +17,28 @@
 import { makeBuiltinPlugin } from "@as-one/core/src/plugin-protocol/builtin-factory.js";
 import type { BuiltinChannelSpec } from "@as-one/core/src/plugin-protocol/builtin-factory.js";
 import { probe_minimax_quota } from "@as-one/core/src/collector/quota.js";
+import {
+  minimaxSigninClaim,
+  minimaxSigninStatus,
+} from "@as-one/core/src/connectors/minimax-signin.js";
+import { minimaxAccountOf } from "@as-one/core/src/connectors/minimax-signin.js";
+import {
+  panelClaimedToday,
+  panelTodayPoints,
+} from "@as-one/core/src/connectors/minimax-wire.js";
 
 const MINIMAX_BASE_CN = "https://agent.minimaxi.com";
 const MINIMAX_BASE_GLOBAL = "https://agent.minimax.io";
+
+/** 凭据快照 → minimax 签名账号（凭据构造的唯一真源，勿手搓字段）。 */
+function minimaxAccountOfSnapshot(snapshot: Record<string, unknown>) {
+  const raw = (snapshot["raw"] && typeof snapshot["raw"] === "object"
+    ? snapshot["raw"]
+    : {}) as Record<string, unknown>;
+  const token = typeof snapshot["secret"] === "string" ? snapshot["secret"] : "";
+  const region = typeof raw["region"] === "string" ? raw["region"] : "cn";
+  return { account: minimaxAccountOf({ token, region, extra: raw }), raw };
+}
 
 /**
  * 面板「额度」：minimax 计费接口 → 窗口。
@@ -69,6 +88,39 @@ async function usageOf(
   };
 }
 
+/**
+ * 面板「签到」：查 7 天签到面板 → 今日状态（2026-12-14 补）。
+ *
+ * ⚠️ 插件协议把「查状态 / 领取」压成同一个钩子（宿主不传 claim 标志），
+ * 所以这里自己判：已签 → done；没签 → 领一次（claim 幂等，已领时上游回
+ * `claim_result=2`，不报错）。
+ *
+ * ⚠️ 签到接口要**签名 + 设备查询串**（`x-signature`/`yy`/`device_platform`），
+ * 与 LLM 端点不同 —— 凭据必须走 `minimaxAccountOf` 构造。
+ */
+async function checkinOf(
+  getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
+  hostFetch: typeof fetch,
+): Promise<Record<string, unknown>> {
+  const snapshot = await getAuth();
+  const { account } = minimaxAccountOfSnapshot(snapshot);
+  const opts = { fetchFn: hostFetch };
+  const panel = await minimaxSigninStatus(account, opts);
+  if (panelClaimedToday(panel)) {
+    return {
+      outcome: "done",
+      credit: panelTodayPoints(panel),
+      message: "今日已签到",
+    };
+  }
+  const claim = await minimaxSigninClaim(account, opts);
+  return {
+    outcome: "claimed",
+    credit: claim.points,
+    message: "已签到",
+  };
+}
+
 /** minimax spec —— provider id = `minimax`（provider 行 id）。 */
 const spec: BuiltinChannelSpec = {
   providerId: "minimax",
@@ -91,6 +143,8 @@ const spec: BuiltinChannelSpec = {
   endpointPath: "/mavis/api/v1/llm/v1/messages",
   /** 面板额度：复用 core 的 minimax 计费探针（签名凭据由 probe 内部构造）。 */
   usageOf,
+  /** 面板签到：复用 core 的 minimax 签到面板（已签 → done；未签 → 领一次）。 */
+  checkinOf,
 };
 
 export default makeBuiltinPlugin(spec);

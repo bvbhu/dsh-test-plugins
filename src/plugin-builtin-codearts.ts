@@ -20,6 +20,8 @@ import {
   codeartsIdentityHeaders,
 } from "@as-one/core/src/connectors/codearts.js";
 import { signCodeartsRequest } from "@as-one/core/src/connectors/codearts-sign.js";
+import { codeartsIdeCheckin } from "@as-one/core/src/connectors/codearts-ide.js";
+import { probe_codearts_quota } from "@as-one/core/src/collector/quota.js";
 
 export const PLUGIN_ID = "codearts";
 
@@ -100,6 +102,76 @@ function server(_input: unknown, options: Record<string, unknown> = {}): Record<
           });
         };
         return { baseURL: realUrl, fetch: fetchFn as typeof fetch };
+      },
+
+      /**
+       * 面板「额度」（2026-12-14 补）：复用 core 的 codearts 积分总览探针。
+       *
+       * ⚠️ 探针自己从 raw 取 AK/SK 构造签名请求（`extras` 传 raw 即可）。
+       */
+      async usage(
+        getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
+      ): Promise<Record<string, unknown>> {
+        const snapshot = await getAuth();
+        const raw = (snapshot["raw"] && typeof snapshot["raw"] === "object"
+          ? snapshot["raw"]
+          : snapshot) as Record<string, unknown>;
+        const username = typeof snapshot["username"] === "string" ? snapshot["username"] : "";
+        const result = await probe_codearts_quota(
+          {
+            credentialKey: `${PLUGIN_ID}/${username}`,
+            provider: PLUGIN_ID,
+            username,
+            token: typeof snapshot["secret"] === "string" ? snapshot["secret"] : "",
+            extras: raw,
+          },
+          { fetchFn: hostFetch },
+        );
+        const limit = result.limit;
+        const remaining = result.remaining;
+        const used =
+          limit !== null && limit > 0 && remaining !== null
+            ? Math.max(0, Math.min(100, Math.round(((limit - remaining) / limit) * 100)))
+            : null;
+        return {
+          windows: [
+            {
+              name: "额度",
+              used,
+              amount: remaining ?? undefined,
+              limit: limit ?? undefined,
+            },
+          ],
+          signIn: "kept",
+        };
+      },
+
+      /**
+       * 面板「签到」（2026-12-14 补）：CodeArts IDE 每日签到。
+       *
+       * ⚠️ 签到走 B 族网关的**另一组接口**（delivery/claim/confirm），
+       * 复用 core 的 `codeartsIdeCheckin`（签名与推理同源）。
+       */
+      async checkin(
+        getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
+      ): Promise<Record<string, unknown>> {
+        const view = viewOf(await getAuth());
+        const result = await codeartsIdeCheckin(
+          {
+            accessKey: view.accessKey,
+            secretKey: view.secretKey,
+            ...(view.securityToken ? { securityToken: view.securityToken } : {}),
+            ...(view.domainId ? { domainId: view.domainId } : {}),
+          },
+          { fetchFn: hostFetch, confirm: true },
+        );
+        if (result.already) {
+          return { outcome: "done", credit: result.credit, message: result.message };
+        }
+        if (result.ok) {
+          return { outcome: "claimed", credit: result.credit, message: result.message };
+        }
+        return { outcome: "failed", message: result.message };
       },
     },
 

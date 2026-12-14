@@ -23,6 +23,90 @@ import {
   ASTUDIO_RESPONSES_PATH,
   build_astudio_model_headers,
 } from "@as-one/core/src/connectors/astudio.js";
+import { astudioCheckin, astudioProbeQuota } from "@as-one/core/src/connectors/astudio-usage.js";
+
+/**
+ * 面板「额度」（2026-12-14 补）：复用 core 的 AStudio 积分余额探针。
+ *
+ * ⚠️ 额度走**计费站**，用 raw 里的 Cookie 三件套（ssoSessionId/accountId/token）。
+ */
+async function usageOf(
+  getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
+  hostFetch: typeof fetch,
+): Promise<Record<string, unknown>> {
+  const snapshot = await getAuth();
+  const raw = (snapshot["raw"] && typeof snapshot["raw"] === "object"
+    ? snapshot["raw"]
+    : {}) as Record<string, unknown>;
+  const username = typeof snapshot["username"] === "string" ? snapshot["username"] : "";
+  const result = await astudioProbeQuota(
+    {
+      credentialKey: `astudio/${username}`,
+      provider: "astudio",
+      username,
+      token: typeof snapshot["secret"] === "string" ? snapshot["secret"] : "",
+      extras: raw,
+    },
+    { fetchFn: hostFetch },
+  );
+  const limit = result.limit;
+  const remaining = result.remaining;
+  const used =
+    limit !== null && limit > 0 && remaining !== null
+      ? Math.max(0, Math.min(100, Math.round(((limit - remaining) / limit) * 100)))
+      : null;
+  return {
+    windows: [
+      {
+        name: "额度",
+        used,
+        amount: remaining ?? undefined,
+        limit: limit ?? undefined,
+      },
+    ],
+    signIn: "kept",
+  };
+}
+
+/**
+ * 面板「签到」（2026-12-14 补）：AStudio 每日登录赠送。
+ *
+ * ⚠️ 签到走**计费站**（不是模型端点），用的是 raw 里的
+ * ssoSessionId/accountId/cookie_token —— 凭据快照里原样带着。
+ */
+async function checkinOf(
+  getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
+  hostFetch: typeof fetch,
+): Promise<Record<string, unknown>> {
+  const snapshot = await getAuth();
+  const raw = (snapshot["raw"] && typeof snapshot["raw"] === "object"
+    ? snapshot["raw"]
+    : {}) as Record<string, unknown>;
+  const username = typeof snapshot["username"] === "string" ? snapshot["username"] : "";
+  const result = await astudioCheckin(
+    {
+      index: 0,
+      username,
+      ssoSessionId: typeof raw["ssoSessionId"] === "string" ? raw["ssoSessionId"] : null,
+      accountId: typeof raw["accountId"] === "string" ? raw["accountId"] : null,
+      token:
+        typeof raw["cookie_token"] === "string"
+          ? raw["cookie_token"]
+          : typeof raw["token"] === "string"
+            ? raw["token"]
+            : null,
+      extras: raw,
+    },
+    { fetchFn: hostFetch, confirm: true },
+  );
+  if (result.already) {
+    return { outcome: "done", credit: result.credit, message: result.message };
+  }
+  if (result.claimed) {
+    return { outcome: "claimed", credit: result.credit, message: result.message };
+  }
+  return { outcome: "failed", message: result.message };
+}
 
 const spec: BuiltinChannelSpec = {
   providerId: "astudio",
@@ -32,6 +116,10 @@ const spec: BuiltinChannelSpec = {
   baseUrlOf: () => ASTUDIO_MODEL_BASE,
   endpointPath: ASTUDIO_RESPONSES_PATH,
   headersOf: (apiKey) => build_astudio_model_headers(apiKey, true),
+  /** 面板额度：积分余额 + 会员状态（走计费站，凭据用 raw 里的 Cookie 三件套）。 */
+  usageOf,
+  /** 面板签到：每日登录赠送（走计费站，凭据用 raw 里的 Cookie 三件套）。 */
+  checkinOf,
 };
 
 const plugin = makeBuiltinPlugin(spec);

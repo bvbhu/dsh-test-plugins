@@ -19,6 +19,11 @@ import {
   REGION_BASES,
 } from "@as-one/core/src/connectors/workbuddy.js";
 import { rewriteHostIdentity } from "@as-one/core/src/connectors/workbuddy-gate.js";
+import {
+  wbCheckinClaim,
+  wbCheckinStatus,
+} from "@as-one/core/src/connectors/checkin.js";
+import { probe_workbuddy_quota } from "@as-one/core/src/collector/quota.js";
 
 const PLUGIN_ID = "workbuddy";
 
@@ -118,6 +123,101 @@ const plugin: BuiltinPlugin = {
             });
           };
           return { baseURL, fetch: fetchFn as typeof fetch };
+        },
+
+        /**
+         * 面板「额度」（2026-12-14 补）：复用 core 的 workbuddy 计费探针。
+         *
+         * ⚠️ 额度走**计费站**（`www.codebuddy.cn`），不是聊天主机 —— 区域按
+         * 凭据 raw 的 `region` 判定，与聊天同口径。
+         */
+        async usage(
+          getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
+        ): Promise<Record<string, unknown>> {
+          const { access, extra } = await accountOf(getAuth);
+          const username = typeof extra["username"] === "string" ? extra["username"] : "";
+          const snapshot = await probe_workbuddy_quota(
+            {
+              credentialKey: `${PLUGIN_ID}/${username}`,
+              provider: PLUGIN_ID,
+              username,
+              token: access,
+              region: typeof extra["region"] === "string" ? extra["region"] : null,
+              uid: typeof extra["uid"] === "string" ? extra["uid"] : null,
+              enterprise_id:
+                typeof extra["enterprise_id"] === "string" ? extra["enterprise_id"] : null,
+              extras: extra,
+            },
+            { fetchFn: hostFetch },
+          );
+          const limit = snapshot.limit;
+          const remaining = snapshot.remaining;
+          const used =
+            limit !== null && limit > 0 && remaining !== null
+              ? Math.max(0, Math.min(100, Math.round(((limit - remaining) / limit) * 100)))
+              : null;
+          return {
+            windows: [
+              {
+                name: "额度",
+                used,
+                amount: remaining ?? undefined,
+                limit: limit ?? undefined,
+              },
+            ],
+            signIn: "kept",
+          };
+        },
+
+        /**
+         * 面板「签到」（2026-12-14 补）：workbuddy 每日签到。
+         *
+         * ⚠️ 插件协议把「查状态 / 领取」压成同一个钩子（宿主不传 claim 标志），
+         * 所以这里自己判：已签 → done；没签 → 领一次（幂等：上游用
+         * HTTP 400 + code 10001 表达「今天已签到」，`wbCheckinClaim` 已收敛成
+         * `already:true`，不是失败）。
+         *
+         * ⚠️ 签到只在**国内版**有（国际版订阅制）；`wbCheckinStatus` 会抛
+         * `CheckinRegionError`，由宿主如实显示。
+         */
+        async checkin(
+          getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
+        ): Promise<Record<string, unknown>> {
+          const { access, extra } = await accountOf(getAuth);
+          const account = {
+            index: 0,
+            username: typeof extra["username"] === "string" ? extra["username"] : "",
+            token: access,
+            domain: typeof extra["domain"] === "string" ? extra["domain"] : null,
+            uid: typeof extra["uid"] === "string" ? extra["uid"] : null,
+            enterprise_id:
+              typeof extra["enterprise_id"] === "string" ? extra["enterprise_id"] : null,
+          };
+          const opts = { fetchFn: hostFetch };
+          const status = await wbCheckinStatus(account, opts);
+          if (status.today_checked_in) {
+            return {
+              outcome: "done",
+              credit: status.today_credit,
+              streak: status.streak_days,
+              message: "今日已签到",
+            };
+          }
+          const claim = await wbCheckinClaim(account, opts);
+          if (claim.already) {
+            return {
+              outcome: "done",
+              credit: 0,
+              streak: claim.streak_days,
+              message: claim.message || "今日已签到",
+            };
+          }
+          return {
+            outcome: "claimed",
+            credit: claim.credit,
+            streak: claim.streak_days,
+            message: claim.message || "已签到",
+          };
         },
       },
 
