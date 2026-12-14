@@ -240,3 +240,25 @@ if (workbuddyPluginBuild.errors.length) {
   process.exit(1);
 }
 console.log(`bundled builtin workbuddy plugin → lib/workbuddy-magpie-plugin.mjs (${readFileSync(workbuddyPluginOut).length} bytes)`);
+
+// ── 自带 astudio 插件（task-26, 2026-12-14）─────────────────────────────────────
+// responses 族（@ai-sdk/openai），端点 /model-gateway/v1/responses，
+// build_astudio_model_headers 风控头（Bearer + clientType 等）。
+const astudioPluginOut = join(libDir, "astudio-magpie-plugin.mjs");
+const astudioPluginBuild = await build({
+  entryPoints: [join(pkg, "src/plugin-builtin-astudio.ts")],
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  outfile: astudioPluginOut,
+  splitting: false,
+  external: ["node:*"],
+  charset: "utf8",
+  logLevel: "warning",
+  sourcemap: true,
+});
+if (astudioPluginBuild.errors.length) {
+  console.error(astudioPluginBuild.errors.map((e) => e.text).join("\n"));
+  process.exit(1);
+}
+console.log(`bundled builtin astudio plugin → lib/astudio-magpie-plugin.mjs (${readFileSync(astudioPluginOut).length} bytes)`);
