@@ -153,6 +153,17 @@ export async function resolveHooks(
     if ("auth" in candidate || "provider" in candidate || "config" in candidate) {
       return hooks as PluginBridgeHooks;
     }
+    // 不是钩子形状、却带 close 句柄 ⇒ 这是 page 宿主（真的起了 HTTP 服务）。
+    // 当场关掉：否则等于把一个第三方服务留在 as-one 进程里（close 句柄被丢掉），
+    // 与 docs/magpie-host-design.md §6 第 1 条「不做 page 插件宿主」冲突。
+    const closer = candidate.close;
+    if (typeof closer === "function") {
+      try {
+        (closer as () => void)();
+      } catch {
+        // 关不掉也不能盖掉真正的加载失败：这里吞掉，由上层报「找不到钩子」。
+      }
+    }
     return null;
   };
   if (typeof mod === "function") {
@@ -166,52 +177,61 @@ export async function resolveHooks(
     // 顶层导出对象里已有 auth（极少数插件）→ 直接当 hooks。
     if (o.auth && typeof o.auth === "object") return o as PluginBridgeHooks;
 
-    // 显式列 default 保留优先级；`default` 本身也可能是 {id, server} 形状的对象，
-    // 那种情况下工厂在 `default.server` 上（见下方 serverOf）。
-    const candidates: unknown[] = [o.default];
-    // 兜底扫其余具名函数：社区约定「入口只导出一个函数，辅助函数放 _internal」，
-    // 所以按导出顺序试通常只会命中真正的插件工厂（docs §0.1）。
-    candidates.push(...Object.values(o).filter((v) => typeof v === "function"));
-    for (const candidate of candidates) {
-      if (typeof candidate !== "function") continue;
-      const hooks = await call(candidate as (...args: unknown[]) => unknown);
-      if (hooks) return hooks;
-    }
-
-    // `server` 单独处理（2026-12-13）：magpie 里 `server` 有两种含义 ——
-    // ① **page 插件**的 HTTP 服务宿主（返回 `{fetch, close}`，调用会真的起服务
-    //    且丢失 close 句柄，docs §1 差距矩阵、§6 第 1 条）——必须跳过；
-    // ② **provider 插件**的工厂（如 magpie-workrally 的
-    //    `export default { id, server }`，`server()` 返回 {config, auth, provider}）
-    //    ——必须调用。
+    // 候选顺序对齐 magpie 的找函数规则（host.js:1764-1781）：
+    //   ① `default` 是函数 → 当工厂；
+    //   ② `default` 是含 server/id/tui 的对象 → 用 `default.server` 当工厂
+    //      （magpie-workrally 实测形态：`export default { id, server }`）；
+    //   ③ 其余**具名导出函数**（社区约定：入口只导出一个函数，辅助函数放 _internal，
+    //      docs §0.1）；
+    //   ④ 其余**具名导出对象里的 server**（magpie「{server} 对象也被当插件」）。
     //
-    // 所以不能像旧实现那样无条件跳过 `server`（那会让 workrally 这类插件完全
-    // 加载不了），改成**先看返回值形状**：只有含 auth/provider/config 任一才采纳。
-    const serverFn = serverOf(o);
-    if (serverFn) {
-      const hooks = await call(serverFn);
+    // **顶层 `server` 导出不进候选**（2026-12-14 修，docs §1 差距矩阵第 1 行）：
+    // magpie 的顶层 `server` 是 **page 插件的 HTTP 宿主**
+    // （host.js:1830-1835,1866-1868），调用它会真的起一个服务，而 close 句柄
+    // 会被丢掉；as-one 明确不做 page 插件宿主（docs §6 第 1 条），所以不能调它。
+    //
+    // 为什么不能"调了再看返回值形状"（2026-12-13 旧实现）：page 宿主的副作用发生在
+    // **调用那一刻**（监听端口），事后丢弃返回值也已经在进程里起过服务了。
+    //
+    // **口径反转说明**（2026-12-14）：另一代理的提交 `da0a784` 引入的正是
+    // 「调了再看返回值形状」那套做法（先把所有候选都调一遍，再看返回值像不像钩子）。
+    // 本次把它**改回合**：顶层 `server` 根本不进候选，形状判定只发生在
+    // 「已经调过某个非 page 工厂之后」。理由如上 —— page 宿主的代价在调用那一刻
+    // 就付掉了，事后补救救不回来。
+    //
+    // 已知代价：只导出顶层 `server`、又没有 `default` 的 provider 插件会加载失败。
+    // 实机核对 `~/.as-one/plugins/`（2026-12-14）：两个已装插件都不受影响 ——
+    // magpie-workrally 走 ②（`export function server()` + `export default { id, server }`，
+    // 同一个函数）；magpie-trae-cn 走 ③（`export const TraeCNAuthPlugin = async …`）。
+    const candidates: Array<(...args: unknown[]) => unknown> = [];
+    const def = o.default;
+    if (typeof def === "function") {
+      candidates.push(def as (...args: unknown[]) => unknown);
+    } else if (def && typeof def === "object" && !Array.isArray(def)) {
+      const inner = (def as Record<string, unknown>).server;
+      if (typeof inner === "function") {
+        candidates.push(inner as (...args: unknown[]) => unknown);
+      }
+    }
+    for (const [key, value] of Object.entries(o)) {
+      // `server` 是 page 宿主（跳过）；`default` 已按 ①② 单独处理。
+      if (key === "default" || key === "server") continue;
+      if (typeof value === "function") {
+        candidates.push(value as (...args: unknown[]) => unknown);
+      } else if (value && typeof value === "object" && !Array.isArray(value)) {
+        // magpie 规则：具名导出是 `{server}` 对象时，把它当插件（host.js:1764-1781）。
+        const inner = (value as Record<string, unknown>).server;
+        if (typeof inner === "function") {
+          candidates.push(inner as (...args: unknown[]) => unknown);
+        }
+      }
+    }
+    for (const candidate of candidates) {
+      const hooks = await call(candidate);
       if (hooks) return hooks;
     }
   }
   throw new Error("[plugin-bridge] 插件导出既不是函数也不是带 auth/provider/config 的对象");
-}
-
-/**
- * 取 `server` 工厂（可能是顶层导出，也可能在 `default` 上）。
- *
- * 两种真实形态都见过：
- * - `export function server() {...}` → 顶层；
- * - `export default { id, server }` → default 对象里（magpie-workrally 实测）。
- */
-function serverOf(o: Record<string, unknown>): ((...args: unknown[]) => unknown) | null {
-  const top = o.server;
-  if (typeof top === "function") return top as (...args: unknown[]) => unknown;
-  const def = o.default;
-  if (def && typeof def === "object" && !Array.isArray(def)) {
-    const inner = (def as Record<string, unknown>).server;
-    if (typeof inner === "function") return inner as (...args: unknown[]) => unknown;
-  }
-  return null;
 }
 
 /** 调一次插件 loader，拿到 baseURL/apiKey/headers/fetch。 */

@@ -92,29 +92,36 @@ describe("resolveHooks", () => {
     expect(typeof hooks.auth?.loader).toBe("function");
   });
 
-  it("page 插件的 server 不被采纳：返回值没有 auth/provider/config 时丢弃", async () => {
-    // 2026-12-13 语义调整：`server` 在 magpie 里有两种含义 —— page 插件的 HTTP
-    // 服务宿主（返回 {fetch, close}）与 provider 工厂（返回 {config, auth, provider}）。
-    // 旧实现无条件跳过 server（workrally 这类插件因此完全加载不了）；现在改成
-    // **调用后看返回值形状**，page 形状必须被丢弃。
-    const pageServer = () => ({
-      fetch: async () => new Response(""),
-      close: () => {},
-    });
+  it("page 插件的 server 根本不会被调用（2026-12-14 修：不再起服务）", async () => {
+    // magpie 里顶层 `server` 是 **page 插件的 HTTP 服务宿主**（host.js:1830-1835,
+    // 1866-1868）：调用它会在调用那一刻就监听端口，事后丢弃返回值也已经在进程里
+    // 起过服务，且 close 句柄被丢掉。as-one 不做 page 插件宿主（docs §6 第 1 条），
+    // 所以顶层 `server` 根本不进候选。
+    let serverCalls = 0;
+    const pageServer = () => {
+      serverCalls += 1;
+      return { fetch: async () => new Response(""), close: () => {} };
+    };
     const hooks = await resolveHooks({
       server: pageServer,
       createPlugin: async () => fakeHooks,
     });
-    // 关键断言：拿到的是 createPlugin 的钩子，不是 page server 的返回值。
+    // 关键断言：server 一次都没被调，拿到的是 createPlugin 的钩子。
+    expect(serverCalls).toBe(0);
     expect(typeof hooks.auth?.loader).toBe("function");
     expect(hooks).toBe(fakeHooks);
   });
 
   it("只有 page 形状的 server 导出 → 明确报缺钩子（不静默接受）", async () => {
-    const pageServer = () => ({ fetch: async () => new Response(""), close: () => {} });
+    let serverCalls = 0;
+    const pageServer = () => {
+      serverCalls += 1;
+      return { fetch: async () => new Response(""), close: () => {} };
+    };
     await expect(resolveHooks({ server: pageServer })).rejects.toThrow(
       /没有返回|既不是函数/,
     );
+    expect(serverCalls).toBe(0);
   });
 
   it("provider 形状的 server 被采纳（magpie-workrally: export default {id, server}）", async () => {
@@ -124,11 +131,35 @@ describe("resolveHooks", () => {
     expect(await resolveHooks(mod)).toBe(providerHooks);
   });
 
-  it("server 抛错时如实抛出，不吞成「找不到钩子」", async () => {
+  it("具名导出对象里的 server 也被当插件（magpie 规则）", async () => {
+    // magpie 把 `{server}` 形状的具名导出对象也算插件入口（host.js:1764-1781）。
+    const providerHooks = { config: () => {}, provider: { id: "x" } };
+    const mod = { workrally: { id: "workrally", server: () => providerHooks } };
+    expect(await resolveHooks(mod)).toBe(providerHooks);
+  });
+
+  it("default.server 返回 page 形状时 close 会被调用（不留泄漏的宿主）", async () => {
+    // default.server 是 provider 工厂的位置，但插件也可能在这里返回 page 宿主；
+    // 这种情况下服务已经起了，必须当场关掉，不能丢 close 句柄。
+    let closed = 0;
+    const mod = {
+      default: {
+        id: "pagey",
+        server: () => ({ fetch: async () => new Response(""), close: () => { closed += 1; } }),
+      },
+    };
+    await expect(resolveHooks(mod)).rejects.toThrow(/没有返回|既不是函数/);
+    expect(closed).toBe(1);
+  });
+
+  it("顶层 server 抛错也不会冒出来（它压根不被调用）", async () => {
+    // 旧实现会调用顶层 server，于是它的异常被当成「插件加载失败」上抛。
+    // 现在顶层 server 不进候选，所以异常不该出现，报的是「找不到钩子」。
     const poisoned = () => {
       throw new Error("server 内部炸了");
     };
-    await expect(resolveHooks({ server: poisoned })).rejects.toThrow(/server 内部炸了/);
+    await expect(resolveHooks({ server: poisoned })).rejects.toThrow(/既不是函数|没有返回/);
+    await expect(resolveHooks({ server: poisoned })).rejects.not.toThrow(/server 内部炸了/);
   });
 
   it("只返回 provider/config 的插件也能解析（magpie 具名导出规则）", async () => {

@@ -133,27 +133,71 @@ const input = {
 };
 
 function isHooks(value) {
-  return !!value && typeof value === "object" && "auth" in value;
+  // 为什么同时认 auth/provider/config:magpie 把「返回其中任一」的函数当插件
+  // (host.js:1764-1781);只有 config(静态模型表)的插件也要能加载。
+  // 与 Node 路径 core/connectors/plugin-bridge.ts 的 isHooks 同口径。
+  return !!value && typeof value === "object"
+    && ("auth" in value || "provider" in value || "config" in value);
 }
 
 async function resolveHooks(mod, options) {
   const call = async (fn) => {
     const h = await fn(input, options);
-    return isHooks(h) ? h : null;
+    if (isHooks(h)) return h;
+    // 不是钩子形状、却带 close 句柄 ⇒ 这是 page 宿主(真的起了 HTTP 服务)。
+    // 当场关掉:否则等于把第三方服务留在 as-one 进程里(close 句柄被丢掉),
+    // 与 docs/magpie-host-design.md §6 第 1 条「不做 page 插件宿主」冲突。
+    const closer = h && typeof h === "object" ? h.close : undefined;
+    if (typeof closer === "function") {
+      try {
+        closer();
+      } catch {
+        // 关不掉也不能盖掉真正的加载失败:这里吞掉,由上层报「找不到钩子」。
+      }
+    }
+    return null;
   };
   if (typeof mod === "function") {
     const h = await call(mod);
     if (h) return h;
   } else if (mod && typeof mod === "object") {
-    if (isHooks(mod)) return mod;
-    const candidates = [mod.default, mod.server, ...Object.values(mod).filter((v) => typeof v === "function")];
+    if (mod.auth && typeof mod.auth === "object") return mod;
+    // 候选顺序对齐 magpie 的找函数规则(host.js:1764-1781),与 Node 路径同款:
+    //   ① default 是函数 → 当工厂
+    //   ② default 是含 server/id/tui 的对象 → 用 default.server 当工厂
+    //      (magpie-workrally 实测形态:export default { id, server })
+    //   ③ 其余具名导出函数
+    //   ④ 其余具名导出对象里的 server
+    // **顶层 server 永不调用**:magpie 的顶层 server 是 page 插件的 HTTP 宿主
+    // (host.js:1830-1835,1866-1868),调用它会真的起一个服务 —— as-one 不做
+    // page 插件宿主(docs §6 第 1 条),所以不能调它。
+    // 口径反转说明:另一代理提交 da0a784 引入的「调了再看返回值形状」被本次改回合 ——
+    // 顶层 server 根本不进候选,形状判定只发生在「已调过某个非 page 工厂之后」。
+    const candidates = [];
+    const def = mod.default;
+    if (typeof def === "function") {
+      candidates.push(def);
+    } else if (def && typeof def === "object" && !Array.isArray(def)) {
+      const inner = def.server;
+      if (typeof inner === "function") candidates.push(inner);
+    }
+    for (const [key, value] of Object.entries(mod)) {
+      // server 是 page 宿主(跳过);default 已按 ①② 单独处理。
+      if (key === "default" || key === "server") continue;
+      if (typeof value === "function") {
+        candidates.push(value);
+      } else if (value && typeof value === "object" && !Array.isArray(value)) {
+        // magpie 规则:具名导出是 {server} 对象时,把它当插件(host.js:1764-1781)。
+        const inner = value.server;
+        if (typeof inner === "function") candidates.push(inner);
+      }
+    }
     for (const fn of candidates) {
-      if (typeof fn !== "function") continue;
       const h = await call(fn);
       if (h) return h;
     }
   }
-  throw new Error("plugin exports no auth hooks");
+  throw new Error("plugin exports no auth/provider/config hooks");
 }
 
 const accountKey = (account) => JSON.stringify(account ?? {});
