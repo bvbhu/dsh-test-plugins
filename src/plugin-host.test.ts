@@ -383,7 +383,7 @@ describe("线族解析优先级（family / modelFamilies）", () => {
 
 describe("accountOf：按 secret 从 credential 组装插件账号（2026-12-14 修 trae 出站事故）", () => {
   const oauthRow = {
-    username: "trae-cn",
+    username: "trae",
     secret: "sk-test-access",
     refreshSecret: "sk-test-refresh",
     expiresAt: 1_800_000_000,
@@ -393,9 +393,9 @@ describe("accountOf：按 secret 从 credential 组装插件账号（2026-12-14 
   it("OAuth 型：type=oauth，access/refresh/deviceId 全都给到（trae fromAuth 只认这些）", async () => {
     const host = await createPluginHost(db, {
       baseDir: dir,
-      credentialsOf: async (provider) => (provider === "trae-cn" ? [oauthRow] : []),
+      credentialsOf: async (provider) => (provider === "trae" ? [oauthRow] : []),
     });
-    const account = await host.accountOf("trae-cn", "sk-test-access");
+    const account = await host.accountOf("trae", "sk-test-access");
     expect(account).toBeDefined();
     // ⚠️ type 必须是 oauth：给 api 会让 trae 的 fromAuth() 返回 null → baseURL 空。
     expect(account?.type).toBe("oauth");

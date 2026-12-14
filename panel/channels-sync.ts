@@ -225,8 +225,9 @@ export function createChannelsSyncDomain(
    * - `null` = 插件确实绑定了但读不到（等价原生「没有密钥」的口径）。
    *
    * ⚠️ 账号标识用 `credentialProviderOf(binding, pid)`：插件 provider id
-   * （`trae-cn`）与 as-one 的 vendorId（`trae`）不同名，凭据作用域必须跟插件走，
-   * 否则额度写进 `trae/xxx`、调度按 `trae-cn/xxx` 查 —— 永远读不到。
+   * （如第三方 `minimax-code`）与 as-one 的 vendorId（`minimax`）不同名时，
+   * 凭据作用域必须跟插件走，否则额度写进 `minimax/xxx`、调度按 `minimax-code/xxx`
+   * 查 —— 永远读不到。自带插件（id = 渠道名）不经过这条分支。
    */
   const pluginQuotaSnapshotOf = async (
     pid: string,
@@ -324,7 +325,7 @@ export function createChannelsSyncDomain(
   /** 单账号额度探针(trae/workbuddy/minimax/codearts;其他渠道不支持 → null)。失败记 error,不抛。 */
   const chQuotaFetch = async (pid: string, username: string): Promise<QuotaSnapshot | null> => {
     // ── 插件分支（2026-12-14，channel 试点）：绑定命中就走插件 auth.usage ──
-    // ⚠️ 必须在**原生判定之前**：插件渠道的 provider id 可能是 `trae-cn`，
+    // ⚠️ 必须在**原生判定之前**：插件渠道的 provider id 可能是 `minimax-code`，
     // 它不在 CH_QUOTA_PROVIDERS 里，先判原生会直接 return null（due-first 拿不到
     // 到期 → 退化成数组序，正是切换后最危险的静默劣化）。
     // 未绑定 / 未注入 → pluginQuotaSnapshotOf 返回 undefined → 继续走下面原生逻辑

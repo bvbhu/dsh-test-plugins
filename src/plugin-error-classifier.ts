@@ -39,7 +39,8 @@ import { vendorOfPluginProvider } from "@as-one/core/src/plugin-protocol/channel
  */
 export function pluginErrorClassifierOf(provider: string): PluginErrorClassifier | undefined {
   // ⚠️ 2026-12-14 修：magpie 插件的 provider id **不保证**与连接器 vendorId 同名
-  // —— minimax 插件是 `minimax-code`、trae 插件是 `trae-cn`（四个试点渠道实查）。
+  // —— minimax 插件是 `minimax-code`（四个试点渠道实查）。trae/workbuddy/astudio
+  // 已自带插件（id = 渠道名），查 vendor 别名表落空时回落原 id 直接命中。
   // 直接 `getConnector(provider)` 会落空 → 回落通用 OpenAI 分类 → 各家专属码
   // （workbuddy 11128/11140、minimax 额度码、trae 1005）全丢，冷却/换档静默劣化。
   // 别名表在 core/plugin-protocol/channel-binding.ts（纯逻辑，有单测钉死）。

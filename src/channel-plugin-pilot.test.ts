@@ -163,32 +163,33 @@ describe("① minimax → minimax-code（anthropic 方言）", () => {
   });
 });
 
-describe("② trae → trae-cn（chat 方言）", () => {
-  // 真插件：npm=@ai-sdk/openai-compatible；loader baseURL = hostOf + "/v1"
-  // （index.mjs:5612-5620）→ https://trae-api-cn.mchost.guru/v1。
+describe("② minimax → minimax-code（registry 路径：仅剩的第三方插件别名渠道）", () => {
+  // 真插件：npm=@ai-sdk/openai-compatible；loader baseURL = hostOf + "/v1"。
+  // 2026-12-14：trae 已自带插件（id=渠道名，直绑），registry 路径只剩 minimax
+  // 这一档 —— 原先的 trae→trae-cn 用例随 trae-cn 渠道删除改钉在这里。
   const hooks: PluginBridgeHooks = {
-    config: configHooks("trae-cn", {
-      name: "Trae CN",
+    config: configHooks("minimax-code", {
+      name: "MiniMax Code",
       npm: "@ai-sdk/openai-compatible",
       models: { "doubao-seed-1.6": { id: "doubao-seed-1.6" } },
     }),
-    provider: { id: "trae-cn", models: {} },
+    provider: { id: "minimax-code", models: {} },
     auth: {
       usage: async () => ({ windows: [] }),
       checkin: async () => ({ outcome: "claimed" }),
       refresh: async () => undefined,
-      methods: [{ type: "oauth", label: "Trae" }],
+      methods: [{ type: "oauth", label: "MiniMax" }],
       loader: async () => ({
-        baseURL: "https://trae-api-cn.mchost.guru/v1",
-        apiKey: "trae",
+        baseURL: "https://example.test/v1",
+        apiKey: "minimax",
         fetch: async () => new Response("", { status: 200 }),
       }),
     },
   };
 
   it("认领 + 方言 = chat", async () => {
-    expect(resolveChannelPluginBinding("trae", ["trae-cn"])).toMatchObject({ vendor: "trae", via: "registry" });
-    expect(await familyOf(hooks, "trae-cn")).toBe("chat");
+    expect(resolveChannelPluginBinding("minimax", ["minimax-code"])).toMatchObject({ vendor: "minimax", via: "registry" });
+    expect(await familyOf(hooks, "minimax-code")).toBe("chat");
   });
 
   it("URL 拼到 /chat/completions，body 是 chat 形状", async () => {
@@ -200,8 +201,8 @@ describe("② trae → trae-cn（chat 方言）", () => {
         auth: {
           ...hooks.auth,
           loader: async () => ({
-            baseURL: "https://trae-api-cn.mchost.guru/v1",
-            apiKey: "trae",
+            baseURL: "https://example.test/v1",
+            apiKey: "minimax",
             fetch: async (input, init) => {
               seenUrl = String(input);
               seenBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
@@ -222,7 +223,7 @@ describe("② trae → trae-cn（chat 方言）", () => {
     const chunks: ChatCompletionChunk[] = [];
     for await (const c of upstream.stream(REQ)) chunks.push(c);
 
-    expect(seenUrl).toBe("https://trae-api-cn.mchost.guru/v1/chat/completions");
+    expect(seenUrl).toBe("https://example.test/v1/chat/completions");
     expect(seenBody).toMatchObject({ model: "demo-model", messages: REQ.messages, stream: true });
     expect(seenBody).not.toHaveProperty("system");
     expect(chunks.at(-1)?.usage).toMatchObject({ prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 });
@@ -375,10 +376,9 @@ describe("④ astudio → astudio（responses 方言）", () => {
 });
 
 describe("跨渠道：错误分类不再依赖 provider id 与 vendorId 同名", () => {
-  it("minimax-code / trae-cn 也能拿到连接器分类器（别名生效）", () => {
-    // 别名生效 → 拿到分类器；没有别名时这两个 id 查不到连接器。
+  it("minimax-code 也能拿到连接器分类器（别名生效）", () => {
+    // 别名生效 → 拿到分类器；没有别名的插件 id（如具名导出形态）查不到连接器。
     expect(pluginErrorClassifierOf("minimax-code")).toBeTypeOf("function");
-    expect(pluginErrorClassifierOf("trae-cn")).toBeTypeOf("function");
     // 未知 provider 仍回落通用分类（不返回分类器）。
     expect(pluginErrorClassifierOf("not-a-vendor")).toBeUndefined();
   });

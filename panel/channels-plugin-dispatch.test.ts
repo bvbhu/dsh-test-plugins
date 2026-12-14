@@ -104,7 +104,7 @@ describe("① 插件渠道 chQuotaFetch → QuotaSnapshot", () => {
   it("auth.usage 的窗口按 quotaSnapshotOf 映射（剩余/总额/最早到期）", async () => {
     const sync = makeSync(
       makeCtx({
-        binding: { pluginProvider: "trae-cn", vendor: "trae" },
+        binding: { pluginProvider: "minimax-code", vendor: "minimax" },
         pluginAuth: pluginAuthWith({
           pluginUsage: async (providerId) => ({
             ok: true,
@@ -117,11 +117,11 @@ describe("① 插件渠道 chQuotaFetch → QuotaSnapshot", () => {
         }),
       }),
     );
-    const snap = await sync.chQuotaFetch("trae-cn", "u");
+    const snap = await sync.chQuotaFetch("minimax-code", "u");
     expect(snap).not.toBeNull();
     expect(snap).toMatchObject({
-      // 账号标识跟**插件 provider id** 走（凭据作用域），不是 vendorId `trae`。
-      credentialKey: "trae-cn/u",
+      // 账号标识跟**插件 provider id** 走（凭据作用域），不是 vendorId `minimax`。
+      credentialKey: "minimax-code/u",
       remaining: 1650,
       limit: 2000,
       expires_at: 1_900_000_000,
@@ -210,26 +210,26 @@ describe("② 插件渠道 chCatalogFetch → 目录（带逐模型方言）", (
   it("插件目录为空 → source=empty（不冒充拉到了）", async () => {
     const sync = makeSync(
       makeCtx({
-        binding: { pluginProvider: "trae-cn", vendor: "trae" },
+        binding: { pluginProvider: "minimax-code", vendor: "minimax" },
         pluginAuth: pluginAuthWith({
           pluginModels: async () => ({ ok: true, models: [] }),
         }),
       }),
     );
-    const result = await sync.chCatalogFetch("trae-cn", "u");
+    const result = await sync.chCatalogFetch("minimax-code", "u");
     expect(result).toMatchObject({ source: "empty", entries: [] });
   });
 
   it("插件目录调用失败 → 抛错（与原生 chCatalogFetch 同口径）", async () => {
     const sync = makeSync(
       makeCtx({
-        binding: { pluginProvider: "trae-cn", vendor: "trae" },
+        binding: { pluginProvider: "minimax-code", vendor: "minimax" },
         pluginAuth: pluginAuthWith({
           pluginModels: async () => ({ ok: false, error: "插件未加载" }),
         }),
       }),
     );
-    await expect(sync.chCatalogFetch("trae-cn", "u")).rejects.toThrow(/插件未加载/);
+    await expect(sync.chCatalogFetch("minimax-code", "u")).rejects.toThrow(/插件未加载/);
   });
 });
 
@@ -281,10 +281,10 @@ describe("③ 插件未配置 → 回落原生（与改动前逐字一致）", (
 
   it("宿主没注入 pluginAuth → 即使绑定了也不报错，回落原生", async () => {
     state.traeCalled = 0;
-    const ctx = makeCtx({ binding: { pluginProvider: "trae-cn", vendor: "trae" } });
+    const ctx = makeCtx({ binding: { pluginProvider: "minimax-code", vendor: "minimax" } });
     (ctx as unknown as { vault: unknown }).vault = {
       get: async () => ({
-        provider: "trae-cn",
+        provider: "minimax-code",
         username: "u",
         secret: "tok",
         refresh_secret: null,
@@ -293,8 +293,8 @@ describe("③ 插件未配置 → 回落原生（与改动前逐字一致）", (
       }),
     };
     const sync = makeSync(ctx);
-    // 插件能力缺失 → 原生分支；`trae-cn` 不在 CH_QUOTA_PROVIDERS → null（诚实没读到）。
-    await expect(sync.chQuotaFetch("trae-cn", "u")).resolves.toBeNull();
+    // 插件能力缺失 → 原生分支；`minimax-code` 不在 CH_QUOTA_PROVIDERS → null（诚实没读到）。
+    await expect(sync.chQuotaFetch("minimax-code", "u")).resolves.toBeNull();
   });
 });
 
@@ -374,7 +374,7 @@ describe("④ 原生渠道回归：quota 结果与改动前一致", () => {
 describe("⑤ 插件渠道签到（auth.checkin）", () => {
   function checkinCtx(pluginCheckin: NonNullable<PanelContext["pluginAuth"]>["pluginCheckin"]) {
     const ctx = makeCtx({
-      binding: { pluginProvider: "trae-cn", vendor: "trae" },
+      binding: { pluginProvider: "minimax-code", vendor: "minimax" },
       pluginAuth: pluginAuthWith({ pluginCheckin }),
     });
     (ctx as unknown as { registry: unknown }).registry = {
@@ -408,26 +408,26 @@ describe("⑤ 插件渠道签到（auth.checkin）", () => {
       credit: 50,
       streak: 3,
     }));
-    const st = await domain.methods.checkinStatus("trae-cn");
+    const st = await domain.methods.checkinStatus("minimax-code");
     expect(st).toMatchObject({ supported: true, checked_in: true, daily_credit: 50, streak_days: 3 });
   });
 
   it("status：插件说 done → 今日已签（不是失败）", async () => {
     const domain = checkinCtx(async () => ({ ok: true, supported: true, outcome: "done" }));
-    const st = await domain.methods.checkinStatus("trae-cn");
+    const st = await domain.methods.checkinStatus("minimax-code");
     expect(st).toMatchObject({ supported: true, checked_in: true, did_checked_in: false });
   });
 
   it("status：插件无 checkin 钩子 → supported:false + 明确原因（不冒充能力）", async () => {
     const domain = checkinCtx(async () => ({ ok: true, supported: false }));
-    const st = await domain.methods.checkinStatus("trae-cn");
+    const st = await domain.methods.checkinStatus("minimax-code");
     expect(st.supported).toBe(false);
     expect(String(st.reason)).toContain("不支持签到");
   });
 
   it("status：插件 failed → error 如实带上", async () => {
     const domain = checkinCtx(async () => ({ ok: true, supported: true, outcome: "failed", message: "网络超时" }));
-    const st = await domain.methods.checkinStatus("trae-cn");
+    const st = await domain.methods.checkinStatus("minimax-code");
     expect(st.error).toBe("网络超时");
     expect(st.checked_in).toBeNull();
   });
@@ -438,12 +438,12 @@ describe("⑤ 插件渠道签到（auth.checkin）", () => {
       supported: true,
       outcome: "claimed",
       credit: 20,
-    })).methods.checkinClaim("trae-cn", true);
+    })).methods.checkinClaim("minimax-code", true);
     expect(claimed.ok).toBe(true);
     expect(claimed.claimed).toBe(1);
 
     const already = await checkinCtx(async () => ({ ok: true, supported: true, outcome: "done" }))
-      .methods.checkinClaim("trae-cn", true);
+      .methods.checkinClaim("minimax-code", true);
     expect(already.ok).toBe(true);
     expect(already.already).toBe(1);
   });
@@ -454,14 +454,14 @@ describe("⑤ 插件渠道签到（auth.checkin）", () => {
       supported: true,
       outcome: "failed",
       message: "上游 500",
-    })).methods.checkinClaim("trae-cn", true);
+    })).methods.checkinClaim("minimax-code", true);
     expect(res.ok).toBe(false);
     expect(res.message).toContain("500");
   });
 
   it("claim：干跑明确写明「插件侧无干跑，已调用钩子」", async () => {
     const res = await checkinCtx(async () => ({ ok: true, supported: true, outcome: "done" }))
-      .methods.checkinClaim("trae-cn", false);
+      .methods.checkinClaim("minimax-code", false);
     expect(res.message).toContain("干跑");
     expect(res.message).toContain("已调用");
   });

@@ -29,17 +29,25 @@ import {
 import { familyOfNpm } from "./normalize.js";
 
 describe("渠道认领插件 provider", () => {
-  it("按已知表自动认领 CN 版 id（四个试点渠道）", () => {
+  it("按已知表自动认领 CN 版 id（minimax 仍走第三方插件别名）", () => {
     expect(resolveChannelPluginBinding("minimax", ["minimax-code"])?.pluginProvider).toBe("minimax-code");
-    expect(resolveChannelPluginBinding("trae", ["trae-cn"])?.pluginProvider).toBe("trae-cn");
     expect(resolveChannelPluginBinding("workbuddy", ["workbuddy"])?.pluginProvider).toBe("workbuddy");
     expect(resolveChannelPluginBinding("astudio", ["astudio"])?.pluginProvider).toBe("astudio");
     expect(resolveChannelPluginBinding("minimax", ["minimax-code"])?.via).toBe("registry");
   });
 
-  it("只装了国际版 → 不自动认领（用户定案：这四个渠道只有 CN 账号）", () => {
+  it("trae 已自带插件（provider id = 渠道名），不再走第三方 trae-cn 别名", () => {
+    // 自带插件直绑：渠道名本身就是已配置的插件 id（direct），已知表里没有 trae。
+    expect(resolveChannelPluginBinding("trae", ["trae"])).toBeUndefined();
+    expect(bindingForProviderId("trae", ["trae"])).toMatchObject({
+      pluginProvider: "trae",
+      vendor: "trae",
+      via: "direct",
+    });
+  });
+
+  it("只装了国际版 → 不自动认领（用户定案：这些渠道只有 CN 账号）", () => {
     expect(resolveChannelPluginBinding("minimax", ["minimax-code-global"])).toBeUndefined();
-    expect(resolveChannelPluginBinding("trae", ["trae-global"])).toBeUndefined();
     expect(resolveChannelPluginBinding("workbuddy", ["workbuddy-ai"])).toBeUndefined();
   });
 
@@ -63,7 +71,6 @@ describe("渠道认领插件 provider", () => {
   it("已知表只收 CN 版（防止错连国际端点）", () => {
     expect(CHANNEL_PLUGIN_PROVIDERS).toEqual({
       minimax: ["minimax-code"],
-      trae: ["trae-cn"],
       workbuddy: ["workbuddy"],
       astudio: ["astudio"],
     });
@@ -101,13 +108,13 @@ describe("configuredPluginIdsOf（plugin.providers 的键）", () => {
 
 describe("bindingForProviderId（派发点按 provider id 判定）", () => {
   it("① 显式绑定优先（渠道行点名）", () => {
-    const b = bindingForProviderId("trae", ["trae-cn", "trae-global"], "trae-global");
-    expect(b).toMatchObject({ channel: "trae", pluginProvider: "trae-global", vendor: "trae", via: "explicit" });
+    const b = bindingForProviderId("minimax", ["minimax-code", "minimax-code-global"], "minimax-code-global");
+    expect(b).toMatchObject({ channel: "minimax", pluginProvider: "minimax-code-global", vendor: "minimax", via: "explicit" });
   });
 
-  it("② provider id 本身就是已配置插件 id → direct", () => {
-    const b = bindingForProviderId("trae-cn", ["trae-cn"]);
-    expect(b).toMatchObject({ pluginProvider: "trae-cn", vendor: "trae", via: "direct" });
+  it("② provider id 本身就是已配置插件 id → direct（trae 自带插件形态）", () => {
+    const b = bindingForProviderId("trae", ["trae"]);
+    expect(b).toMatchObject({ pluginProvider: "trae", vendor: "trae", via: "direct" });
   });
 
   it("③ 渠道名按已知表自动认领（只 CN 版）", () => {
@@ -120,13 +127,13 @@ describe("bindingForProviderId（派发点按 provider id 判定）", () => {
 
   it("未配置任何插件 → undefined（调用方走原生）", () => {
     expect(bindingForProviderId("trae", [])).toBeUndefined();
-    expect(bindingForProviderId("unknown-channel", ["trae-cn"])).toBeUndefined();
+    expect(bindingForProviderId("unknown-channel", ["minimax-code"])).toBeUndefined();
   });
 
   it("显式绑定但未配置 → 回落已知表/未绑定，不硬认领", () => {
-    // 显式写了 trae-global，但只配了 trae-cn → 走 ③ 读到 trae-cn。
-    expect(bindingForProviderId("trae", ["trae-cn"], "trae-global")).toMatchObject({
-      pluginProvider: "trae-cn",
+    // 显式写了 minimax-code-global，但只配了 minimax-code → 走 ③ 读到 minimax-code。
+    expect(bindingForProviderId("minimax", ["minimax-code"], "minimax-code-global")).toMatchObject({
+      pluginProvider: "minimax-code",
       via: "registry",
     });
   });
@@ -135,9 +142,15 @@ describe("bindingForProviderId（派发点按 provider id 判定）", () => {
 describe("插件 provider id → 连接器 vendorId（错误分类的前提）", () => {
   it("带后缀的 id 映射回渠道名", () => {
     expect(vendorOfPluginProvider("minimax-code")).toBe("minimax");
-    expect(vendorOfPluginProvider("trae-cn")).toBe("trae");
     expect(vendorOfPluginProvider("minimax-code-global")).toBe("minimax");
     expect(vendorOfPluginProvider("workbuddy-ai")).toBe("workbuddy");
+  });
+
+  it("trae-cn / trae-global 别名已删（trae 自带插件，id 即渠道名）", () => {
+    expect(PLUGIN_VENDOR_ALIASES["trae-cn"]).toBeUndefined();
+    expect(PLUGIN_VENDOR_ALIASES["trae-global"]).toBeUndefined();
+    // 自带插件 id 与渠道同名 → 查表落空回落原 id，直接命中。
+    expect(vendorOfPluginProvider("trae")).toBe("trae");
   });
 
   it("同名的直接命中（workbuddy / astudio 不需要别名）", () => {

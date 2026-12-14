@@ -1068,8 +1068,8 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
       const configured = configuredPluginIdsOf(settingOf(db, PLUGIN_PROVIDERS_KEY) ?? null);
       if (configured.length === 0) return undefined;
       // ⚠️ 只有**声明为 plugin 协议**的 provider 才走插件派发（2026-12-14 加固）。
-      // 为什么：已知表会自动把渠道名映射到 CN 插件 id（`trae` → `trae-cn`），
-      // 若用户只是「装了插件但还没切」——原生 `trae` 行仍是 protocol=trae ——
+      // 为什么：已知表会自动把渠道名映射到第三方插件 id（`minimax` → `minimax-code`），
+      // 若用户只是「装了插件但还没切」——原生 `minimax` 行仍是 protocol=minimax ——
       // 自动认领会把面板的额度/目录/签到悄悄切到插件路径（凭据还在原生 id 下，
       // 结果是「本来能显示的额度变成空」）。协议就是切换开关，别再猜。
       if ((registry.getProvider(provider)?.protocol ?? "").toLowerCase() !== "plugin") return undefined;

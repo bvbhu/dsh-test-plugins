@@ -9,8 +9,11 @@
  *
  *   1. **认领**：`plugin.providers` 里哪个 id 属于这个渠道？
  *      插件自己声明的 provider id 与 as-one 的渠道名不一定相同
- *      （minimax → `minimax-code`、trae → `trae-cn`），而错误分类器
+ *      （minimax → `minimax-code`），而错误分类器
  *      （`src/plugin-error-classifier.ts`）依赖 provider id 与连接器 vendorId 同名。
+ *      —— 2026-12-14 起 trae/workbuddy/astudio/sensenova/codearts 已全部
+ *      **自带插件**（provider id = 渠道名，直绑），只有 minimax 仍留第三方
+ *      插件别名（`minimax-code`）这一档。
  *   2. **换算**：插件 `auth.usage` 的窗口 → as-one 调度器读的 `QuotaSnapshot`
  *      口径（`remaining`/`limit`/`expires_at`），以及插件 `provider.models` →
  *      渠道页的目录条目。不换算就得在面板里各写一遍，两处口径必然漂移。
@@ -35,17 +38,21 @@ import type { WireFamily } from "../wire/index.js";
  * 一个渠道在 magpie registry 里的**已知**插件 provider id（CN 版优先）。
  *
  * ⚠️ 为什么写死这张表：`plugin.providers` 是用户手填的 JSON，插件 id 由插件作者
- * 决定（`minimax-code` / `trae-cn`），as-one 的渠道名（`minimax` / `trae`）与之
- * 不同。没有这张表就只能靠用户自己填 `plugin` 字段，而那正是「装了插件却不生效」
- * 的典型来源。
+ * 决定（`minimax-code`），as-one 的渠道名（`minimax`）与之不同。没有这张表就只能
+ * 靠用户自己填 `plugin` 字段，而那正是「装了插件却不生效」的典型来源。
  *
- * ⚠️ **只收 CN 版**：用户 2026-12-13 定案这四个渠道只有 CN 账号，
- * `minimax-code-global` / `trae-global` / `workbuddy-ai` 一律**不自动认领**
+ * ⚠️ **只收 CN 版**：用户 2026-12-13 定案这些渠道只有 CN 账号，
+ * `minimax-code-global` / `workbuddy-ai` 一律**不自动认领**
  * （要国际版必须显式填 `plugin` 字段，避免错连国际端点）。
+ *
+ * ⚠️ 2026-12-14：trae 已改为**自带插件**（`src/plugin-builtin-trae.ts`，
+ * provider id = 渠道名 `trae`，凭据/路由按 provider 行 id 直连），原第三方
+ * `trae-cn` 插件渠道连同 `trae-cn` provider 行、重复凭据与重复 real_model
+ * 一并删除 —— 两个渠道同时出现会让面板出现两个 Trae、调度重复计数。
+ * workbuddy/astudio 同日自带化，条目保留只为第三方插件场景（当前未配置）。
  */
 export const CHANNEL_PLUGIN_PROVIDERS: Readonly<Record<string, readonly string[]>> = {
   minimax: ["minimax-code"],
-  trae: ["trae-cn"],
   workbuddy: ["workbuddy"],
   astudio: ["astudio"],
 };
@@ -55,18 +62,19 @@ export const CHANNEL_PLUGIN_PROVIDERS: Readonly<Record<string, readonly string[]
  *
  * 为什么需要：`pluginErrorClassifierOf(provider)` 走 `getConnector(provider)`，
  * 而连接器注册表里的 vendorId 是**渠道名**（`minimax` / `trae`）。插件 id 带后缀
- * （`minimax-code` / `trae-cn`）→ 查不到 → 回落通用 OpenAI 分类 → 各家的专属码
+ * （`minimax-code`）→ 查不到 → 回落通用 OpenAI 分类 → 各家的专属码
  * （workbuddy 11128/11140、minimax 的额度码、trae 的 1005）全部丢失，
  * 冷却/换档**静默劣化**。
  *
  * `workbuddy` / `astudio` 与 vendorId 同名，不需要表项（查表落空时回落到
  * 原 id，正是「同名即命中」）。
+ *
+ * ⚠️ 2026-12-14：`trae-cn` / `trae-global` 别名随 trae 自带插件删除 ——
+ * 插件 id 现在是渠道名本身，查表直接命中，别名只会留一条死映射。
  */
 export const PLUGIN_VENDOR_ALIASES: Readonly<Record<string, string>> = {
   "minimax-code": "minimax",
   "minimax-code-global": "minimax",
-  "trae-cn": "trae",
-  "trae-global": "trae",
   "workbuddy-ai": "workbuddy",
 };
 

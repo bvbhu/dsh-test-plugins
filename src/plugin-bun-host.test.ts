@@ -201,7 +201,7 @@ describe.skipIf(!HAS_BUN)("Bun stdio 插件宿主", () => {
     expect(loaded.baseURL).toBe("http://127.0.0.1:9/v1");
   });
 
-  it("具名导出函数被当工厂（magpie-trae-cn 形态）", async () => {
+  it("具名导出函数被当工厂（第三方插件形态，如 magpie-* 包）", async () => {
     const spec = writePlugin("named-fn", [
       `export const TraeCNAuthPlugin = async () => ({`,
       ...AUTH_LOADER_LINES,
