@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { invalidateBindingsCache } from "./bot-bindings.js";
 import { clearNoticeSessions, noticeSessionOf } from "./bot-notice-store.js";
-import { shouldSkipCompletionForSubagents } from "./bot-dsh-notify.js";
+import { hasLiveSubagentChild, shouldSkipCompletionForSubagents } from "./bot-dsh-notify.js";
 
 /** 通知目标夹具（用户 m11906：官方 bot 只认 openid；纯数字 QQ号无映射会被跳过）。 */
 const OWNER_OPENID = "owner-openid-aaa";
@@ -86,6 +86,50 @@ describe("bot-notify 完成通知的子代理跳过判定", () => {
     expect(
       shouldSkipCompletionForSubagents(session({ id: "qq-123" }), new Set(), new Map()),
     ).toBe(false);
+  });
+});
+
+describe("hasLiveSubagentChild（2026-12-15 用户报障：热重载后簿记清空，live 注册表兜底）", () => {
+  /** live agent 列表的最小窄投影（与 DSH AgentRegistry.list() 的元素形状一致）。 */
+  function liveAgent(id: string, origin?: string, parentSession?: string) {
+    return { id, session: { id, header: { origin, parentSession } } };
+  }
+
+  it("live 列表里有 origin=subagent 且 parentSession=本会话的 agent → true", () => {
+    const agents = {
+      get: () => undefined,
+      list: () => [
+        liveAgent("session-a"),
+        liveAgent("child-1", "subagent", "session-a"),
+        liveAgent("child-2", "subagent", "session-b"),
+      ],
+    };
+    expect(hasLiveSubagentChild(agents, session())).toBe(true);
+  });
+
+  it("子代理都归属别的会话 → false", () => {
+    const agents = { get: () => undefined, list: () => [liveAgent("child-2", "subagent", "session-b")] };
+    expect(hasLiveSubagentChild(agents, session())).toBe(false);
+  });
+
+  it("live 列表里没有子代理 → false", () => {
+    const agents = { get: () => undefined, list: () => [liveAgent("session-a")] };
+    expect(hasLiveSubagentChild(agents, session())).toBe(false);
+  });
+
+  it("宿主无 list()（老版本）→ false（退回簿记判定，不抛）", () => {
+    expect(hasLiveSubagentChild({ get: () => undefined }, session())).toBe(false);
+    expect(hasLiveSubagentChild(undefined, session())).toBe(false);
+  });
+
+  it("list() 抛错 → false 不外抛（宁可误发一条通知，不静默吞掉通知）", () => {
+    const agents = { get: () => undefined, list: () => { throw new Error("boom"); } };
+    expect(hasLiveSubagentChild(agents, session())).toBe(false);
+  });
+
+  it("完成会话取不到 id → false", () => {
+    const agents = { get: () => undefined, list: () => [liveAgent("child-1", "subagent", "")] };
+    expect(hasLiveSubagentChild(agents, { header: {} })).toBe(false);
   });
 });
 
@@ -288,6 +332,63 @@ describe("bot-notify 完成通知的发送门控（集成）", () => {
     f.emitAgent("agent/disposed", { agent: { id: "child-1" } });
     f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
     expect(f.sent).toHaveLength(1);
+  });
+
+  // -------------------------------------------------------------------------
+  // 2026-12-15 用户报障（asone10）：子代理仍在运行时误发「✅ 会话完成」。
+  // 根因（已实测核实）：subagentSessions / childrenByParent 都是 agent/created
+  // 簿记，插件热重载（HMR）后清空 —— 重载前已在跑的子代理不会再发 agent/created，
+  // 簿记缺失期间父会话 turn/end 误发完成通知。修复 = turn/end 时查宿主 live
+  // 注册表（agents.list()）兜底。以下两条用例复现该竞态并锁定行为。
+  // -------------------------------------------------------------------------
+  it("热重载竞态（簿记为空但子代理仍 live）→ 不发送完成通知", async () => {
+    // 夹具刻意：subagentSessions 空、不 emit agent/created —— 模拟重载后簿记丢失；
+    // agents.list() 仍能看到那个 live 子代理（宿主里它真的还活着）。
+    const f = fixture();
+    const live: Array<{ id: string; session: { id: string; header: { origin: string; parentSession: string } } }> = [
+      { id: "child-1", session: { id: "child-1", header: { origin: "subagent", parentSession: "session-a" } } },
+    ];
+    // get 沿用夹具原 agent（空 inbox 让排队判定放行），只补 list。
+    f.ctx.agents = { get: () => ({ agent: { inbox: { nextTurn: [], nextStep: [] } } }), list: () => live.slice() };
+    const { applyNotifyAssembly } = await import("./bot-dsh-notify.js");
+    applyNotifyAssembly(f.ctx as never, undefined, undefined);
+    f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+    expect(f.sent).toHaveLength(0);
+  });
+
+  it("live 子代理结束后（list 里也没有它）→ 恢复发送完成通知", async () => {
+    const f = fixture();
+    const live: Array<{ id: string; session: { id: string; header: { origin: string; parentSession: string } } }> = [
+      { id: "child-1", session: { id: "child-1", header: { origin: "subagent", parentSession: "session-a" } } },
+    ];
+    f.ctx.agents = { get: () => ({ agent: { inbox: { nextTurn: [], nextStep: [] } } }), list: () => live.slice() };
+    const { applyNotifyAssembly } = await import("./bot-dsh-notify.js");
+    applyNotifyAssembly(f.ctx as never, undefined, undefined);
+    // 子代理跑着：不发。
+    f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+    expect(f.sent).toHaveLength(0);
+    // 子代理结束（宿主注册表里已无它）：恢复发送。
+    live.length = 0;
+    f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+    expect(f.sent).toHaveLength(1);
+    expect(f.sent[0]).toContain("✅ 会话完成");
+  });
+
+  it("live 子代理在跑时父会话失败 → 失败通知也不发（同一条跳过规则）", async () => {
+    const f = fixture();
+    f.ctx.agents = {
+      get: () => ({ agent: { inbox: { nextTurn: [], nextStep: [] } } }),
+      list: () => [
+        { id: "child-1", session: { id: "child-1", header: { origin: "subagent", parentSession: "session-a" } } },
+      ],
+    };
+    const { applyNotifyAssembly } = await import("./bot-dsh-notify.js");
+    applyNotifyAssembly(f.ctx as never, undefined, undefined);
+    f.emitSession(
+      { header: { id: "session-a" } },
+      { type: "turn/end", data: { reason: { kind: "error" } } },
+    );
+    expect(f.sent).toHaveLength(0);
   });
 });
 

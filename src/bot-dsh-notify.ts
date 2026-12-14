@@ -195,6 +195,17 @@ interface AsOneAgentHandle {
 
 interface AsOneAgents {
 	get(sessionId: string): AsOneAgentHandle | undefined;
+	/**
+	 * DSH AgentRegistry.list()（0.3.0-rc.2 已核）：当前 live 的裸 agent 数组。
+	 * 可选是因为老宿主没有它 —— 拿不到就退回簿记判定，行为不回退。
+	 */
+	list?(): AsOneLiveAgent[];
+}
+
+/** agents.list() 元素的窄投影（DSH 返回裸 Agent；只取子代理判定要用的字段）。 */
+interface AsOneLiveAgent {
+	id?: string;
+	session?: { id?: string; header?: { origin?: unknown; parentSession?: unknown } };
 }
 
 /** 通知目标路由（与 BotTarget 同构：private:<openid> 或 group:<group_openid>）。 */
@@ -267,6 +278,37 @@ export function shouldSkipCompletionForSubagents(
 	if (!children) return false;
 	for (const child of children) {
 		if (subagentSessions.has(child)) return true;
+	}
+	return false;
+}
+
+/**
+ * 宿主 live 注册表里是否还有归属本会话的子代理（2026-12-15 用户报障修复）。
+ *
+ * 为什么需要它：subagentSessions / childrenByParent 都是 agent/created 簿记，
+ * **插件热重载（HMR）后是空的** —— 重载前已在跑的子代理不会再发 agent/created，
+ * 簿记缺失期间父会话 turn/end 会误发「✅ 会话完成」（用户 2026-12-15 报：asone10
+ * 的子代理仍在运行时收到了完成通知）。本函数直接查宿主当前 live 的 agent 列表
+ * （AgentRegistry.list()，bot-dsh 行已 inject `agents`），不依赖簿记，热重载/
+ * 重启竞态下仍正确；且语义更准 —— 「此刻有没有活的子代理 agent 归属本会话」。
+ * 老宿主无 list() 或查询抛错时返回 false（保守退回簿记判定，不影响主流程）。
+ */
+export function hasLiveSubagentChild(agents: AsOneAgents | undefined, session: unknown): boolean {
+	if (typeof agents?.list !== "function") return false;
+	const sessionId = sessionIdOf(session);
+	if (sessionId === "") return false;
+	let live: AsOneLiveAgent[] | undefined;
+	try {
+		live = agents.list();
+	} catch {
+		// 查询失败不当「有子代理」（宁可误发一条通知，也不静默吞掉全部通知）。
+		return false;
+	}
+	if (!Array.isArray(live)) return false;
+	for (const agent of live) {
+		const header = agent?.session?.header as { origin?: unknown; parentSession?: unknown } | undefined;
+		if (header?.origin !== "subagent") continue;
+		if (typeof header.parentSession === "string" && header.parentSession === sessionId) return true;
 	}
 	return false;
 }
@@ -895,6 +937,9 @@ export function applyNotifyAssembly(
 					if (sessionId.startsWith("qq-")) return;
 					// 子代理会话自身、父会话还有在跑子代理都跳过（用户 m01818 定案）。
 					if (shouldSkipCompletionForSubagents(session, subagentSessions, childrenByParent)) return;
+					// 2026-12-15 用户报障（asone10）：上面的 agent/created 簿记在插件热重载后
+					// 清空，父会话完成被误发。live 注册表兜底不依赖簿记，重载竞态下仍正确。
+					if (hasLiveSubagentChild(agents, session)) return;
 					const reason = (ev.data as TurnEndData | undefined)?.reason;
 					const okEnd = isCleanTurnEnd(reason?.kind);
 					// 排队消息非空时这一轮马上会继续，「完成」是误判；结构判断不了也保守跳过。
