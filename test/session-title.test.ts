@@ -65,6 +65,55 @@ describe("titleOfRecord", () => {
     expect(titleOfRecord({ record: { rows: { title: { val: 42 } } } })).toBe("");
     expect(titleOfRecord({ record: { rows: { title: { val: "   " } } } })).toBe("");
   });
+
+  it("子代理会话 → subagent.identity.label 优先（用户 2026-12-15 截图定案）", () => {
+    // 实测 67d3fc96…：title 继承/被自动生成，label 才是 DSH 子智能体列表显示的名字。
+    expect(
+      titleOfRecord({
+        record: {
+          rows: {
+            title: { ver: 1, seq: 10, val: "绑定会话回执引用改造" },
+            subagent: { ver: 2, seq: 10, val: { identity: { mode: "continuable", label: "收到回执改造", seq: 0 } } },
+          },
+        },
+      }),
+    ).toBe("收到回执改造");
+    // 实测 b90267e4…（fork 的 subagent）：title 继承了父会话的 asone10，
+    // label 才是可见标题 —— 这就是用户报的「子代理标题不对」。
+    expect(
+      titleOfRecord({
+        record: {
+          rows: {
+            title: { ver: 1, seq: 19698, val: "asone10" },
+            subagent: { ver: 2, seq: 19698, val: { identity: { mode: "continuable", label: "magpie B 方案插件桥接", seq: 13769 } } },
+          },
+        },
+      }),
+    ).toBe("magpie B 方案插件桥接");
+    // 主会话没有 subagent row → 照旧走 title。
+    expect(
+      titleOfRecord({
+        record: { rows: { title: { ver: 1, seq: 19698, val: "asone10" }, subagent: { ver: 2, val: {} } } },
+      }),
+    ).toBe("asone10");
+  });
+
+  it("没有 title 时回落到 titleSnapshot.val.title，再回落 titleInput.first 首行", () => {
+    expect(
+      titleOfRecord({
+        record: { rows: { titleSnapshot: { val: { title: "旧快照标题", source: { kind: "user" } } } } },
+      }),
+    ).toBe("旧快照标题");
+    expect(
+      titleOfRecord({
+        record: { rows: { titleInput: { val: { first: { seq: 9, text: "首行标题\n第二行内容" }, count: 3 } } } },
+      }),
+    ).toBe("首行标题");
+    // 空白首行跳过，取第一条非空行。
+    expect(
+      titleOfRecord({ record: { rows: { titleInput: { val: { first: { seq: 1, text: "\n  \n真正标题" } } } } } }),
+    ).toBe("真正标题");
+  });
 });
 
 describe("sessionTitleOf", () => {

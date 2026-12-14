@@ -430,6 +430,38 @@ describe("会话组头标签规整（2026-12-13）", () => {
     expect(prettySessionTitle(long)).toBe(long);
   });
 
+  it("子代理 label 原样保留、组头直出任务名（用户 2026-12-15 截图定案）", () => {
+    // 2026-12-15 起 session_title 对子代理会话取 subagent.identity.label，
+    // 不再是 fork 继承的父会话短名（asone10）；label 是无模板前缀的任务名，
+    // prettySessionTitle 不该改写它。
+    for (const label of [
+      "Yunzai 设置页分卡改造",
+      "收到回执改造",
+      "magpie B 方案插件桥接",
+      "verify + build + lib 自检",
+      "同步 as-one 安装态",
+      "每日巡检签到",
+    ]) {
+      expect(prettySessionTitle(label)).toBe(label);
+    }
+    // 组头 + 分组键：按 label 独立成组、组头就是任务名，不落进「读不到标题」归并组。
+    const rows: RecentRequest[] = [
+      req({ seq: 1, session_id: "sid-a", session_title: "Yunzai 设置页分卡改造" }),
+      req({ seq: 2, session_id: "sid-b", session_title: "magpie B 方案插件桥接" }),
+      // 同一 fork 子代理的旧行为（继承父短名）不再出现；这里钉死 label 型标题不被归并。
+      req({ seq: 3, session_id: "sid-c", session_title: "asone10" }),
+    ];
+    expect(sessionGroupKey(rows[0])).toBe("s:sid-a");
+    expect(sessionGroupKey(rows[1])).toBe("s:sid-b");
+    const groups = groupRecentRequests(rows, "session");
+    const byId = new Map(groups.map((g) => [g.id, g]));
+    expect(byId.get("s:sid-a")!.label).toBe("Yunzai 设置页分卡改造");
+    expect(byId.get("s:sid-b")!.label).toBe("magpie B 方案插件桥接");
+    // 主会话短名仍然独立成组（不是「读不到标题」）。
+    expect(byId.get("s:sid-c")!.label).toBe("asone10");
+    expect(byId.get(UNTITLED_GROUP_ID)).toBeUndefined();
+  });
+
   it("超长截断到 32 码点带…；恰好 32 不截断", () => {
     const cjk40 = "一二三四五六七八九十".repeat(4);
     const out = prettySessionTitle(cjk40);
