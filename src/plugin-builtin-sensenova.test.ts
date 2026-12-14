@@ -11,7 +11,7 @@
  * 7. fetch 头里 content-type 不重复（防大小写并存合并 —— trae 插件踩过的坑）。
  */
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import type { BuiltinChannelSpec } from "@as-one/core/src/plugin-protocol/builtin-factory.js";
 
 /** 插件钩子形状（测试内局部类型，避免跨文件声明）。 */
@@ -174,5 +174,93 @@ describe("插件：sensenova", () => {
     const headers = new Headers(fetch.calls[0].init.headers as HeadersInit);
     expect(headers.get("content-type")).toBe("application/json");
     expect(Array.from(headers.keys()).filter((k) => k.toLowerCase() === "content-type")).toHaveLength(1);
+  });
+
+  // ── task-32（用户 2026-12-14 定案）：恢复连接器内部 429 重试 ────────────────
+  it("429 窗口型：同号同 body 内部重试，退避 5/10s，第 3 次成功", async () => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      const hostFetch = makeRecorder();
+      hostFetch.setRespond(() => {
+        calls += 1;
+        if (calls >= 3) {
+          return new Response(JSON.stringify({ choices: [] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ error: { message: "rpm exhausted", code: "8" } }), { status: 429 });
+      });
+      const plugin = await loadPlugin();
+      const hooks = (await plugin.server({} as never, { fetch: hostFetch })) as Record<string, unknown>;
+      const loader = (hooks.auth as PluginAuthHooks).loader as PluginAuthHooks["loader"];
+      const auth = await loader(async () => ({ type: "api", key: TEST_API_KEY }));
+      const body = JSON.stringify({ model: "deepseek-flash", messages: [] });
+      const promise = auth.fetch(`${TEST_BASE}/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body,
+      });
+      // 两次 429 → 两次等待（5s + 10s）；把假时钟推进让循环继续。
+      await vi.advanceTimersByTimeAsync(15_000);
+      const res = await promise;
+      expect(res.status).toBe(200);
+      expect(calls).toBe(3);
+      // 三次请求都发到同一个账号、同一份 body（连接器内部同号重试，不换号）。
+      expect(hostFetch.calls).toHaveLength(3);
+      for (const c of hostFetch.calls) {
+        expect(new Headers(c.init.headers as HeadersInit).get("authorization")).toBe(`Bearer ${TEST_API_KEY}`);
+        expect(c.init.body).toBe(body);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("429 总预算耗尽（signal abort）：交回最近一次真实 429 原文，不把裸 AbortError 外泄", async () => {
+    vi.useFakeTimers();
+    try {
+      const realBody = JSON.stringify({ error: { message: "rpm exhausted", code: "8" } });
+      const hostFetch = makeRecorder();
+      hostFetch.setRespond(() => new Response(realBody, { status: 429 }));
+      const plugin = await loadPlugin();
+      const hooks = (await plugin.server({} as never, { fetch: hostFetch })) as Record<string, unknown>;
+      const loader = (hooks.auth as PluginAuthHooks).loader as PluginAuthHooks["loader"];
+      const auth = await loader(async () => ({ type: "api", key: TEST_API_KEY }));
+      const ac = new AbortController();
+      const promise = auth.fetch(`${TEST_BASE}/chat/completions`, {
+        method: "POST",
+        body: "{}",
+        signal: ac.signal,
+      });
+      await vi.advanceTimersByTimeAsync(5_000); // 第一次 429 后进入 5s 等待
+      expect(hostFetch.calls.length).toBeGreaterThanOrEqual(1);
+      ac.abort(); // 网关请求超时时间到（real.wait_budget_s 剩余预算归零）
+      const res = await promise;
+      expect(res.status).toBe(429);
+      expect(await res.text()).toBe(realBody);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("额度耗尽型 429 / 401 不重试，一次就返回", async () => {
+    vi.useFakeTimers();
+    try {
+      for (const [status, body] of [
+        [429, JSON.stringify({ error: { message: "token plan entitlement exhausted", code: "8" } })],
+        [401, JSON.stringify({ error: { message: "bad key" } })],
+      ] as const) {
+        const hostFetch = makeRecorder();
+        hostFetch.setRespond(() => new Response(body, { status }));
+        const plugin = await loadPlugin();
+        const hooks = (await plugin.server({} as never, { fetch: hostFetch })) as Record<string, unknown>;
+        const loader = (hooks.auth as PluginAuthHooks).loader as PluginAuthHooks["loader"];
+        const auth = await loader(async () => ({ type: "api", key: TEST_API_KEY }));
+        const res = await auth.fetch(`${TEST_BASE}/chat/completions`, { method: "POST", body: "{}" });
+        expect(res.status).toBe(status); // 429 被桥识别为额度耗尽、401 直返，都不该重试卡住
+        expect(hostFetch.calls).toHaveLength(1);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

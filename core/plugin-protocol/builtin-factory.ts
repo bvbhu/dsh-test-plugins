@@ -51,6 +51,16 @@ export interface BuiltinChannelSpec {
     getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
     hostFetch: typeof fetch,
   ): Promise<Record<string, unknown>>;
+  /**
+   * 出站 fetch 的可选包装点（2026-12-14 task-32）：个别渠道需要「连接器内部重试」——
+   * 例如 sensenova 的 429 同号退避，总时长由外层 signal(请求超时时间)控制。
+   * 返回的 fetch 由工厂注入 URL/头，宿主 fetch 由第二参传入（测试替换位）。
+   * 不提供时逐字保持原行为（其它五家插件完全不受影响）。
+   */
+  fetchOf?(
+    baseFetch: typeof fetch,
+    getContext: () => { baseURL: string; access: string; extra: Record<string, unknown> },
+  ): typeof fetch;
 }
 
 /** npm 包名按线族取（`familyOfNpm` 的反向映射）。 */
@@ -196,19 +206,23 @@ export function makeBuiltinPlugin(spec: BuiltinChannelSpec): {
               ...spec.headersOf(access, extra),
               "Content-Type": "application/json",
             });
-            const fetchFn = async (
+            const baseFetch: typeof fetch = async (
               _input: string | URL | Request,
               init?: RequestInit,
             ): Promise<Response> => {
               const url = `${baseURL.replace(/\/+$/, "")}${path}`;
-              const response = await hostFetch(url, {
+              return hostFetch(url, {
                 method: "POST",
                 headers,
                 body: typeof init?.body === "string" ? init.body : "{}",
                 ...(init?.signal ? { signal: init.signal } : {}),
               });
-              return response;
             };
+            // task-32（2026-12-14）：sensenova 需要连接器内部 429 重试；其它渠道
+            // 不提供 fetchOf → 直接用 baseFetch，行为逐字不变。
+            const fetchFn = spec.fetchOf
+              ? spec.fetchOf(baseFetch, () => ({ baseURL, access, extra }))
+              : baseFetch;
             return { baseURL, fetch: fetchFn as typeof fetch };
           },
 

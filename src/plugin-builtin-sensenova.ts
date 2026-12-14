@@ -23,9 +23,63 @@ import {
   parse_pool_usage,
   display_window_of,
   jwt_expiry_epoch_s,
+  classify_rate_limit,
+  ATTR_ENTITLEMENT,
+  ATTR_RPM,
+  ATTR_SHARED,
 } from "@as-one/core/src/connectors/sensenova-usage.js";
+import {
+  COOLDOWN_ON_HOLD,
+  MAX_HOLD_DELAY_S,
+  WINDOW_RETRY_BACKOFF_S,
+} from "@as-one/core/src/connectors/sensenova-pool.js";
 
 export const PLUGIN_ID = "sensenova";
+
+/**
+ * 429 同号退避表(用户 2026-11-28 m15681 定案，2026-12-14 补回)：
+ * 窗口型(tpm/rpm 码)走 5s→10s，末位停在 10s；瞬时型(归因未知)5s。
+ * 单次等待硬顶 10s，与重构前 `sensenova.ts` 的 `WINDOW_RETRY_BACKOFF_S` /
+ * `MAX_HOLD_DELAY_S` / `COOLDOWN_ON_HOLD` 逐字同值。
+ */
+const RETRY_BACKOFF_S = WINDOW_RETRY_BACKOFF_S;
+const TRANSIENT_BACKOFF_S = COOLDOWN_ON_HOLD;
+const MAX_BACKOFF_S = MAX_HOLD_DELAY_S;
+
+/**
+ * 这条响应是否值得在连接器内部重试(2026-12-14 用户定案：
+ * 「sensenova 的请求策略是内部一直重试，总时间是请求超时时间」)。
+ * - 仅 429；401/403/普通 400 是凭据/请求问题，重试无意义；
+ * - 额度耗尽(ATTR_ENTITLEMENT)除外——它要立刻交回，让网关换另一个套餐的账号。
+ */
+function isRetryableRateLimit(status: number, bodyText: string): boolean {
+  return status === 429 && classify_rate_limit(bodyText) !== ATTR_ENTITLEMENT;
+}
+
+/** 等待秒数：窗口型按 [5,10] 递增(末位停 10s)，瞬时型 5s；都硬顶 10s。 */
+function backoffSeconds(bodyText: string, windowedRounds: number): number {
+  const attr = classify_rate_limit(bodyText);
+  const windowed = attr === ATTR_RPM || attr === ATTR_SHARED;
+  const step = windowed
+    ? RETRY_BACKOFF_S[Math.min(windowedRounds, RETRY_BACKOFF_S.length - 1)]!
+    : TRANSIENT_BACKOFF_S;
+  return Math.min(step, MAX_BACKOFF_S);
+}
+
+/** 可被 abort 打断的等待——总预算(clientSignal/网关 timer)一到立刻放行重试循环。 */
+function waitAbortable(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  if (!signal) return new Promise((resolve) => setTimeout(resolve, ms));
+  return new Promise((resolve) => {
+    const timer = setTimeout(done, ms);
+    function done(): void {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    }
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
 
 /**
  * 面板「额度」（2026-12-14 补，task-28）：控制台 pool-usage → 窗口。
@@ -135,6 +189,57 @@ const spec: BuiltinChannelSpec = {
   }),
   /** 面板额度：控制台 pool-usage（要 JWT，不是推理用的 api_key）。 */
   usageOf,
+  /**
+   * 2026-12-14 用户定案（task-32）：恢复重构前的「连接器内部一直重试」。
+   *
+   * 为什么放在插件 fetch 里：c1cc2a1 删掉网关的原生 `runSensenova` 分支后，
+   * sensenova 已以 `protocol=plugin` 跑在这一层；这里就是它真正的连接器边界。
+   * 语义与旧 `runWithAccount` 完全一致：同账号/同请求体/同模型，429 按
+   * [5,10]s 退避反复重试，唯一终止条件是外层 signal（网关用 `real.wait_budget_s`
+   * 的剩余预算驱动）；预算耗尽时把最近一次真实 429 原样交回，让网关按错误分类
+   * 收尾——不伪造 timeout。非 429 / 额度耗尽不重试（凭据/请求问题等也没用）。
+   */
+  fetchOf: (baseFetch) => {
+    return async (_input, init) => {
+      const signal = init?.signal ?? undefined;
+      let windowedRounds = 0;
+      /** 最近一次真实 429 的原文（预算耗尽时原样交回，用户 2026-11-18 定案）。 */
+      let lastRateLimitBody: string | null = null;
+      for (;;) {
+        // 总预算由外层 signal 唯一控制（网关 armConnectTimeout = 请求超时时间）。
+        // abort 时把最近一次真实 429 交回；baseFetch 的 abort 异常也在这里收敛，
+        // 不把裸 AbortError 暴露给网关（与重构前 runWithAccount 同口径）。
+        if (signal?.aborted && lastRateLimitBody !== null) {
+          return new Response(lastRateLimitBody, {
+            status: 429,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        try {
+          const response = await baseFetch(_input, init);
+          if (response.ok) return response;
+          if (response.status !== 429) return response;
+          const bodyText = await response.clone().text().catch(() => "");
+          lastRateLimitBody = bodyText;
+          if (!isRetryableRateLimit(response.status, bodyText)) return response;
+          const attr = classify_rate_limit(bodyText);
+          if (attr === ATTR_RPM || attr === ATTR_SHARED) windowedRounds += 1;
+          const delay = backoffSeconds(bodyText, Math.max(0, windowedRounds - 1));
+          await waitAbortable(delay * 1000, signal);
+        } catch (err) {
+          if (signal?.aborted) {
+            // 预算耗尽：交回最近一次真实 429 原文（没有才编一条 rate_limit），
+            // 让网关看到上游真实错误，而不是裸 AbortError / 泛泛 timeout。
+            return new Response(lastRateLimitBody ?? JSON.stringify({ error: { message: "sensenova 请求总超时预算耗尽" } }), {
+              status: 429,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          throw err;
+        }
+      }
+    };
+  },
 };
 
 const plugin = makeBuiltinPlugin(spec);
