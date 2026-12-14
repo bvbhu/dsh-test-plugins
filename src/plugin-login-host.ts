@@ -109,6 +109,14 @@ const AUTHORIZE_TIMEOUT_MS = 120_000;
 //  一次 code）。面板把 URL 交给用户后（pluginLogin 立即返回），600s 给慢网络
 //  与二次登录留余量。
 const CALLBACK_TIMEOUT_MS = 600_000;
+/**
+ * WorkBuddy 扫码登录的 callback 要**自己轮询上游直到用户扫完**,600s 的默认超时只是
+ * 勉强够;留到 660s(上游 state 600s + 1 分钟余量),让「超时」这句话由登录模块自己
+ * 给,而不是宿主先砍断、用户只看到一句无来源的 callback 超时。
+ *
+ * 2026-12-14 用户定案附注:这条路的凭据不碰桌面端认证文件,所以可以放心等足。
+ */
+const WORKBUDDY_QR_CALLBACK_TIMEOUT_MS = 660_000;
 const MODELS_TIMEOUT_MS = 30_000;
 const AUTH_METHODS_TIMEOUT_MS = 10_000;
 /** 额度查询（L2）：打上游，比读本地元数据慢，给 30s。 */
@@ -667,7 +675,12 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
         }
         const callbackFn = record.callbackFn;
         const controller = record.controller;
-        const timeoutMs = t.callbackMs;
+        // WorkBuddy 扫码是「authorize 只给授权页、callback 内部轮询」—— 与 magpie
+        // 常见的「callback 等一次回调」不同,需要按会话自己的生死线给足时间。
+        const timeoutMs =
+          session.providerId === "workbuddy"
+            ? Math.max(t.callbackMs, WORKBUDDY_QR_CALLBACK_TIMEOUT_MS)
+            : t.callbackMs;
         // fire-and-forget：错误只写会话，绝不向上抛（没人接）。
         void (async () => {
           try {
@@ -722,11 +735,15 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
 
       const bun = deps.bunHostOf?.(session.providerId);
       if (bun) {
+        const callbackTimeoutMs =
+          session.providerId === "workbuddy"
+            ? Math.max(t.callbackMs, WORKBUDDY_QR_CALLBACK_TIMEOUT_MS)
+            : t.callbackMs;
         const outcome = await callPlugin(
           "callback",
           (signal) => bun.callback(session.methodIndex, code, signal),
           record.controller.signal,
-          t.callbackMs,
+          callbackTimeoutMs,
         );
         if (!outcome.ok) {
           applyCallbackResult(session, { type: "failed", error: outcome.error });

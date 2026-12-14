@@ -496,7 +496,13 @@ export default function ChannelPage({ provider }: ChannelPageProps): React.JSX.E
       {/* 插件渠道:账号靠插件的登录流程接入(2026-12-13 L1)。
           ⚠️ 这一段**只对插件渠道渲染** —— 原生渠道的账号一律由 Agent 写库,
           面板只读展示(2026-11-08 用户定案),不该在这里给原生渠道开登录入口。 */}
-      {isPlugin ? (
+      {/*
+       * WorkBuddy 不是一个「纯插件渠道」:它还保留原生渠道行/签到/额度展示,
+       * 所以上面的 isPlugin 不能整体改成 true。但 2026-12-14 用户定案给它加了
+       * 扫码登录(插件独立持会话,不被桌面端换号/退出吊销),这里单独把登录入口露出来 ——
+       * 桌面端 at-rest 发现/采纳依旧并存,只是多一条不会被吊销的路。
+       */}
+      {isPlugin || provider === "workbuddy" ? (
         <PluginAccountAccess providerId={provider} onChanged={() => void load()} />
       ) : null}
 

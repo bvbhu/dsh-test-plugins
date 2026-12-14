@@ -25,8 +25,22 @@ import {
 } from "@as-one/core/src/connectors/checkin.js";
 import { probe_workbuddy_quota } from "@as-one/core/src/collector/quota.js";
 import { resetsAtOf } from "@as-one/core/src/plugin-protocol/builtin-factory.js";
+import {
+  cancelWorkbuddyLogin,
+  pollWorkbuddyLogin,
+  startWorkbuddyLogin,
+  WORKBUDDY_LOGIN_TIMEOUT_MS,
+} from "@as-one/core/src/connectors/workbuddy-login.js";
 
 const PLUGIN_ID = "workbuddy";
+
+/**
+ * 扫码登录的轮询间隔(2026-12-14)。
+ *
+ * 3 秒:上游 pending 应答是轻量 JSON(实测 `{"code":11217,"msg":"login ing..."}`),
+ * 但登录本身是**分钟级**动作;1 秒一轮对用户没有实际收益,只会白白多打上游。
+ */
+const WORKBUDDY_LOGIN_POLL_INTERVAL_MS = 3000;
 
 /** 插件钩子形状（builtin-factory 未导出该类型，这里按契约局部声明）。 */
 type BuiltinPlugin = {
@@ -96,6 +110,89 @@ const plugin: BuiltinPlugin = {
       },
 
       auth: {
+        /**
+         * 扫码登录(2026-12-14 用户定案)。
+         *
+         * 为什么需要:桌面端换号或退出登录会**吊销已导入的会话**(从桌面 App 复制进
+         * as-one 的 token 与桌面端那个账号的服务端会话绑定),所以「从桌面端发现/采纳」
+         * 那条路随时会坏。这里让 as-one **自己登录一次**,独立持有一份会话 —— 它与桌面端
+         * 当前登录哪个账号无关,桌面端之后怎么换号都不影响。
+         *
+         * 流程(实测):`POST {base}/v2/plugin/auth/state` 拿 state 与授权页 →
+         * 用户在浏览器点确认 → 轮询 `GET {base}/v2/plugin/auth/token?state=` →
+         * 拿到 access/refresh → `GET {base}/v2/plugin/account` 取身份。
+         *
+         * `keyless: true`:不提供 key 输入框 —— 这条路的凭据由 OAuth 换回来,
+         * 问用户要 key 只会让他去桌面端抓包,那正是本任务要消灭的步骤。
+         */
+        methods: [
+          {
+            type: "oauth" as const,
+            label: "扫码 / 网页登录",
+            keyless: true,
+            /**
+             * oauth + auto:authorize 只负责「要 state 并给出授权页」,真正的轮询交给
+             * callback 闭包(宿主在后台调它,等用户完成授权;无需用户粘 code)。
+             */
+            async authorize(): Promise<Record<string, unknown>> {
+              const started = await startWorkbuddyLogin("cn");
+              if ("error" in started) {
+                return { type: "failed", error: started.error };
+              }
+              return {
+                url: started.authUrl,
+                instructions:
+                  "在打开的页面里确认登录(未登录就扫码或输入账号)。完成后窗口会自动关掉,回到这里即可看到账号。",
+                method: "auto" as const,
+                // 浏览器由面板打开(opened:false),不在这里抢用户的窗口管理权。
+                opened: false,
+                callback: async (): Promise<Record<string, unknown>> => {
+                  // 轮询到终态或超时:宿主给的 callbackMs(600s)与会话生死线同量级,
+                  // 这里自己再兜一层,免得宿主超时先到、错误文案说不清到底怎么了。
+                  const deadline = Date.now() + WORKBUDDY_LOGIN_TIMEOUT_MS;
+                  for (;;) {
+                    if (Date.now() > deadline) {
+                      cancelWorkbuddyLogin(started.loginId);
+                      return { type: "failed", error: "登录超时了,请重新发起" };
+                    }
+                    const polled = await pollWorkbuddyLogin(started.loginId, "cn");
+                    if (polled.done === true) {
+                      if ("account" in polled) {
+                        return {
+                          type: "success",
+                          access: polled.account.accessToken,
+                          refresh: polled.account.refreshToken,
+                          // 宿主按秒落库(normalizeExpiresSeconds),0 = 上游没给就让它自己算。
+                          expires:
+                            polled.account.expiresAtMs > 0
+                              ? Math.floor(polled.account.expiresAtMs / 1000)
+                              : undefined,
+                          uid: polled.account.uid,
+                          metadata: {
+                            source: "workbuddy-qr-login",
+                            region: "cn",
+                            domain: polled.account.domain,
+                            ...(polled.account.nickname ? { nickname: polled.account.nickname } : {}),
+                            ...(polled.account.uin ? { uin: polled.account.uin } : {}),
+                            ...(polled.account.enterpriseId
+                              ? { enterprise_id: polled.account.enterpriseId }
+                              : {}),
+                            ...(polled.account.refreshExpiresAtMs
+                              ? { refresh_expires_at_ms: polled.account.refreshExpiresAtMs }
+                              : {}),
+                          },
+                        };
+                      }
+                      return { type: "failed", error: polled.error };
+                    }
+                    await new Promise((resolve) => setTimeout(resolve, WORKBUDDY_LOGIN_POLL_INTERVAL_MS));
+                  }
+                },
+              };
+            },
+          },
+        ],
+
         async loader(
           getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
         ): Promise<{ baseURL: string; fetch: typeof fetch }> {
