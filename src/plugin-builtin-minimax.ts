@@ -16,9 +16,58 @@
 
 import { makeBuiltinPlugin } from "@as-one/core/src/plugin-protocol/builtin-factory.js";
 import type { BuiltinChannelSpec } from "@as-one/core/src/plugin-protocol/builtin-factory.js";
+import { probe_minimax_quota } from "@as-one/core/src/collector/quota.js";
 
 const MINIMAX_BASE_CN = "https://agent.minimaxi.com";
 const MINIMAX_BASE_GLOBAL = "https://agent.minimax.io";
+
+/**
+ * 面板「额度」：minimax 计费接口 → 窗口。
+ *
+ * ⚠️ 凭据构造必须走 `probe_minimax_quota`（内部 `minimaxAccountOf`）：
+ * kind=oauth 的行没有 bearer 字段，手搓字段会走 web JWT 路径直接 401
+ * （2026-11-07 修，core/collector/quota.ts:629-633 有完整依据）。
+ *
+ * ⚠️ 首版不接 `onAuthExpired`：插件 usage 钩子拿不到凭据库写回位，
+ * token 约 12 小时过期 —— 401 时如实报错，由用户重新登录。
+ */
+async function usageOf(
+  getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
+  hostFetch: typeof fetch,
+): Promise<Record<string, unknown>> {
+  const snapshot = await getAuth();
+  const username = typeof snapshot["username"] === "string" ? snapshot["username"] : "";
+  const token = typeof snapshot["secret"] === "string" ? snapshot["secret"] : "";
+  const raw = (snapshot["raw"] && typeof snapshot["raw"] === "object"
+    ? snapshot["raw"]
+    : {}) as Record<string, unknown>;
+  const region = typeof raw["region"] === "string" ? raw["region"] : "cn";
+  const result = await probe_minimax_quota(
+    {
+      credentialKey: `minimax/${username}`,
+      provider: "minimax",
+      username,
+      token,
+      region,
+      // uuid / device_id 都在 raw 里（probe 内部 minimaxAccountOf 要用它们签名）。
+      extras: raw,
+    },
+    { fetchFn: hostFetch },
+  );
+  return {
+    windows: [
+      {
+        name: "额度",
+        // minimax 没有「总额」概念（充值/活动发放），limit 恒 null ——
+        // used 百分比算不出来，只摆余额（probe 已按同口径给 limit:null）。
+        used: null,
+        amount: result.remaining ?? undefined,
+        limit: result.limit ?? undefined,
+      },
+    ],
+    signIn: "kept",
+  };
+}
 
 /** minimax spec —— provider id = `minimax`（provider 行 id）。 */
 const spec: BuiltinChannelSpec = {
@@ -40,6 +89,8 @@ const spec: BuiltinChannelSpec = {
   },
   /** minimax 的 LLM 端点路径不是标准 `/v1/messages`，而是 `/mavis/api/v1/llm/v1/messages`。 */
   endpointPath: "/mavis/api/v1/llm/v1/messages",
+  /** 面板额度：复用 core 的 minimax 计费探针（签名凭据由 probe 内部构造）。 */
+  usageOf,
 };
 
 export default makeBuiltinPlugin(spec);

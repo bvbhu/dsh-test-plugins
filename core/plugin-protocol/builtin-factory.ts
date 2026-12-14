@@ -41,10 +41,16 @@ export interface BuiltinChannelSpec {
    * 不给则用 `pathOfFamily(family)` 的标准后缀。
    */
   endpointPath?: string;
-  /** 面板额度探针（复用现有 core/connectors 实现）。 */
-  usageOf?(getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>): Promise<Record<string, unknown>>;
-  /** 面板签到探针。 */
-  checkinOf?(getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>): Promise<Record<string, unknown>>;
+  /** 面板额度探针（复用现有 core/collector 实现）。第二参 = 宿主 fetch（测试注入位）。 */
+  usageOf?(
+    getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
+    hostFetch: typeof fetch,
+  ): Promise<Record<string, unknown>>;
+  /** 面板签到探针（同 usageOf 的第二参口径）。 */
+  checkinOf?(
+    getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
+    hostFetch: typeof fetch,
+  ): Promise<Record<string, unknown>>;
 }
 
 /** npm 包名按线族取（`familyOfNpm` 的反向映射）。 */
@@ -188,7 +194,7 @@ export function makeBuiltinPlugin(spec: BuiltinChannelSpec): {
                 async usage(
                   getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
                 ): Promise<Record<string, unknown>> {
-                  return spec.usageOf!(getAuth);
+                  return spec.usageOf!(getAuth, hostFetch);
                 },
               }
             : {}),
@@ -199,7 +205,7 @@ export function makeBuiltinPlugin(spec: BuiltinChannelSpec): {
                 async checkin(
                   getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
                 ): Promise<Record<string, unknown>> {
-                  return spec.checkinOf!(getAuth);
+                  return spec.checkinOf!(getAuth, hostFetch);
                 },
               }
             : {}),
