@@ -735,7 +735,13 @@ describe("图片附件解析 + tool 消息多模态", () => {
         },
       ],
       attachmentService() as never,
-      () => ({ width: 160, height: 120, maxBytes: PNG_BYTES.byteLength }),
+      () => ({
+        width: 160,
+        height: 120,
+        maxImageBytes: PNG_BYTES.byteLength,
+        imageTargetBytes: PNG_BYTES.byteLength,
+        maxBytes: PNG_BYTES.byteLength,
+      }),
     );
     const chat = toChatMessages({ provider: AS_ONE_PROVIDER, model: "m", messages } as DshGenerateOptions);
     expect(chat[0]?.role).toBe("tool");
@@ -753,7 +759,13 @@ describe("图片附件解析 + tool 消息多模态", () => {
         { role: "user", content: [imageBlock() as never] },
       ],
       service as never,
-      () => ({ width: 160, height: 120, maxBytes: PNG_BYTES.byteLength }),
+      () => ({
+        width: 160,
+        height: 120,
+        maxImageBytes: PNG_BYTES.byteLength,
+        imageTargetBytes: PNG_BYTES.byteLength,
+        maxBytes: PNG_BYTES.byteLength,
+      }),
     );
     expect(service.readImageRequest).toHaveBeenCalledTimes(1);
     const chat = toChatMessages({ provider: AS_ONE_PROVIDER, model: "m", messages } as DshGenerateOptions);
@@ -774,12 +786,12 @@ describe("图片附件解析 + tool 消息多模态", () => {
     const noService = await resolveImagesInMessages(
       [{ role: "tool", toolCallId: "c", content: [text("信封"), imageBlock() as never] }],
       undefined,
-      () => ({ width: 1, height: 1, maxBytes: 1 }),
+      () => ({ width: 1, height: 1, maxImageBytes: 1, imageTargetBytes: 1, maxBytes: 1 }),
     );
     const failed = await resolveImagesInMessages(
       [{ role: "tool", toolCallId: "c", content: [text("信封"), imageBlock() as never] }],
       attachmentService({ fail: true }) as never,
-      () => ({ width: 1, height: 1, maxBytes: 1 }),
+      () => ({ width: 1, height: 1, maxImageBytes: 1, imageTargetBytes: 1, maxBytes: 1 }),
     );
     for (const messages of [noService, failed]) {
       const chat = toChatMessages({ provider: AS_ONE_PROVIDER, model: "m", messages } as DshGenerateOptions);
@@ -802,7 +814,7 @@ describe("图片附件解析 + tool 消息多模态", () => {
     const messages = await resolveImagesInMessages(
       [{ role: "user", content: [inline as never] }],
       service as never,
-      () => ({ width: 1, height: 1, maxBytes: 1 }),
+      () => ({ width: 1, height: 1, maxImageBytes: 1, imageTargetBytes: 1, maxBytes: 1 }),
     );
     const chat = toChatMessages({ provider: AS_ONE_PROVIDER, model: "m", messages } as DshGenerateOptions);
     const content = chat[0]?.content as unknown as Array<Record<string, unknown>>;
@@ -1098,8 +1110,23 @@ describe("AsOneLlmAdapter", () => {
     expect(adapter.imageRequestTarget("as-one", "auto", { width: 800, height: 600, bytes: 12345 })).toEqual({
       width: 800,
       height: 600,
+      maxImageBytes: 12345,
+      imageTargetBytes: 12345,
       maxBytes: 12345,
     });
+  });
+
+  it("imageRequestTarget 必须填 DSH 0.3.0-rc.2 的 maxImageBytes/imageTargetBytes(用户 2026-12-14 报「图片读不了」的回归钉)", () => {
+    // 宿主 `attachments.readImageRequest(ref, target)` 内部读的是这两个字段；
+    // 缺任一个都是 undefined ⇒ 宿主派生图片时抛错 ⇒ 图片块被换成占位文本
+    // 「附件未能读取」(用户报的「图片读不了」)。
+    // 宿主基类默认实现就是同时填这两个,这里钉死 as-one 也不能少。
+    const adapter = new AsOneLlmAdapter(fakeRuntime([]));
+    const target = adapter.imageRequestTarget("as-one", "auto", { width: 800, height: 600, bytes: 12345 });
+    expect(target.maxImageBytes).toBe(12345);
+    expect(target.imageTargetBytes).toBe(12345);
+    // 旧宿主字段仍保留(0.2.x / 0.3.0-rc.1 读它)。
+    expect(target.maxBytes).toBe(12345);
   });
 
   it("宿主会主动调的 adapter 方法表一个都不能缺(基类默认实现不继承)", () => {

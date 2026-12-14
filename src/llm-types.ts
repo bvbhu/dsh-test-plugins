@@ -150,10 +150,25 @@ export interface DshRequestImage {
 /**
  * 适配器发给模型的图片尺寸/字节目标(`imageRequestTarget` 的返回形状)。
  * `maxBytes` 是**本次序列化**的上限,不是原图字节数。
+ *
+ * ⚠️ 2026-12-14 修 DSH 0.3.0-rc.2 兼容:宿主把 target 交给
+ * `attachments.readImageRequest(ref, target)`,其内部读的是
+ * **`target.maxImageBytes` 与 `target.imageTargetBytes`**(宿主基类默认实现
+ * `imageRequestTarget` 就是这么填的)。旧版 as-one 只填 `maxBytes`,宿主拿到
+ * 两个字段都是 `undefined` ⇒ 派生图片时抛错 ⇒ 图片块被换成占位文本
+ * 「附件未能读取」——用户看到的「图片读不了」正是这个(2026-12-14 用户报)。
+ *
+ * 所以这里**双写**:新字段(`maxImageBytes`/`imageTargetBytes`)是宿主真正读的,
+ * `maxBytes` 保留给仍在读旧字段的宿主(0.2.x/0.3.0-rc.1)。
  */
 export interface DshImageTarget {
   width: number;
   height: number;
+  /** DSH 0.3.0-rc.2+ 的硬字节上限(宿主 `readImageRequest` 读它)。 */
+  maxImageBytes: number;
+  /** DSH 0.3.0-rc.2+ 的派生目标字节数(宿主 `readImageRequest` 读它)。 */
+  imageTargetBytes: number;
+  /** 旧宿主字段(0.2.x / 0.3.0-rc.1),保留兼容。 */
   maxBytes: number;
 }
 
