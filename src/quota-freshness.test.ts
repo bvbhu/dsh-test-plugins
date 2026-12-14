@@ -49,14 +49,40 @@ describe("evaluateQuotaFreshness", () => {
     expect(r.reason).toContain("8.0");
   });
 
-  it("最新一条是 error 态 → 无效（不能拿失败当数据）", () => {
+  it("新写入的 error 行不否决别的渠道（该渠道本来就不报到期时间）", () => {
+    // 2026-12-15 修「会话空转」后的口径：失败探针最慢、总是最后写完，
+    // 旧实现拿它当「全表最新一条」→ 整张表永远判无效 → 每个请求先刷一轮
+    // 11 渠道（60~900s）→ 模型请求发不出去。判据只看带到期时间的行。
     const r = evaluateQuotaFreshness({
       snapshots: [ok(NOW - 2 * HOUR), failed(NOW - 1000)],
       now: NOW,
       maxAgeMs: MAX_AGE,
     });
+    expect(r.fresh).toBe(true);
+    expect(r.withExpiry).toBe(1);
+    expect(r.total).toBe(2);
+  });
+
+  it("带到期时间的最新快照是 error 态 → 无效（不能拿失败当数据）", () => {
+    const broken = { expires_at: 1_900_000_000, fetched_at: NOW - 1000, error: "上游 502" };
+    const r = evaluateQuotaFreshness({
+      snapshots: [ok(NOW - 2 * HOUR), broken],
+      now: NOW,
+      maxAgeMs: MAX_AGE,
+    });
     expect(r.fresh).toBe(false);
-    expect(r.reason).toContain("全部失败");
+    expect(r.reason).toContain("error 态");
+  });
+
+  it("上游全挂（只有 error 行、一条到期时间都没有）→ 无效", () => {
+    const r = evaluateQuotaFreshness({
+      snapshots: [failed(NOW - 1000), failed(NOW - 2_000)],
+      now: NOW,
+      maxAgeMs: MAX_AGE,
+    });
+    expect(r.fresh).toBe(false);
+    expect(r.withExpiry).toBe(0);
+    expect(r.reason).toContain("带到期时间的快照");
   });
 
   it("旧的 error + 新的成功 → 有效（看最新那条）", () => {

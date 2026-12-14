@@ -100,4 +100,70 @@ describe("createWarmupGate", () => {
     const out = await gate.wait();
     expect(out.elapsedMs).toBe(250);
   });
+
+  // ── 2026-12-15「会话空转」三道护栏（单飞 / 到点放行 / 失败退避）──
+
+  it("单飞：已有一轮在跑时，后到的 wait 并入而不开第二轮", async () => {
+    let release!: () => void;
+    let calls = 0;
+    const refresh = (): Promise<void> => {
+      calls += 1;
+      return new Promise<void>((r) => (release = r));
+    };
+    const gate = createWarmupGate({ refresh, needsRefresh: () => true, logger: quiet });
+    const first = gate.wait();
+    const second = gate.wait();
+    await new Promise((r) => setTimeout(r, 5));
+    expect(calls).toBe(1);
+    release();
+    const [a, b] = await Promise.all([first, second]);
+    expect(a).toBe(b);
+    expect(calls).toBe(1);
+  });
+
+  it("failOpenMs 到点放行，不 throw；刷新留后台跑完", async () => {
+    let release!: () => void;
+    const refresh = vi.fn((): Promise<void> => new Promise<void>((r) => (release = r)));
+    const gate = createWarmupGate({ refresh, logger: quiet, failOpenMs: 10 });
+    const out = await gate.wait();
+    expect(out.ok).toBe(false);
+    expect(out.timedOut).toBe(true);
+    expect(out.error).toContain("放行");
+    // 放行 ≠ 结束：后台那一轮还在跑，门本身仍是未 settled。
+    expect(gate.settled()).toBe(false);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    release();
+    await new Promise((r) => setTimeout(r, 5));
+    expect(gate.settled()).toBe(true);
+    expect(gate.outcome()?.ok).toBe(true);
+  });
+
+  it("连续失败按指数退避（60s → 120s），不给上游自加压", async () => {
+    let t = 1_000_000;
+    const refresh = vi.fn(async (): Promise<void> => {
+      throw new Error("刷新不完整");
+    });
+    const gate = createWarmupGate({
+      refresh,
+      needsRefresh: () => true,
+      logger: quiet,
+      now: () => t,
+      retryAfterMs: 60_000,
+    });
+    await gate.wait(); // 首次：刷一轮（失败）
+    expect(refresh).toHaveBeenCalledTimes(1);
+    t += 30_000;
+    await gate.wait(); // 退避内
+    expect(refresh).toHaveBeenCalledTimes(1);
+    t += 31_000;
+    await gate.wait(); // 累计 61s ≥ 60s → 第二轮
+    expect(refresh).toHaveBeenCalledTimes(2);
+    t += 61_000;
+    const skipped = await gate.wait(); // 两连败 → 退避翻到 120s
+    expect(refresh).toHaveBeenCalledTimes(2);
+    expect(skipped.reason).toBe("throttled");
+    t += 61_000;
+    await gate.wait(); // 累计 122s ≥ 120s → 第三轮
+    expect(refresh).toHaveBeenCalledTimes(3);
+  });
 });

@@ -39,7 +39,28 @@
  *   **抛错并挡住请求**，绝不静默放行；后台 refresh 继续跑完、写快照、失效调度器；
  * - 刷新真正抛错 → 放行但记明确的降级日志（没有后台刷新在写快照，不会半份数据）；
  * - 硬超时只产出诊断，wait() 仍等 refresh 真正结束，之后按真实结果返回/失败。
+ *
+ * ## 2026-12-15 三次修复：单飞 + 到点放行 + 失败退避
+ *
+ * 用户报「会话空转、没有任何反应」（session-39577dac 等 3 条，主会话与子代理同形态）。
+ * 实测：`warmup-diag.log` 连续数小时每条 `ok=false`（3~4 个渠道读不到到期数据），
+ * 每轮 60~900s；旧实现① 允许每个请求各开一轮刷新（探针互挤，越刷越慢）、② 无上限等
+ * refresh 真正结束。于是模型请求根本发不出去，界面零输出。三道修：
+ *
+ * - **单飞**：有一轮在跑就并入，绝不开第二轮；
+ * - **`failOpenMs`**：到点放行（刷新留后台），预热只是排序优化、不是可用性前提；
+ * - **失败退避**：连续失败的轮次按 60s→5min 指数退避，别把一次上游故障放大成自加压。
+ *
+ * ⚠️ 未配 `failOpenMs` 时口径仍是 2026-11-16 那套（等到真正 settle，超时挡住不放行），
+ * 单测钉的是两套口径各自的边界。
  */
+/**
+ * 连续失败时的退避上限：60s → 120s → 240s → 5min 封顶。
+ *
+ * 为什么不无限增长：上游恢复后要能在一轮内自愈，等 30 分钟才重试等于白等。
+ */
+const FAILURE_BACKOFF_MAX_MS = 5 * 60_000;
+
 export interface WarmupGateOptions {
   /** 执行一次全渠道强制刷新（由装配层注入面板 `syncAllQuota(true)`）。 */
   refresh: () => Promise<unknown>;
@@ -52,6 +73,20 @@ export interface WarmupGateOptions {
    * refresh 真正结束，再按真实结果返回/失败。网关装配层不传此参数。
    */
   timeoutMs?: number;
+  /**
+   * 到点**放行**的上限（毫秒）。缺省 = 不设上限。
+   *
+   * ⚠️ 与 `timeoutMs` 语义**相反**，别混用：
+   * - `timeoutMs`：超时只产诊断，`wait()` **仍等** refresh 真正结束（挡住请求，2026-11-16 定案）；
+   * - `failOpenMs`（本项，2026-12-15 新增）：到点直接 resolve 放行，refresh 在后台继续跑。
+   *
+   * 为什么需要：实测一轮全渠道刷新在「3~4 个渠道读不到到期数据」时要 60s~900s
+   * （失败探针各自等超时），期间**每个请求**都卡在 `await wait()`、模型请求根本
+   * 发不出去 —— 用户看到的是「会话空转、没有任何反应」（2026-12-15 报
+   * session-39577dac 等 3 条会话，主会话与子代理同形态）。预热的产出只是
+   * due-first 排序更优，**不是可用性前提**，不能拿它冻死整个调度。
+   */
+  failOpenMs?: number;
   /** 注入时钟（测试用）。 */
   now?: () => number;
   /**
@@ -110,6 +145,10 @@ interface Run {
   settledPromise: Promise<void>;
   settled: boolean;
   latest: WarmupOutcome | null;
+  /** 这一轮为什么刷（放行时也要如实带上，别丢原因）。 */
+  reason: WarmupOutcome["reason"];
+  /** 这一轮发起时刻（`failOpenMs` 到点时的耗时按它算）。 */
+  t0: number;
 }
 
 /**
@@ -147,6 +186,8 @@ export function createWarmupGate(opts: WarmupGateOptions): WarmupGate {
       settledPromise,
       settled: false,
       latest: null,
+      reason,
+      t0,
     };
 
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -239,30 +280,96 @@ export function createWarmupGate(opts: WarmupGateOptions): WarmupGate {
     return run;
   };
 
-  return {
-    async wait(): Promise<WarmupOutcome> {
-      // ── 第一次：无条件刷（启动后先更新再调度）──
-      if (current === null) current = start("startup");
-      const active = current;
-      const outcome = await active.outcomePromise;
-      // ⚠️ 关键：即使 outcomePromise 因超时先返回，也要等 refresh 真正结束才放行。
-      // 否则 chain() 一定用旧快照（这正是 22:11:06 走 trae 的原因）。
-      await active.settledPromise;
-      const finalOutcome = active.latest ?? outcome;
+  /** 连续失败轮数（退避用；成功一轮即清零）。 */
+  let consecutiveFailures = 0;
+
+  /**
+   * 两轮之间的最小间隔：**失败越多、退避越久**（60s → 120s → 240s → 封顶 5min）。
+   *
+   * 为什么必须退避：上游真的读不到到期数据时，`needsRefresh` 会一直是 true，
+   * 旧实现「每 60s 重刷 11 个渠道、每轮 60~900s」等于自加压 —— 实测 `~/.as-one/
+   * warmup-diag.log` 连续数小时每条都是 `ok=false`，且每轮失败都在写 error 快照
+   * （正是 2026-12-15 会话空转的燃料）。失败越久越该少打上游，恢复时一轮就自愈。
+   */
+  const backoffMs = (): number => {
+    if (consecutiveFailures <= 0) return retryAfterMs;
+    const grown = retryAfterMs * 2 ** Math.min(consecutiveFailures - 1, 4);
+    return Math.min(grown, Math.max(retryAfterMs, FAILURE_BACKOFF_MAX_MS));
+  };
+
+  /**
+   * 等一轮的结果。
+   *
+   * - 未配 `failOpenMs`：保持 2026-11-16 定案口径 —— 等到 refresh 真正结束，
+   *   超时诊断（`timeoutMs`）只报原因、不放行；
+   * - 配了 `failOpenMs`：到点**放行**（`ok:false / timedOut:true`），refresh 留后台跑。
+   *   一次挂住的全渠道探测不许把整个进程的模型请求一起冻住（2026-12-15）。
+   */
+  const awaitRun = async (run: Run): Promise<WarmupOutcome> => {
+    const failOpenMs = opts.failOpenMs;
+    if (failOpenMs === undefined) {
+      const outcome = await run.outcomePromise;
+      await run.settledPromise;
+      const finalOutcome = run.latest ?? outcome;
       if (finalOutcome.timedOut) {
         throw new Error(finalOutcome.error ?? "额度预热超时，刷新未完成，拒绝按旧快照调度");
       }
-      // ── 之后：只有「没有有效数据」才再刷，且受节流约束 ──
-      if (!opts.needsRefresh?.()) return finalOutcome;
+      return finalOutcome;
+    }
+    return await new Promise<WarmupOutcome>((resolve) => {
+      let done = false;
+      const finish = (value: WarmupOutcome): void => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(value);
+      };
+      const timer = setTimeout(() => {
+        const message = `额度预热等待超过 ${failOpenMs}ms，本轮先放行请求（刷新仍在后台继续）`;
+        logger.warn?.(`[as-one] ${message}`);
+        finish({ ok: false, timedOut: true, elapsedMs: Math.max(0, now() - run.t0), error: message, reason: run.reason });
+      }, failOpenMs);
+      (timer as unknown as { unref?: () => void }).unref?.();
+      run.settledPromise.then(() => {
+        finish(
+          run.latest ?? { ok: true, timedOut: false, elapsedMs: Math.max(0, now() - run.t0), error: null, reason: run.reason },
+        );
+      });
+    });
+  };
+
+  /** 开一轮并等它（只由 `wait()` 在**没有在跑轮次**时调用）。 */
+  const runOnce = async (reason: WarmupOutcome["reason"]): Promise<WarmupOutcome> => {
+    current = start(reason);
+    const active = current;
+    const outcome = await awaitRun(active);
+    // 只有「这一轮真的结束」才更新失败计数：failOpen 放行时刷新还在跑，计数没意义。
+    if (active.settled) {
+      consecutiveFailures = active.latest?.ok === false ? consecutiveFailures + 1 : 0;
+    }
+    return outcome;
+  };
+
+  return {
+    async wait(): Promise<WarmupOutcome> {
+      // ── 单飞（2026-12-15）：已有一轮在跑就**并入**它，绝不再开第二轮。 ──
+      // 旧实现允许每个请求各自 start("stale")，11 个渠道的探针互相挤占单并发账号，
+      // 实测把一轮 60s 拖到 900s，反过来又让更多请求叠进来（空转的直接成因）。
+      if (current !== null && !current.settled) return await awaitRun(current);
+
+      // ── 第一次：无条件刷（启动后先更新再调度，用户 2026-11-16 定案）──
+      if (current === null) return await runOnce("startup");
+
+      // ── 之后：只有「没有有效数据」才再刷，且受退避节流 ──
+      const previous: WarmupOutcome =
+        current.latest ?? { ok: true, timedOut: false, elapsedMs: 0, error: null, reason: current.reason };
+      if (!opts.needsRefresh?.()) return previous;
       const t = now();
-      if (lastRunAt !== null && t - lastRunAt < retryAfterMs) {
+      const delay = backoffMs();
+      if (lastRunAt !== null && t - lastRunAt < delay) {
         return { ok: false, timedOut: false, elapsedMs: 0, error: null, reason: "throttled" };
       }
-      current = start("stale");
-      const next = current;
-      const nextOutcome = await next.outcomePromise;
-      await next.settledPromise;
-      return next.latest ?? nextOutcome;
+      return await runOnce("stale");
     },
     settled(): boolean {
       return current !== null && current.settled;

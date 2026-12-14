@@ -148,6 +148,12 @@ function createQuotaWarmup(
   return createWarmupGate({
     refresh,
     needsRefresh,
+    // 到点放行（2026-12-15 用户报「会话空转」的修）：实测一轮全渠道刷新在
+    // 「3~4 个渠道读不到到期数据」时要 60s~900s，失败探针各自等超时；旧实现
+    // 让**每个请求**都等它真正结束才派发，模型请求根本发不出去（主会话与子代理
+    // 同形态，界面零输出）。8s 足够覆盖正常的一轮（实测 ~2-3s），超了就放行，
+    // 刷新留后台继续写快照、失效调度缓存，下一轮请求按新快照排序。
+    failOpenMs: 8_000,
     logger: ctx.logger as unknown as Pick<Console, "warn" | "info">,
   });
 }
