@@ -219,3 +219,24 @@ if (sensenovaPluginBuild.errors.length) {
   process.exit(1);
 }
 console.log(`bundled builtin sensenova plugin → lib/sensenova-magpie-plugin.mjs (${readFileSync(sensenovaPluginOut).length} bytes)`);
+
+// ── 自带 workbuddy 插件（task-26, 2026-12-14）─────────────────────────────────
+// 同上：OpenAI 兼容（chat 族），端点 /v2/chat/completions，build_chat_headers 身份头。
+const workbuddyPluginOut = join(libDir, "workbuddy-magpie-plugin.mjs");
+const workbuddyPluginBuild = await build({
+  entryPoints: [join(pkg, "src/plugin-builtin-workbuddy.ts")],
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  outfile: workbuddyPluginOut,
+  splitting: false,
+  external: ["node:*"],
+  charset: "utf8",
+  logLevel: "warning",
+  sourcemap: true,
+});
+if (workbuddyPluginBuild.errors.length) {
+  console.error(workbuddyPluginBuild.errors.map((e) => e.text).join("\n"));
+  process.exit(1);
+}
+console.log(`bundled builtin workbuddy plugin → lib/workbuddy-magpie-plugin.mjs (${readFileSync(workbuddyPluginOut).length} bytes)`);
