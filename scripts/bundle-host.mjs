@@ -198,3 +198,24 @@ if (codeartsPluginBuild.errors.length) {
   process.exit(1);
 }
 console.log(`bundled builtin codearts plugin → lib/codearts-magpie-plugin.mjs (${readFileSync(codeartsPluginOut).length} bytes)`);
+
+// ── 自带 sensenova 插件（task-26, 2026-12-14）─────────────────────────────────
+// 同上：OpenAI 兼容（chat 族），Bearer api_key，产物必须自包含。
+const sensenovaPluginOut = join(libDir, "sensenova-magpie-plugin.mjs");
+const sensenovaPluginBuild = await build({
+  entryPoints: [join(pkg, "src/plugin-builtin-sensenova.ts")],
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  outfile: sensenovaPluginOut,
+  splitting: false,
+  external: ["node:*"],
+  charset: "utf8",
+  logLevel: "warning",
+  sourcemap: true,
+});
+if (sensenovaPluginBuild.errors.length) {
+  console.error(sensenovaPluginBuild.errors.map((e) => e.text).join("\n"));
+  process.exit(1);
+}
+console.log(`bundled builtin sensenova plugin → lib/sensenova-magpie-plugin.mjs (${readFileSync(sensenovaPluginOut).length} bytes)`);
