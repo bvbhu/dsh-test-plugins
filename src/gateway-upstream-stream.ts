@@ -242,9 +242,10 @@ export async function* iterUpstreamChunks(
 
   // workbuddy:XML 工具副本过滤 + id/created/model 装饰。
   // ⚠️ 2026-12-14:workbuddy 已插件化(protocol=plugin),但它的 SSE 仍是
-  // 网关侧解析(family=chat,插件只改写 URL+头)——所以这个分支保留,
-  // 判据从「protocol===workbuddy」扩到「插件 workbuddy」,行为一字不改。
-  if (isWorkbuddyWire(protocol) || (protocol === "plugin" && providerId === "workbuddy")) {
+  // 网关侧解析(family=chat,插件只改写 URL+头)——所以这个分支保留。
+  // ⚠️ 判据只能用 providerId:`wireProtocolOf` 把 plugin 映射成 "openai"
+  // 再传进来,`protocol === "plugin"` 永远不成立(死代码)。
+  if (providerId === "workbuddy" || isWorkbuddyWire(protocol)) {
     const flt = new XmlToolCallCopyFilter();
     for await (const line of rawLines(body)) {
       const obj = sseDataPayload(line);

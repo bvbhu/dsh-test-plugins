@@ -1693,13 +1693,21 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             // phanthycode 非流式请求报 `Unexpected token 'd', "data: {\"ch"...`）。
             // chat 族保持原样（绝大多数插件回普通 JSON）。
             const pluginFamily = pluginFamilyForOf(runtime, item.endpoint.provider, protocol, item.endpoint.model);
-            const pluginStreamsEvenWhenAsked = protocol === "plugin" && pluginFamily !== undefined && pluginFamily !== "chat";
+            // ⚠️ 2026-12-14:插件 workbuddy 也是**恒 SSE**（原生 buildWorkbuddyBody
+            // 硬编码 stream:true，插件 fetch 复刻了这一点）——非流式请求必须走
+            // SSE 聚合分支，直接 res.json() 会报
+            // `Unexpected token ':', ": heartbeat..."`（真机实测 502）。
+            const pluginAlwaysStreams =
+              protocol === "plugin" &&
+              (pluginFamily !== undefined && pluginFamily !== "chat" ||
+                item.endpoint.provider === "workbuddy");
+            const pluginStreamsEvenWhenAsked = pluginAlwaysStreams;
             if ((protocol === "openai" || protocol === "plugin") && !req.stream && !pluginStreamsEvenWhenAsked) {
               // OpenAI 兼容:非流式直接读 JSON。
-              // ⚠️ 2026-12-14:workbuddy 已插件化 —— 它 family=chat,非流式请求
-              // 走本分支读 JSON(旧实现靠 buildWorkbuddyBody 强制 stream:true 再
-              // 聚合 SSE;插件化后 body 由桥透传,上游按 stream 字段决定回 JSON 还是
-              // SSE)。codearts 分支判据随插件化删除(它已不是独立 protocol)。
+              // ⚠️ 2026-12-14:workbuddy 已插件化 —— 它恒走 SSE,被上面的
+              // pluginAlwaysStreams 排除在本分支之外（原先靠 protocol!=='workbuddy'
+              // 隐式落到 else 分支聚合）。
+              // codearts 分支判据随插件化删除(它已不是独立 protocol)。
               // 2026-10-31 之前这里带着 `!isWorkbuddyGateFamily(...)`,那是「按名字
               // 放宽」时期的补丁(名字带 wb 的 provider 被套了 workbuddy 报文);
               // 判据收回 protocol 之后,条件恒真,已删。
