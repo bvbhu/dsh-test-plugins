@@ -24,6 +24,8 @@
  * 所以先读现有 raw 再 spread），签到记录等既有字段得以保留。
  *
  * 用法：`npx tsx scripts/adopt-astudio-desktop.mts`
+ * 测试用：`AS_ONE_DB=<临时库路径> npx tsx scripts/adopt-astudio-desktop.mts`
+ * （只换库文件，桌面 session 仍读本机真值；用来验证 raw 合并不会丢既有字段。）
  */
 import { copyFileSync, existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
@@ -35,7 +37,9 @@ import { DbCredentialBackend } from "../core/db/credential-backend.js";
 import { openDatabase } from "../core/db/database.js";
 
 const dataDir = join(homedir(), ".as-one");
-const dbPath = join(dataDir, "as-one.db");
+// 默认就是生产库；`AS_ONE_DB` 只给「验证 raw 合并」的一次性临时库用，
+// 避免为了证明合并语义而去动生产库里的真实凭据。
+const dbPath = process.env["AS_ONE_DB"]?.trim() || join(dataDir, "as-one.db");
 const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
 const bakDir = join(dataDir, "backup", `astudio-adopt-${stamp}`);
 mkdirSync(bakDir, { recursive: true });
