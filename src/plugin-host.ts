@@ -438,6 +438,14 @@ async function withProxyFetchOptions(
 async function loadOne(
   config: PluginProviderConfig,
   baseDir: string,
+  /**
+   * cache-bust 查询串（2026-12-14 修）：`refresh`/`reload` 重新加载插件时，
+   * Node 的 ESM loader 按**模块 URL**缓存 —— 磁盘文件换成了新字节，URL 没变
+   * ⇒ `import()` 拿到的还是旧模块 ⇒ 「改完插件/升级安装态后必须重启」的真相。
+   * 加 `?t=<时间戳>` 让每次 reload 的模块 URL 都不同，强制重新求值。
+   * 首次加载（mount）不传，保持模块身份稳定（网关生命周期内只加载一次）。
+   */
+  cacheBust?: string,
 ): Promise<{ hooks: PluginBridgeHooks; bunHost?: BunPluginHost }> {
   const entry = resolveEntry(config.spec, baseDir);
   const runtime = config.runtime ?? "auto";
@@ -446,7 +454,8 @@ async function loadOne(
   if (runtime !== "bun") {
     try {
       // 动态 import 外部插件：esbuild bundle 不会把它打进 lib（非字面量 specifier）。
-      const mod = (await import(/* @vite-ignore */ pathToFileURL(entry).href)) as unknown;
+      const url = pathToFileURL(entry).href + (cacheBust ? `?t=${cacheBust}` : "");
+      const mod = (await import(/* @vite-ignore */ url)) as unknown;
       // OpenCode/magpie 插件工厂第二参就是 plugins.json 里的 options；as-one 用
       // plugin.providers.<id>.options 承载，纯配置即可驱动大多数 provider 插件。
       //
@@ -550,10 +559,14 @@ export async function createPluginHost(
     const loadedIds: string[] = [];
     const failed: Record<string, string> = {};
     const raw = readConfig(db);
+    // ⚠️ reload 必带 cache-bust（2026-12-14）：不带的后果是「升级安装态/改插件后
+    // 点重载看似成功、实际跑的还是旧代码」——ESM 按 URL 缓存模块，磁盘字节换了、
+    // URL 没换 ⇒ import() 返回旧模块。时间戳让每次 reload 的 URL 都不同。
+    const bust = Date.now().toString(36);
     for (const [provider, config] of Object.entries(raw)) {
       configs.set(provider, config);
       try {
-        const one = await loadOne(config, baseDir);
+        const one = await loadOne(config, baseDir, bust);
         loaded.set(provider, {
           config,
           hooks: one.hooks,
