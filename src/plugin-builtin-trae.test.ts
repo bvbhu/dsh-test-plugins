@@ -170,6 +170,43 @@ describe("自带 trae 插件", () => {
     expect(message["content"]).toBe("你好世界");
   });
 
+  // ⚠️ 2026-12-14 实机踩的坑（插件化第一版）：桥给的 `content-type`（小写）与插件
+  // 自己的 `Content-Type`（大写）**并存**时，Node fetch 合并成
+  // `content-type: application/json, application/json`，trae 上游直接 400，
+  // 错误文案误导性极强：`bad request: binding: expr_path=usage, cause=missing
+  // required parameter`（`usage` 指上游 config 路径，与我们 body 顶层的 usage 无关）。
+  //
+  // 这条用例之所以必须写：测试的 recorder 用 `new Headers()` 归一化了键名，
+  // 重复的 content-type 会被合并成一行 —— 之前正因为如此而**看不见**这个 bug。
+  it("桥头与插件头大小写重复时不并存（否则 trae 上游 400 expr_path=usage）", async () => {
+    const { calls, fetch: fake } = recorder();
+    const hooks = await resolveHooks(traePluginModule, { fetch: fake });
+    const pluginFetch = createPluginFetch({
+      hooks,
+      account: ACCOUNT,
+      provider: { id: "trae" },
+      providerId: "trae",
+      sessionId: "sess-1",
+    });
+
+    // 桥实际给的形态：小写 content-type（大写 Content-Type 由插件自己加）。
+    await pluginFetch("http://127.0.0.1:9/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "deepseek-v4.1-flash",
+        messages: [{ role: "user", content: "hi" }],
+        stream: true,
+      }),
+    });
+
+    expect(calls).toHaveLength(1);
+    // ⚠️ 断的是**合并后**的值：并存时这里会是 "application/json, application/json"。
+    expect(calls[0]!.headers["content-type"]).toBe("application/json");
+    // authorization 同样只能有一份（trae 认 Cloud-IDE-JWT，不认 Bearer）。
+    expect(calls[0]!.headers["authorization"]).toBe("Cloud-IDE-JWT TOKEN-abc");
+  });
+
   it("会话号来自 chat.headers 钩子：同一会话的两次请求共用一个上游 session_id", async () => {
     const { calls, fetch: fake } = recorder();
     const hooks = await resolveHooks(traePluginModule, { fetch: fake });

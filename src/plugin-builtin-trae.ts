@@ -154,6 +154,37 @@ function withoutAuthorization(headers: Record<string, string>): Record<string, s
   return out;
 }
 
+/**
+ * 头去重：**同名字段大小写不同只留一份**（调用方那份让位给 trae 自己的）。
+ *
+ * ⚠️ 2026-12-14 实测（trae 插件化第一版踩的坑）：
+ * 桥的 `createPluginFetch` 组装头时用 `{"Content-Type":"application/json", ...opts.headers}`
+ * （**大写** C），而插件再叠加 `build_headers()` 的 `Content-Type`（也是大写）；
+ * 但桥在 `upstreamHeaders()` 里给的 `content-type`（**小写** c）会原样带进 `init.headers`。
+ * 于是发出去时 `content-type` 与 `Content-Type` **并存**，Node fetch 把两者合并成
+ * `content-type: application/json, application/json` ⇒ **trae 上游 400**，
+ * 错误文案是误导性的 `bad request: binding: expr_path=usage, cause=missing required parameter`
+ * （`usage` 指上游 `config` 路径，不是我们 body 顶层的 `usage` 字段 —— 那个字段其实在）。
+ *
+ * 证据：把同一份 body+headers 原样重放仍是 400；只删掉小写 `content-type` 立刻 200。
+ * 与 `src/gateway-upstream-body.ts` 的 `mergeHeaders()` 同一件事（那边是连接器路径的去重），
+ * 插件路径没有这道去重，所以在这里补上。
+ */
+function dedupeHeaders(headers: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  const seen = new Map<string, string>();
+  for (const [key, value] of Object.entries(headers)) {
+    const lower = key.toLowerCase();
+    const existing = seen.get(lower);
+    // 同名字段（大小写不同）只留**后到**的那份 —— 调用方先展开、trae 自己的后展开，
+    // 于是 trae 的 `Content-Type`/`Accept` 胜出，桥的小写 `content-type` 被去掉。
+    if (existing !== undefined) delete out[existing];
+    out[key] = value;
+    seen.set(lower, key);
+  }
+  return out;
+}
+
 /** 把 trae 的事件流翻成 OpenAI chunk（供非流式聚合用）。 */
 async function* traeChunks(
   body: ReadableStream<Uint8Array>,
@@ -289,11 +320,11 @@ async function pluginFetchOf(
       extra,
     });
     const url = `${baseUrl.replace(/\/+$/, "")}${TRAE_CHAT_PATH}`;
-    const headers: Record<string, string> = {
+    const headers: Record<string, string> = dedupeHeaders({
       ...withoutAuthorization(headersToObject(init?.headers)),
       // ⚠️ 覆盖桥给的 `Authorization: Bearer …`：trae 认的是 `Cloud-IDE-JWT`。
       ...build_headers(view.access, identity, randomUUID()),
-    };
+    });
     const response = await hostFetch(url, {
       method: "POST",
       headers,
