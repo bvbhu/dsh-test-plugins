@@ -174,6 +174,15 @@ export function canFailover(gerr: UpstreamError, provider?: string): boolean {
  *
  * `bad_request` / `auth_challenge` 仍然不换:前者换到哪都一样(请求本身不合法),
  * 后者要人介入(换号只会把风控触发得更勤)。
+ *
+ * ⚠️ **2026-12-14 用户定案(放宽限流换档)**:「逻辑模型遇到任何错误时应在网关
+ * 内部换挡,不要直接透传给 DSH」。原实现里,链上剩下的成员**全是同一家**时
+ * (粘性供应商的典型形态:sensenova 三个账号 / workbuddy 两个账号)判 `false`,
+ * 于是该家的 429(如 workbuddy `code 6004` 频率限制)直接抛回 DSH。
+ * 现在改成:**只要链上还有没试过的成员就换** —— 同一家的另一个账号也会被
+ * `alreadyTried` 排除,真正换过去的一定是别的成员;全部试完才把错误交出去。
+ * 注意 `isWorkbuddyBanError`(11140 设备级封禁)仍然一律禁止换档,那条与
+ * 限流无关,换号只会加重指纹连坐。
  */
 export function canFailoverMember(
   gerr: UpstreamError,
@@ -191,12 +200,7 @@ export function canFailoverMember(
   ) {
     return false;
   }
-  if (
-    gerr.kind === UpstreamErrorKind.RateLimit &&
-    isStickyNoSwitchProvider(opts.provider)
-  ) {
-    return opts.alternativeChannel;
-  }
+  // 2026-12-14:限流不再按「链上是否还有别的渠道」收窄 —— 见函数头注释。
   return true;
 }
 

@@ -47,10 +47,14 @@ describe("canFailoverMember(逻辑模型换成员)", () => {
     expect(canFailoverMember(err(UpstreamErrorKind.Auth), { provider: "trae", alternativeChannel: false })).toBe(true);
   });
 
-  it("粘性供应商的 429:还有别家成员 → 换;只剩自家 → 不换(同一额度池)", () => {
+  it("粘性供应商的 429 一律换(2026-12-14 用户定案:逻辑模型内部换挡,不透传 DSH)", () => {
     const rate = err(UpstreamErrorKind.RateLimit);
     expect(canFailoverMember(rate, { provider: "sensenova", alternativeChannel: true })).toBe(true);
-    expect(canFailoverMember(rate, { provider: "sensenova", alternativeChannel: false })).toBe(false);
+    // ⚠️ 回归点:只剩自家成员时**也要换** —— 旧实现返回 false,导致
+    // workbuddy `code 6004` 频率限制直接抛回 DSH。alreadyTried 保证不会
+    // 在同一台上打转,真正换过去的是别的成员。
+    expect(canFailoverMember(rate, { provider: "sensenova", alternativeChannel: false })).toBe(true);
+    expect(canFailoverMember(rate, { provider: "workbuddy", alternativeChannel: false })).toBe(true);
   });
 
   it("非粘性供应商的 429 一律换(它的「不换号」约定不适用于换模型)", () => {

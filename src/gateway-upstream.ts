@@ -845,13 +845,28 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
         }
         for (let attempt = 1; ; attempt += 1) {
           if (attempt > 1 && sessionId) internalSwitch.noteInternalSwitch(String(sessionId));
+          // ⚠️ **已试过的端点不再选**(2026-12-14 用户定案「逻辑模型遇到错误
+          // 应该在网关内部换挡,不要直接返回 DSH」):换挡必须真的换到**别的**
+          // 端点,而不是在同一台上反复吃同一个错。
+          //
+          // 旧实现只靠「失败端点进冷却」间接排除,有两个洞:
+          //   · 冷却有 `cooldown_floor_s` 时长,**同成员模型的另一个凭据**不受
+          //     影响(降级判定按 provider/model,不是按端点)→ 又被选中 → 又吃
+          //     同一个 429(实测 workbuddy 6004:凭据 1118 → 凭据「石英的石英块」
+          //     → 两次 429 后就把错误交回 DSH,而链上 amdtokenfactory 明明可用);
+          //   · 冷却到期后同一端点又能被选回来,长请求里反复打同一台。
+          //
+          // 这里把 `tried` 显式从链里剔掉(与 `preemptedEndpoints` 同款),
+          // 保证每一次尝试都是**一台没试过的端点**;链上真的没有未试端点时
+          // plan 返回 null → 走 all_cooldown 出口(交出最后一次上游错误)。
+          const excluded = new Set<string>([...preemptedEndpoints, ...tried]);
           const plan = router.plan({
             // ⚠️ **被抢占过的端点不再选**(m02240):抢占是「直连要这个位置」,
             // 选回它只会被再抢一次 —— 反复抢、反复换,直到预算耗尽。
             // 换档的语义是「去**别的**模型」,不是「跟抢占者抢同一个位置」。
-            chain: preemptedEndpoints.size === 0
+            chain: excluded.size === 0
               ? routerChain
-              : routerChain.filter((it) => !preemptedEndpoints.has(it.endpoint.endpointId)),
+              : routerChain.filter((it) => !excluded.has(it.endpoint.endpointId)),
             // ⚠️ 亲和键 = 缓存路由键优先(m09081):同前缀 → 同端点 → 上游前缀缓存命中。
             sessionId: affinityKey,
             // ⚠️ 桥接后消息里已无图 → needs_vision 自然为 false,
@@ -1501,11 +1516,26 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
         const t0 = performance.now();
         for (let attempt = 1; ; attempt += 1) {
           if (attempt > 1 && sessionId) internalSwitch.noteInternalSwitch(String(sessionId));
+          // ⚠️ **已试过的端点不再选**(2026-12-14 用户定案「逻辑模型遇到错误
+          // 应该在网关内部换挡,不要直接返回 DSH」):换挡必须真的换到**别的**
+          // 端点,而不是在同一台上反复吃同一个错。
+          //
+          // 旧实现只靠「失败端点进冷却」间接排除,有两个洞:
+          //   · 冷却有 `cooldown_floor_s` 时长,**同成员模型的另一个凭据**不受
+          //     影响(降级判定按 provider/model,不是按端点)→ 又被选中 → 又吃
+          //     同一个 429(实测 workbuddy 6004:凭据 1118 → 凭据「石英的石英块」
+          //     → 两次 429 后就把错误交回 DSH,而链上 amdtokenfactory 明明可用);
+          //   · 冷却到期后同一端点又能被选回来,长请求里反复打同一台。
+          //
+          // 这里把 `tried` 显式从链里剔掉(与 `preemptedEndpoints` 同款),
+          // 保证每一次尝试都是**一台没试过的端点**;链上真的没有未试端点时
+          // plan 返回 null → 走 all_cooldown 出口(交出最后一次上游错误)。
+          const excluded = new Set<string>([...preemptedEndpoints, ...tried]);
           const plan = router.plan({
             // ⚠️ **被抢占过的端点不再选**(m02240):同 stream() 口径。
-            chain: preemptedEndpoints.size === 0
+            chain: excluded.size === 0
               ? routerChain
-              : routerChain.filter((it) => !preemptedEndpoints.has(it.endpoint.endpointId)),
+              : routerChain.filter((it) => !excluded.has(it.endpoint.endpointId)),
             sessionId: affinityKey,
             // ⚠️ 桥接后消息里已无图 → needs_vision 自然为 false,
             // 选路走普通的非视觉池(同一口径)。
