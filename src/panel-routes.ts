@@ -109,6 +109,12 @@ export const PANEL_METHODS = [
   // 插件额度与动作（L2/L3）：面板链路，不进推理桥。
   "pluginUsage",
   "pluginAction",
+  // 列账号（task-24，2026-12-14）：某 provider 全部凭据行 + 状态，死号不再隐身。
+  "pluginAccounts",
+  // 签到（plugin-auth 域方法）：面板对象上存在就必须可路由（test/setup.test.ts
+  // 钉死「Panel 上的方法都要有路由」；channels-methods 走 ctx.pluginAuth 直调，
+  // 这条路由是给前端/外部调用留的口）。
+  "pluginCheckin",
   // 数据目录
   "getDataDir",
   // 旧兼容

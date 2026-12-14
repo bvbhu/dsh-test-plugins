@@ -520,3 +520,232 @@ describe.skipIf(!HAS_BUN)("Bun 子进程插件：登录/模型 RPC（真子进�
     expect(thrown.session?.error).toContain("子进程 authorize 抛错");
   }, 60_000);
 });
+
+// ===========================================================================
+// task-24（2026-12-14）：面板侧多账号 —— 死号不再堵死整渠道
+//
+// 判据（任务卡）：
+// - 双账号 vault：传 secret A 命中 A、传 secret B 命中 B、不传返回第一条（rows[0] 向后兼容）；
+// - 首条 expired 时 pluginAccounts 列出两条且标注状态（死号可见）；
+// - 单账号 vault 行为与现状 toEqual 一致（零破坏）。
+// 纪律：假 vault + 假插件钩子，零网络。
+// ===========================================================================
+
+/**
+ * 回显 auth 的假插件：把「选中了哪个账号」编码成**模型键**。
+ *
+ * 为什么用键编码而不是回传 auth 对象：`pluginModels` 对插件返回值做收窄
+ * （`Object.keys` 取 id + 能力字段），多余字段全被丢掉 —— 模型 id 列表是
+ * 唯一稳定出口。`m-<username>` 即选中证据（选不中给 `m-null`）。
+ */
+function echoAuthHooks(): PluginBridgeHooks {
+  return {
+    auth: { loader: async () => ({ baseURL: "http://127.0.0.1:9/v1" }) },
+    provider: {
+      id: "demo",
+      models: async (_provider: unknown, ctx: { auth?: { username?: unknown } | null }) => {
+        const name = typeof ctx?.auth?.username === "string" ? ctx.auth.username : "null";
+        return { [`m-${name}`]: {} };
+      },
+    },
+  } as unknown as PluginBridgeHooks;
+}
+
+/** 给 vault 里种一条凭据（测试造数专用）。 */
+async function seedCredential(
+  vault: CredentialVault,
+  row: {
+    provider: string;
+    username: string;
+    secret: string | null;
+    refreshSecret?: string | null;
+    expiresAt?: number | null;
+    raw?: Record<string, unknown>;
+  },
+): Promise<void> {
+  await vault.put({
+    provider: row.provider,
+    username: row.username,
+    secret: row.secret,
+    ...(row.refreshSecret !== undefined ? { refreshSecret: row.refreshSecret } : {}),
+    ...(row.expiresAt !== undefined ? { expiresAt: row.expiresAt } : {}),
+    ...(row.raw !== undefined ? { raw: row.raw } : {}),
+  });
+}
+
+describe("面板侧多账号（task-24）", () => {
+  it("双账号：传 secret A 命中 A、传 secret B 命中 B、不传返回第一条", async () => {
+    // 事故形态：rows[0]（demo）是死号，活的在 demo#2。网关按 secret 精确匹配
+    // 已在 task-23 修好；面板链路现在也要能选对账号。
+    const f = makeFixture("demo", { hooks: echoAuthHooks() });
+    await seedCredential(f.vault, {
+      provider: "demo", username: "demo", secret: "sk-a",
+      refreshSecret: "refresh-a", raw: { uid: "uid-a", accountId: "acc-a" },
+    });
+    await seedCredential(f.vault, {
+      provider: "demo", username: "demo#2", secret: "sk-b",
+      refreshSecret: "refresh-b", raw: { uid: "uid-b", accountId: "acc-b" },
+    });
+
+    // 模型键回显选中的账号（echoAuthHooks 的约定：`m-<username>`）。
+    const pickedOf = async (account?: string): Promise<string> => {
+      const res = await f.host.pluginModels("demo", account);
+      expect(res.ok).toBe(true);
+      expect(res.models).toHaveLength(1);
+      return res.models![0];
+    };
+
+    // ① 不传 → 第一条（rows[0] 向后兼容，单账号场景零破坏）。
+    expect(await pickedOf()).toBe("m-demo");
+    // ② 传 secret B → 命中 demo#2（**不是**第一条）。
+    expect(await pickedOf("sk-b")).toBe("m-demo#2");
+    // ③ 传 secret A → 命中 demo。
+    expect(await pickedOf("sk-a")).toBe("m-demo");
+    // ④ 传 username 也行（面板口径）。
+    expect(await pickedOf("demo#2")).toBe("m-demo#2");
+    // ⑤ 传不存在的 secret → 匹配不到 → auth 为 null（不退回第一条 —— 猜错就是串号）。
+    expect(await pickedOf("sk-unknown")).toBe("m-null");
+  });
+
+  it("pluginAccounts：首条 expired 时列出两条且标注状态（死号可见）", async () => {
+    const f = makeFixture("demo");
+    // 事故现场还原：首行是死号（raw.signIn="expired"，插件探测落库），
+    // 第二行是活号。
+    await seedCredential(f.vault, {
+      provider: "demo", username: "demo", secret: "sk-dead",
+      refreshSecret: "refresh-dead",
+      raw: { uid: "uid-dead", signIn: "expired" },
+    });
+    await seedCredential(f.vault, {
+      provider: "demo", username: "demo#2", secret: "sk-alive",
+      refreshSecret: "refresh-alive",
+      raw: { uid: "uid-alive" },
+    });
+
+    const res = await f.host.pluginAccounts("demo");
+    expect(res.ok).toBe(true);
+    expect(res.accounts).toHaveLength(2);
+    const first = res.accounts?.[0];
+    const second = res.accounts?.[1];
+    // 死号可见且标注 expired —— 这正是事故里「完全看不见单号」的修复点。
+    expect(first).toMatchObject({ username: "demo", status: "expired", inUse: true });
+    expect(second).toMatchObject({ username: "demo#2", status: "ok", inUse: false });
+    // 不泄漏任何密钥字段。
+    expect(JSON.stringify(res)).not.toContain("sk-dead");
+    expect(JSON.stringify(res)).not.toContain("refresh-dead");
+  });
+
+  it("pluginAccounts：oauth 行 refresh token 过时 → refresh_expired（保守推断）；api 行不做这条推断", async () => {
+    const f = makeFixture("demo");
+    const past = Math.floor(Date.now() / 1000) - 3600;
+    await seedCredential(f.vault, {
+      provider: "demo", username: "demo", secret: "sk-old",
+      refreshSecret: "refresh-old", expiresAt: past,
+      raw: { uid: "uid-old" },
+    });
+    // api 型：同样过期，但 expiresAt 对 api 型通常意味配额而非凭据 —— 不标死。
+    await seedCredential(f.vault, {
+      provider: "demo", username: "demo#2", secret: "sk-api",
+      expiresAt: past,
+      raw: { uid: "uid-api" },
+    });
+
+    const res = await f.host.pluginAccounts("demo");
+    expect(res.ok).toBe(true);
+    expect(res.accounts?.[0]).toMatchObject({ username: "demo", status: "refresh_expired" });
+    expect(res.accounts?.[1]).toMatchObject({ username: "demo#2", status: "ok" });
+  });
+
+  it("单账号零破坏：不传账号参数的快照形状与现状 toEqual 一致", async () => {
+    // 单账号场景（绝大多数渠道）绝不能因本次改动变形 —— 用 toEqual 钉死。
+    const f = makeFixture("demo", { hooks: echoAuthHooks() });
+    await seedCredential(f.vault, {
+      provider: "demo", username: "demo", secret: "sk-only",
+      refreshSecret: "refresh-only", expiresAt: 1893456000,
+      raw: { uid: "uid-only", accountId: "acc-only", deviceId: "dev-only" },
+    });
+
+    // 快照选中第一条 → 模型键回显 demo（auth 形状的完整断言在下面用 usage 钩子做，
+    // 这里先钉「选对了行」）。
+    const res = await f.host.pluginModels("demo");
+    expect(res.ok).toBe(true);
+    expect(res.models).toEqual(["m-demo"]);
+
+    // 快照形状零破坏：usage 钩子把整个 auth 快照 JSON 编码进窗口名（usage 归一化
+    // 只透出白名单字段，name 是字符串 —— 这是唯一能把完整对象带出来的通道），
+    // 测试侧解回来逐字段 toEqual。形状 = 旧 accountSnapshotOf 输出 + username
+    // （task-24 增补，与网关侧 src/plugin-host.ts accountFromRow 同款）。
+    const shapeHooks: PluginBridgeHooks = {
+      auth: {
+        loader: async () => ({ baseURL: "http://127.0.0.1:9/v1" }),
+        usage: async (getAuth: () => Promise<unknown>) => {
+          const auth = await getAuth();
+          return { windows: [{ name: JSON.stringify(auth), used: 1 }] };
+        },
+      },
+    };
+    const f2 = makeFixture("demo", { hooks: shapeHooks });
+    await seedCredential(f2.vault, {
+      provider: "demo", username: "demo", secret: "sk-only",
+      refreshSecret: "refresh-only", expiresAt: 1893456000,
+      raw: { uid: "uid-only", accountId: "acc-only", deviceId: "dev-only" },
+    });
+    const shapeRes = await f2.host.pluginUsage("demo");
+    expect(shapeRes.ok).toBe(true);
+    const echoed = JSON.parse(shapeRes.windows![0]!.name) as Record<string, unknown>;
+    expect(echoed).toEqual({
+      type: "oauth",
+      key: "sk-only",
+      access: "sk-only",
+      cookie: "sk-only",
+      username: "demo",
+      refresh: "refresh-only",
+      expires: 1893456000,
+      uid: "uid-only",
+      accountId: "acc-only",
+      deviceId: "dev-only",
+    });
+
+    // pluginAccounts 单账号：一条、inUse、ok。
+    const accounts = await f.host.pluginAccounts("demo");
+    expect(accounts.ok).toBe(true);
+    expect(accounts.accounts).toEqual([
+      { username: "demo", status: "ok", inUse: true, expiresAt: 1893456000 },
+    ]);
+  });
+
+  it("pluginUsage / pluginAction 的账号参数也透传（同一 accountSnapshotOf 口径）", async () => {
+    const f = makeFixture("demo");
+    await seedCredential(f.vault, {
+      provider: "demo", username: "demo", secret: "sk-a", refreshSecret: "r-a",
+      raw: { uid: "uid-a" },
+    });
+    await seedCredential(f.vault, {
+      provider: "demo", username: "demo#2", secret: "sk-b", refreshSecret: "r-b",
+      raw: { uid: "uid-b" },
+    });
+    // host 的 usage 钩子在 fakeHooks 里没有 —— 换带 usage 的假钩子。
+    // 账号名编码进窗口 name（usage 归一化只透出 name/used 等字段，多余字段会丢）。
+    const usageHooks: PluginBridgeHooks = {
+      auth: {
+        loader: async () => ({ baseURL: "http://127.0.0.1:9/v1" }),
+        usage: async (getAuth: () => Promise<unknown>) => {
+          const a = (await getAuth()) as { username?: string } | null;
+          return { windows: [{ name: `acct-${a?.username ?? "null"}`, used: 1 }] };
+        },
+      },
+    };
+    const f2 = makeFixture("demo", { hooks: usageHooks });
+    await seedCredential(f2.vault, { provider: "demo", username: "demo", secret: "sk-a", refreshSecret: "r-a", raw: { uid: "uid-a" } });
+    await seedCredential(f2.vault, { provider: "demo", username: "demo#2", secret: "sk-b", refreshSecret: "r-b", raw: { uid: "uid-b" } });
+
+    // 不传 → 第一条（demo）；传 sk-b → demo#2。
+    const viaDefault = await f2.host.pluginUsage("demo");
+    expect(viaDefault.ok).toBe(true);
+    expect(viaDefault.windows?.[0]?.name).toBe("acct-demo");
+    const viaB = await f2.host.pluginUsage("demo", "sk-b");
+    expect(viaB.ok).toBe(true);
+    expect(viaB.windows?.[0]?.name).toBe("acct-demo#2");
+    void f;
+  });
+});

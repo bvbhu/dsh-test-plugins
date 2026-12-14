@@ -11,6 +11,7 @@
  */
 
 import type {
+  PluginCheckinResult,
   PluginLoginResult,
   PluginMethodsResult,
   PluginModelsResult,
@@ -74,6 +75,41 @@ export interface PluginActionResult {
   error?: string;
 }
 
+/**
+ * `pluginAccounts` 的返回（task-24，2026-12-14）：列某 provider 全部凭据账号。
+ *
+ * 为什么需要：trae-cn 实测事故里旧号 refresh token 被服务端吊销后，
+ * `rows[0]` 口径永远选死行，整条渠道被堵死（pluginModels 0 模型 /
+ * pluginUsage expired），面板完全看不见单号 —— 唯一出路是删行数据手术。
+ * 这条 API 让「所有账号 + 状态」可见，UI 后续做「换用账号」入口。
+ */
+export interface PluginAccountsResult {
+  ok: boolean;
+  providerId?: string;
+  error?: string;
+  /** 凭据行（vault 排序即 `(provider, username)` 字典序）。 */
+  accounts?: PluginAccountEntry[];
+}
+
+/** 单条账号清单项（**不含任何密钥字段**）。 */
+export interface PluginAccountEntry {
+  /** 凭据行 username（`pluginModels(providerId, account)` 的精确 identity）。 */
+  username: string;
+  /**
+   * 账号状态：
+   * - `ok`：可用；
+   * - `expired`：插件探测 `signIn:"expired"`（确证死号，结论存在 raw 里）；
+   * - `refresh_expired`：oauth 行 refresh token 过时（保守推断死号）。
+   *     api 型不做这条推断 —— 它的 `expiresAt` 通常意味配额而非凭据，
+   *     误判会把活号标成死号，正是本任务要消灭的形态。
+   */
+  status: "ok" | "expired" | "refresh_expired";
+  /** 是否处于默认（rows[0]）口径的落点 —— 面板标「当前在用」。 */
+  inUse: boolean;
+  /** 凭据到期时刻（epoch 秒，null = 未知）。 */
+  expiresAt: number | null;
+}
+
 export interface PluginAuthMethods {
   /** 列该插件的登录方法元数据（前端渲染登录表单）。 */
   pluginMethods(providerId: string): Promise<PluginMethodsResult>;
@@ -87,14 +123,32 @@ export interface PluginAuthMethods {
   pluginLoginCallback(sessionId: string, code: string | undefined): Promise<PluginLoginResult>;
   /** 取消登录会话（abort 在途插件调用）。 */
   pluginLoginCancel(sessionId: string): Promise<PluginLoginResult>;
-  /** 调 provider.models 列模型。 */
-  pluginModels(providerId: string): Promise<PluginModelsResult>;
-  /** 调 auth.usage 取额度窗口与动作按钮（L2；面板链路，不是推理链路）。 */
-  pluginUsage(providerId: string): Promise<PluginUsageResult>;
-  /** 调 auth.action 执行额度卡上的动作（L3；只把插件回的 message 显示出来）。 */
-  pluginAction(providerId: string, actionId: string): Promise<PluginActionResult>;
+  /** 调 provider.models 列模型。可选账号参数（task-24）：传 secret/username 精确匹配，不传取第一条。 */
+  pluginModels(providerId: string, account?: string): Promise<PluginModelsResult>;
+  /** 调 auth.usage 取额度窗口与动作按钮（L2；面板链路，不是推理链路）。可选账号参数同上。 */
+  pluginUsage(providerId: string, account?: string): Promise<PluginUsageResult>;
+  /** 调 auth.action 执行额度卡上的动作（L3；只把插件回的 message 显示出来）。可选账号参数同上。 */
+  pluginAction(
+    providerId: string,
+    actionId: string,
+    account?: string,
+  ): Promise<PluginActionResult>;
+  /** 列该 provider 全部凭据账号 + 状态（task-24：死号不再隐身；只出 API，UI 后续）。 */
+  pluginAccounts(providerId: string): Promise<PluginAccountsResult>;
   /** 重读 plugin.providers 并重载插件（不重启 DSH）。 */
   pluginReload(): Promise<PluginReloadResult>;
+  /**
+   * 调 auth.checkin（2026-12-14）—— 插件渠道的签到状态/领取。
+   *
+   * `claim=false` 只读（面板「已签/待签」）；`claim=true` 真领取。
+   * 插件没有钩子时返回 `{ok:true, supported:false}`（**能力缺失，不是失败**）。
+   * 可选账号参数（task-24）：传 secret/username 精确匹配，不传取第一条。
+   */
+  pluginCheckin(
+    providerId: string,
+    claim: boolean,
+    account?: string,
+  ): Promise<PluginCheckinResult>;
 }
 
 /** 建插件登录域：转发 ctx.pluginAuth；未注入时如实报「能力不可用」。 */
@@ -128,20 +182,42 @@ export function createPluginAuthDomain(ctx: PanelContext): { methods: PluginAuth
         if (!cap) return { ok: false, error: UNAVAILABLE };
         return cap.pluginLoginCancel(sessionId);
       },
-      async pluginModels(providerId: string): Promise<PluginModelsResult> {
+      async pluginModels(providerId: string, account?: string): Promise<PluginModelsResult> {
         const cap = ctx.pluginAuth;
         if (!cap) return { ok: false, error: UNAVAILABLE };
-        return cap.pluginModels(providerId);
+        return cap.pluginModels(providerId, account);
       },
-      async pluginUsage(providerId: string): Promise<PluginUsageResult> {
+      async pluginUsage(providerId: string, account?: string): Promise<PluginUsageResult> {
         const cap = ctx.pluginAuth;
         if (!cap) return { ok: false, error: UNAVAILABLE };
-        return cap.pluginUsage(providerId);
+        return cap.pluginUsage(providerId, account);
       },
-      async pluginAction(providerId: string, actionId: string): Promise<PluginActionResult> {
+      async pluginAction(
+        providerId: string,
+        actionId: string,
+        account?: string,
+      ): Promise<PluginActionResult> {
         const cap = ctx.pluginAuth;
         if (!cap) return { ok: false, error: UNAVAILABLE };
-        return cap.pluginAction(providerId, actionId);
+        return cap.pluginAction(providerId, actionId, account);
+      },
+      async pluginAccounts(providerId: string): Promise<PluginAccountsResult> {
+        const cap = ctx.pluginAuth;
+        if (!cap) return { ok: false, error: UNAVAILABLE };
+        return cap.pluginAccounts(providerId);
+      },
+      /**
+       * 签到（task-24 顺带透传）：可选账号参数只在宿主侧生效（哪条凭据去签），
+       * 面板域只做转发 —— 与 pluginModels/pluginUsage 同款。
+       */
+      async pluginCheckin(
+        providerId: string,
+        claim: boolean,
+        account?: string,
+      ): Promise<PluginCheckinResult> {
+        const cap = ctx.pluginAuth;
+        if (!cap) return { ok: false, providerId, supported: false, error: UNAVAILABLE };
+        return cap.pluginCheckin(providerId, claim, account);
       },
       async pluginReload(): Promise<PluginReloadResult> {
         const cap = ctx.pluginAuth;

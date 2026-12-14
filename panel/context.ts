@@ -26,7 +26,11 @@ import type {
   PluginReloadResult,
 } from "@as-one/core/src/plugin-protocol/login.js";
 import type { ChannelPluginBinding } from "@as-one/core/src/plugin-protocol/channel-binding.js";
-import type { PluginActionResult, PluginUsageResult } from "./plugin-auth.js";
+import type {
+  PluginAccountsResult,
+  PluginActionResult,
+  PluginUsageResult,
+} from "./plugin-auth.js";
 import type { CommandPanelReadOk } from "./types.js";
 
 /**
@@ -208,12 +212,18 @@ export interface PanelContext {
     pluginLoginCallback(sessionId: string, code: string | undefined): Promise<PluginLoginResult>;
     /** 取消会话。 */
     pluginLoginCancel(sessionId: string): Promise<PluginLoginResult>;
-    /** 调 provider.models 列模型。 */
-    pluginModels(providerId: string): Promise<PluginModelsResult>;
-    /** 调 auth.usage 取额度窗口与动作按钮（L2）。 */
-    pluginUsage(providerId: string): Promise<PluginUsageResult>;
-    /** 调 auth.action 执行额度卡上的动作（L3）。 */
-    pluginAction(providerId: string, actionId: string): Promise<PluginActionResult>;
+    /** 调 provider.models 列模型。可选账号参数（task-24）：传 secret/username 精确匹配，不传取第一条。 */
+    pluginModels(providerId: string, account?: string): Promise<PluginModelsResult>;
+    /** 调 auth.usage 取额度窗口与动作按钮（L2）。可选账号参数同上。 */
+    pluginUsage(providerId: string, account?: string): Promise<PluginUsageResult>;
+    /** 调 auth.action 执行额度卡上的动作（L3）。可选账号参数同上。 */
+    pluginAction(
+      providerId: string,
+      actionId: string,
+      account?: string,
+    ): Promise<PluginActionResult>;
+    /** 列该 provider 全部凭据账号 + 状态（task-24：死号不再隐身）。 */
+    pluginAccounts(providerId: string): Promise<PluginAccountsResult>;
     /** 重读 plugin.providers 并重载插件（不重启 DSH）。 */
     pluginReload(): Promise<PluginReloadResult>;
     /**
@@ -221,8 +231,13 @@ export interface PanelContext {
      *
      * `claim=false` 只读、`claim=true` 真领取；插件没有钩子时
      * `{ok:true, supported:false}`（能力缺失 ≠ 失败）。
+     * 可选账号参数（task-24）：传 secret/username 精确匹配，不传取第一条。
      */
-    pluginCheckin(providerId: string, claim: boolean): Promise<PluginCheckinResult>;
+    pluginCheckin(
+      providerId: string,
+      claim: boolean,
+      account?: string,
+    ): Promise<PluginCheckinResult>;
   };
   /**
    * 渠道 → 插件绑定判定（2026-12-14，channel 试点派发点用）。

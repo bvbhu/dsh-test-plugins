@@ -48,6 +48,8 @@ import { normalizeExpiresSeconds } from "@as-one/core/src/config/types.js";
 import { normalizeUsageWindows } from "@as-one/core/src/plugin-protocol/normalize.js";
 import { descriptorOf } from "@as-one/core/src/plugin-protocol/normalize.js";
 import type {
+  PluginAccountsResult,
+  PluginAccountEntry,
   PluginActionResult,
   PluginUsageAction,
   PluginUsageResult,
@@ -185,19 +187,38 @@ export interface PluginLoginHost {
   pluginLoginCallback(sessionId: string, code: string | undefined): Promise<PluginLoginResult>;
   /** 取消会话（abort 在途 authorize/callback，如实结束；用户取消不是错误）。 */
   pluginLoginCancel(sessionId: string): Promise<PluginLoginResult>;
-  /** 调 provider.models 列模型。 */
-  pluginModels(providerId: string): Promise<PluginModelsResult>;
-  /** 调 auth.usage 取额度窗口与动作按钮（L2；面板链路）。 */
-  pluginUsage(providerId: string): Promise<PluginUsageResult>;
-  /** 调 auth.action 执行额度卡上的动作（L3）。 */
-  pluginAction(providerId: string, actionId: string): Promise<PluginActionResult>;
+  /** 调 provider.models 列模型。可选账号参数（2026-12-14 task-24）：传 secret/username 精确匹配，不传取第一条。 */
+  pluginModels(providerId: string, account?: string): Promise<PluginModelsResult>;
+  /** 调 auth.usage 取额度窗口与动作按钮（L2；面板链路）。可选账号参数同上。 */
+  pluginUsage(providerId: string, account?: string): Promise<PluginUsageResult>;
+  /** 调 auth.action 执行额度卡上的动作（L3）。可选账号参数同上。 */
+  pluginAction(
+    providerId: string,
+    actionId: string,
+    account?: string,
+  ): Promise<PluginActionResult>;
   /**
    * 调 auth.checkin（2026-12-14）—— 插件渠道的签到状态/领取。
    *
    * `claim=false` 只读（面板「已签/待签」）；`claim=true` 真领取。
    * 插件没有钩子时返回 `{ok:true, supported:false}`（**能力缺失，不是失败**）。
    */
-  pluginCheckin(providerId: string, claim: boolean): Promise<PluginCheckinResult>;
+  pluginCheckin(
+    providerId: string,
+    claim: boolean,
+    account?: string,
+  ): Promise<PluginCheckinResult>;
+  /**
+   * 列该 provider 全部凭据账号（2026-12-14 task-24：死号不再隐身）。
+   *
+   * 为什么需要：trae-cn 实测事故里，旧号 refresh token 被服务端吊销后
+   * `accountSnapshotOf`（rows[0] 口径）永远选死行，整条渠道被堵死而面板完全看不见
+   * 单号 —— 唯一出路是删行数据手术。这条方法让「所有账号 + 状态」能被面板列出
+   * （UI 以后再做，本次只出 API）。
+   *
+   * `inUse` = 是否处于 `rows[0]` 口径的落点（面板快照默认用哪个账号）。
+   */
+  pluginAccounts(providerId: string): Promise<PluginAccountsResult>;
 }
 
 interface SessionRecord {
@@ -322,14 +343,51 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
    * apiKey / access / cookie 三种形态，所以读出来时全给，让插件自己挑 ——
    * 这比在宿主侧猜「这个 provider 的 secret 是哪种」可靠。
    *
-   * 多账号取第一条（与 magpie「先到先用」一致）；没有账号返回 null。
+   * 多账号（2026-12-14，task-24）：
+   * - 不传 `secretOrUsername` → 取第一条（与 magpie「先到先用」一致，
+   *   **仅向后兼容**：面板单账号场景零破坏）。
+   * - 传了 → 按 secret（网关口径）或 username（面板口径）精确匹配。
+   *   ⚠️ 为什么必须支持按 secret：2026-12-14 trae-cn 实测事故 —— 新设备登录把旧号
+   *   refresh token 在服务端吊销，旧行变 `signIn:"expired"`，而 `rows[0]` 口径永远
+   *   取旧行 ⇒ 一条死号把整条渠道堵死（pluginModels 0 模型 / pluginUsage expired），
+   *   活着的 `#2` 完全用不上。按 secret 匹配才能让「哪个账号在用」落到实处。
+   * - 匹配不到 → null（交调用方兜底，**不退回第一条** —— 猜错就是串号）。
    */
-  const accountSnapshotOf = async (providerId: string): Promise<Record<string, unknown> | null> => {
+  const accountSnapshotOf = async (
+    providerId: string,
+    secretOrUsername?: string,
+  ): Promise<Record<string, unknown> | null> => {
     try {
       const rows = await deps.vault.list(providerId);
-      const first = rows[0];
-      if (!first) return null;
-      const row = await deps.vault.get(providerId, first.username);
+      const want = typeof secretOrUsername === "string" ? secretOrUsername.trim() : "";
+      // 传了账号参数 → 精确匹配；否则维持「第一条」旧口径（向后兼容）。
+      //
+      // ⚠️ 为什么不能直接 `rows.find(r => r.secret === want)`：`vault.list()`
+      // 返回的是 **CredentialSummary**（`core/config/types.ts:202-209`，**不含
+      // secret**，这是安全设计）。username 能直接在摘要上比；secret 走
+      // `secretsFor()`（一次性拿全 provider 的 username→secret 映射）。
+      let username: string | undefined;
+      if (want === "") {
+        username = rows[0]?.username;
+      } else {
+        const byName = rows.find((r) => r.username === want);
+        if (byName) {
+          username = byName.username;
+        } else {
+          // `list()` 摘要**不含 secret**（安全设计，`core/config/types.ts:202-209`），
+          // 按 secret 匹配必须逐行 `get()` 拿完整凭据再比；
+          // 按 `secretsFor()` 一次批量取比逐个 get 更省 IO —— 账号数个位，没差。
+          const bySecret = await deps.vault.secretsFor(providerId);
+          for (const [name, secret] of bySecret) {
+            if (secret === want) {
+              username = name;
+              break;
+            }
+          }
+        }
+      }
+      if (username === undefined) return null;
+      const row = await deps.vault.get(providerId, username);
       if (!row) return null;
       const secret = typeof row.secret === "string" ? row.secret : "";
       return {
@@ -337,6 +395,10 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
         key: secret,
         access: secret,
         cookie: secret,
+        // username 带上（task-24）：插件能知道「现在用的是哪个账号」——
+        // 与网关侧 src/plugin-host.ts accountFromRow 同款，多账号调试时
+        // 不然根本分不出哪条凭据在被使用。
+        username: row.username,
         ...(row.refreshSecret ? { refresh: row.refreshSecret } : {}),
         ...(row.expiresAt ? { expires: row.expiresAt } : {}),
         ...(row.raw && typeof row.raw === "object" ? (row.raw as Record<string, unknown>) : {}),
@@ -714,7 +776,10 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
       return settle(record);
     },
 
-    async pluginModels(providerId: string): Promise<PluginModelsResult> {
+    async pluginModels(
+      providerId: string,
+      account?: string,
+    ): Promise<PluginModelsResult> {
       if (!providerId) return { ok: false, error: "providerId 不能为空" };
       const bun = deps.bunHostOf?.(providerId);
       let value: unknown;
@@ -747,10 +812,11 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
         // 多数插件靠它拿 cookie/令牌去请求上游（workrally 读 `auth.cookie`
         // 走 /zenstudio/api/user，不传就是「所有账号已退出登录」）。
         // 账号来源与 `pluginLogin` 落库时同一套：vault 里的 secret 即 cookie/key。
-        const account = await accountSnapshotOf(providerId);
+        // 可选账号参数（task-24）：传了精确匹配，不传 rows[0]（向后兼容）。
+        const snapshot = await accountSnapshotOf(providerId, account);
         const outcome = await callPlugin(
           "models",
-          (signal) => modelsFn(providerObj, { ...(account ? { auth: account } : {}), signal }),
+          (signal) => modelsFn(providerObj, { ...(snapshot ? { auth: snapshot } : {}), signal }),
           undefined,
           t.modelsMs,
         );
@@ -797,7 +863,10 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
      * 的 loadOne），usage/action 钩子只活在子进程里、当前没有对应 RPC ——
      * 如实报「不支持」，不假装读到了额度。
      */
-    async pluginUsage(providerId: string): Promise<PluginUsageResult> {
+    async pluginUsage(
+      providerId: string,
+      account?: string,
+    ): Promise<PluginUsageResult> {
       if (!providerId) return { ok: false, error: "providerId 不能为空" };
       if (deps.bunHostOf?.(providerId)) {
         return { ok: false, providerId, error: "该插件运行在 Bun 子进程里，额度查询暂不支持" };
@@ -809,13 +878,14 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
         return { ok: false, providerId, error: `插件 ${providerId} 未加载或没有 auth.usage 钩子` };
       }
       // 账号快照与 pluginModels 同源（vault 的 secret 即 cookie/key）。
-      const account = await accountSnapshotOf(providerId);
+      // 可选账号参数（task-24）：传了精确匹配，不传 rows[0]（向后兼容）。
+      const snapshot = await accountSnapshotOf(providerId, account);
       const providerObj = { id: providerId, ...(authHooks as Record<string, unknown>) };
       const outcome = await callPlugin(
         "usage",
         (signal) =>
           usageFn(
-            async () => account,
+            async () => snapshot,
             providerObj,
             { signal },
           ),
@@ -861,7 +931,11 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
      * ⚠️ 动作**可能产生文件**（如导出账号 JSON）：这里只把插件回的 message
      * 原样带回面板，由用户自己决定去不去看那个路径 —— 面板不自动打开、不下载。
      */
-    async pluginAction(providerId: string, actionId: string): Promise<PluginActionResult> {
+    async pluginAction(
+      providerId: string,
+      actionId: string,
+      account?: string,
+    ): Promise<PluginActionResult> {
       if (!providerId) return { ok: false, error: "providerId 不能为空" };
       if (!actionId) return { ok: false, providerId, error: "动作 id 不能为空" };
       if (deps.bunHostOf?.(providerId)) {
@@ -873,11 +947,12 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
       if (!actionFn) {
         return { ok: false, providerId, error: `插件 ${providerId} 未加载或没有 auth.action 钩子` };
       }
-      const account = await accountSnapshotOf(providerId);
+      // 可选账号参数（task-24）：传了精确匹配，不传 rows[0]（向后兼容）。
+      const snapshot = await accountSnapshotOf(providerId, account);
       const providerObj = { id: providerId, ...(authHooks as Record<string, unknown>) };
       const outcome = await callPlugin(
         "action",
-        (signal) => actionFn(async () => account, providerObj, { id: actionId, signal }),
+        (signal) => actionFn(async () => snapshot, providerObj, { id: actionId, signal }),
         undefined,
         t.actionMs,
       );
@@ -910,7 +985,11 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
      *
      * 没有钩子 → `{ok:true, supported:false}`：能力缺失不是失败。
      */
-    async pluginCheckin(providerId: string, claim: boolean): Promise<PluginCheckinResult> {
+    async pluginCheckin(
+      providerId: string,
+      claim: boolean,
+      account?: string,
+    ): Promise<PluginCheckinResult> {
       if (!providerId) return { ok: false, error: "providerId 不能为空" };
       if (deps.bunHostOf?.(providerId)) {
         // Bun 子进程宿主目前只有 loader RPC（BunPluginHost 未实现 checkin），
@@ -923,12 +1002,13 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
       if (!checkinFn) {
         return { ok: true, providerId, supported: false };
       }
-      const account = await accountSnapshotOf(providerId);
+      // 可选账号参数（task-24）：传了精确匹配，不传 rows[0]（向后兼容）。
+      const snapshot = await accountSnapshotOf(providerId, account);
       const providerObj = { id: providerId, ...(authHooks as Record<string, unknown>) };
       // 与 pluginUsage 同款：钩子可能长时间打上游，用独立超时。
       const outcome = await callPlugin(
         "checkin",
-        (signal) => checkinFn(async () => account, providerObj, { signal }),
+        (signal) => checkinFn(async () => snapshot, providerObj, { signal }),
         undefined,
         t.actionMs,
       );
@@ -968,6 +1048,50 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
         ...(streak !== undefined ? { streak } : {}),
         ...(message ? { message } : {}),
       };
+    },
+
+    /**
+     * 列账号（task-24）：vault 摘要 + 本地状态推断，**不打上游**。
+     *
+     * `expired` 的来源是 raw 里存的 `signIn:"expired"` —— 那是插件 usage
+     * 探测失败时落库的结论（`pluginUsage` 把 `signIn` 透传给面板、面板把
+     * 结论写回 raw 的链路），不是这里现探的。没有探测过的行给 `ok`：
+     * **宁可不标死号，也不猜**（猜错会把活号藏起来，正是本任务要消灭的形态）。
+     */
+    async pluginAccounts(providerId: string): Promise<PluginAccountsResult> {
+      if (!providerId) return { ok: false, error: "providerId 不能为空" };
+      try {
+        const rows = await deps.vault.list(providerId);
+        const nowSec = Math.floor(Date.now() / 1000);
+        const first = rows[0]?.username;
+        const accounts: PluginAccountEntry[] = [];
+        for (const r of rows) {
+          // 摘要不含 refreshSecret（安全设计），oauth 判型要逐行 get。
+          // 账号数是个位数，逐行读的开销可忽略。
+          const cred = await deps.vault.get(providerId, r.username);
+          const raw = r.raw as Record<string, unknown> | null;
+          const isOAuth = typeof cred?.refreshSecret === "string" && cred.refreshSecret !== "";
+          let status: PluginAccountEntry["status"] = "ok";
+          // 确证死号：插件自己报过 signIn:"expired"（存在 raw 里）。
+          if (raw?.signIn === "expired") {
+            status = "expired";
+          } else if (
+            // 保守推断死号：oauth 型（有 refreshSecret 的行才有吊销概念）、
+            // expiresAt 已过、且插件从未报过结论。api 型不做这条推断 ——
+            // 它的 expiresAt 通常意味配额而非凭据，误判会把活号标成死号。
+            isOAuth &&
+            typeof r.expiresAt === "number" &&
+            r.expiresAt > 0 &&
+            r.expiresAt < nowSec
+          ) {
+            status = "refresh_expired";
+          }
+          accounts.push({ username: r.username, status, inUse: r.username === first, expiresAt: r.expiresAt });
+        }
+        return { ok: true, providerId, accounts };
+      } catch (err) {
+        return { ok: false, providerId, error: err instanceof Error ? err.message : String(err) };
+      }
     },
   };
 }

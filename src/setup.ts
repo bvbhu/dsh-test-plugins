@@ -84,6 +84,8 @@ import type {
   PluginUsageResult,
 } from "@as-one/panel/src/plugin-auth.js";
 import type { PluginCheckinResult } from "@as-one/core/src/plugin-protocol/login.js";
+// 账号清单的视图类型（task-24）：面板定义、宿主引用 —— 与 PluginUsageResult 同款方向。
+import type { PluginAccountsResult } from "@as-one/panel/src/plugin-auth.js";
 import type { ChannelPluginBinding } from "@as-one/core/src/plugin-protocol/channel-binding.js";
 
 /** sensenova key 自愈结果(与 `@as-one/panel` 的 `PanelBundle["snRepairKey"]` 同形)。 */
@@ -239,15 +241,18 @@ export interface AsOneRuntime {
     pluginLogin(providerId: string, methodIndex: number, inputs: Record<string, unknown>): Promise<PluginLoginResult>;
     pluginLoginCallback(sessionId: string, code: string | undefined): Promise<PluginLoginResult>;
     pluginLoginCancel(sessionId: string): Promise<PluginLoginResult>;
-    pluginModels(providerId: string): Promise<PluginModelsResult>;
-    /** 额度窗口（`auth.usage`，L2）—— 面板链路，不进推理桥。 */
-    pluginUsage(providerId: string): Promise<PluginUsageResult>;
-    /** 动作按钮（`auth.action`，L3）。 */
-    pluginAction(providerId: string, actionId: string): Promise<PluginActionResult>;
+    /** 可选账号参数（task-24）：传 secret/username 精确匹配，不传取第一条。 */
+    pluginModels(providerId: string, account?: string): Promise<PluginModelsResult>;
+    /** 额度窗口（`auth.usage`，L2）—— 面板链路，不进推理桥。可选账号参数同上。 */
+    pluginUsage(providerId: string, account?: string): Promise<PluginUsageResult>;
+    /** 动作按钮（`auth.action`，L3）。可选账号参数同上。 */
+    pluginAction(providerId: string, actionId: string, account?: string): Promise<PluginActionResult>;
+    /** 账号清单（task-24）：列该 provider 全部凭据行 + 状态，死号不再隐身。 */
+    pluginAccounts(providerId: string): Promise<PluginAccountsResult>;
     /** 重读 `plugin.providers` 并重载插件（不重启 DSH，2026-12-13）。 */
     pluginReload(): Promise<PluginReloadResult>;
-    /** 签到（`auth.checkin`，2026-12-14）—— 插件渠道无协议级签到，只能走钩子。 */
-    pluginCheckin(providerId: string, claim: boolean): Promise<PluginCheckinResult>;
+    /** 签到（`auth.checkin`，2026-12-14）—— 插件渠道无协议级签到，只能走钩子。可选账号参数同上。 */
+    pluginCheckin(providerId: string, claim: boolean, account?: string): Promise<PluginCheckinResult>;
   };
   /**
    * 渠道 → 插件绑定判定（2026-12-14，channel 试点派发点）。
@@ -1253,17 +1258,27 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
         pluginLoginHost.pluginLogin(providerId, methodIndex, inputs),
       pluginLoginCallback: (sessionId, code) => pluginLoginHost.pluginLoginCallback(sessionId, code),
       pluginLoginCancel: (sessionId) => pluginLoginHost.pluginLoginCancel(sessionId),
-      pluginModels: (providerId) => pluginLoginHost.pluginModels(providerId),
-      /** 额度窗口（L2）：面板链路，走插件的 auth.usage 钩子。 */
-      pluginUsage: (providerId) => pluginLoginHost.pluginUsage(providerId),
-      /** 动作按钮（L3）：走插件的 auth.action 钩子，只回 message。 */
-      pluginAction: (providerId, actionId) => pluginLoginHost.pluginAction(providerId, actionId),
+      // 可选账号参数（task-24，2026-12-14）：面板可指定用哪条凭据（secret 或
+      // username）—— 首条死号不再堵死整条渠道。不传维持 rows[0] 旧口径。
+      pluginModels: (providerId, account) => pluginLoginHost.pluginModels(providerId, account),
+      /** 额度窗口（L2）：面板链路，走插件的 auth.usage 钩子。可选账号参数同上。 */
+      pluginUsage: (providerId, account) => pluginLoginHost.pluginUsage(providerId, account),
+      /** 动作按钮（L3）：走插件的 auth.action 钩子，只回 message。可选账号参数同上。 */
+      pluginAction: (providerId, actionId, account) =>
+        pluginLoginHost.pluginAction(providerId, actionId, account),
+      /**
+       * 账号清单（task-24，2026-12-14）：列该 provider 全部凭据行 + 状态，
+       * 死号不再隐身（trae-cn 事故里它只能靠删行数据手术才能救活）。
+       * 不打上游，纯本地 vault 读。
+       */
+      pluginAccounts: (providerId) => pluginLoginHost.pluginAccounts(providerId),
       /**
        * 签到（2026-12-14）：走插件的 auth.checkin 钩子。
        * 插件渠道 protocol 恒为 `"plugin"`，`checkinSupported(protocol)` 恒 false ——
        * 没有这条，插件明明有签到钩子也会被面板判成「不支持签到」。
        */
-      pluginCheckin: (providerId, claim) => pluginLoginHost.pluginCheckin(providerId, claim),
+      pluginCheckin: (providerId, claim, account) =>
+        pluginLoginHost.pluginCheckin(providerId, claim, account),
       /**
        * 插件重载（2026-12-13）：配置写在 setting 表，但 createPluginHost 只在
        * setupAsOne 跑一次 —— 没有这个入口，改完 plugin.providers 不重启进程就

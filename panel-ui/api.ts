@@ -254,6 +254,30 @@ export interface PluginActionResult {
   error?: string;
 }
 
+/** `pluginAccounts` 的返回（task-24，2026-12-14）：某 provider 全部凭据行 + 状态。 */
+export interface PluginAccountsResult {
+  ok: boolean;
+  providerId?: string;
+  error?: string;
+  /** 凭据行（vault 排序即 `(provider, username)` 字典序）。 */
+  accounts?: PluginAccountEntry[];
+}
+
+/** 单条账号清单项（**不含任何密钥字段**）。 */
+export interface PluginAccountEntry {
+  /** 凭据行 username —— 传回 `pluginModels(providerId, username)` 即用该账号。 */
+  username: string;
+  /**
+   * `ok` 可用 / `expired` 插件探测过登录失效（确证死号）/
+   * `refresh_expired` oauth 行 refresh token 过时（保守推断）。
+   */
+  status: "ok" | "expired" | "refresh_expired";
+  /** 是否处于默认（rows[0]）口径的落点 —— 「当前在用」。 */
+  inUse: boolean;
+  /** 凭据到期时刻（epoch 秒，null = 未知）。 */
+  expiresAt: number | null;
+}
+
 export interface PanelRendererApi extends RendererApi {
   /** 会话已创建但绑定失败时，只重试当前 route 的绑定（不重建会话）。 */
   bindBotSession(a: { sessionId: string; binding: unknown; route?: string }): Promise<ApiResult>;
@@ -272,12 +296,14 @@ export interface PanelRendererApi extends RendererApi {
   pluginLoginCallback(sessionId: string, code?: string): Promise<PluginLoginResult>;
   /** 取消登录会话（中止在途插件调用）。 */
   pluginLoginCancel(sessionId: string): Promise<PluginLoginResult>;
-  /** 调插件的 provider.models 列模型 id。 */
-  pluginModels(providerId: string): Promise<PluginModelsResult>;
-  /** 调插件的 auth.usage 取额度窗口与动作按钮（L2）。 */
-  pluginUsage(providerId: string): Promise<PluginUsageResult>;
-  /** 调插件的 auth.action 执行额度卡上的动作（L3）。 */
-  pluginAction(providerId: string, actionId: string): Promise<PluginActionResult>;
+  /** 调插件的 provider.models 列模型 id。可选账号参数（task-24）：username 或 secret。 */
+  pluginModels(providerId: string, account?: string): Promise<PluginModelsResult>;
+  /** 调插件的 auth.usage 取额度窗口与动作按钮（L2）。可选账号参数同上。 */
+  pluginUsage(providerId: string, account?: string): Promise<PluginUsageResult>;
+  /** 调插件的 auth.action 执行额度卡上的动作（L3）。可选账号参数同上。 */
+  pluginAction(providerId: string, actionId: string, account?: string): Promise<PluginActionResult>;
+  /** 列该 provider 全部凭据行 + 状态（task-24：死号不再隐身）。 */
+  pluginAccounts(providerId: string): Promise<PluginAccountsResult>;
 }
 
 // ── 数据桥实现(宿主注入) ────────────────────────────────────────────────
@@ -662,15 +688,32 @@ export function createPanelApi(): PanelRendererApi {
     async pluginLoginCancel(sessionId: string) {
       return call<PluginLoginResult>("pluginLoginCancel", sessionId);
     },
-    async pluginModels(providerId: string) {
-      return call<PluginModelsResult>("pluginModels", providerId);
+    async pluginModels(providerId: string, account?: string) {
+      return call<PluginModelsResult>(
+        "pluginModels",
+        providerId,
+        ...(account === undefined ? [] : [account]),
+      );
     },
     // ── 插件额度与动作（L2/L3）────────────────────────────────────────────
-    async pluginUsage(providerId: string) {
-      return call<PluginUsageResult>("pluginUsage", providerId);
+    async pluginUsage(providerId: string, account?: string) {
+      return call<PluginUsageResult>(
+        "pluginUsage",
+        providerId,
+        ...(account === undefined ? [] : [account]),
+      );
     },
-    async pluginAction(providerId: string, actionId: string) {
-      return call<PluginActionResult>("pluginAction", providerId, actionId);
+    async pluginAction(providerId: string, actionId: string, account?: string) {
+      return call<PluginActionResult>(
+        "pluginAction",
+        providerId,
+        actionId,
+        ...(account === undefined ? [] : [account]),
+      );
+    },
+    /** 列账号（task-24）：死号不再隐身；UI 后续做「换用账号」。 */
+    async pluginAccounts(providerId: string) {
+      return call<PluginAccountsResult>("pluginAccounts", providerId);
     },
   };
 }

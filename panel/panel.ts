@@ -130,10 +130,14 @@ export interface Panel extends RendererApi {
   pluginLoginCallback: PluginAuthMethods["pluginLoginCallback"];
   pluginLoginCancel: PluginAuthMethods["pluginLoginCancel"];
   pluginModels: PluginAuthMethods["pluginModels"];
-  /** 额度窗口（L2）：调插件 auth.usage；面板链路，不进推理桥。 */
+  /** 额度窗口（L2）：调插件 auth.usage；面板链路，不进推理桥。可选账号参数（task-24）。 */
   pluginUsage: PluginAuthMethods["pluginUsage"];
-  /** 动作按钮（L3）：调插件 auth.action；只回 message。 */
+  /** 动作按钮（L3）：调插件 auth.action；只回 message。可选账号参数（task-24）。 */
   pluginAction: PluginAuthMethods["pluginAction"];
+  /** 列该 provider 全部凭据行 + 状态（task-24：死号不再隐身）。 */
+  pluginAccounts: PluginAuthMethods["pluginAccounts"];
+  /** 签到：调插件 auth.checkin（task-24 补入面板对象 —— 之前只在 ctx.pluginAuth 上）。 */
+  pluginCheckin: PluginAuthMethods["pluginCheckin"];
   pluginReload: PluginAuthMethods["pluginReload"];
 }
 
@@ -1319,10 +1323,26 @@ export function dispatchPanel(panel: Panel, method: string, args: unknown[]): Pr
     case "pluginLoginCallback":
       return panel.pluginLoginCallback(String(a[0] ?? ""), a[1] === undefined || a[1] === null ? undefined : String(a[1]));
     case "pluginLoginCancel": return panel.pluginLoginCancel(String(a[0] ?? ""));
-    case "pluginModels": return panel.pluginModels(String(a[0] ?? ""));
-    case "pluginUsage": return panel.pluginUsage(String(a[0] ?? ""));
-    case "pluginAction":
-      return panel.pluginAction(String(a[0] ?? ""), String(a[1] ?? ""));
+    // 可选账号参数（task-24）：第二参是账号（secret 或 username），空串按未传处理。
+    case "pluginModels": {
+      const acct = a[1] === undefined || a[1] === null ? "" : String(a[1]);
+      return panel.pluginModels(String(a[0] ?? ""), acct === "" ? undefined : acct);
+    }
+    case "pluginUsage": {
+      const acct = a[1] === undefined || a[1] === null ? "" : String(a[1]);
+      return panel.pluginUsage(String(a[0] ?? ""), acct === "" ? undefined : acct);
+    }
+    case "pluginAction": {
+      const acct = a[2] === undefined || a[2] === null ? "" : String(a[2]);
+      return panel.pluginAction(String(a[0] ?? ""), String(a[1] ?? ""), acct === "" ? undefined : acct);
+    }
+    case "pluginAccounts": return panel.pluginAccounts(String(a[0] ?? ""));
+    // 签到（task-24 顺带）：第三参是可选账号（secret/username），空串按未传。
+    case "pluginCheckin": {
+      const acct = a[2] === undefined || a[2] === null ? "" : String(a[2]);
+      const claim = a[1] === true || a[1] === "true";
+      return panel.pluginCheckin(String(a[0] ?? ""), claim, acct === "" ? undefined : acct);
+    }
     case "pluginReload": return panel.pluginReload();
     default:
       return Promise.resolve({ ok: false, message: "未知面板方法" });
