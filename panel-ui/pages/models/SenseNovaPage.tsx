@@ -268,12 +268,16 @@ export default function SenseNovaPage(): React.JSX.Element {
   const elapsedSecText = (elapsedMs / 1000).toFixed(1);
   const refreshNote = refreshNoteOf(refresh, elapsedSecText, refreshing, localResult);
 
-  /** 账号行(第一段,2026-11-08 用户重新定案):**只显示通用积分池**,压成一行文本:
+  /** 账号行(第一段,2026-11-08 用户重新定案,2026-12-14 修主徽章):
    *
-   *   `**5h可用 119,839** 重置 12:45  **周可用 914,851** 重置 11-10`
+   *   `**5h可用 108,378** 重置 18:45  **周可用 134,708** 重置 12-15`
    *
    * `****` 包住的是徽章,两段「重置」是**纯文本**(`subPlain`)。两个口径各带名字、
    * 互不相加:5h 是当下能不能发请求,周是本周还剩多少,合成一个数两边都不对。
+   *
+   * ⚠️ 2026-12-14:新增 `bindingWindow` 决定**哪一枚徽章是第一顺位**(打高亮)。
+   * 它就是卡头那个「较小值」来自的窗口 —— 卡头与展开页必须指向同一个窗口,
+   * 否则用户看到卡头换了数字、展开页却没标出来,又成了「统计混乱」。
    *
    * 不再显示:活动固定积分(活动已结束,恒为 0)、Flash-Lite 专属池(限模型)、
    * 分母 / 进度条、以及控制台 JWT 的会话到期(那不是积分到期)。
@@ -292,7 +296,8 @@ export default function SenseNovaPage(): React.JSX.Element {
           value: n(pool.remaining),
           sub: pool.w5ResetAt ? `重置 ${tsTime(pool.w5ResetAt)}` : null,
           subPlain: true,
-          tone: pool.remaining > 0 ? "ok" : "warn",
+          // 卡头那个「较小值」来自 5h 窗口时,这枚就是主数字 → 用 ok 色调强调它。
+          tone: pool.bindingWindow === "w5" ? "ok" : "warn",
         });
       }
       if (pool && pool.weekRemaining !== null) {
@@ -301,7 +306,7 @@ export default function SenseNovaPage(): React.JSX.Element {
           value: n(pool.weekRemaining),
           sub: pool.w7ResetAt ? `重置 ${tsDate(pool.w7ResetAt)}` : null,
           subPlain: true,
-          tone: pool.weekRemaining > 0 ? "ok" : "warn",
+          tone: pool.bindingWindow === "w7" ? "ok" : "warn",
         });
       }
       // 冷却中 → 红点(此刻派不出去);否则有密钥绿点、无密钥灰点。

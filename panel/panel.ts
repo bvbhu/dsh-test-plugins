@@ -852,8 +852,9 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
     // SenseNova:2026-11-08 重新设计 —— 卡头与展开页共用 generalPoolSummary。
     // 以前这里读 quota.remaining(= 活动积分 + 7d 余量,如 914,851),展开页读
     // w5_remaining(如 119,839),同一张卡两个对不上的数字;expires_at 还是控制台
-    // JWT 会话到期(卡头那个 03-04),跟积分没关系。现在主数字统一取通用池的
-    // 5h 可用,时间取 5h 窗口重置,且按凭据行把账号列全。
+    // JWT 会话到期(卡头那个 03-04),跟积分没关系。
+    // ⚠️ 2026-12-14 用户定案:主数字改为通用池 5h 与周余量的**较小值**
+    // (先见底的那个窗口才是真上限),重置时间跟同一个窗口走。
     {
       const cached = new Map(
         snn.methods.sensenovaQuotaCached().map((c) => [c.username, c]),
@@ -870,10 +871,19 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
       const accounts: ChannelOverviewAccount[] = labels.map((username) => {
         const hit = cached.get(username);
         const pool = generalPoolSummary(hit?.quota.pools ?? null);
+        // ⚠️ 重置时间必须跟**主数字所属的那个窗口**走(用户 2026-12-14 定案):
+        // 主数字取的是 5h/周余量的较小值,若重置恒取 5h,就会出现「数字来自
+        // 周窗口、重置写的却是 5h 重置点」这种对不上的统计。
+        const resetAt =
+          pool?.bindingWindow === "w5"
+            ? pool.w5ResetAt
+            : pool?.bindingWindow === "w7"
+              ? pool.w7ResetAt
+              : null;
         return {
           label: username,
           left: pool?.remaining ?? null,
-          expiresAtMs: pool?.w5ResetAt ? pool.w5ResetAt * 1000 : null,
+          expiresAtMs: resetAt ? resetAt * 1000 : null,
           expiresEstimated: false,
           fetchedAtMs: hit?.fetchedAtMs ?? 0,
         };
