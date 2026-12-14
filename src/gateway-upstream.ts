@@ -41,22 +41,6 @@ import { wireShapeOf } from "@as-one/core/src/wire/index.js";
 // 连接复用(任务卡 T):热路径统一走 undici keep-alive 的 httpFetch,而非每步重建的全局 fetch。
 import { httpFetch } from "@as-one/core/src/net/http.js";
 import type { ProviderRegistry } from "@as-one/core/src/config/providers.js";
-import {
-  decodeTraeEvent,
-  identityFromExtra,
-  prepareTraeRequest,
-  resolveChatUrl as resolveTraeChatUrl,
-  TraeChunkBuilder,
-  TraeSseParser,
-} from "@as-one/core/src/connectors/trae-wire.js";
-import {
-  buildWorkbuddyBody,
-  decorateWorkbuddyChunk,
-  filterWorkbuddyChunk,
-  parseWorkbuddySseData,
-  resolveWorkbuddyChatUrl,
-  XmlToolCallCopyFilter,
-} from "@as-one/core/src/connectors/workbuddy-wire.js";
 import { aggregateCompletion } from "@as-one/core/src/connectors/stream-aggregate.js";
 import {
   createPluginFetch,
@@ -77,7 +61,6 @@ import {
   type BridgeMessage,
   type ContentPart,
 } from "@as-one/core/src/gateway/image-bridge.js";
-import { DEFAULT_BASE_URL as SENSENOVA_DEFAULT_BASE_URL } from "@as-one/core/src/connectors/sensenova.js";
 import {
   isWorkbuddyWire,
 } from "@as-one/core/src/connectors/workbuddy-gate.js";
@@ -285,14 +268,6 @@ export interface UpstreamRuntime {
    * 缺省 → 不节流(插件测试/无装配环境保持原有行为)。
    */
   workbuddyThrottle?: (username: string, signal?: AbortSignal) => Promise<void>;
-  /**
-   * WorkBuddy **首用自检**(2026-11-08 用户定案 A4)。
-   *
-   * 见 `@as-one/core/connectors/workbuddy-selfcheck` 的 `createWorkbuddySelfCheck`:
-   * 新账号第一次被选中时先打一个只读探针,命中 11140 就**不发对话请求**。
-   * 缺省 → 不探。
-   */
-  workbuddySelfCheck?: import("./gateway-upstream-peers.js").WorkbuddySelfCheckFn;
 }
 
 /**
@@ -458,12 +433,7 @@ import {
 } from "./gateway-upstream-errors.js";
 import {
   classifyResponse,
-  postWorkbuddyWithGate,
   preparePeer,
-  codeartsSignedHeaders,
-  runSensenova,
-  type PoolRuntime,
-  type SnConnector,
 } from "./gateway-upstream-peers.js";
 import { iterUpstreamChunks } from "./gateway-upstream-stream.js";
 // 插件线族（2026-12-13）：`pluginFamilyOf` 的签名用，类型只在编译期存在。
@@ -587,7 +557,16 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
     signal?: AbortSignal,
   ): Promise<void> => {
     const throttle = runtime.workbuddyThrottle;
-    if (!throttle || !isWorkbuddyWire(item.endpoint.protocol)) return;
+    // ⚠️ 2026-12-14:workbuddy 已插件化(protocol=plugin),节流判据随之扩到
+    // 「插件 workbuddy」——否则插件化后节流静默失效,同一账号可无限连发。
+    // 只对 workbuddy 生效:throttle 是 workbuddy 账号级出站节流(4s 间隔),
+    // 套到其它插件渠道(trae/minimax/…)会平白加延迟。
+    if (
+      !throttle ||
+      !(isWorkbuddyWire(item.endpoint.protocol) ||
+        (item.endpoint.protocol === "plugin" && item.endpoint.provider === "workbuddy"))
+    )
+      return;
     try {
       await throttle(item.endpoint.credentialKey[1], signal);
     } catch (err) {
@@ -797,10 +776,6 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
         // 比会话号更贴近上游前缀缓存的命中条件 —— 同键钉同一端点才有缓存收益。
         // 没有缓存键时回落会话号(DSH 的会话亲和)。
         const affinityKey = affinityKeyOf(req);
-        // sensenova 账号池运行时(记账/诊断用;非 sensenova 协议恒为 null)。
-        let snRuntime: PoolRuntime | null = null;
-        // sensenova 连接器引用(拿 runWithAccount / recordSpendFor;非 sensenova 恒 null)。
-        let snConnector: SnConnector | null = null;
         // ⚠️ 图像桥:请求带图且链上看不见图(或图片超上游硬限)时,先把图转成
         // 文字证据再选路 —— 桥接**不阻断**主请求(失败时原样放行)。
         const bridged = await bridgeImagesIfNeeded(req, sessionId ?? "");
@@ -980,7 +955,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
           try {
             // A4:`preparePeer` 可能先跑一次**只读自检**(新账号的首个请求)——
             // 命中 11140 时它直接抛错,这次对话请求根本不会发出去。
-            const peer = await preparePeer(item, vault, { selfCheck: runtime.workbuddySelfCheck });
+            const peer = await preparePeer(item, vault);
             const { url, headers, connector, creds } = peer;
             // ⚠️ O1:按**当轮成员**的输出上限钳 max_tokens。每轮都从**客户端原值**
             // 重算(不能拿上一轮钳过的值继续 min)。
@@ -1048,17 +1023,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             //  用户定案「first_token_timeout_ms 也是本策略一起带来的,也删除」。)
             let res: Response;
             try {
-              if (item.endpoint.protocol === "sensenova") {
-                // sensenova 走连接器账号池调度(选号/429 同号硬等/换号),
-                // 不走 getToken+decorateRequest 的普通路径。
-                // 派单延迟（任务卡 Q）：真正发出在 runSensenova 内部（选号后），
-                // 这里在调用前打点 —— 选号/429 硬等也计入 dispatch。
-                dispatchMs = Math.round(performance.now() - t0);
-                snConnector = connector as unknown as SnConnector;
-                const sn = await runSensenova(peer, body, model, abort.signal);
-                res = sn.res;
-                snRuntime = sn.runtime;
-              } else if (item.endpoint.protocol === "plugin") {
+              if (item.endpoint.protocol === "plugin") {
                 // magpie / OpenCode 插件桥（用户 m02230 定案「都做」）：
                 // 签名完全交给插件 auth.loader().fetch；as-one 仍保留选路/并发/
                 // 冷却/上下文裁剪，所以只替换「真正发出去」那一步。
@@ -1104,27 +1069,18 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                 });
               } else {
                 // 派单延迟（任务卡 Q）：此刻是「请求真正发出」—— 排队/租约/选路
-                // 已结束，fetch 即将发出。sensenova 的真正发出在各自
-                // run* 调用处（见上面两个分支）。
+                // 已结束，fetch 即将发出。
+                // ⚠️ 2026-12-14:codearts 的签名头与 workbuddy 的渠道校验闸门
+                // 随插件化删除 —— 两者已走插件路径(createPluginFetch),不再
+                // 经过这里。codearts 的签名在插件 fetch 内完成,workbuddy 的
+                // 闸门由插件侧请求头链承担。
                 dispatchMs = Math.round(performance.now() - t0);
-                const sendHeaders =
-                  item.endpoint.protocol === "codearts"
-                    ? codeartsSignedHeaders(peer, url, body, headers)
-                    : headers;
-                res = isWorkbuddyWire(item.endpoint.protocol)
-                  ? // 渠道校验闸门必须在流式路径上也生效 —— DSH 的对话请求
-                    // 全是流式的,只在 complete() 挂闸门等于没挂(用户实测拿到的
-                    // 就是「渠道校验拦截(code 11128):请求被拦截,请重新发送」)。
-                    // ⚠️ 判据只有 protocol(2026-10-31 用户定案收回按名字放宽):
-                    // 名字带 workbuddy/wb 但 protocol=openai 的 provider 一律按
-                    // 普通 OpenAI 直连,不改它的提示词。
-                    await postWorkbuddyWithGate(url, headers, body, abort.signal, connector)
-                  : await httpFetch(url, {
-                      method: "POST",
-                      headers: upstreamHeaders(sendHeaders),
-                      body: JSON.stringify(body),
-                      signal: abort.signal,
-                    });
+                res = await httpFetch(url, {
+                  method: "POST",
+                  headers: upstreamHeaders(headers),
+                  body: JSON.stringify(body),
+                  signal: abort.signal,
+                });
               }
             } finally {
               // `null` = 这一轮没设超时(设置成 0)→ 没有句柄可清。
@@ -1186,10 +1142,6 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
           // 真值,我们估的是猜的值 —— 拿真的去修猜的,下次就能少低估。
           if (usage?.prompt_tokens) {
             notePromptUsage(item.endpoint.endpointId, rawPromptTokens, usage.prompt_tokens);
-          }
-          // sensenova 账号池:补记本次可计费 token(SSE 尾块 usage)。
-          if (snRuntime) {
-            snConnector?.recordSpendFor(snRuntime.name, usage, ttftMs === null ? 0 : Math.round(ttftMs));
           }
           // 三段计时回写到共享对象（任务卡 O §2）：上层路由在流结束后读它，
           // 透传进 request-log(JSONL)。ttftMs 走原来的 firstChunkMs 语义，不动。
@@ -1515,9 +1467,6 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
         // ⚠️ **缓存路由键优先**(m09081):同 stream() 口径 —— 亲和键取
         // `prompt_cache_key`,没有才回落会话号。
         const affinityKey = affinityKeyOf(req);
-        // sensenova 账号池运行时/连接器(记账用;非 sensenova 协议恒 null)。
-        let snRuntime: PoolRuntime | null = null;
-        let snConnector: SnConnector | null = null;
         // ⚠️ 图像桥:请求带图且链上看不见图(或图片超上游硬限)时,先把图转成
         // 文字证据再选路 —— 桥接**不阻断**主请求(失败时原样放行)。
         const bridged = await bridgeImagesIfNeeded(req, sessionId ?? "");
@@ -1629,7 +1578,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             const protocol = item.endpoint.protocol;
             // A4:`preparePeer` 可能先跑一次**只读自检**(新账号的首个请求)——
             // 命中 11140 时它直接抛错,这次对话请求根本不会发出去。
-            const peer = await preparePeer(item, vault, { selfCheck: runtime.workbuddySelfCheck });
+            const peer = await preparePeer(item, vault);
             const { url, headers, connector, creds } = peer;
             // ⚠️ O1:同上,按当轮成员钳 max_tokens。
             const clamped = clampMaxTokens(
@@ -1682,13 +1631,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             const timer = armConnectTimeout(abort, remainingBudgetS(t0));
             let res: Response;
             try {
-              if (protocol === "sensenova") {
-                // sensenova 走连接器账号池调度(选号/429 同号硬等/换号)。
-                snConnector = connector as unknown as SnConnector;
-                const sn = await runSensenova(peer, body, model, abort.signal);
-                res = sn.res;
-                snRuntime = sn.runtime;
-              } else if (protocol === "plugin") {
+              if (protocol === "plugin") {
                 // 非流式同 stream 分支：只替换请求出口，响应仍走下游 OpenAI 直读。
                 const hooks = runtime.pluginHooksOf?.(item.endpoint.provider);
                 if (!hooks) {
@@ -1725,16 +1668,15 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                   signal: abort.signal,
                 });
               } else {
-                const sendHeaders =
-                  protocol === "codearts" ? codeartsSignedHeaders(peer, url, body, headers) : headers;
-                res = isWorkbuddyWire(protocol)
-                  ? await postWorkbuddyWithGate(url, headers, body, abort.signal, connector)
-                  : await httpFetch(url, {
-                      method: "POST",
-                      headers: upstreamHeaders(sendHeaders),
-                      body: JSON.stringify(body),
-                      signal: abort.signal,
-                    });
+                // ⚠️ 2026-12-14:codearts 的签名头与 workbuddy 的渠道校验闸门
+                // 随插件化删除 —— 两者已走插件路径(createPluginFetch),不再
+                // 经过这里。
+                res = await httpFetch(url, {
+                  method: "POST",
+                  headers: upstreamHeaders(headers),
+                  body: JSON.stringify(body),
+                  signal: abort.signal,
+                });
               }
             } finally {
               // `null` = 这一轮没设超时(设置成 0)→ 没有句柄可清。
@@ -1752,11 +1694,12 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             // chat 族保持原样（绝大多数插件回普通 JSON）。
             const pluginFamily = pluginFamilyForOf(runtime, item.endpoint.provider, protocol, item.endpoint.model);
             const pluginStreamsEvenWhenAsked = protocol === "plugin" && pluginFamily !== undefined && pluginFamily !== "chat";
-            if ((protocol === "openai" || protocol === "codearts" || protocol === "plugin") && !req.stream && !pluginStreamsEvenWhenAsked) {
+            if ((protocol === "openai" || protocol === "plugin") && !req.stream && !pluginStreamsEvenWhenAsked) {
               // OpenAI 兼容:非流式直接读 JSON。
-              // ⚠️ 能走到这里的 workbuddy 只有 `protocol === "workbuddy"`,
-              // 它在请求体构造阶段就被置了 `stream: true`(buildWorkbuddyBody),
-              // 响应体是 SSE → 由下面的 else 分支聚合。所以本分支不必再排除它。
+              // ⚠️ 2026-12-14:workbuddy 已插件化 —— 它 family=chat,非流式请求
+              // 走本分支读 JSON(旧实现靠 buildWorkbuddyBody 强制 stream:true 再
+              // 聚合 SSE;插件化后 body 由桥透传,上游按 stream 字段决定回 JSON 还是
+              // SSE)。codearts 分支判据随插件化删除(它已不是独立 protocol)。
               // 2026-10-31 之前这里带着 `!isWorkbuddyGateFamily(...)`,那是「按名字
               // 放宽」时期的补丁(名字带 wb 的 provider 被套了 workbuddy 报文);
               // 判据收回 protocol 之后,条件恒真,已删。
@@ -1793,10 +1736,6 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             // 🧮 **按上游口径校准估算**(2026-11-26):同 stream() 口径。
             if (data.usage?.prompt_tokens) {
               notePromptUsage(item.endpoint.endpointId, rawPromptTokens, data.usage.prompt_tokens);
-            }
-            // sensenova 账号池:补记本次可计费 token(同 stream() 口径)。
-            if (snRuntime) {
-              snConnector?.recordSpendFor(snRuntime.name, data.usage, 0);
             }
             router.finish(item, {
               ...(req.requestSource ?? {}),

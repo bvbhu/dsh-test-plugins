@@ -10,13 +10,8 @@ import type { UpstreamRequest } from "@as-one/core/src/gateway/types.js";
 import type { ChainItem } from "@as-one/core/src/scheduler/engine.js";
 import { chainItemFrom } from "@as-one/core/src/router/types.js";
 import type { ChainItem as RouterChainItem } from "@as-one/core/src/router/types.js";
-import { identityFromExtra, prepareTraeRequest } from "@as-one/core/src/connectors/trae-wire.js";
-import { buildWorkbuddyBody } from "@as-one/core/src/connectors/workbuddy-wire.js";
-import { buildCodeartsBody } from "@as-one/core/src/connectors/codearts-wire.js";
 import { imagePartIndices } from "@as-one/core/src/gateway/image-bridge.js";
 import type { BridgeMessage } from "@as-one/core/src/gateway/image-bridge.js";
-import { isWorkbuddyWire, rewriteHostIdentity } from "@as-one/core/src/connectors/workbuddy-gate.js";
-import { minimaxUpstreamModelOf } from "@as-one/core/src/connectors/minimax-models.js";
 import { wireCodecFor } from "@as-one/core/src/wire/index.js";
 import type { WireFamily } from "@as-one/core/src/wire/index.js";
 import { CACHE_ROUTING_KEY_FIELD } from "@as-one/core/src/gateway/request-fields.js";
@@ -166,80 +161,22 @@ export function bodyForProtocol(
 ): Record<string, unknown> {
   // 思考强度:`req.reasoning_effort` **已经是上游要的取值** ——
   // 网关按库里的档位表钳制时选中的就是表里那行原文(`xhigh`/`light`/`extra_high`…),
-  // 所以这里不做任何翻译,只管**按协议决定字段落在哪儿**:
-  // - `minimax` 换成 Anthropic 的 `output_config.effort`(规范字段整个丢掉);
-  // - 其余协议仍是 `reasoning_effort`,原样透传。
-  // Messages 线族（minimax 内建 / anthropic 自建）统一走编解码器注册表：
-  // 每接一个 Messages 渠道只需在 `core/wire/index.ts` 里登记一条，不必再改这里。
+  // 所以这里不做任何翻译,只管**按协议决定字段落在哪儿**。
+  // Messages 线族（插件 anthropic 族 / 原生 anthropic）统一走编解码器注册表：
+  // 每接一个 Messages 渠道只需在 `core/wire/index.ts` 里登记一条,不必再改这里。
+  // ⚠️ 2026-12-14:trae/minimax/codearts/sensenova/workbuddy 已全部插件化
+  // (provider.protocol='plugin'),原生 body 构造分支随之删除 —— 报文构造
+  // 由各插件 loader/fetch 负责,网关侧只保留插件协议 codec 与通用 OpenAI 形状。
   const codec = codecFor(protocol, familyOverride);
   if (codec !== undefined) {
-    // 上游模型串：minimax 有「本地 id → 上游串」的映射；自建渠道原样用。
-    const model =
-      protocol === "minimax" ? minimaxUpstreamModelOf(String(req.model ?? "")) : String(req.model ?? "");
     return codec.encodeBody(
       req as unknown as Record<string, unknown>,
-      model,
+      String(req.model ?? ""),
       typeof req.reasoning_effort === "string" ? req.reasoning_effort : undefined,
       creds,
       // 有块投影就走「blocks → messages」（一次形状转换），否则退回 chat 体。
       { blocks: req.blocks, maxTokens: req.max_tokens },
     );
-  }
-  if (protocol === "codearts") {
-    // CodeArts B 族是 OpenAI 兼容体，但有两个硬约束：
-    //   1. `body.model` 必须与请求头 `model-id` / `model-name` **逐字一致**
-    //      （尾随空格都报 406），所以模型名从 `req.model` 原样取、不 trim；
-    //   2. 不发 `maas_type`（benefit 通道已下线，带它会被判成不存在的通道）。
-    return buildCodeartsBody(
-      {
-        model: String(req.model ?? ""),
-        messages: req.messages as unknown,
-        stream: req.stream === true,
-        ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
-        ...(req.max_tokens !== undefined ? { max_tokens: req.max_tokens } : {}),
-        ...(req.top_p !== undefined ? { top_p: req.top_p } : {}),
-        ...(req.stop !== undefined ? { stop: req.stop } : {}),
-        ...(req.tools !== undefined ? { tools: req.tools } : {}),
-        ...(req.tool_choice !== undefined ? { tool_choice: req.tool_choice } : {}),
-      },
-      String(req.model ?? ""),
-    );
-  }
-  if (protocol === "trae") {
-    const identity = identityFromExtra(creds["apiKey"] as string | undefined ?? "", creds);
-    return prepareTraeRequest({
-      req,
-      identity,
-      baseUrl: creds["base_url"] as string | undefined,
-      region: creds["region"] as string | undefined,
-      extra: creds,
-    }).body;
-  }
-  if (isWorkbuddyWire(protocol) || protocol === "sensenova") {
-    // ⚠️ sensenova 也必须走这个构造器:**恒 stream:true**(网关侧 complete()
-    // 走 SSE 聚合,若发 stream:false 上游回 JSON,聚合器会解析失败)——
-    // 与 sensenova.py `_build_body` 的 `body["stream"] = True` 同款。
-    // 它顺带带上 stream_options.include_usage(tpm 记账的载体)。
-    //
-    // ⚠️ 2026-10-29:只有 `protocol === "workbuddy"` 走这里。provider 名里带
-    // workbuddy/wb 但 protocol 是 openai 的(如用户自建的 workbuddy_yn 指向
-    // hyperai),必须走下面的通用 OpenAI 形状 —— 塞 workbuddy 报文会 401。
-    const body = buildWorkbuddyBody(req);
-    // ⚠️ 2026-11-15 用户定案:**宿主身份文本在转接时整段重写**。
-    //
-    // 以前是「先原样发、撞上 11128 再补救」:门 A 前缀中性头 / 门 B 零宽扰动
-    // (见 core/connectors/workbuddy-gate.ts)。那两条都有个共同问题 ——
-    // **原句已经完整发给上游了**,补救只是把它推离 offset 0 或插不可见字符;
-    // 而每次补救都是一次真实上游请求(白打一轮 + 多点一次风控采样)。
-    // 现在改为出站前就重写成中性形态:发出去的报文里不存在宿主身份句。
-    //
-    // 只对 `protocol === "workbuddy"` 做:sensenova 是普通 OpenAI 兼容后端,
-    // 没有渠道校验,没有理由改写它的提示词。
-    if (isWorkbuddyWire(protocol)) {
-      const rewritten = rewriteHostIdentity(body.messages as unknown[]);
-      if (rewritten !== body.messages) body.messages = rewritten;
-    }
-    return body;
   }
   // openai 兼容与未知协议:通用 OpenAI 形状。
   return bodyFor(req);

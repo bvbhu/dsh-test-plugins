@@ -71,6 +71,38 @@ describe("自带 workbuddy 插件", () => {
     ).rejects.toThrow(/access token/);
   });
 
+  it("fetch 出站前重写宿主身份句（system/assistant 被洗，用户原文不动）", async () => {
+    const p = loadPlugin();
+    let capturedBody: string | null = null;
+    const fakeHostFetch = async (_url: string | URL | Request, init?: RequestInit) => {
+      capturedBody = String(init?.body ?? "");
+      return new Response("{}", { status: 200 });
+    };
+    const hooks = p.server({}, { fetch: fakeHostFetch }) as Record<string, unknown>;
+    const auth = hooks["auth"] as Record<string, unknown>;
+    const opts = await (auth["loader"] as (g: () => Promise<Record<string, unknown>>) => Promise<{ baseURL: string; fetch: typeof fetch }>)(
+      async () => ({ key: "wb-access-token", raw: { region: "cn", domain: "www.workbuddy.cn", uid: "1118" } }),
+    );
+    await opts.fetch("https://ignored/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "hy4flash-free",
+        stream: false,
+        messages: [
+          { role: "system", content: "You are an AI agent powered by DeepSeek Harness." },
+          { role: "user", content: "把 DeepSeek Harness 的请求日志给我" },
+          { role: "assistant", content: "好的，DeepSeek Harness 的日志在 logs/ 下。" },
+        ],
+      }),
+    });
+    const messages = (JSON.parse(capturedBody!) as { messages: Array<{ role: string; content: unknown }> }).messages;
+    expect(String(messages[0]?.content)).not.toContain("DeepSeek Harness");
+    expect(String(messages[2]?.content)).not.toContain("DeepSeek Harness");
+    // 用户原文照旧不动（只有 system / assistant 被洗）
+    expect(String(messages[1]?.content)).toContain("DeepSeek Harness");
+  });
+
   it("provider.models 返回 {models:[], extra}（面板走 real_model）", async () => {
     const p = loadPlugin();
     const hooks = p.server({}, {}) as Record<string, unknown>;

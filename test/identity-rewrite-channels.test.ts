@@ -1,7 +1,6 @@
 
 import { describe, expect, it } from "vitest";
 import { rewriteHostIdentityText } from "@as-one/core/src/connectors/workbuddy-gate.js";
-import { bodyForProtocol } from "../src/gateway-upstream-body.js";
 import type { UpstreamRequest } from "@as-one/core/src/gateway/types.js";
 
 const DSH_SYSTEM = [
@@ -34,9 +33,27 @@ describe("出站身份改写（2026-11-26）", () => {
     expect(once.toLowerCase()).not.toContain("deepseek harness");
   });
 
-  it("workbuddy 路径保持原有改写行为", () => {
-    const body = bodyForProtocol("workbuddy", "workbuddy", request("hy4flash-free"), {});
-    const messages = messagesOf(body);
+  it("workbuddy 路径保持原有改写行为", async () => {
+    // ⚠️ 2026-12-14:workbuddy 已插件化,改写从网关 bodyForProtocol 移到插件
+    // fetch(出站前整段重写)。这里直接验插件 fetch 的行为。
+    const plugin = (await import("../src/plugin-builtin-workbuddy.js")).default;
+    let capturedBody: string | null = null;
+    const fakeHostFetch = async (_url: string | URL | Request, init?: RequestInit) => {
+      capturedBody = String(init?.body ?? "");
+      return new Response("{}", { status: 200 });
+    };
+    const hooks = plugin.server({}, { fetch: fakeHostFetch });
+    const auth = hooks["auth"] as Record<string, unknown>;
+    const opts = await (auth["loader"] as (g: () => Promise<Record<string, unknown>>) => Promise<{ baseURL: string; fetch: typeof fetch }>)(
+      async () => ({ key: "wb-token", raw: { region: "cn", domain: "www.workbuddy.cn" } }),
+    );
+    await opts.fetch("https://ignored/x", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(request("hy4flash-free")),
+    });
+    const parsed = JSON.parse(capturedBody!) as { messages: Array<{ role: string; content: unknown }> };
+    const messages = parsed.messages;
     const scanned = [String(messages[0]?.content ?? ""), String(messages[2]?.content ?? "")].join("\n");
     expect(scanned.toLowerCase()).not.toContain("deepseek harness");
     expect(scanned.toLowerCase()).not.toContain("you are an ai agent powered by");

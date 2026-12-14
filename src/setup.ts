@@ -1197,11 +1197,11 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
         });
     },
     // A1:WorkBuddy 账号级最小请求间隔(网关在 commit 之前等,见 AccountThrottle)。
+    // ⚠️ 2026-12-14:workbuddy 已插件化,首用自检(A4)随原生路径删除 ——
+    // workbuddySelfCheck 不再注入(插件路径不经过 preparePeer 的原生分支)。
     workbuddyThrottle: async (username: string, signal?: AbortSignal) => {
       await workbuddyThrottle.acquire(accountThrottleKey("workbuddy", username), signal);
     },
-    // A4:WorkBuddy 首用自检(新账号首个请求前先打只读探针)。
-    workbuddySelfCheck,
     // ⚠️ **trae 凭据提前吊销 → 后台一次性续期**(2026-12-06 用户定案)。
     // 与 sensenova 同一姿态:**不阻塞**(`.catch` 吞掉,只记一条 warn):这一次
     // 请求照常落冷却、照常换档,续期在后台跑完,成功时把这个账号的冷却解掉 ——

@@ -1,18 +1,20 @@
 /**
  * 上游流式解析 —— 从 gateway-upstream.ts 拆出(重构第八刀)。
  *
- * 职责:把上游的 SSE 字节流拆成行、解析成 chunk,并处理 trae 事件协议与
- * workbuddy 的 XML 工具副本过滤。`data: [DONE]` 必须识别(否则上游 1.5s
+ * 职责:把上游的 SSE 字节流拆成行、解析成 chunk,并处理 workbuddy 的
+ * XML 工具副本过滤。`data: [DONE]` 必须识别(否则上游 1.5s
  * 说完、socket 空等到超时,这是历史上有过的 TTFT 事故)。
+ *
+ * ⚠️ 2026-12-14:trae/codearts/sensenova 的原生流翻译分支随插件化删除 ——
+ * 这些渠道走插件路径,插件 fetch 自己翻译 SSE;这里只留线族分支
+ * (anthropic/responses)与通用 OpenAI SSE。
  */
 
 import { UpstreamError, UpstreamErrorKind, type ChatCompletionChunk } from "@as-one/core/src/gateway/types.js";
 import { anthropicErrorOf, createAnthropicChunkTranslator } from "@as-one/core/src/wire/anthropic.js";
 import { createResponsesChunkTranslator, parseResponsesSseEvent, responsesErrorOf } from "@as-one/core/src/wire/responses.js";
-import { createCodeartsTranslator } from "@as-one/core/src/connectors/codearts-wire.js";
 import { wireFamilyOf } from "@as-one/core/src/wire/index.js";
 import type { WireFamily } from "@as-one/core/src/wire/index.js";
-import { decodeTraeEvent, TraeChunkBuilder, TraeSseParser } from "@as-one/core/src/connectors/trae-wire.js";
 import {
   decorateWorkbuddyChunk,
   filterWorkbuddyChunk,
@@ -179,58 +181,10 @@ export async function* iterUpstreamChunks(
   familyOverride?: WireFamily,
 ): AsyncGenerator<ChatCompletionChunk> {
   const family = familyOverride ?? wireFamilyOf(protocol);
-  if (protocol === "trae") {
-    const parser = new TraeSseParser();
-    const builder = new TraeChunkBuilder(meta.completionId, meta.created, meta.model);
-    for await (const line of rawLines(body)) {
-      for (const [event, data] of parser.push(`${line}\n`)) {
-        const decoded = decodeTraeEvent(event, data);
-        for (const chunk of builder.feed([decoded])) {
-          reportChunkKinds(meta, chunk);
-          yield chunk;
-        }
-      }
-    }
-    for (const chunk of parser.finish().flatMap(([event, data]) => {
-      const decoded = decodeTraeEvent(event, data);
-      return builder.feed([decoded]);
-    })) {
-      reportChunkKinds(meta, chunk);
-      yield chunk;
-    }
-    for (const chunk of builder.finish()) {
-      reportChunkKinds(meta, chunk);
-      yield chunk;
-    }
-    return;
-  }
-
-  if (protocol === "codearts") {
-    // CodeArts（任务卡 Q §B）：上游帧可能是**累计全文**（`text` 字段每帧全量，
-    // glm-5.3 这类模型）或 OpenAI 增量（`delta.content`）——统一经 translator
-    // 还原成 OpenAI 增量 chunk。翻译器对重复帧幂等、对业务错误帧静默丢弃。
-    // 每个 yield 前同样触发三段计时（此前 codearts 走 openai 通用分支，
-    // 累计帧被 choices 过滤丢掉，first_byte 117/117 全 null）。
-    let firstRawLineReported = false;
-    const tr = createCodeartsTranslator({ model: meta.model });
-    for await (const line of rawLines(body)) {
-      if (!firstRawLineReported && line.trim() !== "" && !isSseDoneLine(line)) {
-        firstRawLineReported = true;
-        meta.onFirstRawLine?.(line.replace(/\s+/g, " ").slice(0, 200));
-      }
-      const obj = sseDataPayload(line);
-      if (obj === null || typeof obj !== "object") continue;
-      for (const chunk of tr.push(obj)) {
-        reportChunkKinds(meta, chunk);
-        yield chunk as unknown as ChatCompletionChunk;
-      }
-    }
-    for (const chunk of tr.finish()) {
-      reportChunkKinds(meta, chunk);
-      yield chunk as unknown as ChatCompletionChunk;
-    }
-    return;
-  }
+  // ⚠️ 2026-12-14:trae/codearts/workbuddy/sensenova 的原生流翻译分支随插件化删除 ——
+  // 这些渠道已走插件路径(插件 fetch 自己翻译 SSE,见各 plugin-builtin-*.ts 与
+  // core/connectors/plugin-bridge.ts 的 translatedChunks)。这里只留线族分支
+  // (anthropic/responses,插件族与原生 anthropic 共用)与通用 OpenAI SSE。
 
   if (family === "anthropic") {
     // Anthropic SSE → OpenAI chunk。帧仍是标准 `data: {json}`(只是事件语义是
@@ -286,7 +240,11 @@ export async function* iterUpstreamChunks(
     return;
   }
 
-  if (isWorkbuddyWire(protocol)) {
+  // workbuddy:XML 工具副本过滤 + id/created/model 装饰。
+  // ⚠️ 2026-12-14:workbuddy 已插件化(protocol=plugin),但它的 SSE 仍是
+  // 网关侧解析(family=chat,插件只改写 URL+头)——所以这个分支保留,
+  // 判据从「protocol===workbuddy」扩到「插件 workbuddy」,行为一字不改。
+  if (isWorkbuddyWire(protocol) || (protocol === "plugin" && providerId === "workbuddy")) {
     const flt = new XmlToolCallCopyFilter();
     for await (const line of rawLines(body)) {
       const obj = sseDataPayload(line);
@@ -300,7 +258,9 @@ export async function* iterUpstreamChunks(
     return;
   }
 
-  // openai / sensenova:通用 SSE data 行(openai 也常发 data: 帧)。
+  // openai:通用 SSE data 行(openai 也常发 data: 帧)。
+  // ⚠️ 2026-12-14:sensenova 已插件化,其专属心跳过滤删除 —— 通用循环里
+  // 那条 `choices 与 usage 都空才丢` 与它逐字等价,行为不变。
   let firstRawLineReported = false;
   for await (const line of rawLines(body)) {
     // ⚠️ 诊断位(2026-12-01):第一条非空、非 [DONE] 的原始行交给调用方,
@@ -312,11 +272,6 @@ export async function* iterUpstreamChunks(
     const obj = sseDataPayload(line);
     if (obj === null || typeof obj !== "object") continue;
     const raw = obj as Record<string, unknown>;
-    if (protocol === "sensenova") {
-      // 纯心跳块:choices 与 usage 都空 → 丢
-      const choices = raw.choices;
-      if ((!Array.isArray(choices) || choices.length === 0) && raw.usage == null) continue;
-    }
     const choices = raw.choices;
     // ⚠️ **放行 usage-only 尾块**:choices 为空但 usage 有值的块是上游
     // 回报 token 统计的唯一载体(stream_options.include_usage 才发),
