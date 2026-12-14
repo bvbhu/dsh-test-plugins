@@ -155,3 +155,25 @@ if (pluginBuild.errors.length) {
   process.exit(1);
 }
 console.log(`bundled builtin trae plugin → lib/trae-magpie-plugin.mjs (${readFileSync(pluginOut).length} bytes)`);
+
+// ── 自带 minimax 插件（task-26, 2026-12-14）─────────────────────────────────
+// 同 trae 的理由：插件产物必须自包含单文件，不能引用 lib/chunk-*.js。
+// 入口 src/plugin-builtin-minimax.ts 只依赖 core/ 与 node: 内置。
+const minimaxPluginOut = join(libDir, "minimax-magpie-plugin.mjs");
+const minimaxPluginBuild = await build({
+  entryPoints: [join(pkg, "src/plugin-builtin-minimax.ts")],
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  outfile: minimaxPluginOut,
+  splitting: false,
+  external: ["node:*"],
+  charset: "utf8",
+  logLevel: "warning",
+  sourcemap: true,
+});
+if (minimaxPluginBuild.errors.length) {
+  console.error(minimaxPluginBuild.errors.map((e) => e.text).join("\n"));
+  process.exit(1);
+}
+console.log(`bundled builtin minimax plugin → lib/minimax-magpie-plugin.mjs (${readFileSync(minimaxPluginOut).length} bytes)`);

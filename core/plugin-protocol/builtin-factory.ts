@@ -1,0 +1,224 @@
+/**
+ * 通用「自有渠道插件」工厂 —— 把 as-one 已有的原生 wire 实现包装成 magpie 插件。
+ *
+ * 为什么要有这个工厂（2026-12-14 用户 m79283 定案）：
+ * 第三方 magpie 插件的问题不在「插件」，在**它模拟的客户端身份**——
+ * 第三方 `opencode-trae-auth` 以 SOLO/app 身份发请求 → Trae 拒（4011 长拒绝）；
+ * as-one 原生连接器以 IDE 身份发请求 → 同一账号 HTTP 200。
+ * 所以方向是：**保留 as-one 已有的原生 wire 实现与凭据，只把对外接口包装成 magpie 插件**。
+ * 本工厂就是那个「包装层」——每接一个渠道只需给一份 spec，不写重复的插件骨架。
+ *
+ * 为什么 provider id 直接用 provider 行 id（不用 `<vendor>-ide`）：
+ * 凭据表按 **provider 行 id** 存取（`core/config/setup.ts:837` 的 `vault.secretsFor(pdef.id)`、
+ * `core/config/channels-sync.ts:363` 的 `vault.get(pid, username)`），**没有「插件 id」这一层**。
+ * 用行 id 则凭据/网关/额度三处零改动自动对齐；用 `-ide` 后缀则必须额外加映射。
+ *
+ * 线族（family）由 spec 声明的 npm 决定（`familyOfNpm`），桥据此：
+ * - chat 族 → body 原样透传、URL 拼 `/chat/completions`、响应原样回
+ * - anthropic 族 → 桥把 OpenAI body 转 Anthropic（`toAnthropicRequest`）、URL 拼 `/v1/messages`、响应翻回 OpenAI chunk
+ * - responses 族 → 同理（`toResponsesRequest`）
+ * ⇒ **插件只需改写 URL + 头，body/响应翻译由桥做**。
+ */
+
+import type { PluginFamily } from "./normalize.js";
+
+/** 通用渠道插件 spec —— 每渠道一份，工厂据此生成插件。 */
+export interface BuiltinChannelSpec {
+  /** 插件里的 provider id = provider 行 id（如 "minimax"）。 */
+  providerId: string;
+  /** credential.provider（如 "minimax"）—— 与 providerId 相同，用于日志/分类器查找。 */
+  vendorId: string;
+  /** 展示名（config 钩子里写 `name`）。 */
+  name: string;
+  /** 线族（决定 npm 与 URL 后缀）。 */
+  family: PluginFamily;
+  /** 从凭据 raw 取/算 base URL。 */
+  baseUrlOf(extra: Record<string, unknown>): string;
+  /** 构造请求头（apiKey = 凭据 secret，extra = 凭据 raw）。 */
+  headersOf(apiKey: string, extra: Record<string, unknown>): Record<string, string>;
+  /**
+   * 端点路径覆盖（如 minimax 是 `/mavis/api/v1/llm/v1/messages` 而非标准 `/v1/messages`）。
+   * 不给则用 `pathOfFamily(family)` 的标准后缀。
+   */
+  endpointPath?: string;
+  /** 面板额度探针（复用现有 core/connectors 实现）。 */
+  usageOf?(getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>): Promise<Record<string, unknown>>;
+  /** 面板签到探针。 */
+  checkinOf?(getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>): Promise<Record<string, unknown>>;
+}
+
+/** npm 包名按线族取（`familyOfNpm` 的反向映射）。 */
+const NPM_OF_FAMILY: Record<PluginFamily, string> = {
+  chat: "@ai-sdk/openai-compatible",
+  anthropic: "@ai-sdk/anthropic",
+  responses: "@ai-sdk/openai",
+};
+
+/** 标准端点后缀（`pathOfFamily` 的内联版，避免跨文件依赖）。 */
+const PATH_OF_FAMILY: Record<PluginFamily, string> = {
+  chat: "/chat/completions",
+  anthropic: "/v1/messages",
+  responses: "/responses",
+};
+
+/**
+ * 头去重：**同名字段大小写不同只留一份**（调用方那份让位给插件自己的）。
+ *
+ * ⚠️ 2026-12-14 实测（trae 插件化踩的坑，task-25）：桥的 `createPluginFetch`
+ * 组装头时用 `{"Content-Type":"application/json", ...opts.headers}`（**大写** C），
+ * 而插件再叠加自己的 `Content-Type`（也是大写）；但桥在 `upstreamHeaders()`
+ * 里给的 `content-type`（**小写** c）会原样带进 `init.headers`。
+ * 于是发出去时 `content-type` 与 `Content-Type` **并存**，Node fetch 把两者合并成
+ * `content-type: application/json, application/json` ⇒ **上游 400**，
+ * 错误文案误导性极强（如 trae 的 `bad request: binding: expr_path=usage`）。
+ *
+ * 与 `src/gateway-upstream-body.ts` 的 `mergeHeaders()` 同一件事——那边是连接器
+ * 路径的去重，插件路径没有，所以在这里统一补上（所有自有插件共用）。
+ */
+function dedupeHeaders(headers: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  const seen = new Map<string, string>();
+  for (const [key, value] of Object.entries(headers)) {
+    const lower = key.toLowerCase();
+    const existing = seen.get(lower);
+    // 同名字段（大小写不同）只留**后到**的那份 —— 调用方先展开、插件自己的后展开。
+    if (existing !== undefined) delete out[existing];
+    out[key] = value;
+    seen.set(lower, key);
+  }
+  return out;
+}
+
+/** 从账号快照取凭据 raw（`accountSnapshotOf` 组装时 raw 展开在最前）。 */
+function extraOf(snapshot: Record<string, unknown>): Record<string, unknown> {
+  const raw = (snapshot as Record<string, unknown>)["raw"];
+  return (raw && typeof raw === "object" ? raw : snapshot) as Record<string, unknown>;
+}
+
+/** 从账号快照取 access token（secret / access / key 任一）。 */
+function accessOf(snapshot: Record<string, unknown>): string {
+  const a = snapshot["access"];
+  if (typeof a === "string" && a.trim() !== "") return a.trim();
+  const k = snapshot["key"];
+  if (typeof k === "string" && k.trim() !== "") return k.trim();
+  return "";
+}
+
+/**
+ * 通用工厂：按 spec 生成 `{ id, server() }`（magpie 插件形状）。
+ *
+ * `server(_input, options)` 的第二参是宿主注入的代理 fetch（`options.fetch`），
+ * 所有出站请求都走它（用户配的代理才生效）。
+ */
+export function makeBuiltinPlugin(spec: BuiltinChannelSpec): {
+  id: string;
+  server: (
+    _input: unknown,
+    options?: Record<string, unknown>,
+  ) => Record<string, unknown>;
+} {
+  const npm = NPM_OF_FAMILY[spec.family];
+  const path = spec.endpointPath ?? PATH_OF_FAMILY[spec.family];
+
+  return {
+    id: spec.providerId,
+    server(_input: unknown, options: Record<string, unknown> = {}): Record<string, unknown> {
+      const hostFetch =
+        typeof options["fetch"] === "function"
+          ? (options["fetch"] as typeof fetch)
+          : globalThis.fetch.bind(globalThis);
+
+      const accountOf = async (
+        getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
+      ): Promise<{ access: string; extra: Record<string, unknown> }> => {
+        const snapshot = await getAuth();
+        const access = accessOf(snapshot);
+        if (access === "") {
+          throw new Error(`[${spec.providerId}-plugin] 账号快照里没有 access token`);
+        }
+        return { access, extra: extraOf(snapshot) };
+      };
+
+      return {
+        /** 静态描述：npm 决定线族。 */
+        config(cfg: Record<string, unknown>): void {
+          const providers =
+            (cfg["provider"] && typeof cfg["provider"] === "object" ? cfg["provider"] : {}) as Record<
+              string,
+              unknown
+            >;
+          cfg["provider"] = providers;
+          providers[spec.providerId] = {
+            name: spec.name,
+            npm,
+            api: spec.baseUrlOf({}),
+          };
+        },
+
+        auth: {
+          /** 网关取凭据快照 → 造 fetch（改写 URL + 头，body/响应由桥处理）。 */
+          async loader(
+            getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
+          ): Promise<{ baseURL: string; fetch: typeof fetch }> {
+            const { access, extra } = await accountOf(getAuth);
+            const baseURL = spec.baseUrlOf(extra);
+            const headers = dedupeHeaders({
+              ...spec.headersOf(access, extra),
+              "Content-Type": "application/json",
+            });
+            const fetchFn = async (
+              _input: string | URL | Request,
+              init?: RequestInit,
+            ): Promise<Response> => {
+              const url = `${baseURL.replace(/\/+$/, "")}${path}`;
+              const response = await hostFetch(url, {
+                method: "POST",
+                headers,
+                body: typeof init?.body === "string" ? init.body : "{}",
+                ...(init?.signal ? { signal: init.signal } : {}),
+              });
+              return response;
+            };
+            return { baseURL, fetch: fetchFn as typeof fetch };
+          },
+
+          /** 面板额度（可选）。 */
+          ...(spec.usageOf
+            ? {
+                async usage(
+                  getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
+                ): Promise<Record<string, unknown>> {
+                  return spec.usageOf!(getAuth);
+                },
+              }
+            : {}),
+
+          /** 面板签到（可选）。 */
+          ...(spec.checkinOf
+            ? {
+                async checkin(
+                  getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
+                ): Promise<Record<string, unknown>> {
+                  return spec.checkinOf!(getAuth);
+                },
+              }
+            : {}),
+        },
+
+        provider: {
+          id: spec.providerId,
+          /** 面板模型目录（可选——不实现则由面板走 real_model）。 */
+          async models(
+            _provider: unknown,
+            ctx: { auth?: Promise<Record<string, unknown>> | Record<string, unknown> },
+          ): Promise<Record<string, unknown>> {
+            // 默认实现：从 real_model 读（桥/面板已有逻辑）。子类可覆盖。
+            const snapshot = (await ctx.auth) ?? {};
+            const extra = extraOf(snapshot);
+            return { models: [], extra };
+          },
+        },
+      };
+    },
+  };
+}
