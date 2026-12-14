@@ -87,18 +87,26 @@ const plugin: BuiltinPlugin = {
             "Content-Type": "application/json",
           });
           const fetchFn = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-            // ⚠️ 出站前把宿主身份句整段重写成中性形态（11128 内容指纹扫描）。
-            // 只洗 system/assistant，用户原文照旧（rewriteHostIdentity 内部口径）。
+            // ⚠️ 出站前两件硬要求（原生 buildWorkbuddyBody 的口径，插件化后必须
+            // 在这里复刻，否则上游 400「请求内容不合法」）：
+            // ① 宿主身份句整段重写成中性形态（11128 内容指纹扫描）；
+            // ② workbuddy 的 chat 端点**恒走 SSE** —— `stream: true` +
+            //    `stream_options: { include_usage: true }` 是它认的形态，
+            //    非流式请求透传 stream:false 会被拒。
             let bodyText = typeof init?.body === "string" ? init.body : "{}";
             try {
-              const body = JSON.parse(bodyText) as { messages?: unknown[] };
+              const body = JSON.parse(bodyText) as {
+                messages?: unknown[];
+                stream?: boolean;
+                stream_options?: unknown;
+              };
               if (Array.isArray(body.messages)) {
                 const rewritten = rewriteHostIdentity(body.messages);
-                if (Array.isArray(rewritten)) {
-                  body.messages = rewritten;
-                  bodyText = JSON.stringify(body);
-                }
+                if (Array.isArray(rewritten)) body.messages = rewritten;
               }
+              body.stream = true;
+              body.stream_options = { include_usage: true };
+              bodyText = JSON.stringify(body);
             } catch {
               /* body 不是 JSON 就原样发（桥侧已保证是 JSON，这里只是兜底） */
             }

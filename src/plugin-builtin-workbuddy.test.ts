@@ -101,6 +101,10 @@ describe("自带 workbuddy 插件", () => {
     expect(String(messages[2]?.content)).not.toContain("DeepSeek Harness");
     // 用户原文照旧不动（只有 system / assistant 被洗）
     expect(String(messages[1]?.content)).toContain("DeepSeek Harness");
+    // 恒走 SSE：stream 强制 true + stream_options.include_usage（原生 buildWorkbuddyBody 口径）
+    const out = JSON.parse(capturedBody!) as { stream: boolean; stream_options: { include_usage: boolean } };
+    expect(out.stream).toBe(true);
+    expect(out.stream_options).toEqual({ include_usage: true });
   });
 
   it("provider.models 返回 {models:[], extra}（面板走 real_model）", async () => {
