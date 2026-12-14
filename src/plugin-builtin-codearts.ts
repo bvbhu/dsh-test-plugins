@@ -1,0 +1,116 @@
+/**
+ * 自带 CodeArts 插件（task-26，2026-12-14）：把 as-one 已验证可用的原生
+ * CodeArts wire（identity 头 + SDK-HMAC-SHA256 签名）包成 magpie 插件。
+ *
+ * 为什么自研而不是用第三方插件（用户 m79283 定案）：第三方插件模拟的客户端
+ * 身份会被上游拒收（trae 的 4011 实证）；自研插件直接复刻原生请求形态，
+ * 上游看到的就是它认识的那个客户端。
+ *
+ * 凭据：沿用 credential.provider='codearts' 的行（accessKey/secretKey/
+ * securityToken/domainId 全在 raw_json），**不改 credential 表、不新增登录**。
+ *
+ * 方言：chat 族（`@ai-sdk/openai-compatible`）—— 推理端点是 OpenAI 兼容的
+ * `/api/v2/chat/completions`，body 由桥原样透传，插件只改写 URL + 现算签名头。
+ * 签名覆盖 URL + body 哈希，必须在 fetch 里现算（body 定稿后才知道签谁）。
+ */
+
+import {
+  CODEARTS_BASE_CN,
+  CODEARTS_CHAT_PATH,
+  codeartsIdentityHeaders,
+} from "@as-one/core/src/connectors/codearts.js";
+import { signCodeartsRequest } from "@as-one/core/src/connectors/codearts-sign.js";
+
+export const PLUGIN_ID = "codearts";
+
+/** CodeArts 凭据视图（从账号快照 raw 展开）。 */
+interface CodeartsView {
+  accessKey: string;
+  secretKey: string;
+  securityToken?: string;
+  domainId?: string;
+}
+
+function viewOf(snapshot: Record<string, unknown>): CodeartsView {
+  const raw = (snapshot["raw"] && typeof snapshot["raw"] === "object" ? snapshot["raw"] : snapshot) as Record<string, unknown>;
+  const accessKey = typeof raw["accessKey"] === "string" ? raw["accessKey"] : typeof snapshot["accessKey"] === "string" ? snapshot["accessKey"] : "";
+  const secretKey = typeof raw["secretKey"] === "string" ? raw["secretKey"] : typeof snapshot["secretKey"] === "string" ? snapshot["secretKey"] : "";
+  if (!accessKey || !secretKey) {
+    throw new Error("[codearts-plugin] 凭据缺 accessKey/secretKey");
+  }
+  return {
+    accessKey,
+    secretKey,
+    ...(typeof raw["securityToken"] === "string" && raw["securityToken"] !== "" ? { securityToken: raw["securityToken"] } : {}),
+    ...(typeof raw["domainId"] === "string" ? { domainId: raw["domainId"] } : {}),
+  };
+}
+
+function server(_input: unknown, options: Record<string, unknown> = {}): Record<string, unknown> {
+  const hostFetch = typeof options.fetch === "function" ? options.fetch.bind(options) : fetch;
+
+  return {
+    config(cfg: Record<string, unknown>): void {
+      const providers = (cfg["provider"] as Record<string, unknown>) ?? {};
+      providers[PLUGIN_ID] = {
+        name: "CodeArts",
+        npm: "@ai-sdk/openai-compatible",
+        api: CODEARTS_BASE_CN,
+      };
+      cfg["provider"] = providers;
+    },
+
+    auth: {
+      /**
+       * loader 在加载时就取凭据并校验（fail-fast，与通用工厂一致）：
+       * 缺 AK/SK 在这里抛，而不是等到第一次请求才炸。
+       */
+      async loader(getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>) {
+        const view = viewOf(await getAuth());
+        const realUrl = `${CODEARTS_BASE_CN.replace(/\/+$/, "")}${CODEARTS_CHAT_PATH}`;
+        const fetchFn = async (input: unknown, init?: RequestInit): Promise<Response> => {
+          const bodyText = typeof init?.body === "string" ? init.body : "{}";
+          let body: Record<string, unknown>;
+          try {
+            body = JSON.parse(bodyText) as Record<string, unknown>;
+          } catch {
+            body = {};
+          }
+          // ⚠️ model-id/model-name 必须与 body.model 逐字一致（尾随空格都报 406）。
+          const model = typeof body["model"] === "string" ? body["model"] : "";
+          const identity = codeartsIdentityHeaders({
+            accessKey: view.accessKey,
+            ...(model !== "" ? { model } : {}),
+            ...(view.domainId ? { domainId: view.domainId } : {}),
+          });
+          const signed = signCodeartsRequest({
+            accessKey: view.accessKey,
+            secretKey: view.secretKey,
+            ...(view.securityToken ? { securityToken: view.securityToken } : {}),
+            method: "POST",
+            url: realUrl,
+            headers: identity,
+            body: bodyText,
+          });
+          return hostFetch(realUrl, {
+            method: "POST",
+            headers: signed.headers,
+            body: bodyText,
+            ...(init?.signal ? { signal: init.signal } : {}),
+          });
+        };
+        return { baseURL: realUrl, fetch: fetchFn as typeof fetch };
+      },
+    },
+
+    provider: {
+      id: PLUGIN_ID,
+      /** 面板模型目录（复用 real_model 的 codearts 行）。 */
+      async models(): Promise<Record<string, unknown>> {
+        return { models: [{ id: "deepseek-v4.1-flash-1017", name: "DeepSeek-V4.1-Flash" }] };
+      },
+    },
+  };
+}
+
+export default { id: PLUGIN_ID, server };

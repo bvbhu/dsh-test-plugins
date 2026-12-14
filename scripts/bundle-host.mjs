@@ -177,3 +177,24 @@ if (minimaxPluginBuild.errors.length) {
   process.exit(1);
 }
 console.log(`bundled builtin minimax plugin → lib/minimax-magpie-plugin.mjs (${readFileSync(minimaxPluginOut).length} bytes)`);
+
+// ── 自带 codearts 插件（task-26, 2026-12-14）─────────────────────────────────
+// 同上：签名必须在 fetch 里现算（覆盖 URL + body 哈希），产物必须自包含。
+const codeartsPluginOut = join(libDir, "codearts-magpie-plugin.mjs");
+const codeartsPluginBuild = await build({
+  entryPoints: [join(pkg, "src/plugin-builtin-codearts.ts")],
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  outfile: codeartsPluginOut,
+  splitting: false,
+  external: ["node:*"],
+  charset: "utf8",
+  logLevel: "warning",
+  sourcemap: true,
+});
+if (codeartsPluginBuild.errors.length) {
+  console.error(codeartsPluginBuild.errors.map((e) => e.text).join("\n"));
+  process.exit(1);
+}
+console.log(`bundled builtin codearts plugin → lib/codearts-magpie-plugin.mjs (${readFileSync(codeartsPluginOut).length} bytes)`);
