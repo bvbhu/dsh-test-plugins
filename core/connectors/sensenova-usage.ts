@@ -335,6 +335,8 @@ export function jwt_expiry_epoch_s(token: string): number | null {
 export interface SensenovaScheduleWindow {
   remaining: number | null;
   reset_at: number | null;
+  /** 该窗口自己的上限（展示百分比用；调度排序不读，可缺省）。 */
+  limit?: number | null;
 }
 export interface SensenovaScheduleInput {
   /** 通用池(default)的 5h 窗口;没给 → null。 */
@@ -392,4 +394,39 @@ export function schedule_expiry_of(
   if (typeof w7?.reset_at === "number" && w7.reset_at > 0) candidates.push(w7.reset_at);
   if (candidates.length === 0) return null;
   return Math.min(...candidates);
+}
+
+/**
+ * 渠道页「额度」显示口径（用户 2026-12-14 定案，截图 `.tmp-shot-2.png`）：
+ *
+ * > 只显示 5h/7d 两个窗口里**剩余较小**的那个「可用」，并且显示**同一个窗口**
+ * > 自己的重置时刻 —— 不是两个重置里较早的那个。
+ *
+ * 与 {@link schedule_expiry_of} 的区别（别混用）：调度排序看「账号还有没有额度 +
+ * 最近什么时候回满」，所以取 min(remaining) 判可用后取两窗口 reset 的较早值；
+ * 页面展示要回答「我看到的这个可用数什么时候刷新」，必须可用数与重置时刻**同源**。
+ * 若把两个窗口都回给插件桥，`quotaSnapshotOf` 会把同单位的 amount/limit **累加**
+ * （`core/plugin-protocol/channel-binding.ts:411-458`）⇒ 显示成两窗口之和，
+ * 既不是较小值也不是任何真实窗口的余额 —— 所以用本函数在 usageOf 里**预聚合**成
+ * 单窗口（只针对 sensenova，其它渠道的累加语义不动）。
+ *
+ * 边界：
+ * - 只有一侧有数 → 用那一侧；两侧都没数 → null（未知，不虚报）。
+ * - 两侧相等 → 取 5h（更近的窗口，先刷新）；避免结果随上游字段顺序漂移。
+ */
+export function display_window_of(
+  input: SensenovaScheduleInput | null | undefined,
+): SensenovaScheduleWindow | null {
+  const w5 = input?.w5 ?? null;
+  const w7 = input?.w7 ?? null;
+  if (w5 === null && w7 === null) return null;
+  if (w5 === null) return w7;
+  if (w7 === null) return w5;
+  const r5 = w5.remaining;
+  const r7 = w7.remaining;
+  // 未知的 remaining（null）不参与取小：只有一侧有数就用那一侧。
+  if (r5 === null && r7 === null) return w5;
+  if (r5 === null) return w7;
+  if (r7 === null) return w5;
+  return r5 <= r7 ? w5 : w7; // 相等取 5h，口径稳定
 }

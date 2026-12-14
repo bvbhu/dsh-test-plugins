@@ -21,7 +21,7 @@ import {
 import { SensenovaAuthFlow } from "@as-one/core/src/connectors/sensenova-auth.js";
 import {
   parse_pool_usage,
-  schedule_expiry_of,
+  display_window_of,
   jwt_expiry_epoch_s,
 } from "@as-one/core/src/connectors/sensenova-usage.js";
 
@@ -86,28 +86,30 @@ async function usageOf(
   }
 
   const parsed = parse_pool_usage(await flow.fetch_pool_usage(account, jwt));
-  // 到期时刻：通用池(default)的 5h/周窗口里「还有额度」时较近的那个重置点
-  // —— 与原生 `snScheduleExpiryOf`（panel/sensenova.ts:172-179）同一口径，
-  // 但这里用的是 core 的 `schedule_expiry_of`（纯函数，不依赖面板装配层）。
+  // 渠道页显示口径（用户 2026-12-14 定案，截图 `.tmp-shot-2.png`）：
+  // 通用池(default)只取 5h/7d 里**剩余较小**的窗口 + **它自己的**重置时刻。
+  // ⚠️ 必须只回一个窗口：若两个都回，桥的 quotaSnapshotOf 会把同单位的
+  // amount/limit 累加（`core/plugin-protocol/channel-binding.ts:411-458`），
+  // 显示成两窗口之和（如 201,259），既不是较小值也不是任何真实窗口余额。
+  // 这里预聚合（只针对 sensenova），不动桥的通用聚合逻辑。
   const general = parsed.pools.find((p) => p.pool_type === "default");
-  const expiresAt =
-    general === undefined
-      ? null
-      : schedule_expiry_of({
-          w5: general.w5 ? { remaining: general.w5.remaining, reset_at: general.w5.reset_at } : null,
-          w7: general.w7 ? { remaining: general.w7.remaining, reset_at: general.w7.reset_at } : null,
-        });
-  const remaining = parsed.remaining;
-  const limit = parsed.limit;
+  const window = display_window_of({
+    w5: general?.w5 ? { remaining: general.w5.remaining, reset_at: general.w5.reset_at, limit: general.w5.limit } : null,
+    w7: general?.w7 ? { remaining: general.w7.remaining, reset_at: general.w7.reset_at, limit: general.w7.limit } : null,
+  });
+  const remaining = window?.remaining ?? null;
+  // limit 用被选中窗口自己的上限（与「可用」同源）；旧代码用 parsed.limit（周窗口
+  // 聚合）配 5h 的可用，算出来的 used 百分比会张冠李戴。
+  const limit = window?.limit ?? null;
   const used =
     limit !== null && limit > 0 && remaining !== null
       ? Math.max(0, Math.min(100, Math.round(((limit - remaining) / limit) * 100)))
       : null;
   // ⚠️ **必须带 resetsAt**（2026-12-14 修，task-28）：不带 → 面板额度快照
   // `expires_at` 恒 null → 「到期时间是必读项」判负 → 渠道页报「0/11 个账号
-  // 成功」、due-first 排序键全并列。口径：到期时刻的唯一来源是上面的
-  // `schedule_expiry_of`（core 纯函数）。
-  const resetsAt = resetsAtOf({ expires_at: expiresAt });
+  // 成功」、due-first 排序键全并列。口径：到期时刻 = 选中窗口自己的 reset_at
+  // （用户 2026-12-14 定案：显示「较小值 + 该值对应重置时间」）。
+  const resetsAt = resetsAtOf({ expires_at: window?.reset_at ?? null });
   return {
     windows: [
       {
