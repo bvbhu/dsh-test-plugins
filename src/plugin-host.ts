@@ -529,10 +529,14 @@ export async function createPluginHost(
     loaded.clear();
     configs.clear();
     const raw = readConfig(db);
+    // ⚠️ 首次/HMR 重组也要 cache-bust（2026-12-14）：进程不重启时，Node ESM
+    // 按模块 URL 缓存 —— 安装态文件被 HMR 换成新字节、URL 没变 ⇒ 仍 import()
+    // 到旧模块。只有带时间戳才能让 HMR 真正生效（用户「改完必重启」的真相）。
+    const bust = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
     for (const [provider, config] of Object.entries(raw)) {
       configs.set(provider, config);
       try {
-        const one = await loadOne(config, baseDir);
+        const one = await loadOne(config, baseDir, bust);
         loaded.set(provider, {
           config,
           hooks: one.hooks,
