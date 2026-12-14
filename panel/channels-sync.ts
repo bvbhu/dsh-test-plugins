@@ -240,7 +240,13 @@ export function createChannelsSyncDomain(
     const scope = credentialProviderOf(binding, pid);
     const key = credentialKey(scope, username);
     try {
-      const result = await auth.pluginUsage(binding.pluginProvider);
+      // ⚠️ 2026-12-14 修（用户报「minimax/workbuddy/astudio 读不到到期数据」）：
+      // 必须**带上 username**。不传时 pluginUsage 内部取 `accountSnapshotOf(pid,
+      // undefined)` = 凭据表的 rows[0] —— 整个渠道的每个账号都拿到**同一个号**的
+      // 额度窗口。多账号渠道（minimax 两号、workbuddy 两号）于是：一个号的成功
+      // 数字被复制到另一个号头上，另一个号的 `resetsAt` 也就跟着「不是它的」。
+      // 这里只传 providerId 的历史实现是「单账号时代」的遗留，多账号下必错。
+      const result = await auth.pluginUsage(binding.pluginProvider, username);
       if (!result.ok) {
         // 钩子缺失 / 超时 / 插件抛错：如实记 error，不伪造数字，也不假装成功。
         return failedSnapshotOf(key, result.error ?? "插件额度读取失败");
