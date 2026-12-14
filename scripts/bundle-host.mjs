@@ -62,7 +62,6 @@ const libDir = join(pkg, "lib");
 const entries = [
   { entry: "src/index.ts", out: "index.js" },
   { entry: "src/core-row.ts", out: "core.js" },
-  { entry: "src/subagent-row.ts", out: "subagent.js" },
   { entry: "src/external-port-row.ts", out: "external-port.js" },
   { entry: "src/external-usage-row.ts", out: "external-usage.js" },
   { entry: "src/bot-dsh-row.ts", out: "bot-dsh.js" },

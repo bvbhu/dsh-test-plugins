@@ -178,6 +178,12 @@ export interface BotBinding {
 	 * 与人设卡两段独立、各自可编辑。
 	 */
 	modePromptPath?: string;
+	/**
+	 * 本绑定是不是 bot-chat **自动建会话**写下的（2026-12-14 用户定案：QQ 预设
+	 * 改用 DSH chat 预设后，会话投影里的 agentPreset 不再能区分自动聊天会话与
+	 * 人工绑的长任务会话 —— 判据改记在这里）。缺省/旧行 = 人工绑定。
+	 */
+	auto?: boolean;
 }
 
 /** 加载结果。 */
@@ -309,7 +315,7 @@ export function normalizeBinding(raw: unknown, index: number): { binding: BotBin
 	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
 		return { binding: null, error: `bindings[${index}] 不是对象` };
 	}
-	const entry = raw as { route?: unknown; session?: unknown; workspace?: unknown; wakeWords?: unknown; schedule?: unknown; personaPath?: unknown; modePromptPath?: unknown };
+	const entry = raw as { route?: unknown; session?: unknown; workspace?: unknown; wakeWords?: unknown; schedule?: unknown; personaPath?: unknown; modePromptPath?: unknown; auto?: unknown };
 	const route = String(entry.route ?? "").trim();
 	const session = String(entry.session ?? "").trim();
 	if (!/^(private|group):.+$/.test(route)) {
@@ -346,6 +352,8 @@ export function normalizeBinding(raw: unknown, index: number): { binding: BotBin
 			route,
 			session,
 			...(workspace !== "" ? { workspace } : {}),
+			// 自动建会话标记（bot-chat 的 autoBindAndDeliver 写 true）：长任务回执判据用。
+			...(entry.auto === true ? { auto: true } : {}),
 			wakeWords,
 			schedule,
 			...(personaPath !== undefined ? { personaPath } : {}),
@@ -425,10 +433,10 @@ export function bindingFor(bindings: BotBinding[], route: string): BotBinding | 
  *
  * 语义是 **upsert**：
  * - 同 route 的旧行**保留其已有字段**（wakeWords / schedule / personaPath /
- *   modePromptPath / workspace …），只把 `session` 换成新值 —— 重新绑定会话不该
+ *   modePromptPath / workspace / auto …），只把 `session` 换成新值 —— 重新绑定会话不该
  *   顺手清掉用户给这条路由配的唤醒词与定时任务；
- * - 新 route 写最小完整行 `{route, session, wakeWords: [], schedule: null}`
- *   （与模板同形，缺省值显式落地，避免读的时候靠 normalize 兜底）；
+ * - 新 route 写最小完整行 `{route, session, wakeWords: [], schedule: null}`（+
+ *   `auto: true` 当调用方声明自动建会话；与模板同形，缺省值显式落地，避免读的时候靠 normalize 兜底）；
  * - 其它行与文档里 `_说明`/`_示例` 等字段原样保留（按原始行对象写回，不做
  *   normalizeBinding 重写，避免把用户手写的扩展字段洗掉）；
  * - 写成功清空加载缓存，下一条消息立刻读到。
@@ -440,6 +448,8 @@ export function upsertBinding(
 	route: string,
 	sessionId: string,
 	env: NodeJS.ProcessEnv = process.env,
+	/** true = 这条绑定由 bot-chat 自动建会话写下（旧行为里靠 agentPreset="bot" 区分）。 */
+	auto = false,
 ): { ok: boolean; error?: string } {
 	const key = String(route ?? "").trim();
 	const session = String(sessionId ?? "").trim();
@@ -478,6 +488,7 @@ export function upsertBinding(
 		...(previous ?? {}),
 		route: key,
 		session,
+		...(auto ? { auto: true } : {}),
 	});
 	try {
 		mkdirSync(dirname(file), { recursive: true });

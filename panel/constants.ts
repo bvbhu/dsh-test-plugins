@@ -414,36 +414,6 @@ export const SETTING_FIELDS: SettingFieldSpec[] = [
   // 压缩只对 codearts 固定开启，最长边 1568 / 总量预算 6 MiB 全部写死在
   // `src/image-compress.ts`（IMAGE_COMPRESS_DEFAULTS），不再有设置键、
   // 也不再从 setting 表读 —— 少一条「改了没人读」的死开关。
-  // ── 子代理模型 ────────────────────────────────────────────────────────
-  // 值为 as-one 逻辑模型名（也可直接写 `provider/model`）。
-  // 默认模型只在**创建期**、调用方没显式指定模型时注入；并发拦截语义不变。
-  // 替代模型只在**已创建的子代理会话**请求期遇到首帧前 CAPACITY 时临时使用。
-  {
-    key: "subagent.default_model",
-    def: "",
-    kind: "str",
-    label: "子代理默认模型（留空=跟随父会话）",
-  },
-  {
-    key: "subagent.fallback_model",
-    def: "",
-    kind: "str",
-    label: "子代理并发超限替代模型（留空=不兜底）",
-  },
-  {
-    // 用户 2026-12-03 09:53 定案（m12301）：父会话模型命中映射表时优先于默认模型。
-    // 值是 JSON 数组字符串：[{"from":"父会话逻辑模型名或 provider/model","to":"目标逻辑模型名"}]
-    // 「面板子页」与「as-one-subagent 行配置」共用 `setting` 表里的这一个键，不引入第二真源。
-    // 2026-12-05 更正：实现早已改用 `setting` 表（panel/overview.ts 读/写、src/setup.ts 注册），
-    // 诊断实测 `subagent.*` 三个键在 `setting` 表、`bot_setting` 表里 0 行 —— 旧注释写的
-    // 「bot_setting 键」是过时说法。**只改注释**：键名 `subagent.model_map` 与语义都不动
-    // （改键名会丢已安装态配置）。
-    key: "subagent.model_map",
-    def: "",
-    kind: "str",
-    section: "subagent",
-    label: "子代理模型映射（JSON：from=父会话模型，to=目标逻辑模型）",
-  },
   // ── 嵌入式组件:压缩增强(src/components/compaction) ───────────────────
   //
   // ⚠️ 2026-11 用户定案:压缩增强**不再是独立卡片**,只保留「压缩模式」一个下拉,
@@ -602,7 +572,7 @@ export const BOT_SETTING_FIELDS: SettingFieldSpec[] = [
   },
   {
     // 聊天会话默认模型（用户 2026-12-08 定案）：聊天模式自动建会话成功后设的模型，
-    // 值为 `provider/model`（与 subagent.default_model 同格式），留空 = 跟随
+    // 值为 `provider/model`，留空 = 跟随
     // DSH 默认模型。应用逻辑在 src/bot-chat-default-model.ts（compact-fix），
     // 键名与语义不动；设置页只投影本键，不引入第二真源。
     key: "bot.chat.default_model",

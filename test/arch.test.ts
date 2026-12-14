@@ -17,13 +17,12 @@ import { describe, expect, it } from "vitest";
 const here = dirname(fileURLToPath(import.meta.url));
 const srcDir = join(here, "..", "src");
 
-/** 十五个 patch 行（根入口 = 网关核心行；settings 行默认关闭暂缓；
+/** 十二个 patch 行（根入口 = 网关核心行；settings 行默认关闭暂缓；
  *  六个渠道子组件行 = 每渠道一个子组件,设置页一个 enabled 开关,用户 m11109）。
- *  bot-assistant-row 与 bot-mode-policy-row 已按用户 m25000 定案删除（删档位）。 */
+ *  bot-assistant-row 与 bot-mode-policy-row 已按用户 m25000 定案删除（删档位）；subagent-row 已按用户 m206277 定案删除（2026-12-14：DSH 0.3.0rc2 原生支持子代理）。 */
 const ROWS = [
   "index.ts",
   "core-row.ts",
-  "subagent-row.ts",
   "external-port-row.ts",
   "external-usage-row.ts",
   "bot-dsh-row.ts",

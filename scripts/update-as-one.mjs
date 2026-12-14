@@ -366,7 +366,7 @@ function replaceInstalled() {
  * ------------------------------------------------------------------ */
 
 const HOST_ENTRIES = [
-  "index.js", "core.js", "subagent.js", "external-port.js", "external-usage.js",
+  "index.js", "core.js", "external-port.js", "external-usage.js",
   "bot-dsh.js", "bot-mhy.js",
   "channel-trae.js", "channel-workbuddy.js", "channel-sensenova.js",
 ];

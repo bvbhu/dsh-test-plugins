@@ -31,7 +31,6 @@ import {
   resetReplyStateForTest,
   backdateInboundForTest,
   rememberLastNoticeForTest,
-  sessionAgentPreset,
   sessionTitleFromQuote,
 } from "./bot-dsh-row.js";
 import { invalidateBindingsCache } from "./bot-bindings.js";
@@ -3136,21 +3135,20 @@ describe("task-102 H：「收到」回执 + 60 秒撤回（2026-12-07 改造：�
 		f.dispose();
 	});
 
-	it("绑的是 bot-chat 自动建的聊天会话（agentPreset=bot）→ 不发「收到」", async () => {
-		// 自动聊天会话也写绑定表（bot-chat 的 autoBindAndDeliver），只有 agentPreset 能区分。
+	it("绑的是 bot-chat 自动建的聊天会话（auto 标记）→ 不发「收到」", async () => {
+		// 自动聊天会话也写绑定表（bot-chat 的 autoBindAndDeliver）；2026-12-14 起
+		// 判据是绑定行的 auto 标记（会话预设已同形为 chat，无法再从投影区分）。
 		const f = await ready({ "bot.owner.openid": OPEN_USER });
-		const prevHome = process.env.DSH_HOME;
-		const chatHome = mkdtempSync(join(tmpdir(), "as-one-chat-"));
-		temps.push(chatHome);
-		process.env.DSH_HOME = chatHome;
-		const projDir = join(chatHome, "storages", "session_projcache", "sessions");
-		mkdirSync(projDir, { recursive: true });
 		writeFileSync(
-			join(projDir, "session-chat.json"),
-			JSON.stringify({ record: { rows: { agentPreset: { val: "bot" } } } }),
+			f.bindingsFile,
+			JSON.stringify({
+				bindings: [
+					{ route: "private:" + OPEN_USER, session: "session-chat", auto: true, wakeWords: [], schedule: null },
+				],
+			}),
 			"utf8",
 		);
-		bindRoute(f, "private:" + OPEN_USER, "session-chat");
+		invalidateBindingsCache();
 		const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
 		fetchMock.mockClear();
 		fetchMock.mockResolvedValue({ ok: true, status: 200, text: async () => JSON.stringify({ id: "x" }) });
@@ -3161,8 +3159,6 @@ describe("task-102 H：「收到」回执 + 60 秒撤回（2026-12-07 改造：�
 		await new Promise((r) => setTimeout(r, 30));
 		// 一条消息都不发（连降级的「> 原文」回执也不发）。
 		expect(postBodies(fetchMock)).toHaveLength(0);
-		if (prevHome === undefined) delete process.env.DSH_HOME;
-		else process.env.DSH_HOME = prevHome;
 		f.dispose();
 	});
 
@@ -3226,21 +3222,6 @@ describe("回执判据与引用形态（纯函数）", () => {
 		invalidateBindingsCache();
 		expect(longTaskSessionOf("private:U1", env)).toBe("session-1");
 		expect(longTaskSessionOf("private:U2", env)).toBe("");
-	});
-
-	it("sessionAgentPreset：读会话投影缓存的 agentPreset；读不到 → 空串", () => {
-		const home = mkdtempSync(join(tmpdir(), "as-one-proj-"));
-		temps.push(home);
-		const env = { DSH_HOME: home } as NodeJS.ProcessEnv;
-		expect(sessionAgentPreset("session-x", env)).toBe("");
-		const projDir = join(home, "storages", "session_projcache", "sessions");
-		mkdirSync(projDir, { recursive: true });
-		writeFileSync(
-			join(projDir, "session-x.json"),
-			JSON.stringify({ record: { rows: { agentPreset: { val: "bot" } } } }),
-			"utf8",
-		);
-		expect(sessionAgentPreset("session-x", env)).toBe("bot");
 	});
 
 	it("ackTextOf：有引用块 → 纯「收到」；没有 → 「> 原文」前缀 + 「收到」", () => {

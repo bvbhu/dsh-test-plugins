@@ -41,15 +41,6 @@ import {
   serializeRulesByKey,
 } from "./settings-rules";
 import type { CooldownRule, RuleGroups, TierRule, WindowProfileRow } from "./settings-rules";
-// 子代理映射卡左列两级选择（父会话模型 = Provider + Model）的纯函数。
-import {
-  changeMapModel,
-  changeMapProvider,
-  findHalfFromRow,
-  mapModelOptions,
-  mapProviderOptions,
-  splitMapFrom,
-} from "./model-map-row.js";
 import { moveItemTo, insertIndexAt, outsideRect } from "../components/logical-model-dnd.js";
 import { sanitizeBoundedInt, BOT_SETTING_FIELDS } from "../../panel/constants.js";
 import { SettingsSelect, SuggestionInput } from "../components/SettingsSelect.js";
@@ -1524,15 +1515,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     }
     // 子代理映射卡形状校验（lead m13018）：切了 Provider 没选 Model 的行（from="openai/"）
     // 永远匹配不上父会话键，留着就是配置静默失效。保存这一刻拦下并指出行号；
-    // 只在保存时校验，不阻断编辑（用户切完 Provider 可能马上去选模型）。后端 parseModelMap 再兜一层。
-    const mapSpec = specOf("subagent.model_map");
-    if (mapSpec !== undefined) {
-      const halfRow = findHalfFromRow(draft[sectionOf(mapSpec)]?.[mapSpec.key] ?? "");
-      if (halfRow > 0) {
-        setErr(`子代理模型映射第 ${halfRow} 行只选了 Provider，没有选模型`);
-        return;
-      }
-    }
     // 冷却覆盖是独立键:保存时按卡片视图重算,避免 JSON 视图编辑后它与 rules 脱节。
     // ⚠️ 不能只 setDraft 再读 draft —— React 状态是异步的,changedPayload() 会读到旧值。
     const rulesFields = serializeRulesByKey(groups);
@@ -2278,184 +2260,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     );
   }
 
-  /**
-   * 子代理卡（用户 2026-12-03 12:24 定案 m10569；14:27 lead 定位卡不渲染根因后改主设置通道）。
-   *
-   * 三个键都在一张卡里（可视化，不出现裸 JSON 文本框）：
-   * - `subagent.default_model` —— 默认模型（下拉，留空 = 跟随父会话）
-   * - `subagent.fallback_model` —— 并发超限替代模型（下拉，留空 = 不兜底）
-   * - `subagent.model_map` —— 映射表（父会话模型 → 子代理模型，JSON 数组字符串）
-   *
-   * 优先级四层（src/components/subagent-model-map.ts / subagent-limit.ts 的
-   * applyDefaultModel 语义）：显式 arguments.model > 映射表 > 默认模型 > 跟随父会话。
-   * **真源是主设置表 setting（SETTING_FIELDS），不是 bot_setting**——三个键登记在
-   * SETTING_FIELDS，spec 必须从 data.specs（specOf）取；早期用 botSpec 取 botData.specs，
-   * 那里根本没有这三个键，卡片首行 undefined 直接 return null（用户报「卡不存在」的根因）。
-   * 三处全部走 setValue 草稿通道，底部「保存设置」统一落盘，不引入第二真源。
-   * default_model / fallback_model 在 constants 登记表没有 section 字段
-   * （只有 model_map 写了 section:"subagent"），sectionOf 对三个键都推导为 "subagent"，
-   * 草稿分区一致。
-   * 右列只能选 as-one 逻辑模型（空值 = 跟随会话模型），裸 provider/model 会被后端丢弃。
-   */
-  function subagentModelMapCard(): React.JSX.Element | null {
-    const spec = specOf("subagent.model_map");
-    if (spec === undefined) return null;
-    const defaultSpec = specOf("subagent.default_model");
-    if (defaultSpec === undefined) return null;
-    const fallbackSpec = specOf("subagent.fallback_model");
-    if (fallbackSpec === undefined) return null;
-    const raw = draft[sectionOf(spec)]?.[spec.key] ?? "";
-    // 宽容解析：草稿在编辑途中可能是半截 JSON；解析失败按空表渲染，不阻断页面。
-    let rows: Array<{ from: string; to: string }> = [];
-    if (raw.trim() !== "") {
-      try {
-        const parsed: unknown = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          rows = parsed.map((item) => {
-            const r = (item !== null && typeof item === "object" ? item : {}) as Record<string, unknown>;
-            return {
-              from: typeof r["from"] === "string" ? r["from"] : "",
-              to: typeof r["to"] === "string" ? r["to"] : "",
-            };
-          });
-        }
-      } catch {
-        rows = [];
-      }
-    }
-    const names = logicalModels.map((m) => m.model).filter((m) => m !== "").sort();
-    const labelOf = (name: string): string => {
-      const hit = logicalModels.find((m) => m.model === name);
-      return hit?.display_name && hit.display_name !== name ? `${hit.display_name}(${name})` : name;
-    };
-    const commit = (next: Array<{ from: string; to: string }>): void => {
-      setValue(sectionOf(spec), spec, JSON.stringify(next));
-    };
-    const patch = (index: number, key: "from" | "to", value: string): void => {
-      commit(rows.map((row, i) => (i === index ? { ...row, [key]: value } : row)));
-    };
-    // 历史值（库里配的、但当前逻辑模型列表里没有）也要留在选项里，否则下拉框
-    // 会显示成空项「跟随父会话模型」，用户一保存就把配置抹了（同 miscSchedCard）。
-    const defaultValue = draft[sectionOf(defaultSpec)]?.[defaultSpec.key] ?? "";
-    const fallbackValue = draft[sectionOf(fallbackSpec)]?.[fallbackSpec.key] ?? "";
-    const modelOptions = (value: string): string[] =>
-      value === "" || names.includes(value) ? names : [value, ...names];
-    return (
-      <section key="subagent-model-map" className="card setting-card" id="subagent-model-map">
-        <div className="card-head">
-          <h2>子代理</h2>
-          <button
-            type="button"
-            className="btn btn-sm"
-            disabled={busy}
-            onClick={() => commit([...rows, { from: "", to: "" }])}
-          >
-            ＋ 添加映射
-          </button>
-        </div>
-        {/* 默认模型：未命中映射时使用；留空则跟随父会话（用户 m10569 定案）。
-            2026-12-05 用户定案：与 P4 规则行同款一行紧凑排布，说明移到行尾小字。 */}
-        <div className="subagent-model-line">
-          <span className="k" title="未命中映射时使用；留空则跟随父会话">默认模型</span>
-          <SettingsSelect
-            className="ruleField subagent-model-field"
-            label="默认模型"
-            value={defaultValue}
-            busy={busy}
-            emptyLabel="跟随父会话模型"
-            popoverClassName="bot-popover"
-            options={modelOptions(defaultValue).map((name) => ({ value: name, label: labelOf(name) }))}
-            onChange={(next) => setValue(sectionOf(defaultSpec), defaultSpec, next)}
-          />
-          <span className="hint subagent-hint">未命中映射时使用</span>
-        </div>
-        {/* 并发超限替代模型：已创建的子代理首帧前 CAPACITY 时临时改用（用户 m10569 定案）。
-            2026-12-05 用户定案：与默认模型行同款紧凑排布，完整说明放在 label title。 */}
-        <div className="subagent-model-line">
-          <span
-            className="k"
-            title="已创建的子代理遇到首帧前 CAPACITY 时临时改用此模型；留空则不兜底"
-          >
-            并发超限替代模型
-          </span>
-          <SettingsSelect
-            className="ruleField subagent-model-field"
-            label="并发超限替代模型"
-            value={fallbackValue}
-            busy={busy}
-            emptyLabel="不兜底"
-            popoverClassName="bot-popover"
-            options={modelOptions(fallbackValue).map((name) => ({ value: name, label: labelOf(name) }))}
-            onChange={(next) => setValue(sectionOf(fallbackSpec), fallbackSpec, next)}
-          />
-          <span className="hint subagent-hint">留空则不兜底</span>
-        </div>
-        <ul className="rows model-map-rows">
-          {rows.map((row, i) => (
-            <li key={i} className="rowCard model-map-row">
-              <div className="model-map-line">
-                {/* 左列：父会话模型两级选择（用户 2026-12-03 19:10 定案）。
-                    Provider=任意 → from=逻辑名；具体 → from=provider/model（后端 parentModelKeysOf 双键查）。
-                    回填只读渲染（splitMapFrom），用户操作才走 changeMap*——老值不会被清。 */}
-                {/* 2026-12-06 用户定案：对齐 P4 规则行的固定列宽制，列宽 class 只负责宽度。 */}
-                <SettingsSelect
-                  className="ruleField model-map-provider"
-                  label="父会话 Provider"
-                  value={splitMapFrom(row.from).provider}
-                  busy={busy}
-                  emptyLabel="（任意 · 逻辑模型）"
-                  popoverClassName="bot-popover"
-                  options={mapProviderOptions(row.from, providerOptions).map((p) => ({
-                    value: p,
-                    label: p,
-                  }))}
-                  onChange={(next) => patch(i, "from", changeMapProvider(row.from, next))}
-                />
-                <SettingsSelect
-                  className="ruleField model-map-model"
-                  label="父会话模型"
-                  value={splitMapFrom(row.from).model}
-                  busy={busy}
-                  emptyLabel="选择模型"
-                  popoverClassName="bot-popover"
-                  options={mapModelOptions(
-                    row.from,
-                    names,
-                    modelOptionsFor(splitMapFrom(row.from).provider),
-                  ).map((m) => ({ value: m, label: labelOf(m) }))}
-                  onChange={(next) => patch(i, "from", changeMapModel(row.from, next))}
-                />
-                <span className="model-map-arrow">→</span>
-                <SettingsSelect
-                  className="ruleField model-map-target"
-                  label="子代理模型"
-                  value={row.to}
-                  busy={busy}
-                  emptyLabel="跟随会话模型"
-                  popoverClassName="bot-popover"
-                  options={names.map((name) => ({ value: name, label: labelOf(name) }))}
-                  onChange={(next) => patch(i, "to", next)}
-                />
-                <button
-                  type="button"
-                  className="rowBtn danger model-map-remove"
-                  disabled={busy}
-                  onClick={() => commit(rows.filter((_, j) => j !== i))}
-                >
-                  删除
-                </button>
-              </div>
-            </li>
-          ))}
-        </ul>
-        {rows.length === 0 ? (
-          <p className="hint model-map-empty">未配置时子代理一律跟随父会话模型。</p>
-        ) : null}
-        {/* 优先级说明（只读小字）：把 applyDefaultModel 的四层语义显式写给用户。 */}
-        <p className="hint subagent-priority">显式指定 &gt; 映射表 &gt; 默认模型 &gt; 跟随父会话</p>
-      </section>
-    );
-  }
 
   /**
    * 冷却卡 —— 供应商级冷却覆盖 + 逻辑模型成员（冷却分钟），合成一张。
@@ -2728,7 +2532,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
               <>
                 {schedulerPanels()}
                 {profilesCard()}
-                {subagentModelMapCard()}
                 {miscSchedCard()}
               </>
             ) : null}

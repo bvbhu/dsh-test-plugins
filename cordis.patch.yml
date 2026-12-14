@@ -18,8 +18,6 @@
       name: '@bvbhu/as-one/channel-astudio'
     - id: as-one-gateway
       name: '@bvbhu/as-one'
-    - id: as-one-subagent
-      name: '@bvbhu/as-one/subagent'
     - id: as-one-external-port
       name: '@bvbhu/as-one/external-port'
     - id: as-one-external-usage
@@ -39,4 +37,3 @@
     # 激活失败；2026-12-14 已清掉预设里那条引用，于是可以安全移除。
     # ⚠️ 现在 bot-dsh 是**全局唯一**的 bot 行，绝不能再塞进任何 preset 的 plugins 列表
     # （两条 WS 连同一凭据 → 入站处理两遍 → QQ 重复回复）。
-

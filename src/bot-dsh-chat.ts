@@ -33,7 +33,6 @@ import type { ChatSessionBot } from "./bot-chat-workspace.js";
 import { createBotSessionViaHost } from "./bot-session-host.js";
 import type { HostSessionDeps } from "./bot-session-host.js";
 import { applyDefaultChatModel, parseDefaultChatModel } from "./bot-chat-default-model.js";
-import { subagentModelDepsOf } from "./subagent-model-api.js";
 import {
 	chatPersonaKeyOf,
 	createPersonaInjector,
@@ -47,10 +46,14 @@ import { asOneHome } from "./bot-bindings.js";
 
 
 /**
- * 未绑定自动建会话时下发的预设 id（用户 2026-12-04 m25000 定案）。
- * ⚠️ 是 DSH 的 **preset id 字符串**（`"bot"`），不是 patch 里的行 id `preset-bot`。
+ * 未绑定自动建会话时下发的预设 id。
+ *
+ * 2026-12-14 用户定案：改用 DSH 自带的 **chat** 预设（`"chat"`）—— 原自建 preset-bot
+ * 行连同其精简工具集一并移除，QQ 聊天会话与其它普通会话完全同形。代价是失去 preset-bot
+ * 里挂的 present 类工具（用户明确接受）。「这是不是自动聊天会话」的判据随之从会话投影的
+ * agentPreset 改记绑定行的 `auto` 标记（见 bot-bindings.ts 的 BotBinding.auto）。
  */
-const BOT_AGENT_PRESET = "bot";
+const BOT_AGENT_PRESET = "chat";
 
 /** 定时唤醒巡检间隔。 */
 const SCHEDULE_TICK_MS = 30_000;
@@ -208,6 +211,21 @@ export function applyChatAssembly(
 						}
 					};
 				}
+			// 模型切换（bot.chat.default_model 的应用口）：QQ 自动建的是**普通根会话**，
+			// 原生 sessionController.selectModel 可用（不像子代理会话那样被硬拒绝）。
+			const scSelectModel = sc
+				? (sc as { selectModel?: (req: { sessionId: string; provider: string; model: string }) => Promise<void> }).selectModel
+				: undefined;
+			if (typeof scSelectModel === "function") {
+				hostSessionDeps.selectModel = async (a) => {
+					try {
+						await scSelectModel(a);
+						return { ok: true as const };
+					} catch (err) {
+						return { ok: false as const, error: err instanceof Error ? err.message : String(err) };
+					}
+				};
+			}
 				if (ws && typeof ws.list === "function") {
 					hostSessionDeps.findWorkspaceByPath = (path) => {
 						const norm = (p: string) => p.replace(/[\\/]+/g, "/").replace(/\/+$/, "").toLowerCase();
@@ -408,21 +426,20 @@ export function applyChatAssembly(
 			unboundCreateFailed.delete(route);
 			const sessionId = created.sessionId;
 			// 任务卡 L（用户 2026-12-08 定案）：自动建会话后按 `bot.chat.default_model`
-			// 设置默认模型。复用 subagent-model-api 的 selectModel/pending 机制；
-			// 配置为空完全不动，失败/待唤醒只 warn、绝不阻塞绑定与投递（fail-open）。
-			// pending drain 只在 agent/created 对 subagent 生效（见 subagent-model-api.ts:348），
-			// 故这里用刚建好的 live 会话直接 apply，不留静默 pending。
+			// 设置默认模型。QQ 自动会话是普通根会话，直接走宿主 selectModel
+			// （2026-12-14：subagent-model-api 机制随子代理模型机制一并移除）。
+			// 配置为空完全不动，失败只 warn、绝不阻塞绑定与投递（fail-open）。
 			const defaultChatModel = parseDefaultChatModel(settings("bot.chat.default_model"));
 			if (defaultChatModel !== null) {
-				const modelDeps = subagentModelDepsOf(ctx);
-				void applyDefaultChatModel(modelDeps, sessionId, defaultChatModel).then((result) => {
-					if (result === "pending") {
-						ctx.logger?.warn?.("[as-one] bot-chat 默认模型待唤醒应用");
-					}
-				});
+				void applyDefaultChatModel(
+					{ selectModel: (req) => hostSessionDeps.selectModel!(req), logger: ctx.logger },
+					sessionId,
+					defaultChatModel,
+				);
 			}
 			// 写绑定表（唯一真源）：失败只降级为一次性会话，不阻塞本条消息。
-			const saved = upsertBinding(route, sessionId);
+			// auto=true：标记这是 bot-chat 自动建会话（「收到」回执判据，见 bot-dsh-row）。
+			const saved = upsertBinding(route, sessionId, undefined, true);
 			if (!saved.ok) {
 				ctx.logger?.warn?.(`[as-one] bot-chat 自动绑定写入失败（${route}）：${saved.error ?? "未知原因"}`);
 			}

@@ -724,38 +724,8 @@ export function buildSendBody(
 		: { ...sendBody(text), ...reference };
 }
 
-/**
- * QQ 聊天自动建会话用的 agentPreset（src/bot-chat-row.ts 的 BOT_AGENT_PRESET）。
- *
- * 为什么用它当判据：绑定表里**分不出**「bot-chat 自动建的聊天会话」和
- * 「用户人工绑的长任务会话」——两者都是 `{route, session, wakeWords, schedule}`。
- * 唯一现成的区分信号是会话自己的 agentPreset：自动聊天会话 = "bot"，
- * 人工/面板建的会话 = "standard"。
- */
-const CHAT_AUTO_AGENT_PRESET = "bot";
-
 /** 回执降级（取不到引用块）时引用的原文截断长度（用户 2026-12-07 定案：20~30 字）。 */
 const ACK_QUOTE_MAX = 30;
-
-/**
- * 读 DSH 会话投影缓存里的 `agentPreset`（判「这个会话是不是 QQ 聊天自动建的」）。
- *
- * 读不到（文件缺失/还没写/损坏）→ 返回空串，调用方按「非自动会话」处理：
- * 宁可多回一条回执，也不要把用户人工绑的长任务回执吞掉。
- */
-export function sessionAgentPreset(sessionId: string, env: NodeJS.ProcessEnv = process.env): string {
-	try {
-		const home = String(env.DSH_HOME ?? "").trim() || join(homedir(), ".dsh");
-		const file = join(home, "storages", "session_projcache", "sessions", `${sessionId}.json`);
-		const raw = JSON.parse(readFileSync(file, "utf8")) as {
-			record?: { rows?: { agentPreset?: { val?: unknown } } };
-		};
-		const val = raw.record?.rows?.agentPreset?.val;
-		return typeof val === "string" ? val : "";
-	} catch {
-		return "";
-	}
-}
 
 /**
  * 这个路由绑定的会话是不是「长任务会话」（人工绑的）——决定要不要回「收到」。
@@ -763,7 +733,8 @@ export function sessionAgentPreset(sessionId: string, env: NodeJS.ProcessEnv = p
  * 用户 2026-12-07 定案：聊天模式**不回**「收到」，只有绑定会话（长任务）才回。
  * 判据：
  * - 路由没有绑定行 → 聊天模式（bot-chat 会自动建会话）→ 不回；
- * - 绑定的会话是 bot-chat 自动建的聊天会话（agentPreset = "bot"）→ 不回；
+ * - 绑定行带 `auto: true`（bot-chat 自动建会话写下，2026-12-14 起 agentPreset
+ *   同形，判据从会话投影改记绑定行）→ 不回；
  * - 其余（人工绑定的会话）→ 回。
  *
  * 返回绑定的 session id（空串 = 不回）。
@@ -773,15 +744,19 @@ export function longTaskSessionOf(
 	env: NodeJS.ProcessEnv = process.env,
 ): string {
 	let session = "";
+	let auto = false;
 	try {
 		// 没有绑定文件 = 没有任何绑定：先判存在性，免得 loadBindings 现建一个文件。
 		if (!existsSync(bindingsFilePath(env))) return "";
-		session = String(bindingFor(loadBindings(env).bindings, routeKey)?.session ?? "").trim();
+		const binding = bindingFor(loadBindings(env).bindings, routeKey);
+		session = String(binding?.session ?? "").trim();
+		auto = binding?.auto === true;
 	} catch {
 		return "";
 	}
 	if (session === "") return "";
-	if (sessionAgentPreset(session, env) === CHAT_AUTO_AGENT_PRESET) return "";
+	// 自动聊天会话不回「收到」（用户 2026-12-07 定案）。
+	if (auto) return "";
 	return session;
 }
 

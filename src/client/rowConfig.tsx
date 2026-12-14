@@ -160,32 +160,6 @@ export function ExternalPortRowConfig({ t, view }: RowProps): React.JSX.Element 
   );
 }
 
-/** subagent 行:子代理模型映射 + 默认/兜底模型（主设置表 setting，lead m10639 定位：
- *  三个键登记在 SETTING_FIELDS，早期误走 fetchBotSettings/saveBotSettings 写进
- *  bot_setting，后端 runtime.getSetting 读不到，配置无效；改主设置通道，与
- *  ExternalPortRowConfig 同款）。 */
-export function SubagentRowConfig({ t, view }: RowProps): React.JSX.Element {
-  if (view === "summary") return <>{t("rowConfig.subagent")}</>;
-  const load = (): Promise<PanelSettingsRead> => fetchPanelSettings();
-  return (
-    <RowConfigForm
-      t={t}
-      load={load}
-      save={(v) => savePanelSettings({
-        "subagent.model_map": v["subagent.model_map"] ?? "",
-        "subagent.default_model": v["subagent.default_model"] ?? "",
-        "subagent.fallback_model": v["subagent.fallback_model"] ?? "",
-      })}
-      fields={[
-        { key: "subagent.model_map", label: t("rowConfig.modelMap"), kind: "textarea" },
-        { key: "subagent.default_model", label: t("rowConfig.defaultModel"), kind: "text" },
-        { key: "subagent.fallback_model", label: t("rowConfig.fallbackModel"), kind: "text" },
-      ]}
-      applyHint={t("rowConfig.modelMapHint")}
-    />
-  );
-}
-
 /** bot-mhy 行:云崽签到配置(bot_setting 表)。 */
 export function BotMhyRowConfig({ t, view }: RowProps): React.JSX.Element {
   if (view === "summary") return <>{t("rowConfig.botMhy")}</>;

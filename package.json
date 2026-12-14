@@ -1,6 +1,6 @@
 {
   "name": "@bvbhu/as-one",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "As One gateway DSH plugin: multi-account model routing + OpenAI-compatible gateway surface, hooked into the DSH native model picker.",
   "type": "module",
   "main": "lib/index.js",
@@ -11,7 +11,6 @@
       "default": "./lib/index.js"
     },
     "./core": "./lib/core.js",
-    "./subagent": "./lib/subagent.js",
     "./external-port": "./lib/external-port.js",
     "./external-usage": "./lib/external-usage.js",
     "./bot-dsh": "./lib/bot-dsh.js",
@@ -27,7 +26,6 @@
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json",
     "./core/locale/*.json": "./locale/core/*.json",
-    "./subagent/locale/*.json": "./locale/subagent/*.json",
     "./external-port/locale/*.json": "./locale/external-port/*.json",
     "./external-usage/locale/*.json": "./locale/external-usage/*.json",
     "./bot-dsh/locale/*.json": "./locale/bot-dsh/*.json",

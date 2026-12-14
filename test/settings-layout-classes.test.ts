@@ -902,62 +902,20 @@ describe("设置页长标签卡片布局类", () => {
     expect(css).toContain(".settings-suggestion-group {");
   });
 
-  it("子代理卡（m10569：三键齐入可视化卡）：调度子页 + 设置项 + 行内 JSON 文本框", () => {
-    const constants = readFileSync(join(here, "..", "panel", "constants.ts"), "utf8");
-    // 唯一真源设置项（str，JSON 数组字符串）。
-    expect(constants).toContain('key: "subagent.model_map"');
-    // 调度子页可视化卡：标题「子代理」，默认/替代模型下拉 + 映射行列表 + 优先级说明。
-    expect(panelTs).toContain("function subagentModelMapCard");
-    expect(panelTs).toContain("子代理");
-    expect(panelTs).toContain("未配置时子代理一律跟随父会话模型。");
-    expect(panelTs).toContain('emptyLabel="跟随会话模型"');
-    expect(panelTs).toContain('emptyLabel="跟随父会话模型"');
-    expect(panelTs).toContain('emptyLabel="不兜底"');
-    expect(panelTs).toContain("未命中映射时使用；留空则跟随父会话");
-    expect(panelTs).toContain("已创建的子代理遇到首帧前 CAPACITY 时临时改用此模型；留空则不兜底");
-    expect(panelTs).toContain("显式指定 &gt; 映射表 &gt; 默认模型 &gt; 跟随父会话");
-    // 左列两级选择（用户 2026-12-03 19:10 定案）：Provider 下拉（任意=逻辑模型）+ Model 联动。
-    expect(panelTs).toContain('label="父会话 Provider"');
-    expect(panelTs).toContain('emptyLabel="（任意 · 逻辑模型）"');
-    expect(panelTs).toContain("changeMapProvider(row.from, next)");
-    expect(panelTs).toContain("changeMapModel(row.from, next)");
-    expect(panelTs).toContain("mapProviderOptions(row.from, providerOptions)");
-    expect(panelTs).toContain("mapModelOptions(");
-    // 保存前校验（lead m13018）：切了 Provider 没选 Model 的行在保存那一刻拦下。
-    expect(panelTs).toContain("findHalfFromRow(");
-    expect(panelTs).toContain("只选了 Provider，没有选模型");
-    // 两级选择的纯函数就近放 panel-ui/pages/model-map-row.ts（回填/切换口径）。
-    const mapRowTs = readFileSync(join(here, "..", "panel-ui", "pages", "model-map-row.ts"), "utf8");
-    expect(mapRowTs).toContain("export function splitMapFrom");
-    expect(mapRowTs).toContain("export function changeMapProvider");
-    expect(mapRowTs).toContain("export function changeMapModel");
-    // 三个键全部走主设置草稿通道（lead m10639 修 bug：键在 SETTING_FIELDS，
-    // 早期误用 botSpec/botDraft 导致整卡 return null 不渲染），底部保存统一落盘。
-    expect(panelTs).toContain('setValue(sectionOf(spec), spec, JSON.stringify(next))');
-    expect(panelTs).toContain('setValue(sectionOf(defaultSpec), defaultSpec, next)');
-    expect(panelTs).toContain('setValue(sectionOf(fallbackSpec), fallbackSpec, next)');
-    expect(panelTs).toContain('draft[sectionOf(defaultSpec)]?.[defaultSpec.key]');
-    expect(panelTs).toContain('draft[sectionOf(fallbackSpec)]?.[fallbackSpec.key]');
-    expect(panelTs).toContain('const spec = specOf("subagent.model_map")');
-    expect(panelTs).not.toContain('botSpec("subagent.model_map")');
-    // 行内设置：多行 textarea 直接编辑同一份 JSON（不引入第二真源）。
-    const rowConfigTs = readFileSync(join(here, "..", "src", "client", "rowConfig.tsx"), "utf8");
-    expect(rowConfigTs).toContain("export function SubagentRowConfig");
-    expect(rowConfigTs).toContain('kind: "textarea"');
-    expect(rowConfigTs).toContain('key: "subagent.model_map"');
-    expect(rowConfigTs).toContain('t("rowConfig.modelMapHint")');
-    // 行内配置也改走主设置通道（lead m10639：早期写 bot_setting 后端读不到）。
-    expect(rowConfigTs).toContain("fetchPanelSettings()");
-    expect(rowConfigTs).toContain("savePanelSettings");
-    // client 注册子代理行配置入口（key 与 cordis.patch.yml 的 as-one-subagent 一致）。
-    const clientTs = readFileSync(join(here, "..", "src", "client.ts"), "utf8");
-    expect(clientTs).toContain('["as-one-subagent", SubagentRowConfig]');
-    // CSS：映射行横排 + 空态说明 + 子代理卡小字。
-    expect(css).toContain(".model-map-line {");
-    expect(css).toContain(".model-map-empty {");
-    expect(css).toContain(".subagent-hint {");
-    expect(css).toContain(".subagent-priority {");
-  });
+	it("子代理机制整体移除（用户 m206277/2026-12-14：DSH 0.3.0rc2 原生支持）：设置项/卡/行配置全部退场", () => {
+		// 三个 subagent.* 设置键与可视化卡、行内配置一并删除 —— 原生机制接管，
+		// 保留任何一半都会变成「改了没人读」的死开关（用户定案）。
+		const constants = readFileSync(join(here, "..", "panel", "constants.ts"), "utf8");
+		expect(constants).not.toContain("subagent.model_map");
+		expect(constants).not.toContain("subagent.default_model");
+		expect(constants).not.toContain("subagent.fallback_model");
+		expect(panelTs).not.toContain("subagentModelMapCard");
+		expect(panelTs).not.toContain("model-map-row.js");
+		const rowConfigTs = readFileSync(join(here, "..", "src", "client", "rowConfig.tsx"), "utf8");
+		expect(rowConfigTs).not.toContain("SubagentRowConfig");
+		const clientTs = readFileSync(join(here, "..", "src", "client.ts"), "utf8");
+		expect(clientTs).not.toContain("as-one-subagent");
+	});
 
   it("面板新增绑定（lead m10128 / 用户 2026-12-03 定案）：目标选择器 + 会话二选一（档位已按 m25000 删除）", () => {
     // 入口与表单：按钮展开内联表单（不弹模态）；目标/会话/档位三段。

@@ -31,6 +31,12 @@ export interface HostSessionDeps {
   createSession?: (a: { workspaceId?: string; cwd?: string; agentPreset?: string }) => Promise<{ ok: boolean; sessionId?: string; error?: string }>;
   /** sessionController.rename：创建后设置标题。 */
   renameSession?: (a: { sessionId: string; title: string }) => Promise<{ ok: boolean; error?: string }>;
+  /**
+   * sessionController.selectModel：普通会话（根会话）的模型切换。
+   * bot-chat 自动建的是根会话，原生口可用（2026-12-14：子代理专用机制移除后
+   * bot.chat.default_model 的应用改走这里）。
+   */
+  selectModel?: (a: { sessionId: string; provider: string; model: string }) => Promise<{ ok: boolean; error?: string }>;
   /** workspaceRegistry：按规范化路径解析真实工作区条目。 */
   findWorkspaceByPath?: (path: string) => BotWorkspaceEntry | undefined;
 }

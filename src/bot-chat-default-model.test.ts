@@ -1,29 +1,14 @@
 /**
  * 任务卡 L：聊天模式自动建会话的默认模型。
  *
- * 5 条场景：解析、应用到新会话、配置空跳过、失败 fail-open、休眠 pending。
+ * 场景：解析、应用到新会话、配置空跳过、失败 fail-open、宿主返回失败。
+ * 2026-12-14：QQ 自动会话改普通根会话后 selectModel 走原生口，无 pending 分支。
  */
 import { describe, expect, it, vi } from "vitest";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import {
 	applyDefaultChatModel,
 	parseDefaultChatModel,
 } from "./bot-chat-default-model.js";
-import { subagentModelDepsOf } from "./subagent-model-api.js";
-import { openDatabase } from "@as-one/core/src/db/database.js";
-
-function makeDeps(overrides: Record<string, unknown> = {}): any {
-	const ctx = {
-		get(name: string): unknown {
-			return (overrides as Record<string, unknown>)[name];
-		},
-		on(): void {},
-		logger: { warn: vi.fn() },
-	};
-	return ctx;
-}
 
 describe("parseDefaultChatModel", () => {
 	it("解析 provider/model", () => {
@@ -47,7 +32,7 @@ describe("applyDefaultChatModel", () => {
 	});
 
 	it("配置非空 → selectModel 收到 provider/model/sessionId,applied", async () => {
-		const selectModel = vi.fn().mockResolvedValue({ selected: { provider: "codearts", model: "m1" } });
+		const selectModel = vi.fn().mockResolvedValue({ ok: true as const });
 		const cfg = { provider: "codearts", model: "m1" };
 		const result = await applyDefaultChatModel({ selectModel }, "s-applied", cfg);
 		expect(result).toBe("applied");
@@ -69,30 +54,21 @@ describe("applyDefaultChatModel", () => {
 		expect(warn).toHaveBeenCalledTimes(1);
 	});
 
-	it("休眠会话返回 pending → 落 pending 表,pending 不抛", async () => {
-		const dbPath = join(mkdtempSync(join(tmpdir(), "as-one-chat-model-")), "as-one.db");
-		const db = openDatabase(dbPath);
-		const pendingStore = {
-			get: (sessionId: string) => db.subagentModelPending.get(sessionId),
-			set: (row: Parameters<typeof db.subagentModelPending.set>[0]) => db.subagentModelPending.set(row),
-			delete: (sessionId: string) => db.subagentModelPending.delete(sessionId),
-		};
-		const ctx = makeDeps({
-			llm: {
-				listProviders: () => [{ id: "codearts" }],
-				listModels: async () => [{ id: "m1" }],
-				resolveCallConfig: async () => undefined,
-			},
-			asOnePendingStore: pendingStore,
+	it("宿主返回 ok:false → failed + warn,不抛", async () => {
+		const warn = vi.fn();
+		const selectModel = vi.fn().mockResolvedValue({ ok: false as const, error: "模型不存在" });
+		const result = await applyDefaultChatModel({ selectModel, logger: { warn } }, "s-denied", {
+			provider: "bad",
+			model: "bad",
 		});
-		// 无 sessions 服务 → selectModel 走休眠分支写 pending。
-		const deps = subagentModelDepsOf(ctx);
-		const result = await applyDefaultChatModel(deps, "s-sleep", {
-			provider: "codearts",
-			model: "m1",
+		expect(result).toBe("failed");
+		expect(warn).toHaveBeenCalledTimes(1);
+		// failed 不记幂等：配置修好后下次建会话还能再试。
+		const result2 = await applyDefaultChatModel({ selectModel }, "s-denied", {
+			provider: "bad",
+			model: "bad",
 		});
-		expect(result).toBe("pending");
-		expect(db.subagentModelPending.get("s-sleep")?.model).toBe("m1");
-		db.close();
+		expect(result2).toBe("failed");
+		expect(selectModel).toHaveBeenCalledTimes(2);
 	});
 });

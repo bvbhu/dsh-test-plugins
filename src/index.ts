@@ -48,7 +48,6 @@ import {
 } from "./panel-runtime.js";
 import { applyCompaction } from "./components/compaction/index.js";
 import { createCapacityView } from "./components/capacity.js";
-import { fallbackModelOf } from "./components/subagent-limit.js";
 
 export const name = "@bvbhu/as-one";
 export const inject = ["webServer", "asOneCore"];
@@ -151,16 +150,10 @@ export function apply(ctx: Context): void {
             // 服务缺失时 adapter 如实降级(丢图片块),文本请求照常。
             // 现读 setting 表:面板保存后下一个请求就换车道。
             reroutes: () => rerouteSettingsFrom(runtime.getSetting),
-            // 出站图片压缩（用户 2026-12-13 定案）：设置页已撤掉三项开关，
-            // **只对 codearts 固定开启**，参数写死在 core/connectors/codearts.ts，
-            // 这里不再注入任何设置读取口。
-            // 只对**已创建的子代理会话**返回替代模型；创建期并发拦截不在此路径。
-            subagentFallback: (sessionId, model) => {
-              if (sessionId === undefined || !core.subagentSessions.has(sessionId)) return undefined;
-              const fallback = fallbackModelOf(runtime.getSetting);
-              return fallback === model ? undefined : fallback;
-            },
-            resolveAttachments: () => {
+      // 出站图片压缩（用户 2026-12-13 定案）：设置页已撤掉三项开关，
+      // **只对 codearts 固定开启**，参数写死在 core/connectors/codearts.ts，
+      // 这里不再注入任何设置读取口。
+      resolveAttachments: () => {
               try {
                 return (child.get("attachments") as DshAttachmentService | undefined) ?? undefined;
               } catch {

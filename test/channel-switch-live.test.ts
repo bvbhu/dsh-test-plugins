@@ -103,7 +103,6 @@ describe("渠道开关 = DSH 子组件(2026-12-06 定案)", () => {
     const rt = await setupAsOne({ dbPath, env: {} });
     // 没有任何子组件 apply 过 = governed 集合为空 → astudio 不受开关管辖。
     expect(rt.isChannelEnabled("astudio")).toBe(true);
-    expect(rt.subagentCapOf("astudio", "m1")).toBeGreaterThan(0);
     expect((await rt.listModels()).map((m) => m.id).sort()).toEqual(["astudio/m1", "lg1"]);
     expect(rt.scheduler.chain("lg1")).toHaveLength(1);
     rt.dispose();
@@ -125,14 +124,12 @@ describe("渠道开关 = DSH 子组件(2026-12-06 定案)", () => {
     });
 
     expect(rt.isChannelEnabled("astudio")).toBe(true);
-    expect(rt.subagentCapOf("astudio", "m1")).toBeGreaterThan(0);
     expect((await rt.listModels()).map((m) => m.id).sort()).toEqual(["astudio/m1", "lg1"]);
     expect(rt.scheduler.chain("lg1")).toHaveLength(1);
 
     // Volatile 拨动:同一个进程、不重启,下一次读取就是新值。
     flag = false;
     expect(rt.isChannelEnabled("astudio")).toBe(false);
-    expect(rt.subagentCapOf("astudio", "m1")).toBe(0);
     expect(rt.scheduler.chain("lg1")).toEqual([]);
 
     rt.dispose();
@@ -149,7 +146,6 @@ describe("渠道开关 = DSH 子组件(2026-12-06 定案)", () => {
     // 行卸载 → 工厂 ctx.effect 回调注销 live 源 → 渠道关闭(不留悬空 getter)。
     rt.setChannelLive("trae", undefined);
     expect(rt.isChannelEnabled("trae")).toBe(false);
-    expect(rt.subagentCapOf("trae", "m1")).toBe(0);
     rt.dispose();
   });
 
@@ -168,12 +164,10 @@ describe("渠道开关 = DSH 子组件(2026-12-06 定案)", () => {
     // ① astudio **从未 apply** → 不在 governed 集合 → 恒启用:镜像里的 "1"
     //    与「行缺席」都不再把它判成关闭(2026-12-07 修正定案的核心回归点)。
     expect(rt.isChannelEnabled("astudio")).toBe(true);
-    expect(rt.subagentCapOf("astudio", "m1")).toBeGreaterThan(0);
     // ② astudio apply 过再注销 → governed 集合保留 → 关闭(镜像 "1" 也不能复活)。
     rt.setChannelLive("astudio", () => true);
     rt.setChannelLive("astudio", undefined);
     expect(rt.isChannelEnabled("astudio")).toBe(false);
-    expect(rt.subagentCapOf("astudio", "m1")).toBe(0);
     // ③ 反过来:trae 行装载着、live=true → 镜像里的 "0" 也不能把它压成关闭。
     rt.setChannelLive("trae", () => true);
     expect(rt.isChannelEnabled("trae")).toBe(true);
@@ -197,7 +191,6 @@ describe("渠道开关 = DSH 子组件(2026-12-06 定案)", () => {
     // openrouter / maas / stub 这些没有 channel 行,不存在「行未装载」这回事。
     expect(rt.isChannelEnabled("openrouter")).toBe(true);
     expect(rt.isChannelEnabled("stub")).toBe(true);
-    expect(rt.subagentCapOf("openrouter", "m1")).toBeGreaterThan(0);
     expect((await rt.listModels()).map((m) => m.id).sort()).toEqual(["lg1", "openrouter/m1"]);
     rt.dispose();
   });

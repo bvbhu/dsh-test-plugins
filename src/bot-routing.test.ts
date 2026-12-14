@@ -161,21 +161,21 @@ function run(
 }
 
 describe("bot-chat 行：配置文件绑定 + 唤醒 + 投递 + 回传", () => {
-	it("未绑定 → 自动建会话（预设 bot）+ 写绑定 + 本条消息投进去", async () => {
+	it("未绑定 → 自动建会话（预设 chat）+ 写绑定 + 本条消息投进去", async () => {
 		const { home, file } = fixture([], []);
 		process.env.AS_ONE_HOME = home;
 		const { ctx, agents, created } = run();
 		ctx.emit("asOne:bot-message", frame());
 		await FLUSH();
-		// 建会话一次，预设必须是 preset id 字符串 "bot"（不是行 id preset-bot）。
+		// 建会话一次，预设必须是 preset id 字符串 "chat"（2026-12-14 起与人工会话同预设）。
 		expect(created).toHaveLength(1);
-		expect(created[0]!.agentPreset).toBe("bot");
+		expect(created[0]!.agentPreset).toBe("chat");
 		// 新会话被 resume 投递（消息真的进去了）。
 		expect(agents.resumed).toEqual(["auto-1"]);
 		// 绑定表写入 route → 新 sessionId（upsertBinding 写最小完整行，缺省值显式落地）。
 		const doc = JSON.parse(readFileSync(file, "utf8")) as { bindings: Array<Record<string, unknown>> };
 		expect(doc.bindings).toEqual([
-			{ route: "private:3187192488", session: "auto-1", wakeWords: [], schedule: null },
+			{ route: "private:3187192488", session: "auto-1", auto: true, wakeWords: [], schedule: null },
 		]);
 		ctx.disposeAll();
 	});
@@ -249,7 +249,7 @@ describe("bot-chat 行：配置文件绑定 + 唤醒 + 投递 + 回传", () => {
 		ctx.emit("asOne:bot-message", groupFrame({ text: "在吗", atBot: true }));
 		await FLUSH();
 		expect(created).toHaveLength(1);
-		expect(created[0]!.agentPreset).toBe("bot");
+		expect(created[0]!.agentPreset).toBe("chat");
 		ctx.disposeAll();
 	});
 
