@@ -370,6 +370,13 @@ export function classify_openai_error(
   if (httpStatus === 429) {
     return make("rate_limit", "上游限流", true, 429);
   }
+  // ⚠️ **额度耗尽必须排在 4xx 之前**(2026-12-14):402「积分不足」与 400
+  // 「参数写错了」处置相反 —— 前者换一家/换一把 key 就可能好,后者换到谁都一样。
+  // 当成 bad_request 会让逻辑模型的换挡链在这家直接断掉(实测 WorkRally
+  // `{"type":"insufficient_quota","code":"402"}` 落到 DSH)。
+  if (isQuotaExhaustedResponse(httpStatus, body)) {
+    return make("quota_exhausted", "上游额度耗尽", true, httpStatus);
+  }
   if (httpStatus === 401 || httpStatus === 403) {
     return make("auth", "认证失败", false, httpStatus);
   }
@@ -391,4 +398,44 @@ function extractCode(body: unknown): number | undefined {
     if (typeof code === "number") return code;
   }
   return undefined;
+}
+
+/**
+ * 「这个账号/这家渠道的额度用完了」判据(2026-12-14 用户定案:
+ * 「换挡链依旧有报错落到 dsh —— WorkRally 积分不足 402」)。
+ *
+ * ## 为什么要有这一层
+ *
+ * 通用 OpenAI 分类把 **402** 落进 `httpStatus >= 400` → `bad_request`
+ * (不可重试、**不换档**)。但 402「积分不足」的语义与 400「参数写错了」
+ * 完全不同:参数写错了换到谁都一样,而积分不足**换一家/换一把 key 就可能好**。
+ * 把它当 bad_request 的后果就是:逻辑模型的换挡链在这家直接断掉,错误原样
+ * 抛回 DSH(实测 `{"error":{"message":"WorkRally 积分不足",
+ * "type":"insufficient_quota","code":"402"}}`)。
+ *
+ * ## 判据(逐条证据,不做模糊匹配)
+ *
+ * - HTTP **402 Payment Required** —— 支付类状态码,行业惯例就是「额度/余额不足」;
+ * - body 的 `type` = `insufficient_quota`(OpenAI 生态的标准写法);
+ * - body 的 `code` = `"402"`(字符串形态 —— 上游常把 code 写成字符串,见实测报文)。
+ *
+ * ⚠️ **不含 429**:限流已经是 `rate_limit`,走的是「等一会就恢复」的语义,
+ * 不该混进「额度用完」。两者在网关里是不同 kind(见
+ * `core/gateway/types.ts` 的 `QuotaExhausted`),处置也不同。
+ */
+export function isQuotaExhaustedResponse(httpStatus: number, body: unknown): boolean {
+  // 402 状态码:行业惯例即「余额/额度不足」。
+  if (httpStatus === 402) return true;
+  if (!body || typeof body !== "object") return false;
+  const b = body as Record<string, unknown>;
+  const err = b["error"];
+  const inner = err && typeof err === "object" ? (err as Record<string, unknown>) : b;
+  // `type: "insufficient_quota"` —— OpenAI 生态的标准写法。
+  const type = typeof inner["type"] === "string" ? inner["type"].trim().toLowerCase() : "";
+  if (type === "insufficient_quota") return true;
+  // `code: "402"`(字符串形态;实测上游这么写)。
+  const code = inner["code"];
+  if (typeof code === "string" && code.trim() === "402") return true;
+  if (typeof code === "number" && code === 402) return true;
+  return false;
 }

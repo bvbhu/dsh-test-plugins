@@ -169,20 +169,21 @@ export function canFailover(gerr: UpstreamError, provider?: string): boolean {
  *    「链上还有 5 个健康成员」这种情况也判成整体失败。
  * 2. **粘性供应商的 429 在「链上还有别家成员没试」时允许换档**。
  *    {@link isStickyNoSwitchProvider} 的语义是「换**账号**没意义」;而这里换的是
- *    **成员模型**,可能根本是另一个渠道。只有在剩下的成员全是同一家(共用额度池)
- *    时,才维持「不换」—— 那种情况下换过去只会再吃一次同样的 429。
+ *    **成员模型**,可能根本是另一个渠道。
  *
- * `bad_request` / `auth_challenge` 仍然不换:前者换到哪都一样(请求本身不合法),
- * 后者要人介入(换号只会把风控触发得更勤)。
+ * ⚠️ **2026-12-14 用户定案(全面放宽)**：「逻辑模型遇到任何错误都应该先换挡/
+ * 重试」。原实现有两类错误直接判 `false`,于是错误原样落回 DSH:
+ *   · `bad_request`(4xx)—— 但 4xx 里混着「这一家没额度了」(402 积分不足、
+ *     WorkRally `insufficient_quota`),换一家完全可能好;
+ *   · 限流在「链上只剩同一家成员」时被收窄 —— workbuddy `code 6004` 就这样
+ *     连吃两次后把错误交回 DSH,而链上 `amdtokenfactory` 明明可用。
  *
- * ⚠️ **2026-12-14 用户定案(放宽限流换档)**:「逻辑模型遇到任何错误时应在网关
- * 内部换挡,不要直接透传给 DSH」。原实现里,链上剩下的成员**全是同一家**时
- * (粘性供应商的典型形态:sensenova 三个账号 / workbuddy 两个账号)判 `false`,
- * 于是该家的 429(如 workbuddy `code 6004` 频率限制)直接抛回 DSH。
- * 现在改成:**只要链上还有没试过的成员就换** —— 同一家的另一个账号也会被
- * `alreadyTried` 排除,真正换过去的一定是别的成员;全部试完才把错误交出去。
- * 注意 `isWorkbuddyBanError`(11140 设备级封禁)仍然一律禁止换档,那条与
- * 限流无关,换号只会加重指纹连坐。
+ * 现在**一律换挡**:只要链上还有没试过的端点就换过去(网关侧已把 `tried`
+ * 显式从链里剔除,保证每次都是一台没试过的端点),直到全部试完才把**最后
+ * 一次**上游错误交出去。
+ *
+ * 唯一的例外仍是 {@link isWorkbuddyBanError}(11140 账号级封禁):那是**设备级**
+ * 的处置,换厂商没用、换同渠道账号只会加重指纹连坐。
  */
 export function canFailoverMember(
   gerr: UpstreamError,
@@ -194,13 +195,7 @@ export function canFailoverMember(
   // 这一条必须放在**所有**放宽之前:`canFailoverMember` 的本意是「换到别的
   // 厂商的钥匙不算换号」,但封号是**设备级**的,换厂商没用、换同渠道账号有害。
   if (isWorkbuddyBanError(gerr)) return false;
-  if (
-    gerr.kind === UpstreamErrorKind.BadRequest ||
-    gerr.kind === UpstreamErrorKind.AuthChallenge
-  ) {
-    return false;
-  }
-  // 2026-12-14:限流不再按「链上是否还有别的渠道」收窄 —— 见函数头注释。
+  // 2026-12-14:其余一律换挡 —— 见函数头注释。
   return true;
 }
 

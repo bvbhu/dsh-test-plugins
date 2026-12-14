@@ -38,9 +38,12 @@ function err(kind: string, detail = "x"): UpstreamError {
 }
 
 describe("canFailoverMember(逻辑模型换成员)", () => {
-  it("bad_request / auth_challenge 不换(换到哪都一样 / 要人介入)", () => {
-    expect(canFailoverMember(err(UpstreamErrorKind.BadRequest), { provider: "trae", alternativeChannel: true })).toBe(false);
-    expect(canFailoverMember(err(UpstreamErrorKind.AuthChallenge), { provider: "trae", alternativeChannel: true })).toBe(false);
+  it("任何错误都换(2026-12-14 用户定案:逻辑模型遇到错误应先换挡/重试)", () => {
+    // ⚠️ 回归点:旧实现对 bad_request / auth_challenge 判 false,于是 4xx
+    // (含 402「积分不足」)直接落回 DSH,换挡链直接断掉。
+    expect(canFailoverMember(err(UpstreamErrorKind.BadRequest), { provider: "trae", alternativeChannel: true })).toBe(true);
+    expect(canFailoverMember(err(UpstreamErrorKind.AuthChallenge), { provider: "trae", alternativeChannel: true })).toBe(true);
+    expect(canFailoverMember(err(UpstreamErrorKind.QuotaExhausted), { provider: "trae", alternativeChannel: false })).toBe(true);
   });
 
   it("auth(401)在逻辑模型里**要换**(下一成员可能是另一个渠道的另一把钥匙)", () => {
@@ -110,7 +113,9 @@ describe("failoverDecision", () => {  it("直连:仍按 RetryPolicy 白名单 + 
     expect(third.delayS).toBeCloseTo(0.6);
   });
 
-  it("逻辑模型:400 不换(换成员只会把同一个错误再打一遍)", () => {
+  it("逻辑模型:400 也换(2026-12-14 用户定案「任何错误都先换挡」)", () => {
+    // ⚠️ 回归点:旧实现对 bad_request 判 false,于是 4xx(含 402「积分不足」)
+    // 直接落回 DSH。链上试完仍失败时才把最后一次错误交出去。
     expect(
       failoverDecision({
         gerr: err(UpstreamErrorKind.BadRequest),
@@ -120,7 +125,7 @@ describe("failoverDecision", () => {  it("直连:仍按 RetryPolicy 白名单 + 
         attempt: 1,
         alternativeChannel: true,
       }).allowed,
-    ).toBe(false);
+    ).toBe(true);
   });
 });
 
