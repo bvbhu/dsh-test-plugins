@@ -13,6 +13,7 @@
 //   src/channel-minimax-row.ts  → lib/channel-minimax.js  (minimax channel sub-row)
 //   （示例行）src/channel-xxx-row.ts    → lib/channel-xxx.js    (channel sub-row)
 //   src/channel-codearts-row.ts → lib/channel-codearts.js (codearts channel sub-row)
+//   src/plugin-builtin-trae.ts → lib/trae-magpie-plugin.mjs (自带 trae 插件；自包含单文件，不是 patch 行)
 //
 // `splitting: true` lets esbuild factor modules imported by several rows into
 // shared chunks (lib/chunk-*.js) instead of duplicating them in every bundle.
@@ -128,3 +129,29 @@ const sizes = entries
   .map((e) => `${e.out} (${(existsSync(join(libDir, e.out)) ? readFileSync(join(libDir, e.out)).length : 0)} bytes)`)
   .join(", ");
 console.log(`bundled host rows → lib/ [${sizes}] (+ shared chunks)`);
+
+// ── 自带 trae 插件（task-25, 2026-12-14）─────────────────────────────────
+// 插件的 spec 只能指向**本地目录或入口文件**，而插件目录会被单独拷走
+// （安装态 ~/.as-one/plugins/… 与 lib/ 不同目录）⇒ 产物必须**自包含单文件**：
+// 不能引用 lib/chunk-*.js 共享 chunk。所以这里单独跑一次 esbuild：
+// splitting: false + outfile（不用 entryNames/outdir）。
+// 入口 src/plugin-builtin-trae.ts 只依赖 core/ 与 node: 内置 ⇒ 无需 external npm 包。
+const pluginOut = join(libDir, "trae-magpie-plugin.mjs");
+const pluginBuild = await build({
+  entryPoints: [join(pkg, "src/plugin-builtin-trae.ts")],
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  outfile: pluginOut,
+  // ⚠️ 不开 splitting：共享 chunk 会让插件不再是单文件。
+  splitting: false,
+  external: ["node:*"],
+  charset: "utf8",
+  logLevel: "warning",
+  sourcemap: true,
+});
+if (pluginBuild.errors.length) {
+  console.error(pluginBuild.errors.map((e) => e.text).join("\n"));
+  process.exit(1);
+}
+console.log(`bundled builtin trae plugin → lib/trae-magpie-plugin.mjs (${readFileSync(pluginOut).length} bytes)`);
