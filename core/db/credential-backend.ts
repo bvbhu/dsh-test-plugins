@@ -21,8 +21,12 @@
  *   本后端读写时原样搬运,不做二次编码;
  * - 写入用 ``INSERT ... ON CONFLICT DO UPDATE``(即 ``credential.insert``
  *   的 upsert 语义),避免「先查后写」的竞态;
- * - ``onChange`` **不实现**:表是本进程独占写的(单实例锁保证),没有
- *   外部编辑器改库的场景,推送事件只会在自己的写路径上自我回环。
+ * - ``onChange`` **有实现但不推送事件**(2026-12-15 更正文档失真):本后端
+ *   提供了 ``onChange`` 订阅口(``CredentialBackend`` 契约要求),但自身的
+ *   ``put``/``remove`` **不调用** ``emit`` —— 表是本进程独占写的(单实例锁
+ *   保证),没有外部编辑器改库的场景,自己写自己听只会自我回环。事件改由
+ *   ``CredentialVault`` 在写成功后就地 ``emit``(见 ``core/config/credentials.ts``
+ *   的 ``put``/``rotate``/``remove``),上层订阅者因此仍能收到通知。
  */
 
 import type { AsOneDatabase } from "./database.js";

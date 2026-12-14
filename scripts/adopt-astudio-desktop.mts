@@ -8,16 +8,31 @@
  * **当前**的会话（`ssoSessionId` / `modelBearerToken`），发现逻辑本身是好的
  * （`discoverAstudioDesktopAccounts()` 能找到）—— 缺的只是「把桌面 session 写进库」。
  *
- * 流程：备份 DB → 读桌面 session → upsert credential 行（provider=astudio）
+ * 流程：备份 DB → 读桌面 session → 经 **vault** upsert credential 行（provider=astudio）
  * → 打印库内现状。凭据只进 credential 表（唯一真源，AGENTS.md）。
+ *
+ * ⚠️ **为什么必须走 vault 而不是裸 SQL**（2026-12-15 修，task-31 凭据统一化）：
+ * 旧实现直接 `INSERT ... ON CONFLICT DO UPDATE SET raw_json = excluded.raw_json`，
+ * 有两个副作用：
+ * 1. **整体覆盖 raw**：库里已有的 `astudio_checkin`（签到记录）、`region` 等字段
+ *    会被一键抹掉 —— 账号看着「刚采纳过」，签到历史却丢了；
+ * 2. **绕开 vault**：不经过 `DbCredentialBackend` 的 `credential.set` upsert 语义，
+ *    也不发 `CredentialVault` 的变更事件，将来 vault 换后端（文件/DSH）时这条路径会
+ *    静默失联。
+ * 改成 `openDatabase + DbCredentialBackend + vault.put` 后，secret/refreshSecret/
+ * expiresAt 是「给了才覆盖」，raw 由本脚本**显式合并**（vault.put 的 raw 是整体替换，
+ * 所以先读现有 raw 再 spread），签到记录等既有字段得以保留。
  *
  * 用法：`npx tsx scripts/adopt-astudio-desktop.mts`
  */
-import { DatabaseSync } from "node:sqlite";
 import { copyFileSync, existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+
 import { discoverAstudioDesktopAccounts } from "../core/connectors/astudio-at-rest.js";
+import { CredentialVault } from "../core/config/credentials.js";
+import { DbCredentialBackend } from "../core/db/credential-backend.js";
+import { openDatabase } from "../core/db/database.js";
 
 const dataDir = join(homedir(), ".as-one");
 const dbPath = join(dataDir, "as-one.db");
@@ -35,12 +50,12 @@ const s = sessions[0];
 if (!s) throw new Error("未发现 AStudio 桌面 session");
 console.log("桌面 session:", s.sessionPath, "uid:", s.uid, "accountId:", s.accountId);
 
-// JWT exp（毫秒）
-const jwtExpMs = (jwt) => {
+/** 模型 Bearer 的 JWT exp（毫秒）；解析不出 → null（未知，不虚报）。 */
+const jwtExpMs = (jwt: string): number | null => {
   try {
     const part = String(jwt).split(".")[1];
     if (!part) return null;
-    const payload = JSON.parse(Buffer.from(part, "base64url").toString("utf8"));
+    const payload = JSON.parse(Buffer.from(part, "base64url").toString("utf8")) as { exp?: unknown };
     const exp = payload.exp;
     return typeof exp === "number" && exp > 0 ? Math.round(exp * 1000) : null;
   } catch {
@@ -48,36 +63,52 @@ const jwtExpMs = (jwt) => {
   }
 };
 
-const raw = {
-  ssoSessionId: s.ssoSessionId ?? null,
-  account_id: s.accountId,
-  accountId: s.accountId,
-  token: s.token,
-  cookie_token: s.token,
-  uid: s.uid ?? null,
-  source: "astudio-desktop",
-};
+const username = s.uid ?? s.accountId;
 const expiresMs = jwtExpMs(s.modelBearerToken);
 
-const db = new DatabaseSync(dbPath);
-db.exec("BEGIN IMMEDIATE");
-db.prepare(
-  `INSERT INTO credential (provider, username, secret, refresh_secret, expires_at, raw_json)
-   VALUES (?, ?, ?, ?, ?, ?)
-   ON CONFLICT(provider, username) DO UPDATE SET
-     secret = excluded.secret,
-     refresh_secret = excluded.refresh_secret,
-     expires_at = excluded.expires_at,
-     raw_json = excluded.raw_json`,
-).run(
-  "astudio",
-  s.uid ?? s.accountId,
-  s.modelBearerToken,
-  null,
-  expiresMs === null ? null : Math.floor(expiresMs / 1000),
-  JSON.stringify(raw),
-);
-db.exec("COMMIT");
-const row = db.prepare("SELECT username, length(secret), expires_at FROM credential WHERE provider='astudio'").all();
-console.log("库内 astudio 凭据:", JSON.stringify(row));
-db.close();
+// 只放**本次确实读到**的字段：null/undefined 不写，避免把库里已知的好值抹成空。
+const fresh: Record<string, unknown> = {
+  ...(s.ssoSessionId ? { ssoSessionId: s.ssoSessionId } : {}),
+  account_id: s.accountId,
+  accountId: s.accountId,
+  ...(s.token ? { token: s.token, cookie_token: s.token } : {}),
+  ...(s.uid ? { uid: s.uid } : {}),
+  source: "astudio-desktop",
+};
+
+const db = openDatabase(dbPath);
+const vault = new CredentialVault(new DbCredentialBackend(db));
+try {
+  // 先确认 provider 行在（credential.provider 是外键，缺了会报错且信息不直观）。
+  if (!db.provider.get("astudio")) {
+    throw new Error("provider 行 astudio 不存在 —— credential.provider 是外键，先建 provider 再采纳");
+  }
+  // ⚠️ vault.put 的 raw 是**整体替换**（`core/config/credentials.ts:658`），
+  // 所以合并要在这里做：保留库里已有的 astudio_checkin / region / adopted_at_ms 等。
+  const existing = await vault.get("astudio", username);
+  const raw: Record<string, unknown> = { ...(existing?.raw ?? {}), ...fresh };
+  await vault.put({
+    provider: "astudio",
+    username,
+    secret: s.modelBearerToken,
+    // refreshSecret 不传 = 保留库里原值（AStudio 是长期 token，没有 refresh）。
+    ...(expiresMs === null ? {} : { expiresAt: Math.floor(expiresMs / 1000) }),
+    raw,
+  });
+  const row = db.raw
+    .prepare("SELECT username, length(secret) AS secret_len, expires_at FROM credential WHERE provider='astudio'")
+    .all();
+  console.log("库内 astudio 凭据:", JSON.stringify(row));
+  // 三件套自检：渠道额度/签到都靠它们（`src/plugin-builtin-astudio.ts:95-119`）。
+  const keys = ["ssoSessionId", "accountId", "cookie_token"] as const;
+  const missing = keys.filter((k) => raw[k] === undefined || raw[k] === null || raw[k] === "");
+  console.log(
+    missing.length === 0
+      ? "raw 三件套齐备: ssoSessionId / accountId / cookie_token ✓"
+      : `⚠️ raw 缺字段: ${missing.join(", ")}`,
+  );
+  if (missing.length > 0) process.exitCode = 1;
+} finally {
+  vault.close();
+  db.close();
+}
