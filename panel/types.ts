@@ -192,7 +192,14 @@ export interface RuntimeSnapshot {
 
 // ─────────────────────────── 用量统计 ───────────────────────────
 
-export type UsageRange = "all" | "7" | "30" | "90" | "365";
+/**
+ * 用量统计的时间范围档位。
+ *
+ * `today` / `yesterday` 是用户 2026-12-14 定案「用量统计页添加昨天和今天」：
+ * 单日档由后端按**北京时间自然日**算出那一格（`usageWindow`），前端只发档位、
+ * 不自己算日期 —— 前端时钟/时区不可信，且要和库里的日键(宿主本地日)对齐。
+ */
+export type UsageRange = "all" | "7" | "30" | "90" | "365" | "today" | "yesterday";
 export type UsageGranularity = "day" | "month";
 export type UsageGroup = "model" | "logical";
 

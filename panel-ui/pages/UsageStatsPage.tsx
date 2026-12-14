@@ -25,9 +25,17 @@ import type {
 } from "../api";
 import { fmtCount, fmtPct } from "../format";
 
-/** 时间范围:默认「全部」(从库里有数据的第一天起),其余是常规档。 */
+/**
+ * 时间范围:默认「全部」(从库里有数据的第一天起),其余是常规档。
+ *
+ * 「今天」「昨天」是用户 2026-12-14 定案(按北京时间自然日,由后端 usageWindow
+ * 算日期;前端只发档位)。放最前面,因为它们是**最近最常用**的两个维度 ——
+ * 与「最近 N 天」扫一眼就能对比。
+ */
 const RANGES: Array<{ key: UsageRange; label: string }> = [
   { key: "all", label: "全部" },
+  { key: "today", label: "今天" },
+  { key: "yesterday", label: "昨天" },
   { key: "7", label: "最近 7 天" },
   { key: "30", label: "最近 30 天" },
   { key: "90", label: "最近 90 天" },
@@ -198,13 +206,21 @@ export default function UsageStatsPage(): React.JSX.Element {
     setExpanded((prev) => ({ ...prev, [key]: !prev[key] }));
   }, []);
 
+  /** 单日档（今天/昨天）：聚合只能按天 —— 这一天的数据按月聚合没有意义。 */
+  const singleDayRange = range === "today" || range === "yesterday";
+
   // ---- 顶栏 KPI -----------------------------------------------------------
   const totals = data?.totals ?? null;
   const top = data?.top ?? null;
   const totalTokens = totals?.tokens ?? 0;
   const hasData = totalTokens > 0;
   const trendTitle = granularity === "month" ? "按月 Token 趋势" : "按天 Token 趋势";
-  const rangeText = data ? `${data.from} → ${data.to}` : "";
+  // 单日档的区间就是一天，from → to 写两遍是同一日期 —— 只显示一次。
+  const rangeText = data
+    ? data.from === data.to
+      ? `${data.from}`
+      : `${data.from} → ${data.to}`
+    : "";
 
   const rowSub = (s: UsageSeries): string => {
     if (s.provider) return s.provider;
@@ -391,7 +407,13 @@ export default function UsageStatsPage(): React.JSX.Element {
               type="button"
               className={range === r.key ? "on" : ""}
               aria-pressed={range === r.key}
-              onClick={() => setRange(r.key)}
+              onClick={() => {
+                setRange(r.key);
+                // 单日档切回按天（在点击里做，不追加一次请求；后端 singleDay 也兜一道）。
+                if ((r.key === "today" || r.key === "yesterday") && granularity === "month") {
+                  setGranularity("day");
+                }
+              }}
             >
               {r.label}
             </button>
@@ -419,10 +441,13 @@ export default function UsageStatsPage(): React.JSX.Element {
           >
             按天
           </button>
+          {/* 单日档（今天/昨天）只有一天：按月聚合毫无意义，且会让轴键变成
+              整月、KPI 却只剩一天的量（后端 `singleDay` 也会强制按天兜底）。 */}
           <button
             type="button"
             className={granularity === "month" ? "on" : ""}
             aria-pressed={granularity === "month"}
+            disabled={singleDayRange}
             onClick={() => setGranularity("month")}
           >
             按月
@@ -451,7 +476,7 @@ export default function UsageStatsPage(): React.JSX.Element {
         </button>
         {data ? (
           <span className="hint usage-ctl-info">
-            {rangeText} · {data.axis.length} 个{granularity === "month" ? "月" : "天"}
+            {rangeText} · {data.axis.length} {granularity === "month" ? "个月" : "天"}
           </span>
         ) : null}
       </div>
@@ -795,8 +820,12 @@ export default function UsageStatsPage(): React.JSX.Element {
 
       {data && !hasData ? (
         <p className="hint">
-          {SOURCE_EMPTY[source]}这个区间没有记录(库里有数据的范围是 {data.from} →{" "}
-          {data.last_day ?? data.to},换一个时间范围看看)。
+          {SOURCE_EMPTY[source]}这个区间没有记录
+          {/* 单日档（今天/昨天）没有「库里有数据的范围是 X」这句的意义 ——
+              它的区间就是那一天本身，说了反而让人以为区间画错了。 */}
+          {singleDayRange
+            ? `（${data.from ?? "—"} 没有用量）。`
+            : `(库里有数据的范围是 ${data.from} → ${data.last_day ?? data.to},换一个时间范围看看)。`}
         </p>
       ) : null}
       {!data && !loading ? <p className="hint">暂无留存数据。</p> : null}

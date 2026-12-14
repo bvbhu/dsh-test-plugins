@@ -39,6 +39,7 @@ import {
 } from "@as-one/core/src/scheduler/engine.js";
 import { getAllConnectors } from "@as-one/core/src/connectors/index.js";
 import { dayKey, parseContentMode } from "@as-one/core/src/request-log/index.js";
+import { beijingDayKey } from "@as-one/core/src/scheduler/daily-quota.js";
 import { computeTps } from "@as-one/core/src/request-log/tps.js";
 import { providerDisplayName } from "@as-one/core/src/config/provider-labels.js";
 // bot_identity 昵称投影（用户 2026-12-02 23:24 定案）：界面所有 openid 位置显示
@@ -450,11 +451,26 @@ export function createOverviewDomain(ctx: PanelContext, deps: OverviewDomainDeps
    * ⚠️ **N 天/月档要把 `from` 夹到库内首日**:选 365 而库里只有
    * 60 天数据时,直接 `to - 364` 会多画 ~305 根**空柱** —— 横轴被「没有数据的
    * 日子」撑开,趋势图看起来像用量断崖式下跌。这种画法必须避免。
+   *
+   * ⚠️ **`today` / `yesterday` 例外**(用户 2026-12-14 定案「用量统计页添加
+   * 昨天和今天」):这两档是**日历日**语义,`to` 取**北京今天**而不是库里最后
+   * 有数据的那天(否则「最近没请求」的今天会被画成上一次有数据那天,页面说谎)。
+   * 同时**不 clamp 到库内首日**:昨天早于库首日就是没有 — 如实返回空态,
+   * 不能把「昨天」拉宽成 `[库首日, 昨天]` 那种区间。
    */
   const usageWindow = (
     range: UsageRange,
     sortedDays: string[],
   ): { from: string | null; to: string | null } => {
+    // 北京自然日：库里的 day 键是宿主本地日（writer.ts 的 dayKey），装机
+    // 本机 TZ=Asia/Shanghai 时二者一致；按北京算才能跨时区一致地「翻页」。
+    // wallNow() 本身就是 epoch 秒，与 beijingDayKey 的入参口径一致。
+    const beijingToday = beijingDayKey(wallNow());
+    if (range === "today") return { from: beijingToday, to: beijingToday };
+    if (range === "yesterday") {
+      const y = dayAdd(beijingToday, -1);
+      return { from: y, to: y };
+    }
     const to = sortedDays.length > 0 ? sortedDays[sortedDays.length - 1] : todayLocal();
     const first = sortedDays.length > 0 ? sortedDays[0] : null;
     switch (range) {
@@ -939,7 +955,7 @@ function validateSettingWrites(
       group: UsageGroup,
       source: UsageSource = "all",
     ): Promise<UsageHistory> {
-      const rng: UsageRange = (["all", "7", "30", "90", "365"] as UsageRange[]).includes(range)
+      const rng: UsageRange = (["all", "7", "30", "90", "365", "today", "yesterday"] as UsageRange[]).includes(range)
         ? range
         : "all";
       const gran: UsageGranularity = granularity === "month" ? "month" : "day";
@@ -1171,8 +1187,12 @@ function validateSettingWrites(
         displayKeys.add(OTHER_MODEL_KEY);
       }
 
+      // 单日档（today/yesterday）**强制按天**：这一档的区间就是一天，按月轴会
+      // 把桶键变成 `YYYY-MM`（整月）而桶总数仍是 1 → 页面显示「1 个月」却只装
+      // 一天的量，读数自相矛盾。前端同时禁用「按月」按钮，这里再兜一道。
+      const singleDay = rng === "today" || rng === "yesterday";
       const axis = from !== null && to !== null
-        ? (gran === "month" ? monthAxis(from, to) : rangeDays(from, to))
+        ? (gran === "month" && !singleDay ? monthAxis(from, to) : rangeDays(from, to))
         : [];
       const buckets: UsageBucket[] = axis.map((bk) => {
         const bt = bucketTotals.get(bk) ?? { tokens: 0, requests: 0, fails: 0, prompt: 0, completion: 0, cached: 0 };
