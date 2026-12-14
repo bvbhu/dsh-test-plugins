@@ -592,7 +592,7 @@ export const RETRY_KEYS = [
 export type RetryKey = (typeof RETRY_KEYS)[number];
 
 // ===========================================================================
-// 组件设置(subagent 并发限制 / 压缩增强)—— 嵌入 as-one 的内部组件
+// 组件设置（压缩增强）—— 嵌入 as-one 的内部组件
 // ===========================================================================
 
 /**
@@ -601,29 +601,19 @@ export type RetryKey = (typeof RETRY_KEYS)[number];
  * ⚠️ 与 `panel/constants.ts` 的 `SETTING_FIELDS` 分工:这里定义**键与默认值**
  * (代码读的单一真源);面板字段表要在对应组件真的读取该键之后才加行 ——
  * 见 constants.ts 的「先让代码读它」纪律,避免死开关。
+ *
+ * 2026-12-14 task-29 清理：subagent 机制与 compaction.tiers/enabled/logicalModel
+ * 已退役（DB 死键另行删除，见 scripts/cleanup-dead-settings.mjs）。
+ * `compaction.promptMode` 仍被 src/components/compaction/config.ts:315 读取，保留。
  */
 export const COMPONENT_DEFAULTS = {
-  "subagentLimit.enabled": "true",
-  "subagentLimit.defaultLimit": "4",
-  "subagentLimit.limits": "[]",
-  "subagentLimit.countMainAgent": "true",
-  "compaction.enabled": "true",
-  "compaction.logicalModel": "",
   "compaction.promptMode": "default",
-  "compaction.tiers": "[]",
 } as const;
 
 /** 组件设置键全集。 */
 export const COMPONENT_KEYS = Object.keys(COMPONENT_DEFAULTS) as Array<
   keyof typeof COMPONENT_DEFAULTS
 >;
-
-/** 单条 subagent 配额规则(设置值 `subagentLimit.limits` 的 JSON 元素形态)。 */
-export interface SubagentLimitRule {
-  provider: string;
-  model: string;
-  max: number;
-}
 
 /**
  * 压缩模式（`compaction.promptMode`）——三档，语义互斥：
