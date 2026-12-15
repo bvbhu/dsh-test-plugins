@@ -43,6 +43,7 @@ import {
   quotaSnapshotOf,
   type ChannelPluginBinding,
 } from "@as-one/core/src/plugin-protocol/channel-binding.js";
+import { NO_CATALOG_CAPABILITY } from "@as-one/core/src/plugin-protocol/login.js";
 import { astudioProbeQuota } from "@as-one/core/src/connectors/astudio-usage.js";
 import { parseModelEntries } from "@as-one/core/src/gateway/model-catalog.js";
 import { wallNow } from "@as-one/core/src/scheduler/engine.js";
@@ -321,11 +322,21 @@ export function createChannelsSyncDomain(
     // workbuddy 都如此）。它们的原生目录（token 站 /v1/models、/v3/config…）
     // 一直都能拉 ⇒ 必须回落原生，而不是把「无能力」抛成刷新失败。
     //
-    // 判据只认**空清单签名**（宿主 `pluginModels` 在收窄出 0 个 id 时固定给这
-    // 句）；真失败（超时/插件抛错/钩子缺失）保持原口径**抛错**—— 插件明明有
-    // 目录能力却拉失败，静默回落原生会把故障藏起来。
+    // 判据只认**「无目录能力」签名**（宿主 `pluginModels` 的
+    // `PLUGIN_NO_MODELS_CAPABILITY_ERROR`：插件没实现 `provider.models`，或
+    // 它回了空清单 —— 两种都是「这条插件没有目录能力」）；真失败（超时/插件
+    // 抛错）保持原口径**抛错** —— 插件明明有目录能力却拉失败，静默回落原生
+    // 会把故障藏起来。
+    //
+    // ⚠️ 2026-12-15（CodeArts「无法刷新模型列表」）：判据原来只认**字面**
+    // 「空清单」两字，而宿主对「插件已加载但没实现 provider.models」给的
+    // 是「未加载或 provider.models 不是函数」⇒ 抓不到 ⇒ codearts 删掉硬编码
+    // 目录后仍报错。两边现在用**同一个常量**（`core/plugin-protocol/login.ts`
+    // 的 `NO_CATALOG_CAPABILITY`）⇒ 文案漂移不再可能。
     if (!result.ok) {
-      if (/空清单/.test(result.error ?? "")) return undefined; // 无能力 → 原生目录
+      if ((result.error ?? "").includes(NO_CATALOG_CAPABILITY)) {
+        return undefined; // 无能力 → 原生目录
+      }
       // 与原生 chCatalogFetch 的失败口径一致：抛错，由调用方转 ApiResult.message。
       throw new Error(result.error ?? "插件目录读取失败");
     }

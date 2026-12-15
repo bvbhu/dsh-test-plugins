@@ -161,6 +161,22 @@ export interface QuotaSnapshot {
   w5_remaining?: number | null;
   /** sensenova 通用池周(7d)窗口剩余;语义同 {@link w5_remaining}。 */
   w7_remaining?: number | null;
+  /**
+   * sensenova 通用池 5h 窗口的**重置时刻**(epoch 秒)。
+   *
+   * ⚠️ 为什么要有它(2026-12-15 用户报「sensenova 额度耗尽的信息有没有附带
+   * 重置时间」):限流/耗尽时上游的 429 body **只有文案、没有时间戳、也没有
+   * Retry-After**(实测原文:`{"error":{"message":"resource pool tpm
+   * exhausted","type":"quota_exceeded_error","code":"8"}}`)。
+   * 但额度接口(pool-usage)给每个窗口一个 `reset_at` —— 那是**真正恢复的时刻**。
+   *
+   * 只有 `w5_remaining` 的话只知道「5h 耗尽了」,不知道它**什么时候**恢复;
+   * `expires_at` 又只是「被选中窗口的 reset_at」(可能是另一个窗口)。
+   * 两个 reset_at 一起存 ⇒ 命中限流时能**按耗尽的那个窗口**给出恢复时刻。
+   */
+  w5_reset_at?: number | null;
+  /** sensenova 通用池周(7d)窗口的**重置时刻**(epoch 秒);语义同 {@link w5_reset_at}。 */
+  w7_reset_at?: number | null;
 }
 
 // ---------------------------------------------------------------------------

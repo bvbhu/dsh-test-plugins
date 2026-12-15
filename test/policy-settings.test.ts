@@ -39,7 +39,11 @@ import {
   cooldownUntilOf,
   engineCooldownOptsOf,
   failoverDecision,
+  toGatewayError,
 } from "../src/gateway-upstream-errors.js";
+// 连接器层的 UpstreamError（**另一个类实例**，与网关层同名但不同模块）——
+// 插件渠道的错误要先经 `toGatewayError` 桥接，字段（resetAt）不能丢。
+import { UpstreamError as ConnectorUpstreamError } from "@as-one/core/src/connectors/types.js";
 
 /** 可写的内存 settings 表(零配置 = 空表 ⇒ 各读法回落到缺省)。 */
 function repoOf(initial: Record<string, string> = {}): SettingsRepo {
@@ -212,6 +216,73 @@ describe("retry.max_honored_retry_after_s(上游 Retry-After 封顶)", () => {
     const opts = engineCooldownOptsOf(ed, gerr, { maxHonoredRetryAfterS: 30 });
     expect(opts.cooldownUntil).toBeDefined();
     expect((opts.cooldownUntil as number) - Date.now() / 1000).toBeLessThanOrEqual(30.5);
+  });
+});
+
+// ── 2026-12-15 用户报「sensenova 额度耗尽的信息有没有附带重置时间」────────
+// 上游 429 body 里没有时间戳也没有 Retry-After ⇒ 恢复时刻由**连接器**从额度
+// 窗口的 reset_at 读出来，经 `x-as-one-reset-at` 头带回（绝对时刻，epoch 秒）。
+// 网关侧把它当 `untilSource:"upstream"` 的冷却截止 ⇒ 压过默认冷却。
+// ─────────────────────────────────────────────────────────────────────────
+describe("sensenova 限流恢复时刻(resetAt → 绝对冷却截止)", () => {
+  it("resetAt 是**绝对时刻**：原样作为冷却截止（不是「now + 值」）", () => {
+    const resetAt = Math.floor(Date.now() / 1000) + 600;
+    const gerr = new UpstreamError(UpstreamErrorKind.RateLimit, "上游限流", {
+      statusCode: 429,
+      resetAt,
+    });
+    const until = cooldownUntilOf(gerr);
+    // ⚠️ 逐字等于那个绝对时刻 —— 若被当成「时长」就会多出一个 now。
+    expect(until).toBe(resetAt);
+    expect((until as number) - Date.now() / 1000).toBeLessThanOrEqual(600.5);
+  });
+
+  it("resetAt 与 retryAfter 同时存在 ⇒ resetAt 优先（绝对时刻比推算精确）", () => {
+    const resetAt = Math.floor(Date.now() / 1000) + 600;
+    const gerr = new UpstreamError(UpstreamErrorKind.RateLimit, "上游限流", {
+      statusCode: 429,
+      retryAfter: 30,
+      resetAt,
+    });
+    expect(cooldownUntilOf(gerr)).toBe(resetAt);
+  });
+
+  it("resetAt 已在过去 ⇒ 当「没给」（过期的时刻没有意义）", () => {
+    const gerr = new UpstreamError(UpstreamErrorKind.RateLimit, "上游限流", {
+      statusCode: 429,
+      resetAt: Math.floor(Date.now() / 1000) - 10,
+    });
+    expect(cooldownUntilOf(gerr)).toBeUndefined();
+  });
+
+  it("engineCooldownOptsOf：resetAt ⇒ cooldownUntil + untilSource=upstream（压过默认冷却）", () => {
+    const resetAt = Math.floor(Date.now() / 1000) + 900;
+    const gerr = new UpstreamError(UpstreamErrorKind.RateLimit, "上游限流", {
+      statusCode: 429,
+      resetAt,
+    });
+    const ed = {
+      gatewaySelfError: false,
+      retry: true,
+      retrySource: "global-codes" as const,
+      builtinId: null,
+      matchedRule: null,
+      action: {},
+    };
+    const opts = engineCooldownOptsOf(ed, gerr);
+    expect(opts.cooldownUntil).toBe(resetAt);
+    // ⚠️ 来源标 "upstream" ⇒ 引擎的「上游明说的恢复时刻」压过默认冷却。
+    expect(opts.cooldownUntilSource).toBe("upstream");
+  });
+
+  it("连接器层 → 网关层的字段透传：resetAt 不丢", () => {
+    // 插件渠道的错误先经 `toGatewayError` 桥接（连接器层是另一个类实例）。
+    const resetAt = Math.floor(Date.now() / 1000) + 300;
+    const bridged = toGatewayError(
+      new ConnectorUpstreamError("rate_limit", "上游限流", true, 429, undefined, undefined, resetAt),
+    );
+    expect(bridged.resetAt).toBe(resetAt);
+    expect(cooldownUntilOf(bridged)).toBe(resetAt);
   });
 });
 

@@ -135,6 +135,13 @@ export const MAX_HONORED_RETRY_AFTER_S = 86_400;
  * 之前别来」了,就没有「这是瞬时抖动」的解释空间。所以不能在这里按 kind
  * 提前返回 `undefined`,否则会把上游的权威值悄悄丢掉。
  *
+ * ⚠️ **`resetAt` 优先于 `retryAfter`**(2026-12-15 用户报「sensenova 额度耗尽
+ * 的信息有没有附带重置时间」):`resetAt` 是**绝对时刻**(连接器真读到的额度
+ * 窗口重置点,来自 `x-as-one-reset-at`),比「时长 + now」的推算精确得多 ——
+ * 两者同时存在时用绝对时刻(它就是「冷到几点」本身)。
+ * ⚠️ 已经在过去的 `resetAt` 一律当「没给」:过期的时刻没有意义,让网关按
+ * 自己的冷却算(它知道「现在」)。
+ *
  * @param maxHonoredRetryAfterS 上游 `Retry-After` 的封顶(秒,设置项
  *   `retry.max_honored_retry_after_s`);缺省 = {@link MAX_HONORED_RETRY_AFTER_S}
  *   —— 纯函数不读库,设置由调用方(gateway-upstream 装配层)读好递进来。
@@ -143,6 +150,11 @@ export function cooldownUntilOf(
   gerr: UpstreamError,
   maxHonoredRetryAfterS: number = MAX_HONORED_RETRY_AFTER_S,
 ): number | undefined {
+  // ⚠️ **绝对恢复时刻优先**（见上方说明）：它是「冷到几点」本身，不需要推算。
+  if (typeof gerr.resetAt === "number" && Number.isFinite(gerr.resetAt) && gerr.resetAt > 0) {
+    const nowSec = Date.now() / 1000;
+    if (gerr.resetAt > nowSec) return gerr.resetAt;
+  }
   if (gerr.retryAfter === undefined) return undefined;
   const secs = Number(gerr.retryAfter);
   if (!Number.isFinite(secs) || secs < 0) return undefined;
@@ -326,6 +338,24 @@ function retryAfterCooldownOpts(
  * 3. **用户规则命中** → 引擎裁决优先于 `Retry-After`(用户对这条消息的显式
  *    意志):`cooldownFromMessage` 解析出的绝对时刻 > `cooldown` 档位 > 回落
  *    `Retry-After`。
+ *
+ * ⚠️ **2026-12-15 调整了一档**（用户报「sensenova 额度耗尽的信息有没有附带
+ * 重置时间」后补的连接器读数 `resetAt`）：完整优先级现在是
+ *   ① `cooldownFromMessage`（用户在规则里点名「按消息里的时刻」—— 显式意志，最高）
+ *   ② **连接器读到的窗口重置**（`resetAt`：上游额度窗口的真实恢复时刻，
+ *      比档位精确 —— 档位是「大概等多久」，它是真的「几点恢复」）
+ *   ③ `cooldown` 档位（规则的粗粒度档位）
+ *   ④ `Retry-After`（上游给的是**时长**，只能推算）
+ *   ⑤ 默认冷却 floor
+ *
+ * 为什么 `resetAt` 压在档位之上：`resetAt` 是**上游额度窗口的真实恢复时刻**
+ * （绝对时刻），档位是「大概等多久」的粗粒度 —— 有了精确值就不该再用粗值。
+ * 而 `cooldownFromMessage` 仍在它之上：那是用户对这条消息的显式指定。
+ *
+ * ⚠️ `resetAt` 仍**压不过**「用户规则显式 retry / 换档」那类终审（那是另一条
+ * 路径，见 {@link canFailoverByRule}），也**不影响**瞬时豁免的判定 ——
+ * sensenova 的 429 是 `kind=RateLimit`，不在瞬时豁免的族里（timeout/connection/
+ * client_disconnected），标 `untilSource:"upstream"` 不会让「抖动也进冷却」。
  */
 export function engineCooldownOptsOf(
   ed: RetryDecision,
@@ -340,6 +370,14 @@ export function engineCooldownOptsOf(
     const text = failureMessageOf({ detail: gerr.detail, rawText: gerr.raw?.text });
     const until = parseResetEpochFromMessage(text);
     if (until !== null) return { cooldownUntil: until, cooldownUntilSource: "upstream" };
+  }
+  // ⚠️ `resetAt`（连接器读到的窗口重置）**先于** `cooldown` 档位（见上方注释
+  // 的优先级说明）：精确的绝对时刻 > 粗粒度档位。
+  if (typeof gerr.resetAt === "number" && Number.isFinite(gerr.resetAt) && gerr.resetAt > 0) {
+    const nowSec = Date.now() / 1000;
+    if (gerr.resetAt > nowSec) {
+      return { cooldownUntil: gerr.resetAt, cooldownUntilSource: "upstream" };
+    }
   }
   if (ed.action.cooldown !== undefined) {
     return { cooldown: ed.action.cooldown };
@@ -544,12 +582,17 @@ export function toGatewayError(err: unknown): UpstreamError {
       message: string;
       httpStatus: number;
       retryAfter?: number;
+      resetAt?: number;
       raw?: import("@as-one/core/src/gateway/types.js").UpstreamRawResponse;
     };
     const kind = CONNECTOR_KIND_TO_GATEWAY[ce.kind] ?? UpstreamErrorKind.Upstream;
     return new UpstreamError(kind, ce.message || "上游错误", {
       statusCode: ce.httpStatus,
       ...(typeof ce.retryAfter === "number" ? { retryAfter: ce.retryAfter } : {}),
+      // ⚠️ **绝对恢复时刻**（2026-12-15 用户报「sensenova 额度耗尽的信息有没有附带
+      // 重置时间」）：连接器层带过来的 `resetAt` 原样透传（它是**绝对时刻**，
+      // 与上面的 `retryAfter`（时长）语义不同，两者别混）。
+      ...(typeof ce.resetAt === "number" ? { resetAt: ce.resetAt } : {}),
       // 连接器若带了上游原件(逐字透传),原封不动接过去。
       ...(ce.raw !== undefined ? { raw: ce.raw } : {}),
     });

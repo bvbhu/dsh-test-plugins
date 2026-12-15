@@ -60,6 +60,7 @@ import {
   sensenovaKeyFingerprint,
   sensenovaSnippet,
 } from "./sensenova-pool.js";
+import { resetAtOf } from "./openai-compat.js";
 import type { SensenovaAccount } from "./sensenova-pool.js";
 export {
   ATTR_ENTITLEMENT,
@@ -745,7 +746,11 @@ export class SensenovaAdapter implements AuthConnector {
     };
   }
 
-  classifyError(httpStatus: number, body: unknown): UpstreamError {
+  classifyError(
+    httpStatus: number,
+    body: unknown,
+    headers?: Record<string, string | string[] | undefined> | null,
+  ): UpstreamError {
     // ⚠️ 上游原样优先(用户 m05267):sensenova 的报错 body 带 message/displayMsg,
     // 面板/客户端该看到上游那句话,而不是网关的通用文案。这里把 body 摘要
     // 拼在 kind 文案后面 —— 连接器层 UpstreamError 的 message 是给**日志**看的。
@@ -757,6 +762,14 @@ export class SensenovaAdapter implements AuthConnector {
     const withRaw = (text: string): string =>
       rawText ? `${text} — 上游:${rawText}` : text;
     const original = upstreamRawResponse(httpStatus, body);
+    // ⚠️ **绝对恢复时刻**（2026-12-15 用户报「sensenova 额度耗尽的信息有没有附带
+    // 重置时间；没有就由连接器读」）：sensenova 的 429 body 里**没有任何时间
+    // 信息**，也没有 `Retry-After`（实测原文只有 message/type/code）⇒ 恢复时刻
+    // 由插件侧从额度窗口的 `reset_at` 读出来，用 `x-as-one-reset-at` 头带回。
+    //
+    // ⚠️ 与 `retryAfter`（**时长**）语义不同，两者分别落到
+    // `UpstreamError.resetAt`（**绝对时刻**）/ `UpstreamError.retryAfter`。
+    const resetAt = resetAtOf(headers);
     // 429 双码归因
     if (httpStatus === 429) {
       const bodyStr = typeof body === "string" ? body : JSON.stringify(body ?? "");
@@ -773,25 +786,26 @@ export class SensenovaAdapter implements AuthConnector {
           429,
           undefined,
           original,
+          resetAt,
         );
       }
       if (attribution === ATTR_SHARED) {
-        return new UpstreamError(POOL_SATURATED, withRaw("整个池子都满"), false, 429, undefined, original);
+        return new UpstreamError(POOL_SATURATED, withRaw("整个池子都满"), false, 429, undefined, original, resetAt);
       }
       if (attribution === ATTR_RPM) {
-        return new UpstreamError(POOL_EXHAUSTED, withRaw("账号限流(窗口内 tpm/rpm 用尽)"), true, 429, undefined, original);
+        return new UpstreamError(POOL_EXHAUSTED, withRaw("账号限流(窗口内 tpm/rpm 用尽)"), true, 429, undefined, original, resetAt);
       }
-      return new UpstreamError("rate_limit", withRaw("上游限流"), true, 429, undefined, original);
+      return new UpstreamError("rate_limit", withRaw("上游限流"), true, 429, undefined, original, resetAt);
     }
     if (httpStatus === 401 || httpStatus === 403) {
-      return new UpstreamError("auth", withRaw("认证失败"), false, httpStatus, undefined, original);
+      return new UpstreamError("auth", withRaw("认证失败"), false, httpStatus, undefined, original, resetAt);
     }
     if (httpStatus >= 500) {
-      return new UpstreamError("upstream", withRaw("上游错误"), true, httpStatus, undefined, original);
+      return new UpstreamError("upstream", withRaw("上游错误"), true, httpStatus, undefined, original, resetAt);
     }
     if (httpStatus >= 400) {
-      return new UpstreamError("bad_request", withRaw("请求错误"), false, httpStatus, undefined, original);
+      return new UpstreamError("bad_request", withRaw("请求错误"), false, httpStatus, undefined, original, resetAt);
     }
-    return new UpstreamError("upstream", withRaw("未知错误"), true, httpStatus, undefined, original);
+    return new UpstreamError("upstream", withRaw("未知错误"), true, httpStatus, undefined, original, resetAt);
   }
 }

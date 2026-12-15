@@ -33,8 +33,28 @@ import {
   MAX_HOLD_DELAY_S,
   WINDOW_RETRY_BACKOFF_S,
 } from "@as-one/core/src/connectors/sensenova-pool.js";
+import { sensenovaRateLimitResetAt } from "@as-one/core/src/connectors/sensenova-reset.js";
 
 export const PLUGIN_ID = "sensenova";
+
+/**
+ * 限流/额度耗尽时携带「恢复时刻」的响应头（2026-12-15 用户报
+ * 「sensenova 额度耗尽的信息有没有附带重置时间；没有就由连接器读」）。
+ *
+ * ⚠️ **为什么用 header 而不是改 body**：
+ * - 上游的 429 body **必须原样交回**（用户 2026-11-18 定案：网关要看到上游
+ *   真实错误，不能被我们改写）；
+ * - header 天然与上游 body 分离 ⇒ **可区分**（这是 lead 的硬要求）；
+ * - 网关侧 `core/connectors/plugin-bridge.ts` 已经把响应 headers 收进
+ *   分类器（`classifyWith(text, status, headers, classifier)`）⇒ 链路现成。
+ *
+ * ⚠️ **值是绝对时刻（epoch 秒），不是时长**：网关要的是「冷到几点」，
+ * 不是「再等几秒」。混用会让「冷到 12-16 00:00」变成「冷到 00:00 + 那个值秒」。
+ *
+ * 命名：`x-as-one-` 前缀标明是 **as-one 自己加的**（上游没这字段），
+ * `-at` 后缀标明是绝对时刻。
+ */
+export const SENSENOVA_RESET_AT_HEADER = "x-as-one-reset-at";
 
 /**
  * 429 同号退避表(用户 2026-11-28 m15681 定案，2026-12-14 补回)：
@@ -199,21 +219,70 @@ const spec: BuiltinChannelSpec = {
    * 的剩余预算驱动）；预算耗尽时把最近一次真实 429 原样交回，让网关按错误分类
    * 收尾——不伪造 timeout。非 429 / 额度耗尽不重试（凭据/请求问题等也没用）。
    */
-  fetchOf: (baseFetch) => {
+  fetchOf: (baseFetch, getContext, hostFetchIn) => {
+    // 宿主 fetch（工厂注入；缺失时回落全局 fetch —— 测试可直接替身）。
+    const hostFetch = hostFetchIn ?? globalThis.fetch.bind(globalThis);
     return async (_input, init) => {
       const signal = init?.signal ?? undefined;
       let windowedRounds = 0;
       /** 最近一次真实 429 的原文（预算耗尽时原样交回，用户 2026-11-18 定案）。 */
       let lastRateLimitBody: string | null = null;
+      /**
+       * 取本账号的**限流恢复时刻**（epoch 秒）；给不出 ⇒ null。
+       *
+       * ⚠️ 走 `sensenovaRateLimitResetAt`（core 侧）：A 路径读运行期额度缓存
+       * （零上游调用），B 路径兜底现查 pool-usage（60s 节流）。
+       * 兜底要控制台 JWT —— 凭据 raw 里的 `console_jwt` 就是它；没有 JWT
+       * 就给不出（B 路径直接跳过，**绝不**为了查重置时刻去重登）。
+       */
+      const resetAtOf = async (): Promise<number | null> => {
+        const ctx = getContext();
+        if (ctx.username === "") return null;
+        const jwt = typeof ctx.extra["console_jwt"] === "string" ? ctx.extra["console_jwt"] : "";
+        return await sensenovaRateLimitResetAt(
+          ctx.username,
+          Math.floor(Date.now() / 1000),
+          jwt === ""
+            ? undefined
+            : async () => {
+                // B 路径兜底：现查一次 pool-usage（节流由 sensenova-reset 管）。
+                const flow = new SensenovaAuthFlow(hostFetch);
+                const parsed = parse_pool_usage(
+                  await flow.fetch_pool_usage(`sensenova/${ctx.username}`, jwt),
+                );
+                const general = parsed.pools.find((p) => p.pool_type === "default");
+                if (general === undefined) return null;
+                return {
+                  w5_remaining: general.w5?.remaining ?? null,
+                  w7_remaining: general.w7?.remaining ?? null,
+                  w5_reset_at: general.w5?.reset_at ?? null,
+                  w7_reset_at: general.w7?.reset_at ?? null,
+                };
+              },
+        );
+      };
+      /**
+       * 交回 429 时**附上恢复时刻**（2026-12-15）。
+       *
+       * ⚠️ 上游 body **原样保留**（不改一个字）；恢复时刻走**自定义 header**。
+       * 拿不到时刻 ⇒ 不加这个 header（网关照旧用自己的冷却口径）。
+       */
+      const withResetAt = async (body: string): Promise<Response> => {
+        const resetAt = await resetAtOf();
+        return new Response(body, {
+          status: 429,
+          headers: {
+            "content-type": "application/json",
+            ...(resetAt !== null ? { [SENSENOVA_RESET_AT_HEADER]: String(resetAt) } : {}),
+          },
+        });
+      };
       for (;;) {
         // 总预算由外层 signal 唯一控制（网关 armConnectTimeout = 请求超时时间）。
         // abort 时把最近一次真实 429 交回；baseFetch 的 abort 异常也在这里收敛，
         // 不把裸 AbortError 暴露给网关（与重构前 runWithAccount 同口径）。
         if (signal?.aborted && lastRateLimitBody !== null) {
-          return new Response(lastRateLimitBody, {
-            status: 429,
-            headers: { "content-type": "application/json" },
-          });
+          return await withResetAt(lastRateLimitBody);
         }
         try {
           const response = await baseFetch(_input, init);
@@ -230,10 +299,9 @@ const spec: BuiltinChannelSpec = {
           if (signal?.aborted) {
             // 预算耗尽：交回最近一次真实 429 原文（没有才编一条 rate_limit），
             // 让网关看到上游真实错误，而不是裸 AbortError / 泛泛 timeout。
-            return new Response(lastRateLimitBody ?? JSON.stringify({ error: { message: "sensenova 请求总超时预算耗尽" } }), {
-              status: 429,
-              headers: { "content-type": "application/json" },
-            });
+            return await withResetAt(
+              lastRateLimitBody ?? JSON.stringify({ error: { message: "sensenova 请求总超时预算耗尽" } }),
+            );
           }
           throw err;
         }

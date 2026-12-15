@@ -548,6 +548,29 @@ export interface PluginModelsResult {
 }
 
 /**
+ * 「插件没有目录能力」的统一错误文案（2026-12-15）。
+ *
+ * 为什么必须**单一来源**：宿主（`src/plugin-login-host.ts` 的 `pluginModels`）
+ * 与面板（`panel/channels-sync.ts` 的 `pluginCatalogResultOf`）都要判同一件事
+ * ——「这条插件没有上游目录能力 ⇒ 回落原生目录」。两边各写一句文案时，
+ * 宿主改措辞、面板判据没跟着改 ⇒ 回落退化成报错 ⇒ 用户报的
+ * 「CodeArts 无法刷新模型列表」正是这个形态（当时宿主给的是
+ * 「未加载或 provider.models 不是函数」，面板只认字面「空清单」）。
+ *
+ * 场景：插件**已加载**，但要么没实现 `provider.models`（codearts 故意不实现
+ * —— 它有真上游目录 `/v1/model/builtin`，走原生那条），要么它回了空清单
+ * （自带插件工厂的默认实现）。两种都是「无目录能力」，不是故障。
+ *
+ * ⚠️ **文案里「空清单」三个字是契约，不是巧合**：面板
+ * （`panel/channels-sync.ts` 的 `pluginCatalogResultOf`）据此判定「无能力 ⇒
+ * 回落原生目录」。面板侧现在**直接 import 本常量**做判据（不再用正则匹配
+ * 字面量），所以文案与判据**不可能漂移**；但若有人改了这里的文案，必须
+ * 同步检查面板侧的判据 —— 判据认的是**本常量**而非「空清单」三个字。
+ */
+export const NO_CATALOG_CAPABILITY =
+  "插件 models 返回空清单（该插件无 provider.models 能力）";
+
+/**
  * 插件签到结果（`pluginCheckin`，2026-12-14）。
  *
  * 为什么要有这一层：`panel/channels-methods.ts` 的 `checkinStatus` / `checkinClaim`

@@ -351,6 +351,20 @@ export class UpstreamError extends Error {
   readonly kind: UpstreamErrorKindName;
   readonly detail: string;
   readonly retryAfter?: number;
+  /**
+   * **绝对**恢复时刻(epoch 秒)—— 上游/连接器明说的「到 X 之前别来」。
+   *
+   * ⚠️ 与 {@link retryAfter} **语义不同，勿混用**：
+   * - `retryAfter` = **时长**（秒，「再等 N 秒」）；
+   * - `resetAt` = **绝对时刻**（epoch 秒，「冷到几点」）。
+   * 混用会让「冷到 12-16 00:00」变成「冷到 00:00 + 那个值秒」—— 直接错到第二天。
+   *
+   * 谁会给它（2026-12-15 用户报「sensenova 额度耗尽的信息有没有附带重置时间」）：
+   * sensenova 的 429 body 里**只有文案、没有时间戳、也没有 Retry-After**
+   * ⇒ 恢复时刻由**连接器**从额度窗口的 `reset_at` 读出来，经 `x-as-one-reset-at`
+   * header 带回来。网关据此把它当 `untilSource:"upstream"` 的冷却截止。
+   */
+  readonly resetAt?: number;
   /** 上游原始 HTTP 状态码(若有);`_busy_or_upstream` 的 all_cooldown 出口要用。 */
   readonly statusCode?: number;
   /**
@@ -364,13 +378,19 @@ export class UpstreamError extends Error {
   constructor(
     kind: UpstreamErrorKindName,
     detail?: string,
-    opts: { retryAfter?: number; statusCode?: number; raw?: UpstreamRawResponse } = {},
+    opts: {
+      retryAfter?: number;
+      statusCode?: number;
+      raw?: UpstreamRawResponse;
+      resetAt?: number;
+    } = {},
   ) {
     super(detail || kind);
     this.name = "UpstreamError";
     this.kind = kind;
     this.detail = detail || kind;
     if (opts.retryAfter !== undefined) this.retryAfter = opts.retryAfter;
+    if (opts.resetAt !== undefined) this.resetAt = opts.resetAt;
     if (opts.statusCode !== undefined) this.statusCode = opts.statusCode;
     if (opts.raw !== undefined) this.raw = opts.raw;
   }

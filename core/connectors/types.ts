@@ -58,6 +58,24 @@ export class UpstreamError extends Error {
   readonly httpStatus: number;
   readonly retryAfter?: number;
   /**
+   * **绝对**恢复时刻(epoch 秒)—— 上游/连接器明说的「到 X 之前别来」。
+   *
+   * ⚠️ 与 {@link retryAfter} **语义不同，勿混用**：
+   * - `retryAfter` 是**时长**（秒，「再等 N 秒」）；
+   * - `resetAt` 是**绝对时刻**（epoch 秒，「冷到几点」）。
+   * 混用会让「冷到 12-16 00:00」变成「冷到 00:00 + 那个值秒」—— 直接错到
+   * 第二天。
+   *
+   * 谁会给它（2026-12-15 用户报「sensenova 额度耗尽的信息有没有附带重置时间」）：
+   * sensenova 的 429 body 里**只有文案、没有时间戳、也没有 Retry-After**
+   * （实测原文：`{"error":{"message":"resource pool tpm exhausted",
+   * "type":"quota_exceeded_error","code":"8"}}`）⇒ 恢复时刻由**连接器**从额度
+   * 窗口的 `reset_at` 读出来，经 `x-as-one-reset-at` header 带回来。
+   *
+   * 缺省 undefined = 不知道什么时候恢复 ⇒ 网关按自己的冷却口径算。
+   */
+  readonly resetAt?: number;
+  /**
    * 上游响应的**原件**(有上游答复时才带)。
    *
    * 连接器把上游原文改写进了 `message`(「认证失败 — 上游:…」),那对日志有用、
@@ -76,6 +94,7 @@ export class UpstreamError extends Error {
     httpStatus: number,
     retryAfter?: number,
     raw?: UpstreamRawResponse,
+    resetAt?: number,
   ) {
     super(message);
     this.name = "UpstreamError";
@@ -84,6 +103,7 @@ export class UpstreamError extends Error {
     this.httpStatus = httpStatus;
     if (retryAfter !== undefined) this.retryAfter = retryAfter;
     if (raw !== undefined) this.raw = raw;
+    if (resetAt !== undefined) this.resetAt = resetAt;
   }
 }
 

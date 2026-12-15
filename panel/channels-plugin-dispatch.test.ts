@@ -50,6 +50,8 @@ vi.mock("@as-one/core/src/collector/quota.js", async (importOriginal) => {
 });
 
 import { QuotaHub } from "@as-one/core/src/datahub/quota.js";
+import { NO_CATALOG_CAPABILITY } from "@as-one/core/src/plugin-protocol/login.js";
+import { fetch_codearts_catalog } from "@as-one/core/src/collector/catalog.js";
 import type { PanelContext } from "./context.js";
 import { createChannelsSyncDomain } from "./channels-sync.js";
 import { createChannelsDomain } from "./channels.js";
@@ -234,20 +236,108 @@ describe("② 插件渠道 chCatalogFetch → 目录（带逐模型方言）", (
 
   it("插件没有目录能力（空清单签名）→ 回落原生目录（2026-12-15 修假模型的连带）", async () => {
     // sensenova/minimax/astudio/workbuddy 的自带插件都走工厂默认 `provider.models`
-    // —— 修复后如实返回空清单 ⇒ 宿主收窄出 0 个 id ⇒ 「插件 models 返回空清单」。
+    // —— 修复后如实返回空清单 ⇒ 宿主收窄出 0 个 id ⇒ 回 `NO_CATALOG_CAPABILITY`。
     // 那是「无目录能力」，不是故障：必须回落原生目录（token 站 /v1/models 等），
     // 否则这些渠道的「刷新模型列表」会被「无能力」误伤成刷新失败。
     // 断言方式：错误是**原生路径**给的（本 fixture 没有可用密钥 ⇒
     // 「没有可用密钥」），而不是插件那句「空清单」—— 证明确实回落了原生。
+    //
+    // ⚠️ 假实现**直接用常量**：判据与文案共用一个来源（core 的
+    // `NO_CATALOG_CAPABILITY`），文案漂移就不可能发生 —— 这正是 2026-12-15
+    // 「CodeArts 无法刷新」事故的教训。
     const sync = makeSync(
       makeCtx({
         binding: { pluginProvider: "sensenova", vendor: "sensenova" },
         pluginAuth: pluginAuthWith({
-          pluginModels: async () => ({ ok: false, error: "插件 models 返回空清单" }),
+          pluginModels: async () => ({ ok: false, error: NO_CATALOG_CAPABILITY }),
         }),
       }),
     );
     await expect(sync.chCatalogFetch("sensenova", "u")).rejects.toThrow(/没有可用密钥/);
+  });
+
+  // ── 2026-12-15 用户报「CodeArts 无法刷新模型列表」──────────────────────────
+  // codearts 插件曾用**硬编码 1 条**模型冒充上游目录，把原生那条
+  // 「真拉 /v1/model/builtin（实测 9 个）」的路径完全遮住。删掉插件那份后
+  // 必须**真的打上游** —— 这条测试钉住「请求了 /v1/model/builtin」与
+  // 「拿回的是上游那几条模型」。
+  // ─────────────────────────────────────────────────────────────────────────
+
+  it("codearts：插件无目录能力 ⇒ 回落原生，真打 /v1/model/builtin 拿回上游模型", async () => {
+    const calls: Array<{ url: string; method: string }> = [];
+    // 上游实测响应形状（core/collector/catalog.ts 的 parse_codearts_model）。
+    const upstream = {
+      builtinModels: [
+        { model_id: "GLM-5.2", model_name: "GLM-5.2", enable: true, display_enabled: true, supports_images: false, max_tokens: 65536, context_window: 202752 },
+        { model_id: "deepseek-v4.1-flash-1017", model_name: "DeepSeek-V4.1-Flash-1017", enable: true, display_enabled: true, supports_images: false, max_tokens: 65536, context_window: 1048576 },
+        { model_id: "kimi-k3", model_name: "kimi-k3", enable: true, display_enabled: true, supports_images: false, max_tokens: 65536, context_window: 1048576 },
+      ],
+    };
+    const fetchFn = (async (url: string | URL | Request, init?: RequestInit) => {
+      calls.push({ url: String(url), method: init?.method ?? "GET" });
+      return new Response(JSON.stringify(upstream), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+
+    // ⚠️ **零真实网络**：原生目录探针的 base 是**生产域名**
+    // （`CODEARTS_BASE_CN`），不 stub 就会真打上去。把全局 fetch 换成假的 ——
+    // 面板那条回落路径与探针那条探针路径共用它。
+    vi.stubGlobal("fetch", fetchFn);
+
+    const ctx = makeCtx({
+      binding: { pluginProvider: "codearts", vendor: "codearts" },
+      pluginAuth: pluginAuthWith({
+        // 插件侧「无目录能力」⇒ 宿主回 NO_CATALOG_CAPABILITY。
+        pluginModels: async () => ({ ok: false, error: NO_CATALOG_CAPABILITY }),
+      }),
+    });
+    // vault 里放 codearts 的 AK/SK（原生目录探针从 raw.extras 取）。
+    (ctx as unknown as { vault: unknown }).vault = {
+      get: async (_p: string, u: string) => ({
+        provider: "codearts",
+        username: u,
+        secret: "sk-placeholder",
+        raw: { accessKey: "AKTEST1234567890", secretKey: "SKTEST0987654321", domainId: "bv_bhu" },
+      }),
+      list: async () => [{ provider: "codearts", username: "u" }],
+      secret: async () => "sk-placeholder",
+    };
+    const sync = makeSync(ctx);
+    // ⚠️ 面板层：「插件无目录能力 ⇒ 回落原生」—— 插件那句「空清单」**不出现**，
+    // 而是真打上游并拿回模型。
+    const viaPanel = await sync.chCatalogFetch("codearts", "u");
+    expect(viaPanel.entries.map((e) => e.id)).toEqual(
+      expect.arrayContaining(["GLM-5.2", "deepseek-v4.1-flash-1017", "kimi-k3"]),
+    );
+    // ⚠️ 请求的是**上游目录接口**（不是插件那份硬编码的 1 条）。
+    expect(calls.length).toBeGreaterThan(0);
+    for (const c of calls) expect(c.url).toContain("/v1/model/builtin");
+    vi.unstubAllGlobals();
+
+    // ⚠️ 原生路径**真的打上游**（假 fetch）：请求的是 `/v1/model/builtin`
+    // （不是插件那份硬编码的 1 条），拿回的是上游那几条模型。
+    calls.length = 0; // 只看探针这一次打了什么
+    const result = await fetch_codearts_catalog(
+      {
+        // ⚠️ `CatalogAccountInput` 没有 credentialKey（那是 quota 快照的字段）——
+        // 凭据的 AK/SK 走 `extras`（与 `catalogAccountOf` 生产路径同形）。
+        provider: "codearts",
+        username: "u",
+        token: "sk-placeholder",
+        extras: { accessKey: "AKTEST1234567890", secretKey: "SKTEST0987654321", domainId: "bv_bhu" },
+      },
+      { fetchFn },
+    );
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toContain("/v1/model/builtin");
+    expect(result.entries.map((e) => e.id)).toEqual(
+      expect.arrayContaining(["GLM-5.2", "deepseek-v4.1-flash-1017", "kimi-k3"]),
+    );
+    expect(result.source).toBe("api");
+    // 窗口能力也从上游来（context_window → context_window）。
+    expect(result.entries.find((e) => e.id === "GLM-5.2")?.context_window).toBe(202752);
   });
 });
 

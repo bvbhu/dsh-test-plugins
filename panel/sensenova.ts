@@ -739,6 +739,14 @@ const snQuotaFetch = async (username: string): Promise<SensenovaQuota | null> =>
           error: null,
           w5_remaining: generalPool?.w5_remaining ?? null,
           w7_remaining: generalPool?.w7_remaining ?? null,
+          // ⚠️ **两个窗口各自的重置时刻**(2026-12-15 用户报「额度耗尽的信息
+          // 有没有附带重置时间」):限流时上游 429 body **没有时间戳也没有
+          // Retry-After**(实测原文只有 `resource pool tpm exhausted` + code 8),
+          // 真正的恢复时刻只存在于 pool-usage 的 `reset_at` 里。
+          // 存下**两个**窗口的 reset_at ⇒ 命中限流时能按**耗尽的那个窗口**
+          // 给出恢复时刻（5h 耗尽给 5h 的、7d 耗尽给 7d 的）。
+          w5_reset_at: generalPool?.w5_reset_at ?? null,
+          w7_reset_at: generalPool?.w7_reset_at ?? null,
         },
       });
       // 顺手把**通用池窗口比例**写进模块级表(供 chQuotaTableForScheduler 读):
@@ -1402,6 +1410,9 @@ const snLogin = async (
       // 分层窗口剩余(调度器平局裁决用):两窗口各一份,不参与展示口径的取小。
       w5_remaining: general?.w5_remaining ?? null,
       w7_remaining: general?.w7_remaining ?? null,
+      // 两窗口各自的重置时刻(限流时给出恢复时刻用,见 quotaHub.set 处的注释)。
+      w5_reset_at: general?.w5_reset_at ?? null,
+      w7_reset_at: general?.w7_reset_at ?? null,
     };
   };
 

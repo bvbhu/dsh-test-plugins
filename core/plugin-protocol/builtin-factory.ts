@@ -59,7 +59,27 @@ export interface BuiltinChannelSpec {
    */
   fetchOf?(
     baseFetch: typeof fetch,
-    getContext: () => { baseURL: string; access: string; extra: Record<string, unknown> },
+    /**
+     * 出站上下文。
+     *
+     * ⚠️ `username` 是 2026-12-15 加的：插件在**错误路径**上要按账号查额度
+     * 窗口的重置时刻（sensenova 的 `x-as-one-reset-at`），而账号名只在凭据
+     * 快照顶层（不在 raw 里）。给空串 = 插件拿不到账号（照旧行为）。
+     */
+    getContext: () => {
+      baseURL: string;
+      access: string;
+      extra: Record<string, unknown>;
+      username: string;
+    },
+    /**
+     * 宿主 fetch（测试替换位；与 `usageOf` 的第二参同款）。
+     *
+     * ⚠️ 2026-12-15 加：插件在**错误路径**上可能要自己打一次上游
+     * （sensenova 查额度窗口的重置时刻）—— 那次调用必须走**同一个**宿主
+     * fetch（否则测试替身不生效、真机上还会绕过桥的拦截）。
+     */
+    hostFetch?: typeof fetch,
   ): typeof fetch;
 }
 
@@ -170,13 +190,19 @@ export function makeBuiltinPlugin(spec: BuiltinChannelSpec): {
 
       const accountOf = async (
         getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
-      ): Promise<{ access: string; extra: Record<string, unknown> }> => {
+      ): Promise<{ access: string; extra: Record<string, unknown>; username: string }> => {
         const snapshot = await getAuth();
         const access = accessOf(snapshot);
         if (access === "") {
           throw new Error(`[${spec.providerId}-plugin] 账号快照里没有 access token`);
         }
-        return { access, extra: extraOf(snapshot) };
+        // ⚠️ **带出 username**（2026-12-15 修「sensenova 限流要给恢复时刻」）：
+        // 插件的出站 fetch 在**错误路径**上要按账号去查额度窗口的重置时刻
+        // （`x-as-one-reset-at` header），而「哪个账号」只在快照顶层有
+        // （`accountSnapshotOf` 放的 `username`），凭据 raw 里没有。
+        const username =
+          typeof snapshot["username"] === "string" ? snapshot["username"] : "";
+        return { access, extra: extraOf(snapshot), username };
       };
 
       return {
@@ -200,7 +226,7 @@ export function makeBuiltinPlugin(spec: BuiltinChannelSpec): {
           async loader(
             getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
           ): Promise<{ baseURL: string; fetch: typeof fetch }> {
-            const { access, extra } = await accountOf(getAuth);
+            const { access, extra, username } = await accountOf(getAuth);
             const baseURL = spec.baseUrlOf(extra);
             const headers = dedupeHeaders({
               ...spec.headersOf(access, extra),
@@ -221,7 +247,7 @@ export function makeBuiltinPlugin(spec: BuiltinChannelSpec): {
             // task-32（2026-12-14）：sensenova 需要连接器内部 429 重试；其它渠道
             // 不提供 fetchOf → 直接用 baseFetch，行为逐字不变。
             const fetchFn = spec.fetchOf
-              ? spec.fetchOf(baseFetch, () => ({ baseURL, access, extra }))
+              ? spec.fetchOf(baseFetch, () => ({ baseURL, access, extra, username }), hostFetch)
               : baseFetch;
             return { baseURL, fetch: fetchFn as typeof fetch };
           },

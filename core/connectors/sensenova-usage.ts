@@ -461,3 +461,80 @@ export function display_remaining_of(
 ): number | null {
   return display_window_of(input)?.remaining ?? null;
 }
+
+// ---------------------------------------------------------------------------
+// 限流冷却时刻（2026-12-15 用户报「额度耗尽的信息有没有附带重置时间」）
+// ---------------------------------------------------------------------------
+
+/**
+ * 一条额度快照里与「限流冷却时刻」有关的字段（最小投影）。
+ *
+ * 来源是运行期额度中心（`core/datahub/quota.ts` 的 `quotaHub`）里
+ * `sensenova/<username>` 那一行 —— 额度刷新时写进去的。
+ */
+export interface SensenovaResetSnapshot {
+  /** 被选中窗口的 reset_at（展示口径的「可用」对应的那个窗口）。 */
+  expires_at?: number | null;
+  /** 5h 窗口剩余。 */
+  w5_remaining?: number | null;
+  /** 7d 窗口剩余。 */
+  w7_remaining?: number | null;
+  /** 5h 窗口的 reset_at（epoch 秒）。 */
+  w5_reset_at?: number | null;
+  /** 7d 窗口的 reset_at（epoch 秒）。 */
+  w7_reset_at?: number | null;
+}
+
+/**
+ * 限流/额度耗尽 ⇒ **恢复时刻**(epoch 秒);给不出 ⇒ null。
+ *
+ * ## 为什么需要
+ *
+ * 上游的 429 body **只有文案、没有时间戳、也没有 Retry-After**（实测原文：
+ * `{"error":{"message":"resource pool tpm exhausted","type":"quota_exceeded_error",
+ * "code":"8"}}`）⇒ 网关拿不到「什么时候能恢复」，只能按默认冷却猜。
+ * 但额度接口(pool-usage)给每个窗口一个 `reset_at` —— 那是**真正的恢复时刻**。
+ *
+ * ## 口径（为什么按「耗尽的那个窗口」给，而不是无脑用 expires_at）
+ *
+ * 命中限流时，**是哪个窗口耗尽了**决定了什么时候能恢复：
+ * - `w5_remaining === 0`（5h 见底）⇒ 给 **5h 的 reset_at**（5h 窗口重置即恢复）；
+ * - `w7_remaining === 0`（周见底）⇒ 给 **7d 的 reset_at**；
+ * - 两侧都见底 ⇒ 给**较早**的那个（先恢复的那个）；
+ * - 两侧都没见底（限流但额度还够 —— 典型是 TPM/RPM 限流，不是额度耗尽）
+   ⇒ 给 `expires_at`（被选中窗口的 reset_at）：那是**最近的一次窗口刷新**，
+   语义上最接近「额度会恢复」；仍拿不到 ⇒ null（不给就是不给，绝不编）。
+ *
+ * ⚠️ 边界：
+ * - `remaining` 是 **null（未知）** 时**不**当「已耗尽」—— 「没有数据 ≠ 0」，
+ *   拿未知去挑窗口等于瞎猜（只会落到 expires_at 那条兜底）；
+ * - 返回值是**绝对时刻**(epoch 秒)，不是时长 —— 网关要的是「冷到几点」；
+ * - 时刻已在过去（reset_at <= now）时返回 null：过期时刻没有意义，
+ *   让网关按自己的冷却算（它知道「现在」）。
+ */
+export function rate_limit_reset_at(
+  snapshot: SensenovaResetSnapshot | null | undefined,
+  nowEpochS: number,
+): number | null {
+  if (!snapshot) return null;
+  const w5Spent = snapshot.w5_remaining === 0;
+  const w7Spent = snapshot.w7_remaining === 0;
+  const candidates: number[] = [];
+  if (w5Spent && typeof snapshot.w5_reset_at === "number" && snapshot.w5_reset_at > 0) {
+    candidates.push(snapshot.w5_reset_at);
+  }
+  if (w7Spent && typeof snapshot.w7_reset_at === "number" && snapshot.w7_reset_at > 0) {
+    candidates.push(snapshot.w7_reset_at);
+  }
+  // 两侧都见底 ⇒ 先恢复的那个（较早的 reset_at）。
+  if (candidates.length > 0) {
+    const picked = Math.min(...candidates);
+    return picked > nowEpochS ? picked : null;
+  }
+  // 没有窗口明确见底（限流但额度还够 / 快照读不到分层）⇒ 回落被选中窗口的
+  // reset_at（最近的一次窗口刷新 = 最接近「额度会恢复」的已知时刻）。
+  if (typeof snapshot.expires_at === "number" && snapshot.expires_at > 0) {
+    return snapshot.expires_at > nowEpochS ? snapshot.expires_at : null;
+  }
+  return null;
+}

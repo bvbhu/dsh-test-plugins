@@ -268,6 +268,35 @@ function pickHeader(
   return undefined;
 }
 
+/**
+ * 响应头里的**绝对恢复时刻**（epoch 秒）—— 读不出 → `undefined`。
+ *
+ * 认的只有一个头：**`x-as-one-reset-at`**（as-one 自己加的，2026-12-15）。
+ *
+ * ⚠️ **与 {@link retryAfterOf} 是两种东西，别混用**：
+ * - `Retry-After` / body 的 `retry_after` = **时长**（秒，「再等 N 秒」）；
+ * - `x-as-one-reset-at` = **绝对时刻**（epoch 秒，「冷到几点」）。
+ * 混用会让「冷到 12-16 00:00」变成「冷到 00:00 + 那个值秒」—— 直接错到第二天。
+ *
+ * 谁会带这个头：sensenova 的 429 body **只有文案、没有时间戳、也没有
+ * Retry-After**（实测原文 `{"error":{"message":"resource pool tpm exhausted",
+ * "type":"quota_exceeded_error","code":"8"}}`）⇒ 恢复时刻由**连接器**从额度
+ * 窗口的 `reset_at` 读出来，按这个头带回网关。
+ *
+ * 非法值（非数字 / ≤ 0）一律当「没给」：宁可网关按自己的冷却算，也不给一个
+ * 错的时刻（错的时刻会让账号在错误的窗口里被跳过）。
+ */
+export function resetAtOf(
+  headers?: Record<string, string | string[] | undefined> | null,
+): number | undefined {
+  if (!headers) return undefined;
+  const raw = pickHeader(headers, "x-as-one-reset-at");
+  if (raw === undefined) return undefined;
+  const at = Number(raw.trim());
+  if (!Number.isFinite(at) || at <= 0) return undefined;
+  return Math.floor(at);
+}
+
 /** 错误体里的 `retry_after` 同义键。 */
 function numberFrom(body: unknown): number | undefined {
   if (!body || typeof body !== "object") return undefined;
@@ -331,6 +360,12 @@ export function classify_openai_error(
 ): UpstreamError {
   const detail = upstreamDetailOf(body);
   const retryAfter = retryAfterOf(body, headers);
+  // ⚠️ **绝对恢复时刻**（2026-12-15 用户报「sensenova 额度耗尽的信息有没有附带
+  // 重置时间」）：sensenova 的 429 body 里没有任何时间信息，也没有 Retry-After
+  // ⇒ 恢复时刻由连接器从额度窗口的 reset_at 读出来，用 `x-as-one-reset-at`
+  // 头带回。**与 retryAfter（时长）语义不同**，两者分别落到
+  // `UpstreamError.resetAt` / `UpstreamError.retryAfter`。
+  const resetAt = resetAtOf(headers);
   // ⚠️ 客户端看到的是上游原件(用户 m36329),不是这里改写过的 message ——
   // message 只喂日志。原本体一律挂到 raw 上。
   const original = upstreamRawResponse(httpStatus, body);
@@ -342,6 +377,7 @@ export function classify_openai_error(
       status,
       retryAfter,
       original,
+      resetAt,
     );
 
   // HTTP 200 + 非零 code = 拒绝（如 sensenova 的 429 body）
@@ -355,6 +391,7 @@ export function classify_openai_error(
         400,
         retryAfter,
         original,
+        resetAt,
       );
     }
     return new UpstreamError(
@@ -364,6 +401,7 @@ export function classify_openai_error(
       400,
       retryAfter,
       original,
+      resetAt,
     );
   }
 

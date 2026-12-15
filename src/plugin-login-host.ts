@@ -43,6 +43,7 @@ import {
   type PluginModelsResult,
   type PluginCheckinResult,
 } from "@as-one/core/src/plugin-protocol/login.js";
+import { NO_CATALOG_CAPABILITY } from "@as-one/core/src/plugin-protocol/login.js";
 import type { CredentialVault } from "@as-one/core/src/config/credentials.js";
 import { normalizeExpiresSeconds } from "@as-one/core/src/config/types.js";
 import { normalizeUsageWindows } from "@as-one/core/src/plugin-protocol/normalize.js";
@@ -938,7 +939,21 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
             ) => Promise<unknown>)
           : null;
         if (!modelsFn) {
-          return { ok: false, providerId, error: `插件 ${providerId} 未加载或 provider.models 不是函数` };
+          // ⚠️ **「没实现 provider.models」≠「插件未加载」**(2026-12-15 修
+          // 「CodeArts 无法刷新模型列表」):codearts 等手写插件**故意不实现**
+          // `provider.models`（它走原生目录 `/v1/model/builtin`，见
+          // `src/plugin-builtin-codearts.ts`）。旧实现把这两种情况混成同一句
+          // 错误，而 `panel/channels-sync.ts` 的回落判据只认**空清单签名**
+          // —— 「未加载或不是函数」不在其列 ⇒ 用户点刷新得到的是报错，
+          // 「无法刷新」。
+          //
+          // 现在分开：插件已加载、只是没有这个钩子 ⇒ 如实报「无目录能力」
+          // （`NO_CATALOG_CAPABILITY`，与工厂默认实现回的空清单
+          // **同一个签名**，面板据此回落原生目录）；插件根本没加载 ⇒ 仍是故障。
+          if (!hooks) {
+            return { ok: false, providerId, error: `插件 ${providerId} 未加载` };
+          }
+          return { ok: false, providerId, error: NO_CATALOG_CAPABILITY };
         }
         const providerObj = { id: providerId, ...(providerHook as Record<string, unknown>) };
         // ⚠️ 必须把**账号快照**传进去（2026-12-13 修）：magpie 的
@@ -967,7 +982,8 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
       // 否则按形态 2 取 `Object.keys`。真模型的 id 不会恰好叫 `models` 且值是数组。
       const unwrapped = unwrapPluginModels(value);
       const ids = modelIdsOfPluginModels(unwrapped);
-      if (ids.length === 0) return { ok: false, providerId, error: "插件 models 返回空清单" };
+      // 无能力 ⇒ 用**统一文案**（见常量注释）：面板据此回落原生目录。
+      if (ids.length === 0) return { ok: false, providerId, error: NO_CATALOG_CAPABILITY };
       // 能力字段（2026-12-13）：magpie 的条目是 AI SDK 形状，早先只取 id 把
       // `limit.context`/`limit.output`/`capabilities.input.image` 全丢了，于是
       // 插件渠道在库里窗口永远是 null、视觉永远是 0。这里按条目形状收窄出来，

@@ -13,6 +13,8 @@
 
 import { describe, it, expect, vi } from "vitest";
 import type { BuiltinChannelSpec } from "@as-one/core/src/plugin-protocol/builtin-factory.js";
+import { quotaHub } from "@as-one/core/src/datahub/quota.js";
+import { SENSENOVA_RESET_AT_HEADER } from "./plugin-builtin-sensenova.js";
 
 /** 插件钩子形状（测试内局部类型，避免跨文件声明）。 */
 type PluginAuthHooks = {
@@ -309,6 +311,67 @@ describe("插件：sensenova", () => {
         expect(hostFetch.calls).toHaveLength(1);
       }
     } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // ── 2026-12-15 用户报「sensenova 额度耗尽的信息有没有附带重置时间」────────
+  // 上游 429 body 里**没有任何时间信息**（实测原文只有 message/type/code），
+  // 恢复时刻只存在于额度窗口的 reset_at ⇒ 由连接器读出来，用**自定义 header**
+  // 带给网关（body 原样不动）。
+  // ─────────────────────────────────────────────────────────────────────────
+
+  it("429 交回时带 x-as-one-reset-at（绝对时刻，epoch 秒），body 逐字不变", async () => {
+    vi.useFakeTimers();
+    const nowSec = Math.floor(Date.now() / 1000);
+    const resetAt = nowSec + 600;
+    // 运行期额度中心里放一条「5h 见底」的快照（额度刷新写过的那份）。
+    quotaHub.set("sensenova/buhhuv", {
+      fetchedAtMs: Date.now(),
+      snapshot: {
+        credentialKey: "sensenova/buhhuv",
+        remaining: 0,
+        limit: 120000,
+        expires_at: resetAt,
+        fetched_at: nowSec,
+        packs: [],
+        error: null,
+        w5_remaining: 0,
+        w7_remaining: 500_000,
+        w5_reset_at: resetAt,
+        w7_reset_at: nowSec + 86_400,
+      },
+    });
+    try {
+      const realBody = JSON.stringify({
+        error: { message: "resource pool tpm exhausted", type: "quota_exceeded_error", code: "8" },
+      });
+      const hostFetch = makeRecorder();
+      hostFetch.setRespond(() => new Response(realBody, { status: 429 }));
+      const plugin = await loadPlugin();
+      const hooks = (await plugin.server({} as never, { fetch: hostFetch })) as Record<string, unknown>;
+      const loader = (hooks.auth as PluginAuthHooks).loader as PluginAuthHooks["loader"];
+      // ⚠️ 快照要带 username（插件靠它按账号查缓存里的重置时刻）。
+      const auth = await loader(async () => ({ type: "api", key: TEST_API_KEY, username: "buhhuv" }));
+      const ac = new AbortController();
+      const promise = auth.fetch(`${TEST_BASE}/chat/completions`, {
+        method: "POST",
+        body: "{}",
+        signal: ac.signal,
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      ac.abort();
+      const res = await promise;
+      expect(res.status).toBe(429);
+      // ⚠️ 上游 body **逐字不变**（网关要看到上游真实错误）。
+      expect(await res.text()).toBe(realBody);
+      // ⚠️ 恢复时刻走**自定义 header**：绝对时刻（epoch 秒），不是时长。
+      const header = res.headers.get(SENSENOVA_RESET_AT_HEADER);
+      expect(header).toBeTruthy();
+      expect(Number(header)).toBe(resetAt);
+      expect(Number(header)).toBeGreaterThan(nowSec);
+    } finally {
+      quotaHub.clear();
       vi.useRealTimers();
     }
   });

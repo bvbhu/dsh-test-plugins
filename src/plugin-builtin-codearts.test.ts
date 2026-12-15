@@ -36,7 +36,7 @@ interface PluginHooks {
       getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
     ) => Promise<{ baseURL: string; fetch: typeof fetch }>;
   };
-  provider: { id: string; models: () => Promise<Record<string, unknown>> };
+  provider: { id: string; models?: () => Promise<Record<string, unknown>> };
 }
 
 interface BuiltinPlugin {
@@ -143,5 +143,19 @@ describe("自带 codearts 插件", () => {
     await expect(
       hooks.auth.loader(async () => ({ raw: { domainId: "bv_bhu" } })),
     ).rejects.toThrow(/accessKey\/secretKey/);
+  });
+
+  // ── 2026-12-15 用户报「CodeArts 无法刷新模型列表」──────────────────────────
+  // 旧实现在这里硬编码 1 条模型（不拉上游）⇒ 面板的目录刷新只出 1 个模型，
+  // 还把原生那条「真拉 /v1/model/builtin（9 个）」的路径完全遮住。
+  // 现在故意**不实现** provider.models ⇒ 宿主判「无目录能力」⇒ 回落原生。
+  // ─────────────────────────────────────────────────────────────────────────
+
+  it("provider.models **不实现**（原生 /v1/model/builtin 才是真目录）", async () => {
+    const plugin = await loadPlugin();
+    const hooks = plugin.server({}, {});
+    // ⚠️ 绝不能有 models 钩子 —— 有就会被宿主当成「插件有目录能力」，
+    // 面板便不会回落原生，用户就永远看不到上游那 9 个模型。
+    expect(hooks.provider.models).toBeUndefined();
   });
 });
