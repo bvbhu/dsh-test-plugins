@@ -18,7 +18,15 @@ import { describe, expect, it } from "vitest";
 import { UpstreamError, UpstreamErrorKind } from "@as-one/core/src/gateway/types.js";
 import { RetryPolicy } from "@as-one/core/src/scheduler/backoff.js";
 import { DEFAULT_CODES } from "@as-one/core/src/scheduler/backoff.js";
-import { canFailoverMember, failoverDecision, isWorkbuddyBanError, isWorkbuddyChannelReject } from "../src/gateway-upstream-errors.js";
+import {
+  canFailoverMember,
+  engineCooldownOptsOf,
+  failoverDecision,
+  isWorkbuddyBanError,
+  isWorkbuddyChannelReject,
+  providerDecisionOf,
+} from "../src/gateway-upstream-errors.js";
+import { parseProviderRetryPolicies } from "@as-one/core/src/scheduler/retry-policy.js";
 
 /** 默认退避参数(与 RETRY_DEFAULTS 同值),只用于断言「直连仍走指数退避」。 */
 function policy(): RetryPolicy {
@@ -228,5 +236,358 @@ describe("11128 渠道校验:不罚账号", () => {
   it("其它 kind 不算(限流/5xx 该罚就罚)", () => {
     const rate = new UpstreamError(UpstreamErrorKind.RateLimit, "code 11128", { statusCode: 429 });
     expect(isWorkbuddyChannelReject(rate, "workbuddy")).toBe(false);
+  });
+});
+
+// ===========================================================================
+// 每供应商重试策略引擎接线(2026-12-15,任务卡 docs/provider-retry-policy-task.md
+// §6.1 三档合并口径)。
+//
+// 这组测试锁两件事:
+// 1. **零配置零行为变化**(硬要求):同一批失败,带不带引擎裁决,判定逐字一致;
+// 2. **规则显式裁决生效**:workrally 402 / codearts 400 的「积分不足 → 换号」
+//    穿透 bad_request 族挡、6004 按消息时刻冷却、网关自造错误硬闸。
+// ===========================================================================
+
+/** 存储形状 → 解析后策略表(与 setup.ts 注入的同一条解析路径)。 */
+function policiesOf(raw: unknown): ReturnType<typeof parseProviderRetryPolicies> {
+  return parseProviderRetryPolicies(JSON.stringify(raw));
+}
+
+const CODES = new Set(DEFAULT_CODES.split(","));
+
+describe("引擎接线:零配置对照(带不带 engineDecision 逐字一致)", () => {
+  // 覆盖:各族 kind、内置规则会命中的文案(11140/11128/超窗/reasoning/trae 4015)、
+  // 状态码命中与否 —— 确认内置规则的语义没有被接线「第二遍生效」。
+  const cases: Array<{
+    label: string;
+    kind: string;
+    detail: string;
+    statusCode?: number;
+    provider?: string;
+    rawText?: string;
+  }> = [
+    { label: "auth 401", kind: "auth", detail: "认证失败 — 上游:invalid token", provider: "trae", statusCode: 401 },
+    { label: "bad_request 400", kind: "bad_request", detail: "The request is not valid.", provider: "fortytwo", statusCode: 400 },
+    { label: "rate_limit 429", kind: "rate_limit", detail: "resource pool tpm exhausted", provider: "sensenova", statusCode: 429 },
+    { label: "timeout 504", kind: "timeout", detail: "上游连接超时", statusCode: 504 },
+    { label: "upstream 500", kind: "upstream", detail: "internal server error", statusCode: 500 },
+    { label: "quota_exhausted", kind: "quota_exhausted", detail: "token plan entitlement exhausted", provider: "sensenova", statusCode: 429 },
+    { label: "11140 封号(内置规则)", kind: "bad_request", detail: "账号存在异常行为,已被限制使用(code 11140)", provider: "workbuddy", statusCode: 403 },
+    { label: "11128 渠道拦截(内置规则)", kind: "bad_request", detail: "code 11128, conversation id missing", provider: "workbuddy", statusCode: 400 },
+    { label: "超窗文案(内置规则)", kind: "bad_request", detail: "maximum context length exceeded", provider: "sensenova", statusCode: 400 },
+    { label: "reasoning_effort(内置规则)", kind: "bad_request", detail: "unsupported value: 'high' for 'reasoning_effort'", provider: "glm", statusCode: 400 },
+    { label: "trae 风控 4015(内置规则,raw-only)", kind: "auth", detail: "认证失败", provider: "trae", statusCode: 401, rawText: '{"code":4015,"msg":"风控"}' },
+  ];
+
+  for (const c of cases) {
+    it(`直连/逻辑模型 × ${c.label}`, () => {
+      const gerr = new UpstreamError(c.kind as never, c.detail, {
+        statusCode: c.statusCode ?? 502,
+        ...(c.rawText === undefined
+          ? {}
+          : { raw: { text: c.rawText, status: c.statusCode ?? 502 } }),
+      });
+      const provider = c.provider ?? "probe";
+      for (const direct of [true, false]) {
+        for (const attempt of [1, 2]) {
+          const base = {
+            gerr,
+            provider,
+            direct,
+            policy: policy(),
+            attempt,
+            alternativeChannel: true,
+          } as const;
+          const legacy = failoverDecision({ ...base });
+          // 空策略表 + 空规则 —— 引擎裁决全程回落,判定必须与旧口径逐字一致。
+          const wired = failoverDecision({
+            ...base,
+            engineDecision: providerDecisionOf(gerr, provider, {
+              policies: [],
+              globalCodes: CODES,
+            }),
+          });
+          expect(wired, `${c.label} direct=${direct} attempt=${attempt}`).toEqual(legacy);
+        }
+      }
+    });
+  }
+
+  it("配了但不相关的策略同样不改变判定", () => {
+    const unrelated = policiesOf([
+      { provider: "someoneelse", rules: [{ match: { message: "积分" }, action: { retry: true } }] },
+    ]);
+    const gerr = new UpstreamError(UpstreamErrorKind.BadRequest, "WorkRally 积分不足", { statusCode: 402 });
+    const base = { gerr, provider: "workrally", direct: true, policy: policy(), attempt: 1, alternativeChannel: true } as const;
+    const legacy = failoverDecision({ ...base });
+    const wired = failoverDecision({
+      ...base,
+      engineDecision: providerDecisionOf(gerr, "workrally", { policies: unrelated, globalCodes: CODES }),
+    });
+    // 旧口径:bad_request 族挡 + retryable=false → 不换。别的 provider 的规则
+    // 不该把这个结论翻掉。
+    expect(wired).toEqual(legacy);
+    expect(wired.allowed).toBe(false);
+  });
+});
+
+describe("引擎接线:规则显式裁决", () => {
+  const quotaPolicies = policiesOf([
+    {
+      provider: "workrally",
+      rules: [
+        { match: { kind: "bad_request", status: 402, message: "积分不足" }, action: { retry: true, cooldown: "long" } },
+      ],
+    },
+    {
+      provider: "codearts",
+      rules: [
+        { match: { kind: "bad_request", status: 400, message: "积分已耗尽" }, action: { retry: true, cooldown: "long" } },
+      ],
+    },
+    {
+      provider: "workbuddy",
+      rules: [
+        { match: { kind: "rate_limit", status: 429, message: "6004" }, action: { retry: false, cooldownFromMessage: true } },
+      ],
+    },
+    {
+      provider: "trae",
+      rules: [
+        { match: { kind: "bad_request", status: 400, message: "expr_path=usage" }, action: { retry: false, cooldown: "none" } },
+      ],
+    },
+  ]);
+
+  function gerrOf(
+    kind: string,
+    detail: string,
+    statusCode: number,
+    rawText?: string,
+  ): UpstreamError {
+    return new UpstreamError(kind as never, detail, {
+      statusCode,
+      // UpstreamRawResponse.status 是必填字段(上游原始状态码)。
+      ...(rawText === undefined ? {} : { raw: { text: rawText, status: statusCode } }),
+    });
+  }
+
+  it("workrally 402 积分不足:retry:true 穿透 bad_request 族挡,真的换档", () => {
+    // 旧口径:bad_request → canFailover false;且 KIND_SPEC retryable=false →
+    // shouldRetry false —— 没有规则时 402 永远直接报错(上面「不相关策略」
+    // 用例已证)。规则显式 retry 是终审,族挡让位(§6.1 第 2 条)。
+    const gerr = gerrOf("bad_request", "WorkRally 积分不足", 402);
+    const d = failoverDecision({
+      gerr,
+      provider: "workrally",
+      direct: true,
+      policy: policy(),
+      attempt: 1,
+      alternativeChannel: true,
+      engineDecision: providerDecisionOf(gerr, "workrally", { policies: quotaPolicies, globalCodes: CODES }),
+    });
+    expect(d.allowed).toBe(true);
+    // 直连仍走指数退避(attempt=1、base=1s)。
+    expect(d.delayS).toBe(1);
+  });
+
+  it("codearts 400 积分已耗尽:同样穿透(原始状态码 400 走 statusCode 维度)", () => {
+    const gerr = gerrOf("bad_request", "TM.00001050: 您的积分已耗尽", 400);
+    const d = failoverDecision({
+      gerr,
+      provider: "codearts",
+      direct: true,
+      policy: policy(),
+      attempt: 1,
+      alternativeChannel: true,
+      engineDecision: providerDecisionOf(gerr, "codearts", { policies: quotaPolicies, globalCodes: CODES }),
+    });
+    expect(d.allowed).toBe(true);
+  });
+
+  it("workbuddy 6004:retry:false 终审(直连不再换挡),冷却按消息里的重置时刻", () => {
+    const gerr = gerrOf(
+      "rate_limit",
+      "code=6004 您的使用量已超出频率限制,将在 2026-12-15 02:40:55 UTC+8 重置,您也可以切换其他模型继续使用。",
+      429,
+    );
+    const ed = providerDecisionOf(gerr, "workbuddy", { policies: quotaPolicies, globalCodes: CODES });
+    // 旧口径:429 在全局码表 → 照换档;规则说这一条是「等重置」,终审不重试。
+    const d = failoverDecision({
+      gerr,
+      provider: "workbuddy",
+      direct: true,
+      policy: policy(),
+      attempt: 1,
+      alternativeChannel: true,
+      engineDecision: ed,
+    });
+    expect(d.allowed).toBe(false);
+    // 冷却 = 消息里的绝对时刻(标 upstream 才压得过瞬时豁免)。
+    const opts = engineCooldownOptsOf(ed, gerr);
+    expect(opts.cooldownUntil).toBe(Date.parse("2026-12-15T02:40:55+08:00") / 1000);
+    expect(opts.cooldownUntilSource).toBe("upstream");
+  });
+
+  it("逻辑模型:规则 retry:false 不否决换成员(2026-12-14「一律换挡」定案保持)", () => {
+    // ⚠️ 有意的取舍(已记进任务卡 §6.3):6004 正是 2026-12-14 定案的动机案例
+    // (连吃两次后错误被交回 DSH,而链上 amdtokenfactory 可用)。「不重试」的
+    // 意图在逻辑模型上由冷却裁决落实 —— 把出事的账号按重置时刻冷掉,换挡
+    // 换到的自然是别的成员。
+    const gerr = gerrOf("rate_limit", "code=6004 将在 2026-12-15 02:40:55 UTC+8 重置", 429);
+    const d = failoverDecision({
+      gerr,
+      provider: "workbuddy",
+      direct: false,
+      policy: policy(),
+      attempt: 1,
+      alternativeChannel: true,
+      engineDecision: providerDecisionOf(gerr, "workbuddy", { policies: quotaPolicies, globalCodes: CODES }),
+    });
+    expect(d.allowed).toBe(true);
+  });
+
+  it("trae expr_path:冷却档位 none(报文 bug 不罚端点)", () => {
+    const gerr = gerrOf("bad_request", "binding: expr_path=usage, cause=missing required parameter", 400);
+    const ed = providerDecisionOf(gerr, "trae", { policies: quotaPolicies, globalCodes: CODES });
+    const d = failoverDecision({
+      gerr,
+      provider: "trae",
+      direct: true,
+      policy: policy(),
+      attempt: 1,
+      alternativeChannel: true,
+      engineDecision: ed,
+    });
+    expect(d.allowed).toBe(false);
+    expect(engineCooldownOptsOf(ed, gerr)).toEqual({ cooldown: "none" });
+  });
+
+  it("穿透后仍有两道闸:11140 封号与粘性 429 不受规则影响", () => {
+    // 宽泛规则「bad_request 一律重试」也救不了 11140:锁定字段 + canFailoverByRule
+    // 的封号闸都在。
+    const banPolicies = policiesOf([
+      { provider: "workbuddy", rules: [{ match: { kind: "bad_request" }, action: { retry: true, cooldown: "short" } }] },
+    ]);
+    const banGerr = gerrOf("bad_request", "账号存在异常行为(code 11140)", 400);
+    const banEd = providerDecisionOf(banGerr, "workbuddy", { policies: banPolicies, globalCodes: CODES });
+    // 锁定字段赢过用户规则。
+    expect(banEd.action.retry).toBe(false);
+    expect(banEd.action.banAccount).toBe(true);
+    expect(
+      failoverDecision({
+        gerr: banGerr,
+        provider: "workbuddy",
+        direct: true,
+        policy: policy(),
+        attempt: 1,
+        alternativeChannel: true,
+        engineDecision: banEd,
+      }).allowed,
+    ).toBe(false);
+
+    // 粘性供应商(sensenova)的 429:「同号有界硬等」的渠道纪律,规则 retry:true
+    // 只管错误语义,不改写粘性。
+    const stickyPolicies = policiesOf([
+      { provider: "sensenova", rules: [{ match: { kind: "rate_limit" }, action: { retry: true } }] },
+    ]);
+    const stickyGerr = gerrOf("rate_limit", "resource pool tpm exhausted", 429);
+    expect(
+      failoverDecision({
+        gerr: stickyGerr,
+        provider: "sensenova",
+        direct: true,
+        policy: policy(),
+        attempt: 1,
+        alternativeChannel: true,
+        engineDecision: providerDecisionOf(stickyGerr, "sensenova", { policies: stickyPolicies, globalCodes: CODES }),
+      }).allowed,
+    ).toBe(false);
+  });
+});
+
+describe("引擎接线:网关自造错误硬闸(§3.3-1 防回归)", () => {
+  // 2026-12-15 复核:这些错误在 commit 之前抛出,结构上进不了换挡/记账路径;
+  // 硬闸防的是**新引擎的宽泛规则**把它们捞进来 —— 即使配了 message:"并发"
+  // 这种规则,也绝不冷却、绝不换档。
+  const broad = policiesOf([
+    { provider: "*", rules: [{ match: { message: "并发" }, action: { retry: true, cooldown: 600 } }] },
+  ]);
+
+  it("宽泛规则拦不住硬闸:不换档 + 冷却 none(带不带 engineDecision 都一样)", () => {
+    const gerr = new UpstreamError(
+      "upstream" as never,
+      "并发已满:该模型当前所有档位的并发上限都已占满,请稍后重试",
+      { statusCode: 503 },
+    );
+    const ed = providerDecisionOf(gerr, "qiniu", { policies: broad, globalCodes: CODES });
+    expect(ed.gatewaySelfError).toBe(true);
+    expect(ed.matchedRule).toBeNull();
+    expect(engineCooldownOptsOf(ed, gerr)).toEqual({ cooldown: "none" });
+
+    for (const engineDecision of [ed, undefined]) {
+      expect(
+        failoverDecision({
+          gerr,
+          provider: "qiniu",
+          direct: true,
+          policy: policy(),
+          attempt: 1,
+          alternativeChannel: true,
+          ...(engineDecision === undefined ? {} : { engineDecision }),
+        }),
+      ).toEqual({ allowed: false, delayS: 0 });
+    }
+  });
+
+  it("无可用上游 / 未知模型 同样短路", () => {
+    for (const detail of ["无可用上游:all_cooldown", "未知模型: trae/deepseek-v4.1-flash"]) {
+      const gerr = new UpstreamError("connection" as never, detail, { statusCode: 502 });
+      expect(
+        failoverDecision({
+          gerr,
+          provider: "maas",
+          direct: true,
+          policy: policy(),
+          attempt: 1,
+          alternativeChannel: true,
+        }).allowed,
+        detail,
+      ).toBe(false);
+    }
+  });
+});
+
+describe("引擎接线:engineCooldownOptsOf 三档", () => {
+  it("无用户规则命中 → 现口径(只有 Retry-After 给绝对时刻)", () => {
+    const gerr = new UpstreamError(UpstreamErrorKind.RateLimit, "上游限流", {
+      statusCode: 429,
+      retryAfter: 30,
+    });
+    const ed = providerDecisionOf(gerr, "sensenova", { policies: [], globalCodes: CODES });
+    const opts = engineCooldownOptsOf(ed, gerr);
+    expect(opts.cooldownUntilSource).toBe("upstream");
+    expect(opts.cooldownUntil!).toBeGreaterThan(Date.now() / 1000 + 25);
+    expect(opts.cooldown).toBeUndefined();
+    // 没有 Retry-After 的错误 → 空对象(回落 provider 覆盖/全局 floor)。
+    const plain = new UpstreamError(UpstreamErrorKind.RateLimit, "上游限流", { statusCode: 429 });
+    expect(engineCooldownOptsOf(providerDecisionOf(plain, "sensenova", { policies: [], globalCodes: CODES }), plain)).toEqual({});
+  });
+
+  it("规则命中但没裁决冷却 → 仍回落 Retry-After", () => {
+    const policies = policiesOf([
+      { provider: "sensenova", rules: [{ match: { message: "tpm" }, action: { retry: true } }] },
+    ]);
+    const gerr = new UpstreamError(UpstreamErrorKind.RateLimit, "resource pool tpm exhausted", {
+      statusCode: 429,
+      retryAfter: 45,
+    });
+    const opts = engineCooldownOptsOf(
+      providerDecisionOf(gerr, "sensenova", { policies, globalCodes: CODES }),
+      gerr,
+    );
+    expect(opts.cooldown).toBeUndefined();
+    expect(opts.cooldownUntil!).toBeGreaterThan(Date.now() / 1000 + 40);
   });
 });

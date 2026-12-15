@@ -28,6 +28,8 @@ import { DbCredentialBackend } from "@as-one/core/src/db/credential-backend.js";
 import { snapshotFromDb } from "@as-one/core/src/db/registry-projection.js";
 import { Scheduler, splitModelId } from "@as-one/core/src/scheduler/engine.js";
 import { RetryPolicy } from "@as-one/core/src/scheduler/backoff.js";
+// 每供应商重试/冷却策略表的读取器(setting 表 → 解析后的策略;只读不写)。
+import { providerRetryPolicies } from "@as-one/core/src/scheduler/retry-policy.js";
 import { Router } from "@as-one/core/src/router/router.js";
 import {
   AccountThrottle,
@@ -1155,6 +1157,16 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
         },
         { abstract },
       ),
+    // 每供应商重试/冷却策略(retry.provider_policies,2026-12-15 接线):
+    // 网关在请求开头读一次(请求内前后一致)。解析器对坏条目只跳过 + warn,
+    // 不抛 —— 配置写错不能拖垮请求路径。
+    providerRetryPolicies: () =>
+      providerRetryPolicies({
+        getSetting: (key: string) => settingOf(db, key),
+        setSetting: (key: string, value: string | null) => {
+          db.setting.set(key, value);
+        },
+      }),
     // ⚠️ **凭据类失败 → 后台换 key**(用户 m16528)。这里是**不阻塞**的:换 key
     //    要登录 + 建 key + 等 IAM 传播(实测 ~8s),原地等会把这次请求的 TTFT
     //    硬拖 8 秒起跳;换档去别的账号**立刻**能试。冷却照常落(按

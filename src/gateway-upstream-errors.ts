@@ -13,6 +13,18 @@ import {
 import { isStickyNoSwitchProvider } from "@as-one/core/src/scheduler/sticky.js";
 import type { RetryPolicy } from "@as-one/core/src/scheduler/backoff.js";
 import { isChannelRejectDetail } from "@as-one/core/src/connectors/workbuddy-gate.js";
+// 每供应商重试/冷却策略引擎(2026-12-15 接线,任务卡 §3.4/§6.1):
+// 消息级规则的裁决从这里进入网关 —— failoverDecision(换挡)与
+// router.finish(冷却)各消费一半。
+import {
+  decideRetry,
+  failureMessageOf,
+  isGatewaySelfError,
+  parseResetEpochFromMessage,
+  type CooldownChoice,
+  type CompiledProviderRetryPolicy,
+  type RetryDecision,
+} from "@as-one/core/src/scheduler/retry-policy.js";
 
 /**
  * 连接器错误 kind → 网关错误 kind。
@@ -210,13 +222,154 @@ export function canFailoverMember(
  */
 export const LOGICAL_SWITCH_DELAY_S = 0.2;
 
+// ---------------------------------------------------------------------------
+// 每供应商重试策略引擎接线(2026-12-15,任务卡 docs/provider-retry-policy-task.md)
+// ---------------------------------------------------------------------------
+
+/**
+ * 对一条上游失败算出引擎裁决(`decideRetry` 的网关适配层)。
+ *
+ * 输入侧从 `UpstreamError` 摘四维:kind / httpStatus / detail / raw.text
+ * (拼接口径见引擎的 `failureMessageOf`);`policies` 由调用方**请求开头一次读齐**
+ * (与 `retryPolicy` 同款理由:请求内前后一致),`globalCodes` 直接复用当次请求
+ * 的 `RetryPolicy.codes` —— 它就是 `retry.codes` 的解析结果,不另读一遍。
+ *
+ * ⚠️ `code` 维度(上游业务码)在这里**不喂**:UpstreamError 没有结构化业务码
+ * 字段,各家码都写在 detail/raw 文案里,用户规则用 `message` 正则匹配即可
+ * (任务卡 §2.2 的实测样例全部这么配)。
+ */
+export function providerDecisionOf(
+  gerr: UpstreamError,
+  provider: string,
+  opts: {
+    model?: string;
+    policies?: readonly CompiledProviderRetryPolicy[];
+    globalCodes?: ReadonlySet<string>;
+  } = {},
+): RetryDecision {
+  return decideRetry(
+    {
+      provider,
+      ...(opts.model === undefined ? {} : { model: opts.model }),
+      kind: gerr.kind,
+      // ⚠️ 用**原始上游状态码**(statusCode)而不是 kind 派生的 httpStatus:
+      // UpstreamError.httpStatus 按 KIND_SPEC 归一(bad_request 一律 400),
+      // 而 workrally 的「积分不足」是 402 —— 用户规则按日志里的真实状态码
+      // (402)写,拿 400 去匹配就永远配不上(任务卡 §2.2 的验收样例就是 402)。
+      status: gerr.statusCode ?? gerr.httpStatus,
+      detail: gerr.detail,
+      rawText: gerr.raw?.text,
+    },
+    {
+      ...(opts.policies === undefined ? {} : { policies: opts.policies }),
+      ...(opts.globalCodes === undefined ? {} : { globalCodes: opts.globalCodes }),
+    },
+  );
+}
+
+/** `router.finish` 的冷却三参数(引擎裁决 → 健康账本的桥)。 */
+export interface EngineCooldownOpts {
+  /** 绝对冷却截止(epoch 秒);不给 = 无时刻(走 floor / 档位)。 */
+  cooldownUntil?: number;
+  /** `cooldownUntil` 的出处(决定压不压得过瞬时豁免)。 */
+  cooldownUntilSource?: "upstream" | "gateway";
+  /** 冷却档位(透传给 router.finish 的 `cooldown`)。 */
+  cooldown?: CooldownChoice;
+}
+
+/** 引擎没裁决冷却时的现有口径:只有上游 `Retry-After` 才给绝对时刻。 */
+function retryAfterCooldownOpts(gerr: UpstreamError): EngineCooldownOpts {
+  const until = cooldownUntilOf(gerr);
+  return until === undefined ? {} : { cooldownUntil: until, cooldownUntilSource: "upstream" };
+}
+
+/**
+ * 引擎裁决 → `router.finish` 的冷却参数。
+ *
+ * 消费口径(任务卡 §6.1 的接线版):
+ * 1. **网关自造错误** → `cooldown: "none"`(硬闸的一部分,不受任何规则影响);
+ * 2. **没有用户规则命中** → 现有口径原样(只有上游 `Retry-After` 给绝对时刻,
+ *    provider 覆盖/全局 floor 照走)。⚠️ 内置规则的等价物已由既有路径编码
+ *    (11128/超窗 → voidAttempt、11140 → canFailover 硬挡),在这里重复生效
+ *    只会破坏「零配置零行为变化」;
+ * 3. **用户规则命中** → 引擎裁决优先于 `Retry-After`(用户对这条消息的显式
+ *    意志):`cooldownFromMessage` 解析出的绝对时刻 > `cooldown` 档位 > 回落
+ *    `Retry-After`。
+ */
+export function engineCooldownOptsOf(
+  ed: RetryDecision,
+  gerr: UpstreamError,
+): EngineCooldownOpts {
+  if (ed.gatewaySelfError) return { cooldown: "none" };
+  if (ed.matchedRule === null) return retryAfterCooldownOpts(gerr);
+  if (ed.action.cooldownFromMessage === true) {
+    // workbuddy 6004 那种:上游在文案里明说了「将在 <时刻> 重置」——
+    // 这是上游给的**绝对**时刻,标 "upstream" 才有资格压过瞬时豁免。
+    const text = failureMessageOf({ detail: gerr.detail, rawText: gerr.raw?.text });
+    const until = parseResetEpochFromMessage(text);
+    if (until !== null) return { cooldownUntil: until, cooldownUntilSource: "upstream" };
+  }
+  if (ed.action.cooldown !== undefined) {
+    return { cooldown: ed.action.cooldown };
+  }
+  return retryAfterCooldownOpts(gerr);
+}
+
+/**
+ * 「规则显式 retry」命中时的换档闸门 —— 与 {@link canFailover} 的差别只有一条:
+ * **放行 bad_request / auth_challenge 族挡**。
+ *
+ * 为什么:族挡是码表时代的兜底(「4xx 多半是请求自己的问题,换台也一样」);
+ * 而任务卡 §2.2 的验收场景 —— workrally 402「积分不足」/ codearts 400
+ * 「积分已耗尽」—— 是 bad_request 里**换号才有意义**的那一类(另一把 key
+ * 可能是另一个套餐),用户用消息级规则点名 `retry: true` 就是终审,族挡让位。
+ *
+ * 仍然保留的两道闸(与 canFailover 同源,不受规则影响):
+ * - **11140 账号封禁**:设备级指纹连坐风险(`note_restricted` 原文:「换号
+ *   继续打同一台设备 → 指纹连坐」),换号有害;
+ * - **粘性供应商(sensenova)的 429**:「同号有界硬等」是渠道纪律(2026-10-30
+ *   定案);重试规则管的是**错误语义**,不该顺带改写粘性行为。
+ */
+export function canFailoverByRule(gerr: UpstreamError, provider?: string): boolean {
+  if (isWorkbuddyBanError(gerr)) return false;
+  if (
+    isStickyNoSwitchProvider(provider) &&
+    gerr.kind === UpstreamErrorKind.RateLimit
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * 失败后「要不要换档 / 换档前等多久」的唯一判据(stream 与 complete 共用)。
- *
+
  * 两套语义刻意分开:
  * - **直连真实模型**:`canFailover`(错误族)+ `RetryPolicy.shouldRetry`(白名单 /
  *   `retryable` 显式否决 / reset_deadline 远期否决)+ 指数退避;
  * - **逻辑模型**:{@link canFailoverMember}(换成员)+ 短间隔,不走白名单。
+ *
+ * 🔌 **引擎接线(2026-12-15,任务卡 §6.1 三档合并口径)**:
+ * 0. **网关自造错误硬闸**先短路(§3.3-1):这些文案是 as-one 自己在 commit
+ *    之前抛的,不是上游故障;有了消息级规则后一条宽泛配置(如 `message:
+ *    "并发"`)可能把它们捞进来 —— 不重试、不换档,不受任何规则影响;
+ * 1. **规则显式裁决了 retry**(用户规则命中,`retrySource` 是 builtin-rule/
+ *    provider-rule)→ **规则终审**,不再问 `RetryPolicy.shouldRetry` ——
+ *    KIND_SPEC 的 `retryable=false`(bad_request/auth/auth_challenge)会把
+ *    「积分不足 → 换号」这类用户定案全数否决(§6.1 第 2 条);族挡换成收窄版
+ *    {@link canFailoverByRule}(11140/粘性 429 仍在,bad_request 放行);
+ * 2. 其余(码表层)→ 现有两级原样:`canFailover` + `shouldRetry`。
+ *
+ * ⚠️ 只认「用户规则在场」(`matchedRule !== null`)才启用第 1 档:零配置时
+ * 内置规则的语义已经由 canFailover/shouldRetry/超窗抛错等既有路径完整表达,
+ * 这里再生效一遍,11128(重试)/reasoning_effort(直连换档)就会凭空变行为。
+ * 有零配置对照单测锁死(test/failover.test.ts「引擎接线:零配置对照」)。
+ *
+ * ⚠️ **逻辑模型分支不消费规则的重试裁决**:2026-12-14 用户定案「逻辑模型遇到
+ * 任何错误都先换挡」—— 而它的动机案例恰恰是 workbuddy 6004(连吃两次后错误
+ * 被交回 DSH,而链上别的渠道可用)。规则 `retry:false` 只终审**直连**分支;
+ * 「不重试」的意图在逻辑模型上由冷却裁决落实(把出事的账号冷掉,换挡换到的
+ * 自然是别的成员)。
  *
  * ⚠️ 调用方仍要自己判 `!alreadyTried && attempt < maxAttempts` —— 「这台试过了」
  * 与次数预算不属于错误语义,放在这里会把两件事搅成一件。
@@ -230,10 +383,40 @@ export function failoverDecision(input: {
   attempt: number;
   /** 链上是否还有**别的渠道**、且没试过的成员(逻辑模型判 429 用)。 */
   alternativeChannel: boolean;
+  /** 引擎裁决(`providerDecisionOf` 的产物);缺省 = 按纯现有行为走。 */
+  engineDecision?: RetryDecision;
 }): { allowed: boolean; delayS: number } {
+  // 🔒 网关自造错误硬闸(§3.3-1):即使调用方没接引擎也要挡 —— 判据只看文案,
+  // 不依赖任何配置。这些错误实践中在 commit 之前抛出、到不了这里,此闸是
+  // 「宽泛规则误伤」的最后一道防线。
+  if (
+    isGatewaySelfError(
+      failureMessageOf({ detail: input.gerr.detail, rawText: input.gerr.raw?.text }),
+    )
+  ) {
+    return { allowed: false, delayS: 0 };
+  }
+  const ed = input.engineDecision;
+  // 「规则显式裁决了 retry」:用户规则命中(matchedRule)且重试裁决来自规则层。
+  // 不命中 → null → 走现有两级(见上面 ⚠️:零配置零行为变化)。
+  const ruleRetry =
+    ed !== undefined &&
+    ed.matchedRule !== null &&
+    (ed.retrySource === "builtin-rule" || ed.retrySource === "provider-rule")
+      ? ed.retry
+      : null;
   if (input.direct) {
+    if (ruleRetry === null) {
+      return {
+        allowed:
+          canFailover(input.gerr, input.provider) && input.policy.shouldRetry(input.gerr),
+        delayS: input.policy.delayFor(input.attempt),
+      };
+    }
+    // §6.1 第 2 条:规则终审 —— 不再问 shouldRetry(retryable=false 会否决
+    // 「积分不足 → 换号」);族挡交给收窄版 canFailoverByRule。
     return {
-      allowed: canFailover(input.gerr, input.provider) && input.policy.shouldRetry(input.gerr),
+      allowed: ruleRetry && canFailoverByRule(input.gerr, input.provider),
       delayS: input.policy.delayFor(input.attempt),
     };
   }

@@ -704,6 +704,23 @@ export class Router {
        */
       cooldownUntilSource?: "upstream" | "gateway";
       /**
+       * **冷却档位**(2026-12-15 引擎接线,任务卡 §3.4):`core/scheduler/
+       * retry-policy.ts` 的 `action.cooldown` 透传(结构同其 `CooldownChoice`,
+       * 这里用内联联合类型避免 core/router ↔ core/scheduler 互相 import ——
+       * 两者至今保持零依赖,`TRANSIENT_KINDS` 的双份就是同一纪律)。
+       *
+       * - `"none"`  → **只记账不熔断**:`ok:false` + kind 照进健康账本(fails++),
+       *   但不落 `cooldownUntil` —— 与 `voidAttempt`(完全不记账)的差别:
+       *   「端点没做错,但这次失败该被统计」(如我们自己的报文 bug);
+       * - `"short"` → provider 覆盖 / 全局 floor(缺省同一条链);
+       * - `"long"`  → 24h 独立档(见 {@link LONG_COOLDOWN_FLOOR_S});
+       * - `number`  → 显式秒数。
+       *
+       * 与 `cooldownUntil`(绝对时刻)同时给时**时刻优先**(更精确)。
+       * 缺省 = 不干预(现有链:provider 覆盖 > 全局 floor)。
+       */
+      cooldown?: "none" | "short" | "long" | number;
+      /**
        * 本次尝试**作废**:只释放租约 —— 既不记成功也不记失败、不冷却、不动 pin。
        *
        * 用于「客户端参数与上游不兼容,丢掉参数重试」(2026-10-24 m09081 的
@@ -787,7 +804,10 @@ export class Router {
           // 只有上游**明确**给了恢复时刻(`Retry-After`)才有资格压过
           // 「瞬时故障不冷却」的豁免;没给就是网关推算(缺省)。
           untilSource: opts.cooldownUntilSource ?? "gateway",
-          policy: this.cooldownPolicy(ep.provider),
+          // 🔌 冷却档位(2026-12-15 引擎接线):"long" 不走 provider 覆盖/全局
+          // floor,而是 24h 独立档 —— 覆盖是给「上游抖一下」调的,额度耗尽
+          // 的号按它冷却(最长 60 分钟)天黑前就又被选回来白打几枪。
+          policy: this.cooldownPolicyFor(ep.provider, opts.cooldown),
         };
     // ⚠️ **被抢占 ≠ 上游失败**(m02240):端点一次都没失败过,只是「直连优先级
     // 更高」。按失败记账会给它记一次连续失败 + 15 分钟冷却 —— 那个端点其实
@@ -798,17 +818,30 @@ export class Router {
     // 只释放租约。
     if (!preempted && !voidAttempt) {
       const rec = this.health.get(ep.endpointId);
-      this.health.put(
-        ep.endpointId,
-        ok ? noteSuccess(rec, this.clock.wallNow()) : noteFailure(rec, {
-          error: opts.error,
-          kind: opts.kind,
-          status: opts.status,
-          now: this.clock.wallNow(),
-          hint,
-          provider: ep.provider,
-        }),
-      );
+      let next = ok
+        ? noteSuccess(rec, this.clock.wallNow())
+        : noteFailure(rec, {
+            error: opts.error,
+            kind: opts.kind,
+            status: opts.status,
+            now: this.clock.wallNow(),
+            hint,
+            provider: ep.provider,
+          });
+      // 🔌 冷却档位 "none"(2026-12-15 引擎接线):**只记账不熔断** —— 失败照进
+      // 账本(fails/lastKind/lastStatus 已由 noteFailure 记好),但把 noteFailure
+      // 刚按 floor 写下的冷却时刻作废。语义是「这一条失败不该罚端点」(典型:
+      // 我们自己的报文 bug,任务卡 §2.2 的 trae expr_path),比 voidAttempt
+      // (完全不记账)重:该被统计,但不该被熔断。
+      //
+      // ⚠️ 不**赦免**上一条失败已记下的冷却:那条是别的错误的裁决,本条
+      // 「不冷却」无权缩短 —— 与瞬时豁免「不清零已有冷却」同一条纪律。
+      if (!ok && opts.cooldown === "none") {
+        const existing =
+          rec.cooldownUntil > this.clock.wallNow() ? rec.cooldownUntil : 0;
+        next = { ...next, cooldownUntil: existing };
+      }
+      this.health.put(ep.endpointId, next);
     }
 
     // ⚠️ 被抢占 / 作废都**不解除会话粘性**:两者都不是「这个端点坏了」
@@ -838,6 +871,48 @@ export class Router {
    * 记账把请求路径炸掉 —— 与「配置问题不升级成请求失败」是同一条原则。
    */
   cooldownPolicy(provider = ""): RetryPolicy | null {
+    return this.cooldownPolicyFor(provider, undefined);
+  }
+
+  /**
+   * `cooldownPolicy` + **冷却档位**(2026-12-15 引擎接线,任务卡 §3.4)。
+   *
+   * 档位解析(`tier` 缺省 = 现有链,一字不改):
+   * - `"none"`   → 交给 finish 里的「只记账不熔断」分支,policy 本身不重要
+   *   (传现有链,让 hint.policy 保持非 null —— 数值不会被用到);
+   * - `"short"`  → 现有链(provider 覆盖 > 全局 floor);
+   * - `"long"`  → 24h 独立档(见 {@link LONG_COOLDOWN_FLOOR_S});
+   * - `number`  → 显式秒数。
+   *
+   * ⚠️ 显式秒数**不看** provider 覆盖:用户在规则里写 `cooldown: 120` 是
+   * 终审意图,再被 provider 覆盖表改掉就等于没写。
+   */
+  private cooldownPolicyFor(
+    provider: string,
+    tier: "none" | "short" | "long" | number | undefined,
+  ): RetryPolicy | null {
+    if (typeof tier === "number") {
+      return {
+        maxAttempts: 0,
+        cooldownFloorS: Math.max(0, tier),
+        baseS: 0,
+        factor: 0,
+        capS: 0,
+        jitterRatio: 0,
+        codes: EMPTY_CODES,
+      };
+    }
+    if (tier === "long") {
+      return {
+        maxAttempts: 0,
+        cooldownFloorS: LONG_COOLDOWN_FLOOR_S,
+        baseS: 0,
+        factor: 0,
+        capS: 0,
+        jitterRatio: 0,
+        codes: EMPTY_CODES,
+      };
+    }
     const floor = this.globalCooldownFloorS();
     if (floor === null) {
       return null;
@@ -1005,6 +1080,20 @@ export interface HealthSnapshot {
 }
 
 const EMPTY_CODES: ReadonlySet<string> = new Set<string>();
+
+/**
+ * `cooldown: "long"` 的独立档位秒数:**24 小时**(2026-12-15 引擎接线)。
+ *
+ * 为什么不是 floor 的倍数、也不走 provider 覆盖:它服务的是**额度耗尽/账号级
+ * 终态**一类 —— 实测恢复周期是小时~天级(workbuddy 6004 的重置在 9 小时后、
+ * 日额度类要等次日重置);标准 floor(15 分钟)或 provider 覆盖(为「上游抖
+ * 一下」调的短值,如 sensenova 60s)都会在恢复前反复撞墙,白烧尝试预算。
+ *
+ * 为什么封顶在一天:对齐上游权威时刻的既有封顶口径
+ * (`MAX_HONORED_RETRY_AFTER_S = 86400`,src/gateway-upstream-errors.ts)——
+ * 超过一天的处置不该由「一次失败」自动决定,该走人工(面板)或断路器。
+ */
+const LONG_COOLDOWN_FLOOR_S = 24 * 3600;
 
 /** 空健康记录(避免每次 new 一个对象;字段全同默认值)。 */
 function emptyHealthRecord(): EndpointHealth {

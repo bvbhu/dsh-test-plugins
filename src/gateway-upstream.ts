@@ -125,6 +125,18 @@ export interface UpstreamRuntime {
    */
   retryPolicy?: (abstract: boolean) => RetryPolicy;
   /**
+   * 每供应商重试/冷却策略(`retry.provider_policies`,2026-12-15 接线)。
+   *
+   * 装配层注入(它才拿得到 setting 表):返回解析后的策略表 —— 坏条目已在
+   * 解析期跳过并 warn,这里不会再抛。缺省 → 空表(零配置 = 引擎判定全部
+   * 回落,行为与接入前逐字一致)。
+   *
+   * ⚠️ 调用方(stream/complete)在**请求开头读一次**,请求内前后一致 ——
+   * 与 {@link retryPolicy} 同款理由:同一条请求的两次换档若读到两份策略,
+   * 行为就无法解释。
+   */
+  providerRetryPolicies?: () => readonly CompiledProviderRetryPolicy[];
+  /**
    * 某个真实模型**支持**的思考强度档位(2026-10-24 用户定案 m09328/m09937/m10437)。
    *
    * 返回值三态:
@@ -487,14 +499,16 @@ import {
 } from "./gateway-upstream-body.js";
 import {
   MAX_HONORED_RETRY_AFTER_S,
-  cooldownUntilOf,
+  engineCooldownOptsOf,
   failoverDecision,
   httpStatusOf,
   isReasoningEffortRejection,
-  isTraeRiskControl,
   isWorkbuddyChannelReject,
+  providerDecisionOf,
   toGatewayError,
 } from "./gateway-upstream-errors.js";
+// 引擎策略表的类型(运行时经 gateway-upstream-errors 的适配函数进入,这里只要类型)。
+import type { CompiledProviderRetryPolicy } from "@as-one/core/src/scheduler/retry-policy.js";
 import {
   classifyResponse,
   preparePeer,
@@ -907,6 +921,10 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
         } catch {
           /* 门内部已兜底:额度刷新失败绝不影响请求本身 */
         }
+        // 🔌 每供应商策略表:请求开头读一次(`retry.provider_policies`),
+        // 请求内前后一致 —— 理由同 retryPolicy:两次换档读到两份策略的行为
+        // 无法解释。缺省 = 空表(零配置零行为变化)。
+        const retryPolicies = runtime.providerRetryPolicies?.() ?? [];
         for (let attempt = 1; ; attempt += 1) {
           if (attempt > 1 && sessionId) internalSwitch.noteInternalSwitch(String(sessionId));
           // ⚠️ **已试过的端点不再选**(2026-12-14 用户定案「逻辑模型遇到错误
@@ -1403,6 +1421,16 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             // 端点失败会让这个账号吃 15 分钟冷却,下一个**无关**请求就被无辜拖下水。
             // 所以这一轮按 `voidAttempt` 收尾:只释放租约,不记失败、不冷却、不动粘性。
             const channelReject = !firstChunkEmitted && isWorkbuddyChannelReject(gerr, item.endpoint.protocol);
+            // 🔌 **引擎裁决**(2026-12-15 接线,任务卡 §6.1):每供应商重试/冷却
+            // 策略对本条失败**一次性**判定 —— 下面的丢参重试、finish 的冷却、
+            // failoverDecision 的换挡、trae 续期通知共用同一份裁决,不会两处
+            // 各判各的。零配置时所有结论都回落到既有路径(有对照单测锁死)。
+            const ed = providerDecisionOf(gerr, item.endpoint.provider, {
+              model: item.endpoint.model,
+              policies: retryPolicies,
+              globalCodes: policy.codes,
+            });
+            const engineCooldown = engineCooldownOptsOf(ed, gerr);
             // ⚠️ **上游因为 `reasoning_effort` 拒了 → 丢掉这个参数重试**(用户 m09081)。
             // 网关**不解释**思考档位值:客户端要 `high`,我们原样透传;上游说这个模型
             // 不支持,那就绕开 —— 而不是把 400 交回客户端(那等于网关替上游做产品决策)。
@@ -1415,7 +1443,11 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             if (
               !stripReasoningEffort &&
               !firstChunkEmitted &&
-              isReasoningEffortRejection(gerr.detail)
+              (isReasoningEffortRejection(gerr.detail) ||
+                // 🔌 用户规则也能点名丢参重试(action.stripReasoningEffort);
+                // 只认「用户规则在场」,零配置时内置规则的等价物就是上面那个
+                // detail 判据(见 failoverDecision 的同款 ⚠️)。
+                (ed.matchedRule !== null && ed.action.stripReasoningEffort === true))
             ) {
               router.finish(item, {
               ...(req.requestSource ?? {}),
@@ -1445,12 +1477,14 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               error: firstChunkEmitted ? undefined : gerr.detail,
               kind: firstChunkEmitted ? undefined : gerr.kind,
               latencyMs: Math.round(performance.now() - t0),
-              // 上游给了 retry_after 就按它冷却(优先按上游给出的时间);
-              // 没给 → undefined,回落 provider 覆盖 / 全局 floor。
-              // `cooldownUntilOf` 只在上游真给了 `Retry-After` 时返回时刻,
-              // 所以这里标 `"upstream"` —— 它才有资格压过瞬时故障豁免。
-              cooldownUntil: firstChunkEmitted || overflow || channelReject ? undefined : cooldownUntilOf(gerr),
-              cooldownUntilSource: "upstream",
+              // 🔌 冷却 = 引擎裁决(engineCooldownOptsOf 的三档:网关自造错误 /
+              // 用户规则优先 / 无规则回落 Retry-After 现口径)。引擎给 `cooldown`
+              // 档位时 `cooldownUntil` 不出现,由 router 按 provider 覆盖/全局 floor
+              // 解析;引擎给绝对时刻时(重置文案/Retry-After)标 `"upstream"` ——
+              // 上游明说的时刻才有资格压过瞬时故障豁免。
+              ...(firstChunkEmitted || overflow || channelReject
+                ? {}
+                : engineCooldown),
             });
             // ⚠️ **凭据类失败 → 通知装配层后台换 key**(用户 m16528)。
             //    这里是**不阻塞**的:换 key 要登录 + 建 key + 等 IAM 传播
@@ -1471,13 +1505,15 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             // ⚠️ **trae 凭据提前吊销 → 后台一次性续期**(2026-12-06 用户定案)。
             //    与 sensenova 同一姿态:**不阻塞**(这一次照常落冷却/换档,续期
             //    在后台跑完再把账号冷却解掉),理由见 UpstreamRuntime 的字段注释。
-            //    风控码 4015/4019 排除在外:那两条续期无效、且会加重风控,
-            //    只走原有冷却。
+            //    🔌 风控码 4015/4019 排除在外:那两条续期无效、且会加重风控,
+            //    只走原有冷却 —— 判据改用引擎裁决 `action.refreshCredential === false`
+            //    (内置 trae-risk-control-4015 规则,零配置等价于原 isTraeRiskControl;
+            //    用户规则也能用 refreshCredential:false 对别的消息关续期)。
             if (
               !firstChunkEmitted &&
               gerr.kind === UpstreamErrorKind.Auth &&
               item.endpoint.provider === "trae" &&
-              !isTraeRiskControl(gerr)
+              ed.action.refreshCredential !== false
             ) {
               try {
                 runtime.onTraeAuthExpired?.(item.endpoint.credentialKey[1]);
@@ -1528,6 +1564,8 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             policy,
             attempt,
             alternativeChannel: hasAlternativeChannel(routerChain, tried, item.endpoint.provider),
+            // 🔌 引擎裁决进换挡判定(§6.1:规则显式 retry 终审;网关自造错误硬闸)。
+            engineDecision: ed,
           });
           // ⏱️ 总预算检查(2026-11-18 用户定案)：预算用完就**不再换档**，
           // 把上一次的真实错误交回去 —— 「返回上一次的报错信息，没有才返回超时」。
@@ -1571,6 +1609,8 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
         const preemptedEndpoints = new Set<string>();
         // ⚠️ 次数上限取自 `RetryPolicy`(同 stream() 口径)。
         const policy = policyOf(!directRequest);
+        // 🔌 每供应商策略表:请求开头读一次(理由同 stream() 的 retryPolicies)。
+        const retryPolicies = runtime.providerRetryPolicies?.() ?? [];
         // ⚠️ 逻辑模型下限 = 走完候选链(口径同 stream(),详见那里的说明):
         // 少了它,被直连抢占后就没有「切换模型」的预算了。
         const maxAttempts = directRequest
@@ -1963,10 +2003,21 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             if (overflow) noteContextOverflow(item.endpoint.endpointId, sentPromptTokens);
             // 🛡️ 11128 渠道校验拦截不罚账号(同 stream() 口径,见那里的说明)。
             const channelReject = isWorkbuddyChannelReject(gerr, item.endpoint.protocol);
+            // 🔌 引擎裁决(同 stream() 口径):一次判定,丢参/冷却/换挡/续期共用。
+            const ed = providerDecisionOf(gerr, item.endpoint.provider, {
+              model: item.endpoint.model,
+              policies: retryPolicies,
+              globalCodes: policy.codes,
+            });
+            const engineCooldown = engineCooldownOptsOf(ed, gerr);
             // ⚠️ **上游因为 `reasoning_effort` 拒了 → 丢掉这个参数重试**(用户 m09081,
             // 同 stream() 口径)。判据只认「文案点名 reasoning」的错,不做宽判据;
             // 本轮尝试作废(`voidAttempt`),端点没做错任何事 —— 是参数不对。
-            if (!stripReasoningEffort && isReasoningEffortRejection(gerr.detail)) {
+            if (
+              !stripReasoningEffort &&
+              (isReasoningEffortRejection(gerr.detail) ||
+                (ed.matchedRule !== null && ed.action.stripReasoningEffort === true))
+            ) {
               router.finish(item, {
               ...(req.requestSource ?? {}),
                 leaseId,
@@ -1995,9 +2046,9 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               error: gerr.detail,
               kind: gerr.kind,
               latencyMs: Math.round(performance.now() - t0),
-              cooldownUntil: overflow || channelReject ? undefined : cooldownUntilOf(gerr),
-              // 与 stream() 同口径:只有上游真给了 `Retry-After` 才标 upstream。
-              cooldownUntilSource: "upstream",
+              // 🔌 冷却 = 引擎裁决(三档与 stream() 同口径:网关自造错误 /
+              // 用户规则优先 / 无规则回落 Retry-After 现口径)。
+              ...(overflow || channelReject ? {} : engineCooldown),
             });
             // ⚠️ 与 stream() 同口径:凭据类失败 → 后台换 key(不阻塞)。
             if (gerr.kind === UpstreamErrorKind.Auth && item.endpoint.provider === "sensenova") {
@@ -2008,11 +2059,11 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               }
             }
             // ⚠️ 与 stream() 同口径:trae 凭据提前吊销 → 后台一次性续期(不阻塞,
-            // 风控码 4015/4019 排除)。
+            // 风控码 4015/4019 经引擎裁决 refreshCredential:false 排除)。
             if (
               gerr.kind === UpstreamErrorKind.Auth &&
               item.endpoint.provider === "trae" &&
-              !isTraeRiskControl(gerr)
+              ed.action.refreshCredential !== false
             ) {
               try {
                 runtime.onTraeAuthExpired?.(item.endpoint.credentialKey[1]);
@@ -2051,6 +2102,8 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                 tried,
                 item.endpoint.provider,
               ),
+              // 🔌 引擎裁决进换挡判定(§6.1:规则显式 retry 终审;网关自造错误硬闸)。
+              engineDecision: ed,
             });
           // ⏱️ 总预算检查(2026-11-18 用户定案)：预算用完就**不再换档**，
           // 把上一次的真实错误交回去 —— 「返回上一次的报错信息，没有才返回超时」。

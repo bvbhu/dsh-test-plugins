@@ -150,6 +150,8 @@ function failOnce(
     /** `cooldownUntil` 的出处,决定它压不压得过瞬时豁免(缺省 gateway)。 */
     cooldownUntilSource?: "upstream" | "gateway";
     logicalName?: string;
+    /** 冷却档位(2026-12-15 引擎接线:action.cooldown 透传)。 */
+    cooldown?: "none" | "short" | "long" | number;
   } = {},
 ) {
   const plan = router.plan({ chain: ch, sessionId });
@@ -168,6 +170,7 @@ function failOnce(
     status: over.status ?? 401,
     cooldownUntil: over.cooldownUntil ?? null,
     cooldownUntilSource: over.cooldownUntilSource,
+    ...(over.cooldown === undefined ? {} : { cooldown: over.cooldown }),
   });
   return router.health.get(item.endpoint.endpointId);
 }
@@ -1346,5 +1349,123 @@ describe("纯函数层", () => {
     expect(rec.fails).toBe(1);
     expect(rec.cooldownUntil).toBe(0);
     void clock;
+  });
+});
+
+// ===========================================================================
+// 冷却档位(2026-12-15 引擎接线,任务卡 docs/provider-retry-policy-task.md §3.4):
+// finish 的 `cooldown` 参数 —— none(只记账)/ short(现链)/ long(24h 独立档)/
+// 显式秒数。与 voidAttempt(完全不记账)的差别必须锁死。
+// ===========================================================================
+
+describe("冷却档位(finish.cooldown)", () => {
+  it("缺省 = 现有链:全局 floor(不传该参数逐字一致)", () => {
+    const { router, clock } = makeRouter();
+    const rec = failOnce(router, twoTier(), "s", { status: 500, kind: "upstream" });
+    expect(rec.cooldownUntil - clock.wallNow()).toBeCloseTo(GLOBAL_FLOOR_S, 6);
+  });
+
+  it("short = 现有链:provider 覆盖 > 全局 floor", () => {
+    const withOverride = deps({
+      [SETTING_LOGICAL_COOLDOWN]: "15",
+      [SETTING_COOLDOWN_OVERRIDES]: JSON.stringify({ workbuddy: 3 }),
+    });
+    const { router } = makeRouter(withOverride);
+    const rec = failOnce(router, chain([{ provider: "workbuddy" }]), "s", {
+      status: 500,
+      kind: "upstream",
+      cooldown: "short",
+    });
+    expect(rec.cooldownUntil - rec.updatedAt).toBeCloseTo(3 * 60, 6);
+  });
+
+  it("long = 24h 独立档:不被 provider 覆盖/全局 floor 改写", () => {
+    const withOverride = deps({
+      [SETTING_LOGICAL_COOLDOWN]: "15",
+      [SETTING_COOLDOWN_OVERRIDES]: JSON.stringify({ workrally: 1 }),
+    });
+    const { router } = makeRouter(withOverride);
+    const rec = failOnce(router, chain([{ provider: "workrally" }]), "s", {
+      status: 402,
+      kind: "bad_request",
+      cooldown: "long",
+    });
+    expect(rec.cooldownUntil - rec.updatedAt).toBeCloseTo(24 * 3600, 6);
+  });
+
+  it("显式秒数 = 终审(不看 provider 覆盖)", () => {
+    const withOverride = deps({
+      [SETTING_LOGICAL_COOLDOWN]: "15",
+      [SETTING_COOLDOWN_OVERRIDES]: JSON.stringify({ codearts: 30 }),
+    });
+    const { router } = makeRouter(withOverride);
+    const rec = failOnce(router, chain([{ provider: "codearts" }]), "s", {
+      status: 400,
+      kind: "bad_request",
+      cooldown: 120,
+    });
+    expect(rec.cooldownUntil - rec.updatedAt).toBeCloseTo(120, 6);
+  });
+
+  it("none = 只记账不熔断(fails++ 但不落冷却)—— 比 voidAttempt 重", () => {
+    const { router } = makeRouter();
+    const rec = failOnce(router, twoTier(), "s", {
+      status: 400,
+      kind: "bad_request",
+      cooldown: "none",
+    });
+    // 记账:失败确实发生了(与 voidAttempt 的「完全不记账」区分开)。
+    expect(rec.fails).toBe(1);
+    expect(rec.lastKind).toBe("bad_request");
+    expect(rec.lastStatus).toBe(400);
+    // 但不熔断。
+    expect(rec.cooldownUntil).toBe(0);
+  });
+
+  it("none 不缩短上一条失败已记下的冷却(无权替别的错误赦免)", () => {
+    const { router, clock } = makeRouter();
+    const ch = chain([{ model: "m0" }]); // 单端点链:两次都落在同一台上
+    // 第一条:普通失败 → 全局 floor 冷却。
+    failOnce(router, ch, "s1", { status: 500, kind: "upstream" });
+    // 第二条:报文 bug(cooldown none)→ 只记账,冷却保留第一条的。
+    // (端点在冷却里,绕过 plan:直接对同一台 commit + finish。)
+    const item = ch[0] as ChainItem;
+    const leaseId = router.commit(item, { sessionId: "s2" });
+    router.finish(item, {
+      leaseId,
+      sessionId: "s2",
+      ok: false,
+      error: "binding: expr_path=usage",
+      kind: "bad_request",
+      status: 400,
+      cooldown: "none",
+    });
+    const rec = router.health.get(item.endpoint.endpointId);
+    expect(rec.fails).toBe(2);
+    expect(rec.cooldownUntil - clock.wallNow()).toBeCloseTo(GLOBAL_FLOOR_S, 6);
+  });
+
+  it("瞬时豁免照旧:timeout + none 也不熔断(两条独立机制同一结论)", () => {
+    const { router } = makeRouter();
+    const rec = failOnce(router, twoTier(), "s", {
+      status: 504,
+      kind: "timeout",
+      cooldown: "none",
+    });
+    expect(rec.fails).toBe(1);
+    expect(rec.cooldownUntil).toBe(0);
+  });
+
+  it("绝对时刻仍优先于档位(cooldownFromMessage 的解析结果直落)", () => {
+    const { router } = makeRouter();
+    const until = 1_700_000_000 + 3600;
+    const rec = failOnce(router, twoTier(), "s", {
+      status: 429,
+      kind: "rate_limit",
+      cooldownUntil: until,
+      cooldownUntilSource: "upstream",
+      cooldown: "short",
+    });
+    expect(rec.cooldownUntil).toBe(until);
   });
 });
