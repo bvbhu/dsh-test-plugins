@@ -434,6 +434,21 @@ export function quotaSnapshotOf(
       }
       continue;
     }
+    // 只有 amount 没有 limit（2026-12-15 修，用户报「三家渠道额度未采集」）：
+    // magpie 契约里 limit 是可选字段，minimax/astudio/workbuddy 上游本来就没有
+    // 「总额」概念（充值/活动发放，见 src/plugin-builtin-minimax.ts 的注释）——
+    // 只回 amount 不回 limit 是合法形态。旧实现要求 amount/limit 成对才写
+    // remaining ⇒ 这几家 remaining 恒 null ⇒ 面板额度判定记「无密钥」⇒
+    // 「刷新不完整」+ 行内「未采集」。现在：只有 amount 也产出 remaining
+    // （limit 保持 null），聚合口径与成对分支一致（同单位才累加）。
+    if (amount !== undefined) {
+      const unit = w.unit ?? "";
+      if (percentUnit === "") percentUnit = unit;
+      if (unit === percentUnit) {
+        remaining = (remaining ?? 0) + amount;
+      }
+      continue;
+    }
     // 只有百分比：取**最紧**的那个当整体水位（多窗口时是最先耗尽的池）。
     if (typeof w.used === "number" && Number.isFinite(w.used)) {
       const left = Math.max(0, Math.min(100, 100 - w.used));

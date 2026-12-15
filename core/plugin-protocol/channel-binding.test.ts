@@ -282,6 +282,44 @@ describe("插件 usage → QuotaSnapshot", () => {
     expect(snap).toMatchObject({ remaining: 5, limit: 10 });
   });
 
+  it("只有 amount 没有 limit → remaining 有值、limit 为 null（2026-12-15 用户报「未采集」的实测形态）", () => {
+    // minimax/astudio/workbuddy 的 usage 只有余额没有总额（上游无「总额」概念），
+    // used 也是 null —— 旧实现要求 amount/limit 成对才写 remaining，这几家恒 null
+    // ⇒ 面板判「无密钥」⇒「刷新不完整」+「未采集」。
+    const snap = quotaSnapshotOf(
+      [{ name: "额度", used: null, amount: 1148, resetsAt: 1799863460 }],
+      { credentialKey: "astudio/21936017021", fetchedAt: 1 },
+    );
+    expect(snap.remaining).toBe(1148);
+    expect(snap.limit).toBeNull();
+    expect(snap.expires_at).toBe(1799863460);
+  });
+
+  it("多个「只有 amount」的窗口同单位累加（聚合口径与成对分支一致）", () => {
+    const snap = quotaSnapshotOf(
+      [
+        { name: "充值包", used: null, amount: 100, unit: "credit" },
+        { name: "活动发放", used: null, amount: 50, unit: "credit" },
+      ],
+      { credentialKey: "k", fetchedAt: 1 },
+    );
+    expect(snap.remaining).toBe(150);
+    expect(snap.limit).toBeNull();
+  });
+
+  it("成对窗口与「只有 amount」窗口混排：remaining 同单位累加，limit 只累加已知部分", () => {
+    const snap = quotaSnapshotOf(
+      [
+        { name: "a", used: null, amount: 60, limit: 100, unit: "req" },
+        { name: "b", used: null, amount: 40, unit: "req" },
+      ],
+      { credentialKey: "k", fetchedAt: 1 },
+    );
+    // remaining = 60 + 40（都是已知余额）；limit 只记已知的 100（b 的总额未知，不猜）。
+    expect(snap.remaining).toBe(100);
+    expect(snap.limit).toBe(100);
+  });
+
   it("error 如实带上（面板要能显示「为什么读不全」）", () => {
     const snap = quotaSnapshotOf([], { credentialKey: "k", fetchedAt: 1, error: "登录已失效" });
     expect(snap.error).toBe("登录已失效");
