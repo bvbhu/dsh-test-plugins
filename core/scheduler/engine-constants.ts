@@ -10,7 +10,13 @@ import { DEFAULT_SCHEDULER_WINDOW_PROFILES } from "../config/types.js";
 // 模块常量(逐字对齐上游)
 // ===========================================================================
 
-/** 全部策略机器键(顺序即 snapshot()["strategies"])。 */
+/** 全部策略机器键(顺序即 snapshot()["strategies"])。
+ *
+ * 🔒 **不暴露成设置项**(2026-12-15 策略可配置化审计定案):这是**有哪些策略**
+ * 的枚举全集,不是可调阈值 —— 暴露等于允许把策略集合改成引擎不认识的形状
+ * (运行期按字符串分派,写错一个键就静默走错分支)。用户能调的是「选哪个
+ * 策略」(设置页调度规则卡,`DEFAULT_STRATEGY` 那一档),不是「有哪些策略」。
+ */
 export const STRATEGIES: readonly StrategyName[] = [
   "due-first",
   "random",
@@ -60,6 +66,16 @@ export const CACHEABLE_STRATEGIES: ReadonlySet<string> = new Set([
  * 数据源 = repo.ttftHistoryOf,与面板 modelDayStats 同源(types.ts 的 ⚠️ 注释:
  * 改口径要两边一起改,避免「面板显示」与「调度加权」两真源)。
  */
+/**
+ * TTFT 权重基准(ms):TTFT 等于它的端点权重 1,更快 >1,更慢 <1。
+ *
+ * 🔒 **不暴露成设置项**(2026-12-15 策略可配置化审计定案,lead 已核实):
+ * 这三项**只被 `core/scheduler/engine-planner.ts` 引用**,而那里的 `Planner`
+ * 全仓**从未被实例化**(死代码)—— 运行期调度实际走 `core/router/router.ts`。
+ * 暴露成设置项就是**假配置**(用户调了没有任何反应),比不暴露更糟:
+ * 用户会以为调了生效,于是按错误的假设排查问题。
+ * ⇒ 若将来 `Planner` 复活,再把三项暴露成设置项(届时默认值仍取这三个常量)。
+ */
 /** TTFT 权重基准(ms):TTFT 等于它的端点权重 1,更快 >1,更慢 <1。 */
 export const TTFT_WEIGHT_REF_MS = 5000;
 /** TTFT 权重上限:再快也别独占(4× = 基准 4 倍快封顶)。 */
@@ -84,6 +100,13 @@ export const DEFAULT_TTL_SECONDS = 300.0;
  * 口径：这里是**兜底重刷**名单，不是「有额度探针」名单（后者见面板的
  * `CH_QUOTA_PROVIDERS`）。两者都需包含同一批渠道，否则会出现「探针能读、
  * 但没人负责重读」的错配。
+ *
+ * 🔧 2026-12-15 策略可配置化审计:这份名单是**真策略**(哪些渠道到期要主动
+ * 重刷,`core/scheduler/engine.ts` 的 `_maybeRefreshQuotas` 真读它)⇒
+ * **应该暴露成设置项**。但它属于**调度策略领域**(`core/scheduler/`,
+ * AGENTS.md 里 strategy-removal 角色的职责范围),且与 router 的冷却链是两条
+ * 独立路径 ⇒ **已转 strategy-removal** 处理,本轮不在策略可配置化这一轮里
+ * 改动(避免两条路径同时动 `core/scheduler/` 造成口径漂移)。
  */
 export const QUOTA_REFRESH_PROVIDERS: readonly string[] = [
   "trae",
@@ -150,7 +173,12 @@ export const SETTING_DEFAULTS: Record<string, number> = {
 export const STRING_SETTING_DEFAULTS: Record<string, string> = {};
 /** 配置 TTL(秒)。 */
 export const CONFIG_TTL_SECONDS = 5.0;
-/** Planner 冷却覆盖表的 TTL(秒)。 */
+/** Planner 冷却覆盖表的 TTL(秒)。
+ *
+ * 🔒 **不暴露成设置项**(2026-12-15 策略可配置化审计定案):这是**缓存性能参数**
+ * —— 调大只是让设置改动生效得更慢,调小只是让请求路径多读几次库;
+ * 两边都不改变任何**行为语义**(读到的值永远一样)。不是策略,故不暴露。
+ */
 export const RULES_TTL_SECONDS = 5.0;
 
 /** Router 侧常量。 */
@@ -158,7 +186,16 @@ export const DEFAULT_PIN_SECONDS = 900.0;
 export const DEFAULT_LEASE_SECONDS = 600.0;
 export const DEFAULT_MAX_RECENT = 200;
 export const CONV_ORDER_LIMIT = 2048;
-/** 已知瞬时故障:只记账,不熔断。 */
+/**
+ * 已知瞬时故障:只记账,不熔断。
+ *
+ * 🔒 **不暴露成设置项**(2026-12-15 策略可配置化审计定案):与
+ * `core/router/types.ts` 的 {@link TRANSIENT_KINDS} 同款安全闸 —— 暴露等于
+ * 允许「让 timeout 也冷一整天」(有害)。⚠️ 本副本比 router 侧**少**
+ * `client_disconnected`(2026-11-17 才补进 router 侧):两边各有一份是因为
+ * `core/scheduler/` 与 `core/router/` 之间不互相 import(行隔离纪律),
+ * 本副本只服务调度侧判定。
+ */
 export const TRANSIENT_KINDS: ReadonlySet<string> = new Set([
   "timeout",
   "connection",

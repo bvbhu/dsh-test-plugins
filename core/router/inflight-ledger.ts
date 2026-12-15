@@ -57,7 +57,6 @@ export type RecentCapacityFn = () => number;
 
 /** 已过期 / 被租期扫掉的租约在保留区里的固定文案。 */
 export const LEASE_EXPIRED_ERROR = "lease expired (no outcome reported)";
-
 /** 被租期扫掉、未上报 outcome 的保留行(只进保留区、不进指标)。 */
 function archivedRow(lease: InflightLease, finishedAt: number): CompletedRequest {
   return {
@@ -75,14 +74,25 @@ function archivedRow(lease: InflightLease, finishedAt: number): CompletedRequest
 }
 
 export interface InflightLedgerOptions {
-  /** 在途租约租期(秒),默认 {@link DEFAULT_LEASE_SECONDS}。 */
+  /** 在途租约租期(秒),默认 {@link DEFAULT_LEASE_SECONDS}。
+   *
+   * 🔒 **不暴露成设置项**(2026-12-15 策略可配置化审计定案):租期是**技术
+   * 不变量**不是策略 —— 它必须 ≥ 适配器读超时(600s 同量级),否则跑满 10 分钟
+   * 的长流会在**还在跑**的时候被 purge 扫掉(面板上凭空少一条,而账本还以为
+   * 有空位 ⇒ 并发上限被悄悄放大)。真正的「请求最长跑多久」由设置项
+   * `real.wait_budget_s` 与流空闲超时管。
+   */
   leaseSeconds?: number;
   /**
    * **已退役**(2026-10-15):保留区只按**条数**控制,不再按时间窗清除。
    * 保留这个参数只是为了不破坏既有构造点,清理逻辑不再读它。
    */
   retainSeconds?: number;
-  /** 保留区的**兜底**容量上限。 */
+  /** 保留区的**兜底**容量上限。
+   *
+   * ⚠️ 这是**读不到设置时的兜底**(用户真正能调的是 `ui.recent_limit`,
+   * 由 `maxRecentFn` 活读提供)—— 兜底值不需要单独暴露。
+   */
   maxRecent?: number;
   /** 容量的**活来源**(2026-10-15):函数缺失 / 抛错 / 给出 <1 → 回落 `maxRecent`。 */
   maxRecentFn?: RecentCapacityFn | null;

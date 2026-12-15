@@ -76,6 +76,15 @@ export type UpstreamErrorKindName =
  * 冷却（`client_disconnected` 原本不在任何豁免表里，`noteFailure` 按普通失败走
  * `cooldownFloorS`）。超时/连接类豁免保的是「上游可能病了但大概率自愈」，
  * 这条保的是「上游根本没病」。
+ *
+ * 🔒 **为什么不暴露成设置项**(2026-12-15 策略可配置化审计定案):
+ * 瞬时豁免是**安全闸**而不是偏好 —— 它的语义是「端点没病,别罚它」;
+ * 一旦可配,用户就能让 timeout / connection 也冷一整天(等一次网络抖动
+ * 把端点冷到明天),那是**有害**的用法。
+ * 同理保持不可配置的还有 {@link SPORADIC_STATUS_GRACE}(偶发 5xx 一次性豁免:
+ * 暴露=关掉「持续失败才熔断」那道闸)。
+ * ⇒ 面板**只读列出**本表的三个 kind 与「瞬时故障只记账不冷却」的说明,
+ * 不给编辑入口(由 settings-page 落地)。
  */
 export const TRANSIENT_KINDS: ReadonlySet<string> = new Set<string>([
   UpstreamErrorKind.Timeout,
@@ -103,6 +112,12 @@ export const TRANSIENT_KINDS: ReadonlySet<string> = new Set<string>([
  * 「到 X 之前别来」,就没有「这是偶发抖动」的解释空间。
  * ⚠️ 成功一次会清零 `fails`,所以「偶发」= 两次 502 之间隔着成功,永远只吃到一次豁免;
  * 连续两次 502 才会进冷却 —— 这正是「偶发不冷却、持续才熔断」。
+ *
+ * 🔒 **为什么不暴露成设置项**(2026-12-15 策略可配置化审计定案):
+ * 与 {@link TRANSIENT_KINDS} 同理 —— 它是**熔断闸门**的例外条款,不是偏好:
+ * 暴露它等于允许「关掉『持续失败才熔断』那道闸」,持续 502 的端点会一直被
+ * 反复打(实测 codearts 的 502 只来自华为云侧网关,整类豁免会掩盖真问题)。
+ * ⇒ 面板只读列出,不提供编辑入口。
  */
 export const SPORADIC_STATUS_GRACE: ReadonlyMap<string, ReadonlySet<number>> = new Map<
   string,
@@ -600,7 +615,16 @@ export interface CompletedRequest {
 // 常量(与 `router.py` 同名常量一一对应)
 // ---------------------------------------------------------------------------
 
-/** 在途租约租期(秒)。请求结束就释放;租期只是「回调漏触发」的保险。 */
+/**
+ * 在途租约租期(秒)。请求结束就释放;租期只是「回调漏触发」的保险。
+ *
+ * 🔒 **不暴露成设置项**(2026-12-15 策略可配置化审计定案):租期不是策略,
+ * 是**技术不变量** —— 它必须 ≥ 适配器的读超时(600s 同量级),否则一个跑满
+ * 10 分钟的长流会在**请求还在跑**的时候被 purge 扫掉:面板上凭空少一条,
+ * 而账本还以为有空位(并发上限被悄悄放大)。调小它 = 制造这种假象;
+ * 调大它只是让泄漏的租约更晚被回收。真正的「请求最长跑多久」由设置项
+ * `real.wait_budget_s`(总超时)与流空闲超时管。
+ */
 export const DEFAULT_LEASE_SECONDS = 600.0;
 
 /**
@@ -679,7 +703,13 @@ export function parseStrictInt(raw: unknown, fallback: number, min = 1): number 
   return Number.isFinite(value) && value >= min ? value : fallback;
 }
 
-/** 会话序号表(`sessionId -> convNo`)的容量上限,超限按 FIFO 淘汰最旧的一条。 */
+/** 会话序号表(`sessionId -> convNo`)的容量上限,超限按 FIFO 淘汰最旧的一条。
+ *
+ * 🔒 **不暴露成设置项**(2026-12-15 策略可配置化审计定案):这是**内存表容量**
+ * (防无限增长的保护阈值),不是策略 —— 调大只会让内存表更长,调小只会让
+ * 面板上的会话序号更早被淘汰(同一会话可能换号)。面板展示条数由设置项
+ * `ui.recent_limit` 管(那才是用户真正想调的)。
+ */
 export const CONV_ORDER_LIMIT = 2048;
 
 /**

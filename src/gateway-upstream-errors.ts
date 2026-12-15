@@ -113,6 +113,11 @@ export function isTraeRiskControl(err: UpstreamError): boolean {
  *
  * ⚠️ 必须封顶:上游偶尔会回 `retry_after: 604800`(一周)甚至一个荒谬的大数,
  * 照抄等于把这个端点单方面下线到「用户以为坏了」。超过一天的,一律按一天算。
+ *
+ * 🔧 2026-12-15 起暴露成设置项 `retry.max_honored_retry_after_s`(用户定案
+ * 「任何策略都必须在配置中体现」):本常量降级为**零配置缺省**,由网关装配层
+ * 读设置后经 {@link engineCooldownOptsOf} 的参数传入 —— 未注入/缺省时逐字
+ * 等于本值,行为不变。封顶**本身**是不变量(必须有),变的只是顶多高。
  */
 export const MAX_HONORED_RETRY_AFTER_S = 86_400;
 
@@ -129,12 +134,22 @@ export const MAX_HONORED_RETRY_AFTER_S = 86_400;
  * 只压得过**网关自己推算**的时刻,压不过上游明确给的 —— 上游都明说「到 X
  * 之前别来」了,就没有「这是瞬时抖动」的解释空间。所以不能在这里按 kind
  * 提前返回 `undefined`,否则会把上游的权威值悄悄丢掉。
+ *
+ * @param maxHonoredRetryAfterS 上游 `Retry-After` 的封顶(秒,设置项
+ *   `retry.max_honored_retry_after_s`);缺省 = {@link MAX_HONORED_RETRY_AFTER_S}
+ *   —— 纯函数不读库,设置由调用方(gateway-upstream 装配层)读好递进来。
  */
-export function cooldownUntilOf(gerr: UpstreamError): number | undefined {
+export function cooldownUntilOf(
+  gerr: UpstreamError,
+  maxHonoredRetryAfterS: number = MAX_HONORED_RETRY_AFTER_S,
+): number | undefined {
   if (gerr.retryAfter === undefined) return undefined;
   const secs = Number(gerr.retryAfter);
   if (!Number.isFinite(secs) || secs < 0) return undefined;
-  return Date.now() / 1000 + Math.min(secs, MAX_HONORED_RETRY_AFTER_S);
+  const cap = Number.isFinite(maxHonoredRetryAfterS) && maxHonoredRetryAfterS >= 0
+    ? maxHonoredRetryAfterS
+    : MAX_HONORED_RETRY_AFTER_S;
+  return Date.now() / 1000 + Math.min(secs, cap);
 }
 
 /**
@@ -151,6 +166,14 @@ export function cooldownUntilOf(gerr: UpstreamError): number | undefined {
  * 落到另一个账号端点 —— 等于绕过了连接器与 planner 两层的「不换号」约定。
  * 正确形态是把这个 429(带 `Retry-After`)原样交给客户端:会话粘性期内重试
  * 仍然是同一个账号。`auth`/`bad_request` 仍按原口径判(凭据坏了换号才有意义)。
+ *
+ * 🔒 **为什么不暴露成设置项**(2026-12-15 策略可配置化审计定案):
+ * 族挡是**安全闸**而不是偏好 —— 把它交给配置等于允许「确定失败的请求
+ * 反复换档烧光所有账号」(bad_request 换 N 台 = N 次必败调用);而且用户真想
+ * 按消息放行换档时,已有**供应商规则**这条正道(`retry.provider_policies`
+ * 的 `retry:true` 终审,见 {@link canFailoverByRule}),不需要动兜底族挡。
+ * 同理保持不可配置的还有 `isWorkbuddyBanError`(11140 设备指纹连坐)与
+ * 粘性供应商 429 不换号(渠道纪律)—— 见 canFailoverByRule 注释。
  */
 export function canFailover(gerr: UpstreamError, provider?: string): boolean {
   // ⚠️ 账号级封禁(11140)**任何情况下都不换档**(2026-11-08 用户定案):
@@ -219,6 +242,11 @@ export function canFailoverMember(
  * 退避只变成用户白等 —— 链上 3 个成员就是 4.5 秒的纯等待,而且往往第 2 个
  * 成员立刻就能应答。所以这里只留一个**递增的短间隔**(200ms/400ms/…),
  * 足够让出事件循环、避免紧循环打上游,又不至于把 TTFT 拖长。
+ *
+ * 🔧 2026-12-15 起暴露成设置项 `retry.logical_switch_delay_s`(用户定案
+ * 「任何策略都必须在配置中体现」):本常量降级为**零配置缺省**,由网关装配层
+ * 读设置后经 {@link failoverDecision} 的 `logicalSwitchDelayS` 参数传入;
+ * 未注入/缺省时逐字等于本值。「间隔随尝试次数递增」是不变量,变的是基数。
  */
 export const LOGICAL_SWITCH_DELAY_S = 0.2;
 
@@ -278,8 +306,11 @@ export interface EngineCooldownOpts {
 }
 
 /** 引擎没裁决冷却时的现有口径:只有上游 `Retry-After` 才给绝对时刻。 */
-function retryAfterCooldownOpts(gerr: UpstreamError): EngineCooldownOpts {
-  const until = cooldownUntilOf(gerr);
+function retryAfterCooldownOpts(
+  gerr: UpstreamError,
+  maxHonoredRetryAfterS?: number,
+): EngineCooldownOpts {
+  const until = cooldownUntilOf(gerr, maxHonoredRetryAfterS);
   return until === undefined ? {} : { cooldownUntil: until, cooldownUntilSource: "upstream" };
 }
 
@@ -299,9 +330,10 @@ function retryAfterCooldownOpts(gerr: UpstreamError): EngineCooldownOpts {
 export function engineCooldownOptsOf(
   ed: RetryDecision,
   gerr: UpstreamError,
+  opts: { maxHonoredRetryAfterS?: number } = {},
 ): EngineCooldownOpts {
   if (ed.gatewaySelfError) return { cooldown: "none" };
-  if (ed.matchedRule === null) return retryAfterCooldownOpts(gerr);
+  if (ed.matchedRule === null) return retryAfterCooldownOpts(gerr, opts.maxHonoredRetryAfterS);
   if (ed.action.cooldownFromMessage === true) {
     // workbuddy 6004 那种:上游在文案里明说了「将在 <时刻> 重置」——
     // 这是上游给的**绝对**时刻,标 "upstream" 才有资格压过瞬时豁免。
@@ -312,7 +344,7 @@ export function engineCooldownOptsOf(
   if (ed.action.cooldown !== undefined) {
     return { cooldown: ed.action.cooldown };
   }
-  return retryAfterCooldownOpts(gerr);
+  return retryAfterCooldownOpts(gerr, opts.maxHonoredRetryAfterS);
 }
 
 /**
@@ -393,6 +425,12 @@ export function failoverDecision(input: {
    * 的预算闸注释(等得起就等;等不起就立刻交回,不做半截等待)。
    */
   remainingBudgetS?: number;
+  /**
+   * 逻辑模型换档的间隔基数(秒,设置项 `retry.logical_switch_delay_s`)。
+   * 缺省 = {@link LOGICAL_SWITCH_DELAY_S}(0.2)—— 纯函数不读库,设置由
+   * 调用方(gateway-upstream 装配层)读好递进来;零配置行为逐字不变。
+   */
+  logicalSwitchDelayS?: number;
 }): { allowed: boolean; delayS: number } {
   // 🔒 网关自造错误硬闸(§3.3-1):即使调用方没接引擎也要挡 —— 判据只看文案,
   // 不依赖任何配置。这些错误实践中在 commit 之前抛出、到不了这里,此闸是
@@ -461,12 +499,17 @@ export function failoverDecision(input: {
       delayS: input.policy.delayFor(input.attempt),
     };
   }
+  const switchDelayS = input.logicalSwitchDelayS;
+  const switchBase =
+    switchDelayS !== undefined && Number.isFinite(switchDelayS) && switchDelayS >= 0
+      ? switchDelayS
+      : LOGICAL_SWITCH_DELAY_S;
   return {
     allowed: canFailoverMember(input.gerr, {
       provider: input.provider,
       alternativeChannel: input.alternativeChannel,
     }),
-    delayS: LOGICAL_SWITCH_DELAY_S * Math.max(1, input.attempt),
+    delayS: switchBase * Math.max(1, input.attempt),
   };
 }
 

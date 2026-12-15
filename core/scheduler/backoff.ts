@@ -10,13 +10,29 @@ import type {
   SettingsRepo,
 } from "./types.js";
 
-/** 指数退避的底数。 */
+/**
+ * 指数退避的底数(= 全局序列的倍率)。
+ *
+ * 🔧 2026-12-15 起由设置项 `retry.factor` 提供(用户定案「任何策略都必须在配置中
+ * 体现」):本常量降级为**零配置缺省**,由 `RetryPolicy.of` 读取设置后使用 ——
+ * 缺省时逐字等于本值,行为不变。
+ */
 export const DEFAULT_FACTOR = 2.0;
 
-/** should_retry 忽略 reset_deadline 的最小提前量(秒)。 */
+/**
+ * should_retry 忽略 reset_deadline 的最小提前量(秒)。
+ *
+ * 🔧 2026-12-15 起由设置项 `retry.reset_deadline_min_lead_s` 提供(用户定案
+ * 「任何策略都必须在配置中体现」):本常量降级为**零配置缺省**,由
+ * `RetryPolicy.of` 读取设置后使用 —— 缺省时逐字等于本值,行为不变。
+ */
 export const RESET_DEADLINE_MIN_LEAD_S = 60.0;
 
-/** 播种用 7 个 retry 设置键(顺序即播种顺序)。 */
+/** 播种用 7 个 retry 设置键(顺序即播种顺序)。
+ *
+ * ⚠️ 429 三项**不在**这里 —— 它们由 `rateLimitBackoffParams()` 各自按需播种
+ * (零配置时读到的就是下面的常量缺省),不进这 7 键老清单,避免动到
+ * `core/config/types.test.ts` 锁死的「7 键」契约。 */
 export const RETRY_KEYS: readonly string[] = [
   "retry.base_backoff_s",
   "retry.max_backoff_s",
@@ -27,7 +43,13 @@ export const RETRY_KEYS: readonly string[] = [
   "retry.logical_cooldown",
 ];
 
-/** 缺省值(与上游 RETRY_DEFAULTS 逐字一致)。 */
+/**
+ * 缺省值(与上游 RETRY_DEFAULTS 逐字一致;== `core/config/types.ts` 的 7 键)。
+ *
+ * 429 三项的**缺省值**另见 `RATE_LIMIT_BACKOFF_*` 常量:它们是相对新键
+ * `retry.rate_limit_{floor,base,cap}_s`,不属这 7 键,`retrySetting()` 仍可通过
+ * 下面 `RETRY_DEFAULTS` 的扩展项读取(播种列表 RETRY_KEYS 不含它们)。
+ */
 export const RETRY_DEFAULTS: Record<string, number | string> = {
   "retry.base_backoff_s": 1.0,
   "retry.max_backoff_s": 15.0,
@@ -36,6 +58,17 @@ export const RETRY_DEFAULTS: Record<string, number | string> = {
   "retry.logical_max": 1,
   "retry.real_max": 10,
   "retry.logical_cooldown": 15,
+  // 429 专用等待参数(2026-12-15 用户定案「所有重试策略可见化」,默认值 == 旧常量)。
+  "retry.rate_limit_floor_s": 40,
+  "retry.rate_limit_base_s": 50,
+  "retry.rate_limit_cap_s": 600,
+  "retry.rate_limit_factor": 2,
+  // 全局序列倍率与 reset_deadline 提前量(2026-12-15 策略可配置化审计,同款做法:
+  // 进 RETRY_DEFAULTS供 retrySetting() 读,**不进 RETRY_KEYS** —— 后者被
+  // core/config/types.test.ts 锁死 7 键,加键会红;面板播种走 SETTING_FIELDS,
+  // 与 RETRY_KEYS 无关,不受影响)。
+  "retry.factor": 2,
+  "retry.reset_deadline_min_lead_s": 60,
 };
 
 /** 缺省可重试码(与 DEFAULT_CODES 逐字一致)。 */
@@ -100,6 +133,28 @@ export const RATE_LIMIT_BACKOFF_FACTOR = 2;
 export const RATE_LIMIT_BACKOFF_CAP_S = 600;
 
 /**
+ * 429 等待参数(2026-12-15 用户定案「所有重试策略可见化,避免黑盒」):
+ * 零配置时逐字等于上面的三个常量 —— 有设置则用设置值。
+ * 每一项都由 `retrySetting()` 走「缺失播种 / 坏值写回缺省」的同一条链。
+ */
+export interface RateLimitBackoffParams {
+  floorS: number;
+  baseS: number;
+  capS: number;
+  factor: number;
+}
+
+/** 读 429 四项设置 → 退避参数(零配置 == 原常量,行为逐字不变)。 */
+export function rateLimitBackoffParams(repo: SettingsRepo): RateLimitBackoffParams {
+  return {
+    floorS: retrySetting(repo, "retry.rate_limit_floor_s"),
+    baseS: retrySetting(repo, "retry.rate_limit_base_s"),
+    capS: retrySetting(repo, "retry.rate_limit_cap_s"),
+    factor: retrySetting(repo, "retry.rate_limit_factor"),
+  };
+}
+
+/**
  * RateLimit(429) 的专用退避秒数 —— 公式与 {@link backoffDelay} 相同
  * (含「抖动只向下」),但底数/上限是 429 专用,且**用地板兜底**:任何
  * jitter_ratio 配置都不许把延迟抖进白撞区(< p50)。
@@ -107,23 +162,32 @@ export const RATE_LIMIT_BACKOFF_CAP_S = 600;
  * 序列(jitter_ratio=0.2 缺省):40~50 → 80~100 → 160~200 → … → 600 封顶。
  * 与 5xx/timeout 的全局序列**不混用**:5xx 的恢复是秒级(上游自愈,1.5s
  * 起步合理),429 的恢复窗口是分钟级(限流/额度窗口),同一组参数必然顾此失彼。
+ *
+ * ⚠️ 零配置逐字等于三常量:传 `params` 覆盖时用自定义值(设置化入口见
+ * {@link rateLimitBackoffParams});不传时仍走常量,老调用方/单测的
+ * 「默认序列」断言逐字不变。
  */
 export function rateLimitBackoffDelay(
   attempt: number,
   jitterRatio: number,
   rng?: Rng,
+  params?: RateLimitBackoffParams,
 ): number {
+  const floorS = params?.floorS ?? RATE_LIMIT_BACKOFF_FLOOR_S;
+  const baseS = params?.baseS ?? RATE_LIMIT_BACKOFF_BASE_S;
+  const capS = params?.capS ?? RATE_LIMIT_BACKOFF_CAP_S;
+  const factor = params?.factor ?? RATE_LIMIT_BACKOFF_FACTOR;
   const raw = backoffDelay({
     attempt,
-    baseS: RATE_LIMIT_BACKOFF_BASE_S,
-    factor: RATE_LIMIT_BACKOFF_FACTOR,
-    capS: RATE_LIMIT_BACKOFF_CAP_S,
+    baseS,
+    factor,
+    capS,
     jitterRatio,
     ...(rng === undefined ? {} : { rng }),
   });
   // 地板兜底:抖动只许在 [floor, raw] 里取值,不许把 429 的等待抖回 1.5s
   // 时代的白撞区(用户把 jitter_ratio 调大也不行)。
-  return Math.max(RATE_LIMIT_BACKOFF_FLOOR_S, raw);
+  return Math.max(floorS, raw);
 }
 
 // ---------------------------------------------------------------------------
@@ -234,8 +298,22 @@ export class RetryPolicy {
   readonly capS: number;
   readonly jitterRatio: number;
   readonly codes: ReadonlySet<string>;
+  /** 429 等待参数(可见配置;缺省 == 三常量,零配置行为不变)。 */
+  readonly rateLimit: RateLimitBackoffParams;
+  /**
+   * `reset_deadline` 的最小提前量(秒,设置项 `retry.reset_deadline_min_lead_s`)。
+   *
+   * 语义:上游明说「到 T 之前别来」时,若 T 离现在还超过这个提前量,本次**不重试**
+   * (等不到就白撞)。缺省 = {@link RESET_DEADLINE_MIN_LEAD_S}(60s)——
+   * 零配置逐字不变。
+   */
+  readonly resetDeadlineMinLeadS: number;
 
-  constructor(data: RetryPolicyData) {
+  constructor(
+    data: RetryPolicyData,
+    rateLimit?: RateLimitBackoffParams,
+    resetDeadlineMinLeadS: number = RESET_DEADLINE_MIN_LEAD_S,
+  ) {
     this.maxAttempts = data.maxAttempts;
     this.cooldownFloorS = data.cooldownFloorS;
     this.baseS = data.baseS;
@@ -243,51 +321,72 @@ export class RetryPolicy {
     this.capS = data.capS;
     this.jitterRatio = data.jitterRatio;
     this.codes = data.codes;
+    this.rateLimit = rateLimit ?? {
+      floorS: RATE_LIMIT_BACKOFF_FLOOR_S,
+      baseS: RATE_LIMIT_BACKOFF_BASE_S,
+      capS: RATE_LIMIT_BACKOFF_CAP_S,
+      factor: RATE_LIMIT_BACKOFF_FACTOR,
+    };
+    this.resetDeadlineMinLeadS = resetDeadlineMinLeadS;
   }
 
   /** 从设置构建:abstract → retry.logical_max(1),否则 retry.real_max(10)。 */
   static of(repo: SettingsRepo, opts: { abstract: boolean }): RetryPolicy {
-    return new RetryPolicy({
-      maxAttempts: opts.abstract
-        ? retrySetting(repo, "retry.logical_max")
-        : retrySetting(repo, "retry.real_max"),
-      cooldownFloorS: retrySetting(repo, "retry.logical_cooldown") * 60.0,
-      baseS: retrySetting(repo, "retry.base_backoff_s"),
-      factor: DEFAULT_FACTOR,
-      capS: retrySetting(repo, "retry.max_backoff_s"),
-      jitterRatio: retrySetting(repo, "retry.jitter_ratio"),
-      codes: retryCodes(repo),
-    });
+    return new RetryPolicy(
+      {
+        maxAttempts: opts.abstract
+          ? retrySetting(repo, "retry.logical_max")
+          : retrySetting(repo, "retry.real_max"),
+        cooldownFloorS: retrySetting(repo, "retry.logical_cooldown") * 60.0,
+        baseS: retrySetting(repo, "retry.base_backoff_s"),
+        // 🔧 退避倍率现由设置项 `retry.factor` 提供(用户定案「任何策略都必须在
+        // 配置中体现」);缺省 == DEFAULT_FACTOR(2.0),零配置行为逐字不变。
+        factor: retrySetting(repo, "retry.factor"),
+        capS: retrySetting(repo, "retry.max_backoff_s"),
+        jitterRatio: retrySetting(repo, "retry.jitter_ratio"),
+        codes: retryCodes(repo),
+      },
+      rateLimitBackoffParams(repo),
+      // 🔧 reset_deadline 提前量同理(设置项 `retry.reset_deadline_min_lead_s`)。
+      retrySetting(repo, "retry.reset_deadline_min_lead_s"),
+    );
   }
 
   /**
    * 三分支判定:
-   * 1. reset_deadline > now + 60 → False(上游即将复位,不重试);
+   * 1. reset_deadline > now + 提前量(设置项 `retry.reset_deadline_min_lead_s`,
+   *    缺省 60s)→ False(上游即将复位,不重试);
    * 2. retryable 显式 false → False;retryable 真值 → True;
    * 3. 否则 kind(http 名/枚举)与 http_status/status_code 与 codes 求交。
    *
-   * 🔁 限流(429)**恒可重试**(2026-12-15,docs/cooldown-persistence-task.md §2.7):
-   * 429 的语义是「现在别来」(退避后重试),不是「这台坏了」(换/弃)。实测直连
-   * 429 弹回客户端后 DSH 立刻重发,2~10s 连打 6 次全白撞。这是**代码语义**,
-   * 不依赖 `retry.codes` 白名单 —— 那份白名单历史上被改掉过(用户库现值
-   * `timeout,connection,500,502,503,504`,恰好缺 429)。这里**不改库值、不播种**:
-   * `retry.codes` 仍照旧裁决其它错误族(5xx/timeout 等),429 只是不再把命运
-   * 交给一份可以被改坏的白名单 —— 不破坏 retryCodes「缺失才播种、绝不覆盖
-   * 用户值」的纪律。
+   * 🔁 限流(429)**由 `retry.codes` 白名单决定**(2026-12-15 用户定案):
+   * 「填了 429 才重试 429」——任何策略都必须可在配置中,恒真短路会让
+   * 用户把 429 从白名单删掉也不生效。默认 `DEFAULT_CODES` 含 429 ⇒
+   * **零配置下 429 仍可重试,行为逐字不变**;只有用户显式删掉 429 才关掉。
+   * 429 仍有**专用退避**(见 `rateLimitDelayFor`)——「重试」与「等多久」是两件事。
+   *
+   * ⚠️ 码表层之上还有一层**规则终审**:供应商规则命中且显式给了 `retry` 时,
+   * 以规则为准(见 `src/gateway-upstream-errors.ts` 的 `ruleRetry` 分支),
+   * 本方法不感知规则,只负责码表这一档。
    */
   shouldRetry(exc: RetryableErrorLike, now?: number): boolean {
     const t = now ?? Date.now() / 1000;
     if (
       typeof exc.reset_deadline === "number" &&
-      exc.reset_deadline > t + RESET_DEADLINE_MIN_LEAD_S
+      exc.reset_deadline > t + this.resetDeadlineMinLeadS
     ) {
       return false;
     }
     if (exc.retryable !== undefined && exc.retryable !== null && !exc.retryable) {
       return false;
     }
+    // 2026-12-15 用户定案:429 的可重试与否由码表决定 —— 「填了 429 才重试 429」。
+    // ⚠️ 网关错误只有 kind=rate_limit(UpstreamError.httpStatus 是 camel 口径,
+    // 本方法读 snake,见 isRateLimitFailure 注释),所以这里同时认 "429" 与
+    // "rate_limit" 两种写法:DEFAULT_CODES 含 "429" ⇒ 零配置仍重试;用户把
+    // 429 从码表删掉 ⇒ 不再重试。规则层终审另算(ruleRetry 分支),这里只管码表。
     if (isRateLimitFailure(exc)) {
-      return true;
+      return this.codes.has("429") || this.codes.has("rate_limit");
     }
     if (exc.retryable) {
       return true;
@@ -325,7 +424,7 @@ export class RetryPolicy {
    * (限流/额度窗口),同一组参数必然顾此失彼。
    */
   rateLimitDelayFor(attempt: number): number {
-    return rateLimitBackoffDelay(attempt, this.jitterRatio);
+    return rateLimitBackoffDelay(attempt, this.jitterRatio, undefined, this.rateLimit);
   }
 }
 

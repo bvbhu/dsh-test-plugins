@@ -1243,6 +1243,20 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
           db.setting.set(key, value);
         },
       }),
+    // 🔧 换档 / 429 重试的预算策略(2026-12-15 用户定案「任何策略都必须在配置中体现」):
+    // 换档硬顶 / 429 同端点重试上限 / 逻辑模型换档间隔 / 上游 Retry-After 封顶。
+    // 网关在请求开头读一次(请求内前后一致,与 retryPolicy 同款理由)。
+    //
+    // ⚠️ **缺省值必须与 `gateway-upstream.ts` 的 DEFAULT_FAILOVER_LIMITS 逐字一致**
+    // (10 / 2 / 0.2 / 86400)—— 那是改造前的四个硬编码常量;零配置时两者相等
+    // ⇒ 行为逐字不变(有对照单测锁死,见 test/policy-settings.test.ts)。
+    // ⚠️ `numSetting` 用 `Number(raw)` 解析 ⇒ float(0.2)不会被取整成 0。
+    failoverLimits: () => ({
+      maxFailoverAttempts: numSetting(db, "retry.max_failover_attempts", 10),
+      rateLimitMaxSameEndpointRetries: numSetting(db, "retry.rate_limit_max_retries", 2),
+      logicalSwitchDelayS: numSetting(db, "retry.logical_switch_delay_s", 0.2),
+      maxHonoredRetryAfterS: numSetting(db, "retry.max_honored_retry_after_s", 86400),
+    }),
     // ⚠️ **凭据类失败 → 后台换 key**(用户 m16528)。这里是**不阻塞**的:换 key
     //    要登录 + 建 key + 等 IAM 传播(实测 ~8s),原地等会把这次请求的 TTFT
     //    硬拖 8 秒起跳;换档去别的账号**立刻**能试。冷却照常落(按

@@ -17,28 +17,40 @@
  * | trae      | bad_request | 400    | `binding: expr_path=usage … missing required parameter`(2×) | 我们的报文 bug → 不重试不冷却 |
  * | qiniu     | upstream    | 503    | `并发已满…`(25×)                                     | 网关自造 → 绝不冷却端点    |
  *
- * ## 判定优先级(任务卡 §3.2 + §3.3)
+ * ## 判定顺序(2026-12-15 权威口径,两道筛选 + 一条裁决链)
  *
- * 0. **网关自造错误硬闸**(§3.3-1):命中即短路 —— 不重试、不冷却、不受任何
- *    用户规则影响。2026-12-15 复核过:这些错误本来就在 `commit` 之前抛出
- *    (`noteFailure` 只在 `router.finish()` 里跑,`core/router/router.ts:803`),
- *    结构上不会污染端点健康账本;本条是**防回归** —— 防止新引擎里一条宽泛规则
- *    (如 `message: "并发"`)把它们误判成端点故障。
- * 1. **provider 的 `rules`**(按数组序,首个 `match` 全中的生效)
- * 2. **provider 的 `retryableCodes`**(kind 级白名单;配置了就以它为准 ——
- *    命中即重试、不命中即不重试,不再回落到全局码表,否则「按供应商限制」形同虚设)
- * 3. **全局 `retry.codes`**(现有行为,逐字保留)
- * 4. **内置硬编码匹配器**(§3.3-2):作为**默认规则先跑**,用户规则只能覆盖其
- *    非锁定字段,不能删除规则本身。
+ * ### 第一道:选「哪条 provider 策略」(resolvePolicy)
+ * 得分 = provider(精确=2 / `"*"`=1)× 2 + 模型 glob(带且命中=1 / 否则=0):
+ * 5 = 精确+模型;4 = 精确;3 = `"*"`+模型;2 = `"*"`。**高分胜,同分取数组靠前,
+ * 模型未知时跳过带 model 的策略**(无从验证 glob)。⚠️ **只有一条策略生效**
+ * (不叠加)⇒ 一个 provider 想配两种情形,要写在同一条策略的 rules 里。
  *
- * ⚠️ §3.2 的 1/2/3 描述的是「两层规则都没命中时」的回落链;内置规则「先跑」
- * 是 §3.3-2 的安全约束(用户配错不能把 11140 封号处理、11128 渠道拦截弄丢),
- * 两者叠加后的实际顺序:内置规则(按表序)→ 用户规则(仅当内置没命中;若同场
- * 命中则按字段合并,锁定字段内置优先)→ provider 码表 → 全局码表。
+ * ### 第二道:策略内选规则(firstRuleMatch)
+ * **按数组序,首个命中的生效**。一条规则的多个 match 条件是**与**关系,
+ * 留空 = 不限;`match: {}`(四项全空)= **匹配一切的兜底规则** —— 供「provider
+ * 级默认冷却」表达,必须放最后(放前面会把窄规则吃掉)。
  *
- * ⚠️ 本引擎只裁决「错误码 / 消息」维度:`retryable` 显式否决与
- * `reset_deadline` 远期否决仍由 `RetryPolicy.shouldRetry`(`backoff.ts`)把关,
- * 接线时(§3.4)由调用方把两层合并,不要在这里复刻。
+ * ### 裁决链(decideRetry)
+ * ① 网关自造错误硬闸(isGatewaySelfError)→ 短路:不重试、不冷却、不受任何
+ *    用户规则影响(「并发已满」/「无可用上游」/「未知模型」不是端点故障);
+ * ② 内置规则(BUILTIN_RETRY_RULES,表序首个命中)**与 ③ 用户规则都跑**
+ *    —— 不是「内置没命中才跑用户」;
+ * ④ 合并处置(mergeActions):内置 → 用户 → **锁定字段回填内置**(11140 的
+ *    retry:false / banAccount:true,用户配错翻不掉);
+ * ⑤ 重试裁决:内置给了 retry 且(用户没给或该字段被锁)→ 内置;否则用户 →
+ *    provider 的 retryableCodes(白名单,不回落全局)→ 全局 retry.codes。
+ *    ⚠️ 429(kind=rate_limit)恒可重试(backoff.ts,不看码表);
+ * ⑥ 冷却裁决:规则匹配上 ⇒ 规则自己的处置(action.cooldown,含时间点形态,
+ *    2026-12-15 (A));没匹配 ⇒ 全局 `retry.logical_cooldown`(缺省 15 分钟)。
+ *    provider 级默认冷却用「兜底规则(match:{})」表达,`scheduler.
+ *    cooldown_overrides` 退出冷却兜底链(仅剩 `long` 档的日界来源,见 router)。
+ *
+ * 两条**压过一切**的关系(noteFailure 保证):上游明说的恢复时刻
+ * (untilSource:"upstream")、瞬时豁免(TRANSIENT_KINDS:timeout/connection)。
+ *
+ * ⚠️ 本引擎只裁决「错误码 / 消息」维度:`retryable` 显式否决与 `reset_deadline`
+ * 远期否决仍由 `RetryPolicy.shouldRetry`(backoff.ts)把关,接线时(§3.4)由
+ * 调用方把两层合并,不要在这里复刻。
  *
  * ## 默认值 = 当前行为
  *
@@ -47,6 +59,9 @@
  * 且不产生任何额外处置 —— 「升级即变脸」是不允许的。
  */
 import type { SettingsRepo } from "./types.js";
+// 时间点形态的合法性判定复用 cooldown-overrides 的同一套(2026-12-15 (A)):
+// 另写一份必漂移 —— 面板放行、引擎丢弃 = 静默死规则。
+import { parseCooldownOverride } from "./cooldown-target.js";
 
 // ---------------------------------------------------------------------------
 // 一、存储结构(任务卡 §3.1,setting 表键 `retry.provider_policies`)
@@ -60,18 +75,30 @@ export const SETTING_RETRY_PROVIDER_POLICIES = "retry.provider_policies";
  *
  * 512 足够表达真实错误文案(实测最长一条 `binding: expr_path=…` 不到 200 字符),
  * 再长基本只可能是复制粘贴事故或恶意构造,直接拒绝比拿它跑正则安全。
+ *
+ * 🔒 **不暴露成设置项**(2026-12-15 策略可配置化审计定案):这是**技术防护阈值**
+ * 不是策略 —— 调大只会放大 ReDoS 风险面,用户没有任何「想调大」的正当诉求
+ * (想换匹配写法直接改正则本身即可)。
  */
 export const MAX_MESSAGE_REGEX_LENGTH = 512;
 
 /**
- * 冷却处置(任务卡 §3.1 的 `action.cooldown`)。
+ * 冷却处置(任务卡 §3.1 的 `action.cooldown`;2026-12-15 (A) 扩时间点形态)。
  *
  * - `"none"`  = 不冷却
- * - `"short"` / `"long"` = 走冷却接线解析(provider 覆盖 / 全局 floor);`long`
- *   的具体秒数由冷却接线任务定,引擎只透传「长/短」语义
+ * - `"short"` / `"long"` = 走冷却接线解析(`long` = 下一个日界,日界来源见
+ *   `core/router/router.ts` 的 `longTierTarget`:兜底规则时间点 > 旧表
+ *   `scheduler.cooldown_overrides` > 缺省北京 0 点);
  * - `number`  = 明确秒数
+ * - **时间点字符串**(2026-12-15 (A)):`"HH:MM"` = 北京 / `"utc HH:MM"` /
+ *   `"beijing HH:MM"` = 冷到**下一个**该时刻 —— 与 `scheduler.cooldown_overrides`
+ *   同一套写法(`core/scheduler/cooldown-target.ts` 的 `parseCooldownOverride`)。
+ *   兜底规则(空 match)用它表达「该 provider 的默认冷却冷到日界」。
+ *
+ * ⚠️ 裸数字串(`"15"`)不认:action 的数字语义是**秒**,字符串数字分钟
+ * 会造成双语义,直接拒绝。
  */
-export type CooldownChoice = "none" | "short" | "long" | number;
+export type CooldownChoice = "none" | "short" | "long" | number | string;
 
 /** 命中规则后的处置(存储形状)。 */
 export interface RetryRuleAction {
@@ -177,6 +204,11 @@ export interface CompiledProviderRetryPolicy {
  * 记账环节 —— 加硬闸是为了防止新引擎里一条宽泛用户规则把它们误判成端点故障。
  * 不把「上游 200 但未返回任何内容」收进来:那条是**确实打过上游**的信号,
  * 该按端点失败处理("空响应重试"是内核 9 个 retryChoice 之一)。
+ *
+ * 🔒 **为什么不暴露成设置项**(2026-12-15 策略可配置化审计定案):这些文案是
+ * **本网关自己生成的**事实清单(与代码生成点一一对应),暴露 = 允许把「并发已满」
+ * /「无可用上游」这类**自造错误**当成端点故障来重试与冷却 —— 那会让网关
+ * 自己的拥塞去惩罚无辜端点。硬闸就是硬闸。
  */
 export const GATEWAY_SELF_ERROR_SIGNATURES: readonly string[] = [
   "并发已满",
@@ -507,10 +539,25 @@ function parseAction(raw: unknown, label: string): RetryRuleAction | null {
         return null;
       }
       action.cooldown = cooldown;
-    } else if (cooldown === "none" || cooldown === "short" || cooldown === "long") {
-      action.cooldown = cooldown;
+    } else if (typeof cooldown === "string") {
+      if (cooldown === "none" || cooldown === "short" || cooldown === "long") {
+        action.cooldown = cooldown;
+      } else {
+        // 2026-12-15 (A):时间点形态 —— "HH:MM"(北京)/"utc HH:MM"/"beijing HH:MM"。
+        // 裸数字串("15")不认:action 的数字语义是秒,字符串数字分钟会造成双语义。
+        // 归一成补零写法,让同一时刻的不同书写落库同形。
+        const parsed = parseCooldownOverride(cooldown);
+        if (parsed !== null && typeof parsed !== "number") {
+          action.cooldown = parsed.tz === "utc" ? `utc ${parsed.at}` : parsed.at;
+        } else {
+          warn(
+            `${label}.action.cooldown 必须是 none/short/long、非负秒数或时间点("HH:MM"/"utc HH:MM"),已跳过该规则`,
+          );
+          return null;
+        }
+      }
     } else {
-      warn(`${label}.action.cooldown 必须是 none/short/long 或秒数,已跳过该规则`);
+      warn(`${label}.action.cooldown 必须是 none/short/long、非负秒数或时间点("HH:MM"/"utc HH:MM"),已跳过该规则`);
       return null;
     }
   }
@@ -673,6 +720,22 @@ const REASONING_EFFORT_SOURCE = String.raw`(?:reasoning[_ ]?effort|unsupported.*
  *
  * 顺序依据现有判定链:封号(11140)最优先(`canFailover` 第一句就查它),
  * 其次渠道拦截,再次风控码,最后是「超窗/丢参」这两类文案例外。
+ *
+ * 🔒 **为什么不暴露成设置项**(2026-12-15 策略可配置化审计定案,用户已定):
+ * 这五条是**安全闸**,不是偏好:
+ * - `workbuddy-ban-11140`:账号级封禁,锁定 `retry:false` + `banAccount:true`
+ *   —— 暴露 = 用户能关掉「封号后不再换号继续打同一台设备」的保护
+ *   (那是设备指纹连坐的触发条件);
+ * - `workbuddy-channel-reject-11128`:锁定 `cooldown:none` —— 暴露 = 用户能让
+ *   「内容不合规」把账号打进 15 分钟冷宫;
+ * - `trae-risk-control-4015`:锁定 `refreshCredential:false` —— 暴露 = 风控码
+ *   也去刷新凭据,既无效又会把风控触发得更勤;
+ * - `context-overflow`:锁定 `retry:false` + `cooldown:none` —— 超窗重试必然
+ *   同样失败,冷却端点只是误伤;
+ * - `reasoning-effort`:`locked: []`(唯独不锁的一条)—— 用户若明确想改这条
+ *   处置,允许。
+ * ⇒ 面板**只读列出**本表的 id / provider / match 摘要 / action / locked 字段,
+ * 并标注「内置安全闸,不可修改」(由 settings-page 落地);引擎侧不提供编辑口。
  */
 export const BUILTIN_RETRY_RULES: readonly BuiltinRetryRule[] = [
   {

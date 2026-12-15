@@ -137,6 +137,16 @@ export interface UpstreamRuntime {
    */
   providerRetryPolicies?: () => readonly CompiledProviderRetryPolicy[];
   /**
+   * **换档 / 429 重试的预算策略**(2026-12-15 用户定案「任何策略都必须在配置中体现」):
+   * 换档硬顶 / 429 同端点重试上限 / 逻辑模型换档间隔 / Retry-After 封顶
+   * (见 {@link FailoverLimits})。
+   *
+   * 装配层注入(它才拿得到 settings 表):每次请求**开头读一次** —— 与
+   * retryPolicy 同款理由:同一条请求的前后两次换档若读到两份预算,行为就
+   * 无法解释。缺省 → {@link DEFAULT_FAILOVER_LIMITS}(零配置逐字等于旧常量)。
+   */
+  failoverLimits?: () => FailoverLimits;
+  /**
    * 某个真实模型**支持**的思考强度档位(2026-10-24 用户定案 m09328/m09937/m10437)。
    *
    * 返回值三态:
@@ -305,6 +315,67 @@ export function DEFAULT_RETRY_POLICY(abstract: boolean): RetryPolicy {
 }
 
 /**
+ * 单次请求里换档次数的**硬顶**(在 `RetryPolicy.maxAttempts` 之上再夹一层)。
+ *
+ * ⚠️ 为什么还要这一层:策略上限来自设置(`retry.real_max` 默认 10),而链长也
+ * 可能有十几名成员 —— 全试一遍会把一次请求拖成好几分钟(每次还要退避)。
+ * 10 = 「多试几次值得」,但**不是无限」;链长本身也会再夹一层。
+ *
+ * 🔧 2026-12-15 起该值由设置项 `retry.max_failover_attempts` 提供(用户定案
+ * 「任何策略都必须在配置中体现」):本常量降级为**零配置缺省**,由装配层
+ * 经 {@link FailoverLimits} 注入;未注入时逐字等于本值。
+ */
+const MAX_FAILOVER_ATTEMPTS = 10;
+
+/**
+ * 直连 429 的**同端点**退避重试上限(2026-12-15,docs/cooldown-persistence-task.md §2.7)。
+ *
+ * 换档预算(maxAttempts)按「链上没试过的端点数」封顶 —— 单凭据直连链长 1,
+ * 429 一次都轮不到重试就弹回 DSH,DSH 立刻再发 ⇒ 2~10s 连打 6 次全白撞。
+ * 而 429 是**限流不是故障**:端点没坏,等过恢复窗口(实测 p50 39.7s)后
+ * **同一台**再敲正是正确处置,所以给它一小笔独立预算。
+ *
+ * 2 次封顶的理由:每次等待都过 `failoverDecision` 的预算闸
+ * (remainingBudgetS),默认 60s 预算下最多容纳 1 次;这个上限只在
+ * `real.wait_budget_s=0`(不设总超时)时真正起作用 —— 没有它的话 429
+ * 会按 50s→100s→… 无限等下去。
+ *
+ * 🔧 2026-12-15 起该值由设置项 `retry.rate_limit_max_retries` 提供(用户定案
+ * 「任何策略都必须在配置中体现」):本常量降级为**零配置缺省**,由装配层
+ * 经 {@link FailoverLimits} 注入;未注入时逐字等于本值。
+ */
+const RATE_LIMIT_MAX_SAME_ENDPOINT_RETRIES = 2;
+
+/**
+ * **换档 / 429 重试的预算策略**(2026-12-15 用户定案「任何策略都必须在配置中体现」)。
+ *
+ * 这四个值原本是 gateway-upstream / gateway-upstream-errors 里的硬编码常量
+ * (10 / 2 / 0.2 / 86400)。它们直接改变「一次请求最多换几次档」「429 同端点
+ * 重试几次」「逻辑模型换档等多久」「上游 Retry-After 封顶多久」—— 都是用户
+ * 会想调的策略,而不是技术常量。
+ *
+ * 零配置缺省 = 旧常量(见 {@link DEFAULT_FAILOVER_LIMITS}),行为逐字不变。
+ */
+export interface FailoverLimits {
+  /** 直连换档次数硬顶(设置项 `retry.max_failover_attempts`,默认 10)。 */
+  maxFailoverAttempts: number;
+  /** 直连 429 的同端点退避重试上限(设置项 `retry.rate_limit_max_retries`,默认 2)。 */
+  rateLimitMaxSameEndpointRetries: number;
+  /** 逻辑模型换档的间隔基数(秒,设置项 `retry.logical_switch_delay_s`,默认 0.2)。 */
+  logicalSwitchDelayS: number;
+  /** 上游 `Retry-After` 的封顶秒数(设置项 `retry.max_honored_retry_after_s`,默认 86400)。 */
+  maxHonoredRetryAfterS: number;
+}
+
+/** 零配置缺省 —— 与改造前的四个常量逐字一致(「零配置不变」的对照基准)。 */
+export const DEFAULT_FAILOVER_LIMITS: FailoverLimits = {
+  maxFailoverAttempts: MAX_FAILOVER_ATTEMPTS,
+  rateLimitMaxSameEndpointRetries: RATE_LIMIT_MAX_SAME_ENDPOINT_RETRIES,
+  logicalSwitchDelayS: LOGICAL_SWITCH_DELAY_S,
+  maxHonoredRetryAfterS: MAX_HONORED_RETRY_AFTER_S,
+};
+
+/**
  * 缺省的连接超时(毫秒)—— 与设置项 `real.wait_budget_s` 的缺省值一致(60s)。
  */
 const STREAM_CONNECT_TIMEOUT_MS = 60_000;
@@ -387,29 +458,6 @@ function tapStreamBytes(
 }
 
 /**
- * 单次请求里换档次数的**硬顶**(在 `RetryPolicy.maxAttempts` 之上再夹一层)。
- *
- * ⚠️ 为什么还要这一层:策略上限来自设置(`retry.real_max` 默认 10),而链长也
- * 可能有十几名成员 —— 全试一遍会把一次请求拖成好几分钟(每次还要退避)。
- * 10 = 「多试几次值得」,但**不是无限」;链长本身也会再夹一层。
- */
-const MAX_FAILOVER_ATTEMPTS = 10;
-
-/**
- * 直连 429 的**同端点**退避重试上限(2026-12-15,docs/cooldown-persistence-task.md §2.7)。
- *
- * 换档预算(maxAttempts)按「链上没试过的端点数」封顶 —— 单凭据直连链长 1,
- * 429 一次都轮不到重试就弹回 DSH,DSH 立刻再发 ⇒ 2~10s 连打 6 次全白撞。
- * 而 429 是**限流不是故障**:端点没坏,等过恢复窗口(实测 p50 39.7s)后
- * **同一台**再敲正是正确处置,所以给它一小笔独立预算。
- *
- * 2 次封顶的理由:每次等待都过 `failoverDecision` 的预算闸
- * (remainingBudgetS),默认 60s 预算下最多容纳 1 次;这个上限只在
- * `real.wait_budget_s=0`(不设总超时)时真正起作用 —— 没有它的话 429
- * 会按 50s→100s→… 无限等下去。
- */
-const RATE_LIMIT_MAX_SAME_ENDPOINT_RETRIES = 2;
-
 /** 退避等待(毫秒)。用 `setTimeout` 而不是忙等 —— 事件循环要继续跑别的请求。 */
 function sleepMs(ms: number): Promise<void> {
   if (!(ms > 0)) return Promise.resolve();
@@ -513,6 +561,7 @@ import {
   upstreamHeaders,
 } from "./gateway-upstream-body.js";
 import {
+  LOGICAL_SWITCH_DELAY_S,
   MAX_HONORED_RETRY_AFTER_S,
   engineCooldownOptsOf,
   failoverDecision,
@@ -612,6 +661,52 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
    */
   const policyOf = (abstract: boolean): RetryPolicy =>
     runtime.retryPolicy?.(abstract) ?? DEFAULT_RETRY_POLICY(abstract);
+
+  /**
+   * 本次请求的换档 / 429 重试预算(设置项见 {@link FailoverLimits})。
+   *
+   * 每次请求读一次(同 policyOf 的请求内一致口径)。坏值逐项回落默认 ——
+   * 「配置写错不能把请求路径炸掉」与引擎其它设置项同一条纪律。
+   *
+   * ⚠️ **`maxFailoverAttempts = 0` 表示「不夹这一层上限」**(与设置页说明一致):
+   * 换档次数只由 `retry.real_max` 与链长决定。反之 ≥1 时取
+   * `min(策略上限, 该硬顶, 链长)`。
+   */
+  const failoverLimitsOf = (): FailoverLimits => {
+    const given = runtime.failoverLimits?.();
+    if (given === undefined || given === null) return DEFAULT_FAILOVER_LIMITS;
+    const pick = (value: unknown, fallback: number, min: number): number => {
+      const n = Number(value);
+      return Number.isFinite(n) && n >= min ? n : fallback;
+    };
+    return {
+      // 0 = 不限(不夹硬顶);负数 / 非数 → 回落缺省 10。
+      maxFailoverAttempts: Math.max(
+        0,
+        Math.trunc(pick(given.maxFailoverAttempts, DEFAULT_FAILOVER_LIMITS.maxFailoverAttempts, 0)),
+      ),
+      rateLimitMaxSameEndpointRetries: Math.max(
+        0,
+        Math.trunc(
+          pick(
+            given.rateLimitMaxSameEndpointRetries,
+            DEFAULT_FAILOVER_LIMITS.rateLimitMaxSameEndpointRetries,
+            0,
+          ),
+        ),
+      ),
+      logicalSwitchDelayS: pick(
+        given.logicalSwitchDelayS,
+        DEFAULT_FAILOVER_LIMITS.logicalSwitchDelayS,
+        0,
+      ),
+      maxHonoredRetryAfterS: pick(
+        given.maxHonoredRetryAfterS,
+        DEFAULT_FAILOVER_LIMITS.maxHonoredRetryAfterS,
+        0,
+      ),
+    };
+  };
 
   /**
    * 本次上游调用的连接超时(秒)—— 见 {@link UpstreamRuntime.requestTimeoutMs}。
@@ -886,6 +981,9 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
         // `retry.real_max`),不再是硬编码的 3 —— 直连真实模型换档 = 换账号,
         // 值得多试几次(默认 10)。
         const policy = policyOf(!directRequest);
+        // 🔧 换档 / 429 重试的预算策略:请求开头读一次(设置改了下次请求生效,
+        // 本请求内前后一致)。缺省 = 旧常量(零配置逐字不变)。
+        const limits = failoverLimitsOf();
         // ⚠️ **逻辑模型的下限是「走完候选链」**(`app.py:1952` 同款:
         // `max(policy.max_attempts, len(chain))`)。
         //
@@ -899,7 +997,17 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
         // 直连**不**抬到链长:换档 = 换账号,能换几个取决于该真实模型有几个
         // 凭据(`retry.real_max` 默认 10 已覆盖),链长夹一次更准。
         const maxAttempts = directRequest
-          ? Math.max(1, Math.min(policy.maxAttempts, MAX_FAILOVER_ATTEMPTS, routerChain.length))
+          ? Math.max(
+              1,
+              Math.min(
+                policy.maxAttempts,
+                // 换档硬顶:0 = 不夹这一层(设置项说明「0 = 不限」)。
+                limits.maxFailoverAttempts > 0
+                  ? limits.maxFailoverAttempts
+                  : Number.POSITIVE_INFINITY,
+                routerChain.length,
+              ),
+            )
           // ⚠️ 逻辑模型**不夹 MAX_FAILOVER_ATTEMPTS**(2026-12-11 用户定案
           // 「错误换挡时，不把错误传到 DSH」)：这里的每一次尝试都是**另一个成员**
           // (换上去的端点由 routerChain 决定，`alreadyTried` 保证不重复打同一台)，
@@ -1448,7 +1556,9 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               policies: retryPolicies,
               globalCodes: policy.codes,
             });
-            const engineCooldown = engineCooldownOptsOf(ed, gerr);
+            const engineCooldown = engineCooldownOptsOf(ed, gerr, {
+              maxHonoredRetryAfterS: limits.maxHonoredRetryAfterS,
+            });
             // ⚠️ **上游因为 `reasoning_effort` 拒了 → 丢掉这个参数重试**(用户 m09081)。
             // 网关**不解释**思考档位值:客户端要 `high`,我们原样透传;上游说这个模型
             // 不支持,那就绕开 —— 而不是把 400 交回客户端(那等于网关替上游做产品决策)。
@@ -1589,6 +1699,8 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             // 兜底;`requestTimeoutMs()=0`(不设总超时)时传 undefined(不设闸)。
             remainingBudgetS:
               requestTimeoutMs() > 0 ? remainingBudgetS(t0) : undefined,
+            // 🔧 逻辑模型换档间隔基数(设置项 retry.logical_switch_delay_s;默认 0.2s)。
+            logicalSwitchDelayS: limits.logicalSwitchDelayS,
           });
           // ⏱️ 总预算检查(2026-11-18 用户定案)：预算用完就**不再换档**，
           // 把上一次的真实错误交回去 —— 「返回上一次的报错信息，没有才返回超时」。
@@ -1616,7 +1728,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
           if (
             directRequest &&
             gerr.kind === UpstreamErrorKind.RateLimit &&
-            rateLimitRetries < RATE_LIMIT_MAX_SAME_ENDPOINT_RETRIES &&
+            rateLimitRetries < limits.rateLimitMaxSameEndpointRetries &&
             decision.allowed
           ) {
             rateLimitRetries += 1;
@@ -1626,7 +1738,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             // 正解,且会话亲和大概率还指着它(前缀缓存也在这台上)。
             tried.delete(item.endpoint.endpointId);
             console.warn(
-              `[as-one] rate-limit retry ${rateLimitRetries}/${RATE_LIMIT_MAX_SAME_ENDPOINT_RETRIES} ` +
+              `[as-one] rate-limit retry ${rateLimitRetries}/${limits.rateLimitMaxSameEndpointRetries} ` +
                 `model=${model} endpoint=${item.endpoint.endpointId}: ${gerr.detail} ` +
                 `(等待 ${decision.delayS.toFixed(2)}s 后原端点重试)`,
             );
@@ -1658,6 +1770,8 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
         const preemptedEndpoints = new Set<string>();
         // ⚠️ 次数上限取自 `RetryPolicy`(同 stream() 口径)。
         const policy = policyOf(!directRequest);
+        // 🔧 换档 / 429 重试预算(同 stream() 口径:请求开头读一次)。
+        const limits = failoverLimitsOf();
         // 🔌 每供应商策略表:请求开头读一次(理由同 stream() 的 retryPolicies)。
         const retryPolicies = runtime.providerRetryPolicies?.() ?? [];
         // 🔁 直连 429 的同端点退避重试计数(同 stream() 口径,见常量注释)。
@@ -1665,7 +1779,17 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
         // ⚠️ 逻辑模型下限 = 走完候选链(口径同 stream(),详见那里的说明):
         // 少了它,被直连抢占后就没有「切换模型」的预算了。
         const maxAttempts = directRequest
-          ? Math.max(1, Math.min(policy.maxAttempts, MAX_FAILOVER_ATTEMPTS, routerChain.length))
+          ? Math.max(
+              1,
+              Math.min(
+                policy.maxAttempts,
+                // 换档硬顶:0 = 不夹这一层(设置项说明「0 = 不限」)。
+                limits.maxFailoverAttempts > 0
+                  ? limits.maxFailoverAttempts
+                  : Number.POSITIVE_INFINITY,
+                routerChain.length,
+              ),
+            )
           // ⚠️ 逻辑模型**不夹 MAX_FAILOVER_ATTEMPTS**(2026-12-11 用户定案
           // 「错误换挡时，不把错误传到 DSH」)：这里的每一次尝试都是**另一个成员**
           // (换上去的端点由 routerChain 决定，`alreadyTried` 保证不重复打同一台)，
@@ -2060,7 +2184,9 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               policies: retryPolicies,
               globalCodes: policy.codes,
             });
-            const engineCooldown = engineCooldownOptsOf(ed, gerr);
+            const engineCooldown = engineCooldownOptsOf(ed, gerr, {
+              maxHonoredRetryAfterS: limits.maxHonoredRetryAfterS,
+            });
             // ⚠️ **上游因为 `reasoning_effort` 拒了 → 丢掉这个参数重试**(用户 m09081,
             // 同 stream() 口径)。判据只认「文案点名 reasoning」的错,不做宽判据;
             // 本轮尝试作废(`voidAttempt`),端点没做错任何事 —— 是参数不对。
@@ -2158,6 +2284,8 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               // ⏱️ 429 的退避等待受剩余总预算约束(§2.7,同 stream() 口径)。
               remainingBudgetS:
                 requestTimeoutMs() > 0 ? remainingBudgetS(t0) : undefined,
+              // 🔧 逻辑模型换档间隔基数(设置项 retry.logical_switch_delay_s;默认 0.2s)。
+              logicalSwitchDelayS: limits.logicalSwitchDelayS,
             });
           // ⏱️ 总预算检查(2026-11-18 用户定案)：预算用完就**不再换档**，
           // 把上一次的真实错误交回去 —— 「返回上一次的报错信息，没有才返回超时」。
@@ -2183,7 +2311,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             if (
               directRequest &&
               gerr.kind === UpstreamErrorKind.RateLimit &&
-              rateLimitRetries < RATE_LIMIT_MAX_SAME_ENDPOINT_RETRIES &&
+              rateLimitRetries < limits.rateLimitMaxSameEndpointRetries &&
               decision.allowed
             ) {
               rateLimitRetries += 1;
@@ -2191,7 +2319,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               // (等够窗口后重敲同一台才是正解,见 stream() 同款注释)。
               tried.delete(item.endpoint.endpointId);
               console.warn(
-                `[as-one] rate-limit retry ${rateLimitRetries}/${RATE_LIMIT_MAX_SAME_ENDPOINT_RETRIES} ` +
+                `[as-one] rate-limit retry ${rateLimitRetries}/${limits.rateLimitMaxSameEndpointRetries} ` +
                   `model=${model} endpoint=${item.endpoint.endpointId}: ${gerr.detail} ` +
                   `(等待 ${decision.delayS.toFixed(2)}s 后原端点重试)`,
               );
