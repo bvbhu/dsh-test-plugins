@@ -256,10 +256,22 @@ export function makeBuiltinPlugin(spec: BuiltinChannelSpec): {
             _provider: unknown,
             ctx: { auth?: Promise<Record<string, unknown>> | Record<string, unknown> },
           ): Promise<Record<string, unknown>> {
-            // 默认实现：从 real_model 读（桥/面板已有逻辑）。子类可覆盖。
-            const snapshot = (await ctx.auth) ?? {};
-            const extra = extraOf(snapshot);
-            return { models: [], extra };
+            // ⚠️ **无上游目录能力 = 空清单**(2026-12-15 用户报「SenseNova 刷新模型
+            // 列表出来 `extra`/`models` 两个假模型」):旧实现返回 `{ models: [], extra }`
+            // —— 宿主侧把对象的**键名**当模型 id（`Object.keys()`）⇒ 把 `models`、
+            // `extra` 两个协议字段名写进 `real_model`。
+            //
+            // 这里**不再回传 extra**:它是**凭据 raw**(token/region/…)，根本不是
+            // 模型目录,没有任何调用方需要它(全仓 grep 确认:只有本工厂自己构造,
+            // 宿主侧 `descriptorOf`/`pluginModelCapabilitiesOf` 都按 `models` 字段读,
+            // 不读 `extra`)。
+            //
+            // 保留 `{ models: [] }` **包装形态**(而不是裸 `[]`):codearts/workbuddy
+            // 等插件也用这个形状返回真目录,宿主已统一认它。空数组 ⇒ 宿主收窄出
+            // 0 个 id ⇒ `pluginModels` 返回 `ok:false`「空清单」⇒ 面板如实说
+            // 「该渠道无上游目录能力」,而不是编两个假模型。
+            void ctx; // 不读账号快照:模型目录与凭据无关(无能力就是无能力)
+            return { models: [] };
           },
         },
       };

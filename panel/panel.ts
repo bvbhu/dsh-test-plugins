@@ -982,6 +982,17 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
         // （`core/connectors/sensenova-usage.ts` 的 `display_window_of`），
         // 所以这里优先读 `chQuotaCache` —— 与 trae/workbuddy/minimax 同源。
         // 只有插件缓存没有时才回落原生的 `generalPoolSummary`（保留旧路径兜底）。
+        //
+        // ⚠️ 2026-12-15 再修（用户报「卡头显示 1,111,501」）：sensenova 的额度快照
+        // **有两个写入口**，写的是**同一个键** `sensenova/<username>`：
+        //   - 插件路径（`channels-sync.ts` 的 `pluginQuotaSnapshotOf`）；
+        //   - 原生路径（`sensenova.ts` 的 `snQuotaFetch`，展开页读账号时后台补拉）。
+        // 两条路径原先口径不同（原生写的是 `grant_total + 周窗口余量` = 两窗口
+        // **累加** = 1,111,501，插件写的是较小值）⇒ **谁后写谁说了算**，卡头显示
+        // 的数取决于刷新顺序而不是口径对错。
+        // 现在两条路径都用同一个 `display_window_of` 算「5h/7d 较小值 + 该窗口
+        // 自己的 reset_at」⇒ 无论谁后写，卡头显示的都是用户要的那个数。
+        // 下面两条分支（插件缓存 / 原生回落）现在口径一致，可以放心共存。
         const pluginCached = chd.chQuotaCache.get(`sensenova/${username}`);
         if (pluginCached !== undefined) {
           return {

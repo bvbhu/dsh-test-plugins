@@ -343,6 +343,49 @@ export function pluginModelCapabilitiesOf(
 }
 
 /**
+ * 解包插件 `provider.models()` 的返回值（2026-12-15 修「假模型」）。
+ *
+ * magpie 生态里实际存在两种对象形态：
+ * - **包装形态** `{ models: [...], extra?: {...} }` —— 自带插件工厂的默认实现
+ *   与 codearts/workbuddy 都这么回。判据：`value.models` 是**数组**。
+ * - **id 为键的对象** `{"glm-5.3": {…}}`（§0.4）—— magpie 官方契约。
+ *
+ * ⚠️ 为什么要解包而不是在取 id 时特判：下游有**三个**消费者都要「真正的
+ * 模型表」（取 id / 取能力 / 取逐模型方言），各自判一遍形状必然漂移 ——
+ * 在入口处解一次，下游全部拿解包后的形状。
+ *
+ * @returns 数组或 id 为键的对象（原样或解包后）；非法形态原样返回
+ *   （由 {@link modelIdsOfPluginModels} 收窄成空数组，如实报「空清单」）。
+ */
+export function unwrapPluginModels(value: unknown): unknown {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const inner = (value as Record<string, unknown>)["models"];
+    if (Array.isArray(inner)) return inner; // 包装形态 ⇒ 取内层数组
+  }
+  return value;
+}
+
+/**
+ * 插件 models（已解包）→ 模型 id 列表。
+ *
+ * 形态：数组（字符串或 `{id}` 对象）或 id 为键的对象。空串/非字符串一律剔除 ——
+ * 空清单由调用方按 `ok:false`「插件 models 返回空清单」如实上报，不编造模型。
+ */
+export function modelIdsOfPluginModels(unwrapped: unknown): string[] {
+  if (Array.isArray(unwrapped)) {
+    return unwrapped
+      .map((m) => (typeof m === "string" ? m : (m as { id?: unknown } | null)?.id))
+      .filter((id): id is string => typeof id === "string" && id.trim().length > 0);
+  }
+  if (unwrapped && typeof unwrapped === "object") {
+    return Object.keys(unwrapped as Record<string, unknown>).filter(
+      (k) => typeof k === "string" && k.trim().length > 0,
+    );
+  }
+  return [];
+}
+
+/**
  * 创建登录宿主。deps 由 panel-host 接线（hooksOf/bunHostOf 来自 createPluginHost，
  * vault/syncRegistry/secretPresence/listAccounts 来自 PanelContext）。
  */
@@ -914,23 +957,27 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
         if (!outcome.ok) return { ok: false, providerId, error: outcome.error };
         value = outcome.value;
       }
-      // magpie models 返回「以模型 id 为键的对象」（§0.4）；宽容数组形态。
-      const ids = Array.isArray(value)
-        ? value
-            .map((m) => (typeof m === "string" ? m : (m as { id?: unknown } | null)?.id))
-            .filter((id): id is string => typeof id === "string")
-        : value && typeof value === "object"
-          ? Object.keys(value as Record<string, unknown>)
-          : [];
+      // magpie models 的返回形态（2026-12-15 修「刷出 `extra`/`models` 假模型」）:
+      //   1. 数组 [{id,…}] / ["m1","m2"];
+      //   2. 以模型 id 为键的对象 {"glm-5.3": {…}}（§0.4）;
+      //   3. 包装形态 { models: [...], extra?: {...} }（自带插件工厂/codearts 用）。
+      // ⚠️ 旧实现只认 1/2:形态 3 落进 `Object.keys()` ⇒ 把 `models`/`extra` 两个
+      // **协议字段名**当成模型 id 写进 `real_model`（用户截图里的两个假模型）。
+      // 区分 2 与 3 的判据:**`value.models` 是数组 ⇒ 形态 3,取它**;
+      // 否则按形态 2 取 `Object.keys`。真模型的 id 不会恰好叫 `models` 且值是数组。
+      const unwrapped = unwrapPluginModels(value);
+      const ids = modelIdsOfPluginModels(unwrapped);
       if (ids.length === 0) return { ok: false, providerId, error: "插件 models 返回空清单" };
       // 能力字段（2026-12-13）：magpie 的条目是 AI SDK 形状，早先只取 id 把
       // `limit.context`/`limit.output`/`capabilities.input.image` 全丢了，于是
       // 插件渠道在库里窗口永远是 null、视觉永远是 0。这里按条目形状收窄出来，
       // 交给面板写库；**插件没声明就不写键**，让宿主走「补空不覆盖」。
-      const capabilities = pluginModelCapabilitiesOf(value, ids);
+      const capabilities = pluginModelCapabilitiesOf(unwrapped, ids);
       // 逐模型方言（2026-12-14）：与网关的 pluginFamilyForOf 同一来源 ——
       // 都从插件的 `models[m].provider.npm` 推。只在插件声明了才进表。
-      const families = descriptorOf(providerId, { models: value }).modelFamilies;
+      // ⚠️ 同样用**解包后**的形状(它读 `models[m]` 逐模型找 npm):直接给外层
+      // 会把 `models` 数组本身当模型表,方言永远读不到。
+      const families = descriptorOf(providerId, { models: unwrapped }).modelFamilies;
       return {
         ok: true,
         providerId,

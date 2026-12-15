@@ -430,3 +430,34 @@ export function display_window_of(
   if (r7 === null) return w5;
   return r5 <= r7 ? w5 : w7; // 相等取 5h，口径稳定
 }
+
+/**
+ * 通用池两个窗口 → **面板展示口径**（剩余较小值 + 该窗口自己的重置时刻）。
+ *
+ * ⚠️ 为什么要有这层（2026-12-15 用户报「SenseNova 卡头显示 1,111,501」）：
+ * sensenova 的额度快照有**两个写入口**，它们写的是同一个缓存键
+ * （`sensenova/<username>`）：
+ *
+ *   - 插件路径（`panel/channels-sync.ts` 的 `pluginQuotaSnapshotOf`）：写
+ *     「5h/7d 较小值」+ 该窗口的 `reset_at`；
+ *   - 原生路径（`panel/sensenova.ts` 的 `snQuotaFetch`）：写
+ *     `parse_pool_usage` 的 `remaining` = **grant_total + 周窗口余量**
+ *     （= 1,111,501 那个数 —— 两窗口累加）。
+ *
+ * 两边语义不同 ⇒ **后写的覆盖先写的** ⇒ 卡头显示的数取决于「谁最后写」，
+ * 而不是「哪个口径对」。用户要的是较小值（先见底的那个窗口才是真上限），
+ * 所以**两边必须算同一个数**。
+ *
+ * 本函数是那份「同一个数」的唯一算法：原生路径与插件路径都调它，
+ * 于是无论谁后写，卡头显示的都是较小值 + 它自己的重置时刻。
+ *
+ * 边界：
+ * - 只有一个窗口有数 → 用那一侧；
+ * - 两侧都没数 → null（未知，不虚报成 0）；
+ * - 相等 → 取 5h（更近的窗口先刷新；口径稳定，不随字段顺序漂移）。
+ */
+export function display_remaining_of(
+  input: SensenovaScheduleInput | null | undefined,
+): number | null {
+  return display_window_of(input)?.remaining ?? null;
+}

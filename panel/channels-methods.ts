@@ -667,10 +667,16 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
    * ⚠️ 已知语义差异：magpie 的 `auth.checkin` **没有 claim 参数**，插件自己决定
    * 领不领。所以 `confirm=false`（干跑）在这里**也只能调钩子** —— 面板文案据
    * `confirm` 注明「插件侧无干跑，本次已调用其签到钩子」，绝不谎称没调用。
+   *
+   * ⚠️ **`account` 必须传**(2026-12-15 用户报「MiniMax 1/2 已签」)：不传时
+   * 宿主侧 `accountSnapshotOf(providerId, undefined)` 取凭据表的 **rows[0]**
+   * （第一个号）⇒ 整条渠道只签了第一个账号。多账号渠道（minimax 两个号）于是
+   * 永远只领到一份奖励,面板显示「1/2 已签」。
    */
   const pluginCheckinClaimOf = async (
     pid: string,
     confirm: boolean,
+    account?: string,
   ): Promise<ApiResult | undefined> => {
     const binding = pluginBindingOf(pid);
     if (binding === undefined) return undefined;
@@ -678,7 +684,8 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
     if (auth === undefined) return undefined;
     let result;
     try {
-      result = await auth.pluginCheckin(binding.pluginProvider, true);
+      // ⚠️ 带上 account：宿主按它精确匹配凭据行（不传 = rows[0]，只签第一个号）。
+      result = await auth.pluginCheckin(binding.pluginProvider, true, account);
     } catch (err) {
       return { ok: false, provider: pid, message: err instanceof Error ? err.message : String(err) };
     }
@@ -716,6 +723,86 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
       message: confirm ? message : `干跑：插件侧无干跑语义，本次已调用其签到钩子；${message}`,
       ...(claimed ? { claimed: 1 } : {}),
       ...(already ? { already: 1 } : {}),
+      // ⚠️ credit 透出（2026-12-15 修「minimax 1/2 已签」）：逐账号领取时
+      // 需要把各账号的积分**加起来**（原生路径就是求和）。`ApiResult` 允许
+      // 任意键，这里带上原始积分数字。
+      ...(typeof result.credit === "number" && result.credit > 0 ? { credit: result.credit } : {}),
+    };
+  };
+
+  /**
+   * 插件渠道的**逐账号**签到领取（2026-12-15 用户报「MiniMax 1/2 已签」）。
+   *
+   * ⚠️ **为什么必须逐账号**：magpie 的 `auth.checkin` 一次只签**一个**凭据行，
+   * 而宿主侧不传 `account` 时取的是凭据表的 **rows[0]**（第一个号）⇒
+   * 「全部签到」只领到第一个账号的奖励，面板显示「1/2 已签」。
+   * 原生路径（`checkinClaim` 下方）本来就是**逐账号**跑的，插件路径也得对齐 ——
+   * 否则同一个按钮在插件化后语义静默劣化。
+   *
+   * 逐账号的结果**互不遮蔽**（与原生 `checkinClaimOne` 同一纪律）：一个账号
+   * 失败不影响其它账号领取；失败的账号仍要在消息里点名。
+   *
+   * @param usernames 本轮要签的账号（不给 = 全部账号）。
+   * @returns 聚合结果（`claimed`/`already` 计数 + 人话消息）。
+   */
+  const pluginCheckinClaimAllOf = async (
+    pid: string,
+    confirm: boolean,
+    usernames: string[],
+  ): Promise<ApiResult | undefined> => {
+    const binding = pluginBindingOf(pid);
+    if (binding === undefined) return undefined;
+    const auth = ctx.pluginAuth;
+    if (auth === undefined) return undefined;
+
+    let claimedN = 0;
+    let alreadyN = 0;
+    let creditSum = 0;
+    const failures: string[] = [];
+    const parts: string[] = [];
+
+    for (const username of usernames) {
+      const one = await pluginCheckinClaimOf(pid, confirm, username);
+      if (one === undefined) return undefined; // 不是插件渠道 → 交回原生
+      // ⚠️ 插件没有签到钩子 = **能力缺失，不是失败**（与概览卡同一口径）：
+      // 整条渠道跳过，不摆失败行。
+      if (one.unsupported === true) return one;
+      if (one.ok) {
+        const claimed = one.claimed === 1;
+        if (claimed) claimedN += 1;
+        else if (one.already === 1) alreadyN += 1;
+        const credit = Number(one["credit"] ?? 0);
+        if (Number.isFinite(credit) && credit > 0) creditSum += credit;
+      } else {
+        failures.push(`${username}:${one.message ?? "签到失败"}`);
+      }
+      const detail = one.message ?? (one.ok ? "签到完成" : "签到失败");
+      parts.push(`${username}:${detail}`);
+    }
+
+    // ok 口径与原生一致：**至少一个账号成功**就算 ok；全失败 → ok=false，
+    // 且失败原因必须完整输出（用户 2026-11 定案）。
+    const ok = claimedN + alreadyN > 0 && failures.length === 0;
+    const summaryParts: string[] = [];
+    if (claimedN > 0) summaryParts.push(`已领取 ${claimedN} 个账号`);
+    if (alreadyN > 0) summaryParts.push(`今日已签 ${alreadyN} 个`);
+    if (creditSum > 0) summaryParts.push(`积分合计 ${creditSum}`);
+    const message =
+      failures.length > 0
+        ? `签到失败:${failures.join("；")}`.slice(0, 300)
+        : summaryParts.length > 0
+          ? summaryParts.join(" · ")
+          : parts.length > 0
+            ? parts.join(" · ")
+            : "该渠道今日未领取";
+    return {
+      ok,
+      provider: pid,
+      count: usernames.length,
+      claimed: claimedN,
+      already: alreadyN,
+      ...(confirm ? {} : { dryRun: true }),
+      message: confirm ? message : `干跑：插件侧无干跑语义，本次已调用其签到钩子；${message}`,
     };
   };
 
@@ -1448,8 +1535,31 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
 
       // ── 插件分支（2026-12-14）：绑定命中就走插件 auth.checkin ──
       // 与 checkinStatus 同款：必须先于 `checkinSupported(protocol)`。
-      const pluginClaim = await pluginCheckinClaimOf(pid, confirm);
-      if (pluginClaim !== undefined) return pluginClaim;
+      //
+      //
+      // ⚠️ **逐账号**(2026-12-15 修「minimax 1/2 已签」):magpie 的
+      // `auth.checkin` 一次只签一个凭据行,不点名时宿主取 rows[0] ⇒
+      // 「全部签到」只领了第一个号的奖励。这里按原生路径同一口径**逐账号**跑:
+      // 给了 `_index` 就只签那一个,没给就签全部。
+      const pluginAccounts = await checkinAccountsOf(pid).catch(() => []);
+      const pluginTargets =
+        _index !== undefined
+          ? pluginAccounts.filter((a) => a.index === _index)
+          : pluginAccounts;
+      if (pluginTargets.length > 0) {
+        const pluginClaim = await pluginCheckinClaimAllOf(
+          pid,
+          confirm,
+          pluginTargets.map((a) => a.username),
+        );
+        if (pluginClaim !== undefined) return pluginClaim;
+      }
+      // ⚠️ 插件渠道**没有带令牌的账号**时:不算失败,按「无账号可签」如实说。
+      // （原生路径下方对 `accounts.length === 0` 也是这个口径。）
+      const pluginBinding = pluginBindingOf(pid);
+      if (pluginBinding !== undefined && pluginAccounts.length === 0) {
+        return fail("该渠道没有凭据,无法签到");
+      }
 
       if (!pdef || !checkinSupported(protocol)) {
         return fail(pid ? "该渠道不支持签到" : "渠道为空,不支持签到");
@@ -1913,6 +2023,18 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
                   token_expires_at_ms: a.tokenExpiresAtMs ?? null,
                   refresh_expires_at_ms: a.refreshExpiresAtMs ?? null,
                   source: a.source,
+                  // ⚠️ **身份字段必须带上**(2026-12-15 用户报「WorkBuddy 重复导入
+                  // 客户端的账号」):面板的账号判重(`core/plugin-protocol/login.ts`
+                  // 的 `accountKeyOf`)只按 `uid`/`accountId` 比对 ——
+                  // 桌面端这条如果不产出 uid,扫码登录同一个账号时判重必然失败,
+                  // 于是**同一个账号开了两个座位**(实测:桌面端导入的 `1118` 与
+                  // 扫码登录的 `workbuddy`,两条 access token 的 JWT `sub` 完全相同)。
+                  //
+                  // adopt 会整包透传 extra(adopt-fields.ts 的 SKIP_RAW_KEYS 只排
+                  // provider/token/region)⇒ 这里给什么就写进 raw_json 什么。
+                  uid: a.uid ?? null,
+                  uin: a.uin ?? null,
+                  ...(a.nickname ? { nickname: a.nickname } : {}),
                 },
               })),
               message: `发现 ${list.length} 个 WorkBuddy 本机登录态(桌面端 auth 文件,信封已解密)`,
@@ -2039,19 +2161,50 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
       overwrite = false,
     ): Promise<ApiResult> {
       const pid = String(provider ?? "");
-      const name = String(username ?? "").trim();
+      const requestedName = String(username ?? "").trim();
       const tok = String(token ?? "").trim();
-      if (!pid || !name || !tok) {
+      if (!pid || !requestedName || !tok) {
         return { ok: false, provider: pid, message: "adopt 需要 provider/username/token" };
       }
+      // ⚠️ **同账号复用已有座位**(2026-12-15 用户报「WorkBuddy 重复导入客户端的账号」):
+      // 桌面端导入与扫码登录是**同一个账号**时(实测:两条 access token 的 JWT `sub`
+      // 完全相同),按 username 合并会**开出第二个座位**(实测库里同时有
+      // `workbuddy/1118` 与 `workbuddy/workbuddy`)。
+      //
+      // 判据:库里已有行的 `uid`/`uin` 与本次发现的**身份**相同 ⇒ 同一个账号 ⇒
+      // **就地刷新那一行**(凭据 + raw),不再新增。
+      // ⚠️ 身份只认**明确的上游 id**(uid / uin / accountId);认不到就按原逻辑
+      // 走 username —— 「没有数据 ≠ 相同」(拿昵称当身份会误并两个同名不同号)。
+      const existingRows = await ctx.vault.list(pid).catch(() => []);
+      const identityOf = (raw: Record<string, unknown> | null | undefined): string[] => {
+        const out: string[] = [];
+        for (const key of ["uid", "uin", "accountId", "user_id"]) {
+          const v = raw?.[key];
+          if (typeof v === "string" && v.trim() !== "") out.push(`${key}:${v.trim()}`);
+        }
+        return out;
+      };
+      const incomingIdentity = identityOf(extra);
+      const sameIdentity = existingRows.find((c) => {
+        const theirs = identityOf(c.raw);
+        if (theirs.length === 0 || incomingIdentity.length === 0) return false;
+        return incomingIdentity.some((id) => theirs.includes(id));
+      });
+      // 复用时用**已有行的 username**(不新开座位);没匹配上就用调用方给的名字。
+      const name = sameIdentity !== undefined ? sameIdentity.username : requestedName;
       // ⚠️ 身份冲突门禁(2026-12-10 用户实测事故):adopt 按 username 合并,
       // 若库里同名行的 user_id 与本次发现身份不同,直接拒绝 —— 这正是当日
       // 「bvbhu 凭据被同名覆盖且 refresh 401 不可恢复」的另一条入口。
+      //
+      // ⚠️ **同账号复用时跳过这道门**(2026-12-15):上面刚按 uid/uin 认定了
+      // 「这次发现的就是那一行」—— 库里那行的 uid 与本次身份**相同**,门禁里
+      // 「oldUid !== extra.user_id」这条判据不适用(两者本就一致)。
+      // 门禁要拦的是「**同名但不同号**」,不是「同号同名」—— 后者正是复用。
       if (!overwrite && typeof extra?.user_id === "string" && extra.user_id !== "") {
-        const existing = await ctx.vault.list(pid).catch(() => []);
+        const existing = existingRows;
         const hit = existing.find((c) => c.username === name);
         const oldUid = hit ? strOf(hit.raw, "uid") ?? strOf(hit.raw, "user_id") : null;
-        if (oldUid !== null && oldUid !== extra.user_id) {
+        if (oldUid !== null && oldUid !== extra.user_id && sameIdentity === undefined) {
           return {
             ok: false,
             provider: pid,

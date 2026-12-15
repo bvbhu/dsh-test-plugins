@@ -145,16 +145,65 @@ describe("插件：sensenova", () => {
     await expect(loader(async () => ({ type: "api", key: "" }))).rejects.toThrow();
   });
 
-  it("provider.models 返回目录对象（默认实现读 real_model）", async () => {
+  it("provider.models 返回空包装（无目录能力，不编假模型）", async () => {
     const fetch = makeRecorder();
     const plugin = await loadPlugin();
     const hooks = (await plugin.server({} as never, { fetch })) as Record<string, unknown>;
     const providerHooks = hooks.provider as {
-      models: (_provider: unknown, ctx: { auth?: Promise<Record<string, unknown>> | Record<string, unknown> }) => Promise<{ models: unknown[]; extra: Record<string, unknown> }>;
+      models: (_provider: unknown, ctx: { auth?: Promise<Record<string, unknown>> | Record<string, unknown> }) => Promise<{ models: unknown[] }>;
     };
     const result = await providerHooks.models({}, { auth: Promise.resolve({ type: "api", key: TEST_API_KEY }) });
-    expect(result).toHaveProperty("models");
-    expect(result).toHaveProperty("extra");
+    // 2026-12-15 修「刷新模型列表出来 `extra`/`models` 两个假模型」:
+    // 默认实现不再回 `extra`(=凭据 raw),无目录能力 = 空清单。
+    expect(result).toEqual({ models: [] });
+  });
+
+  // ── 2026-12-15 用户报「卡头显示 1,111,501（5h 可用其实只有 31,501）」────────
+  // 事故链：sensenova 的额度快照有两个写入口（插件路径 / 原生 snQuotaFetch），
+  // 写的是**同一个缓存键** `sensenova/<username>`。两边口径必须**逐字一致**
+  // （都用 display_window_of：5h/7d 取较小值 + 该窗口自己的 reset_at），
+  // 否则「谁后写谁说了算」，卡头的数取决于刷新顺序而不是口径对错。
+  // 这条测试钉住**插件路径**的输出；原生路径写的是同一个纯函数的结果。
+  // ──────────────────────────────────────────────────────────────────────────
+  it("usageOf：5h/7d 取较小值 + 该窗口自己的 resetsAt（与原生写入口径一致）", async () => {
+    const fetch = makeRecorder();
+    const plugin = await loadPlugin();
+    const hooks = (await plugin.server({} as never, { fetch })) as Record<string, unknown>;
+    const authHooks = hooks.auth as {
+      usage: (getAuth: () => Promise<Record<string, unknown>>) => Promise<Record<string, unknown>>;
+    };
+    // 用户截图的真实数字：5h 剩 31,501（重置 1797335140 ≈ 19:45），
+    // 7d 剩 1,111,501（重置 1797907540 ≈ 12-22）。
+    const W5 = { limit: "120000", used: "88499", remaining: "31501", reset_at: "1797335140" };
+    const W7 = { limit: "1200000", used: "88499", remaining: "1111501", reset_at: "1797907540" };
+    fetch.setRespond(() =>
+      new Response(
+        JSON.stringify({
+          plan: { name: "Free Plan" },
+          pools: [{
+            name: "通用积分池",
+            pool_type: "default",
+            grant_balance: "0",
+            window_5h: W5,
+            window_7d: W7,
+          }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    const res = (await authHooks.usage(async () => ({
+      type: "api", key: TEST_API_KEY, username: "buhhuv",
+      console_jwt: `x.${Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600 })).toString("base64url")}.y`,
+    }))) as { windows: Array<{ amount?: number; limit?: number; resetsAt?: number }> };
+
+    expect(res.windows).toHaveLength(1);
+    const w = res.windows[0]!;
+    // ⚠️ 主数字 = **较小值**（先见底的窗口才是真上限），绝不能是
+    // grant+w7 的累加值 1,111,501 —— 那正是用户截图里的错误数字。
+    expect(w.amount).toBe(31501);
+    expect(w.limit).toBe(120000);
+    // 到期 = **被选中窗口（5h）自己的**重置点，不是 7d 的 12-22。
+    expect(w.resetsAt).toBe(1797335140);
   });
 
   it("fetch 头里 content-type 不重复（防大小写并存合并）", async () => {

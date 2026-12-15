@@ -285,6 +285,78 @@ describe("discoverWorkbuddyDesktopAccounts", () => {
     expect(acc.username).toBe("ZZZ昵称");
   });
 
+  // ── 2026-12-15 用户报「WorkBuddy 重复导入客户端的账号」────────────────────
+  // 桌面端发现阶段原先**不产出 uid/uin** ⇒ adopt 后 raw_json 里没有 uid
+  // ⇒ 面板判重（accountKeyOf 按 raw.uid 比对）失败 ⇒ 扫码登录同一个账号
+  // 开了第二个座位（实测：`workbuddy/1118` 与 `workbuddy/workbuddy` 两条
+  // access token 的 JWT sub 完全相同）。
+  // ─────────────────────────────────────────────────────────────────────────
+
+  it("account 对象里的 uid/uin 被产出（判重的关键身份字段）", () => {
+    // 真实桌面端 auth 文件里 accessToken 与 account.nickname **都是信封**
+    //（hasEncryptedFields 据此拉起 App 取密钥;只加密一边会导致密钥不被取）。
+    const jwt = makeJwt({ sub: "d6daadce-0265-4963-8959-f89589c45b85", exp: 1798581562 });
+    const file = withAuthFile({
+      auth: {
+        accessToken: makeEnvelope(jwt),
+        refreshToken: makeEnvelope("refresh-plain"),
+        domain: "www.workbuddy.cn",
+        expiresAt: 1798581561439,
+        refreshExpiresAt: 1798754360439,
+      },
+      // 真实桌面端 auth 文件的形状：身份字段在 `account` 对象里
+      //（顶层 nickname 常为空,`account.nickname` 是加密信封）。
+      account: {
+        uid: "d6daadce-0265-4963-8959-f89589c45b85",
+        uin: "330134472138",
+        nickname: makeEnvelope("167****1118"),
+      },
+    });
+    const [acc] = discoverWorkbuddyDesktopAccounts({
+      authFile: file,
+      exists: () => true,
+      runApp: () => ({ status: 0, stdout: JSON.stringify({ version: 1, atRestSecretKey: SECRET }), stderr: "" }),
+    });
+    // uid 优先取 account.uid（与扫码登录 result.uid 同源 ⇒ 判重可命中）。
+    expect(acc.uid).toBe("d6daadce-0265-4963-8959-f89589c45b85");
+    expect(acc.uin).toBe("330134472138");
+    // account.nickname（解密）作为展示昵称产出。
+    expect(acc.nickname).toBe("167****1118");
+  });
+
+  it("account.uid 缺失时回落 JWT sub（uid 兜底链）", () => {
+    const jwt = makeJwt({ sub: "uid-from-jwt", exp: 1798581562 });
+    const file = withAuthFile({
+      auth: { accessToken: jwt, domain: "www.workbuddy.cn" },
+      // 老版本 auth 文件：account 对象存在但没有 uid 字段。
+      account: { uin: "330134472138" },
+    });
+    const [acc] = discoverWorkbuddyDesktopAccounts({
+      authFile: file,
+      exists: () => true,
+      runApp: () => ({ status: 0, stdout: JSON.stringify({ version: 1, atRestSecretKey: SECRET }), stderr: "" }),
+    });
+    expect(acc.uid).toBe("uid-from-jwt");
+    expect(acc.uin).toBe("330134472138");
+    expect(acc.nickname).toBeNull();
+  });
+
+  it("account 对象缺失时 uid/uin/nickname 全为 null（不猜）", () => {
+    const jwt = makeJwt({ sub: "d6daadce-uid", exp: 1798581562 });
+    const file = withAuthFile({
+      auth: { accessToken: jwt, domain: "www.workbuddy.cn" },
+    });
+    const [acc] = discoverWorkbuddyDesktopAccounts({
+      authFile: file,
+      exists: () => true,
+      runApp: () => ({ status: 1, stdout: "", stderr: "unused" }),
+    });
+    // JWT sub 仍在兜底链上（uid 有值）—— 但 uin/nickname 没有就是 null。
+    expect(acc.uid).toBe("d6daadce-uid");
+    expect(acc.uin).toBeNull();
+    expect(acc.nickname).toBeNull();
+  });
+
   it("没有 auth 文件时抛 no-auth-file(消息里给出环境变量指引)", () => {
     expect(() =>
       discoverWorkbuddyDesktopAccounts({ env: {}, platformName: "win32", exists: () => false }),

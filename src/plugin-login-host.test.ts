@@ -19,7 +19,9 @@ import { MemoryCredentialBackend, CredentialVault } from "@as-one/core/src/confi
 import type { PluginBridgeHooks } from "@as-one/core/src/connectors/plugin-bridge.js";
 import {
   createPluginLoginHost,
+  modelIdsOfPluginModels,
   pluginModelCapabilitiesOf,
+  unwrapPluginModels,
   type PluginLoginHost,
   type PluginLoginTimeouts,
 } from "./plugin-login-host.js";
@@ -382,6 +384,63 @@ describe("createPluginLoginHost（假插件钩子，零网络）", () => {
       ["m"],
     );
     expect(caps).toEqual({ m: { context: 1000 } });
+  });
+
+  // ── 2026-12-15 修「刷新模型列表出来 extra/models 两个假模型」─────────────
+  // 事故链：自带插件工厂的默认 provider.models 回 `{models:[], extra}`
+  // → 这里旧实现只认「数组/对象」两种形态 → 对象落进 Object.keys
+  // → `["models","extra"]` 两个**协议字段名**被当成模型 id 写进 real_model。
+  // ─────────────────────────────────────────────────────────────────────────
+
+  it("pluginModels：包装形态 {models:[{id}]} ⇒ 取内层数组，不把键名当模型", async () => {
+    // codearts / 自带插件工厂的真实形状（`provider.models` 回带 models 字段的对象）。
+    const f = makeFixture("demo", {
+      hooks: {
+        auth: { loader: async () => ({ baseURL: "http://127.0.0.1:9/v1" }) },
+        provider: {
+          id: "demo",
+          models: async () => ({ models: [{ id: "glm-5.3", name: "GLM" }, { id: "kimi-k3" }], extra: { x: 1 } }),
+        },
+      } as unknown as PluginBridgeHooks,
+    });
+    const res = await f.host.pluginModels("demo");
+    expect(res.ok).toBe(true);
+    // ⚠️ 绝不能是 ["models","extra"] —— 那正是用户截图里的两个假模型。
+    expect(res.models).toEqual(["glm-5.3", "kimi-k3"]);
+  });
+
+  it("pluginModels：空清单（插件无目录能力）⇒ ok:false，绝不当成两个假模型", async () => {
+    // 自带插件工厂默认实现的新形状（builtin-factory 已同步改）：
+    // 「没有上游目录能力」= 空数组，不是装着凭据元数据的对象。
+    const f = makeFixture("demo", {
+      hooks: {
+        auth: { loader: async () => ({ baseURL: "http://127.0.0.1:9/v1" }) },
+        provider: {
+          id: "demo",
+          models: async () => ({ models: [] }),
+        },
+      } as unknown as PluginBridgeHooks,
+    });
+    const res = await f.host.pluginModels("demo");
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain("空清单");
+    // 旧实现的病灶：`{models:[],extra}` 被收窄成 ["models","extra"]。
+    expect(res.models).toBeUndefined();
+  });
+
+  it("unwrapPluginModels / modelIdsOfPluginModels：三种形态的收窄口径", () => {
+    // 形态 3（包装）：models 是数组 ⇒ 取内层 —— 即使还带着 extra。
+    expect(unwrapPluginModels({ models: [{ id: "a" }], extra: {} })).toEqual([{ id: "a" }]);
+    // 形态 2（id 为键）：models 不是数组 ⇒ 原样保留（键才是模型 id）。
+    const idKeyed = { "glm-5.3": { name: "GLM" }, "models": { name: "真有一个叫 models 的模型" } };
+    expect(unwrapPluginModels(idKeyed)).toBe(idKeyed);
+    // 形态 1（数组）与非法形态：原样返回，交给 modelIdsOfPluginModels 收窄。
+    expect(unwrapPluginModels(["a"])).toEqual(["a"]);
+    expect(unwrapPluginModels(null)).toBeNull();
+    // id 收窄：数组认字符串与 {id}；对象认键；空串剔除。
+    expect(modelIdsOfPluginModels(["m1", { id: "m2" }, 123, ""])).toEqual(["m1", "m2"]);
+    expect(modelIdsOfPluginModels({ "glm-5.3": {}, "": {} })).toEqual(["glm-5.3"]);
+    expect(modelIdsOfPluginModels("junk")).toEqual([]);
   });
 
   it("未配置的 provider / 越界 methodIndex / 缺项输入 → 如实报错", async () => {

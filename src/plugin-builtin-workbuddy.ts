@@ -344,9 +344,12 @@ const plugin: BuiltinPlugin = {
           _provider: unknown,
           ctx: { auth?: Promise<Record<string, unknown>> | Record<string, unknown> },
         ): Promise<Record<string, unknown>> {
-          const snapshot = (await ctx.auth) ?? {};
-          const extra = (snapshot["raw"] && typeof snapshot["raw"] === "object" ? snapshot["raw"] : snapshot) as Record<string, unknown>;
-          return { models: [], extra };
+          // ⚠️ 与自带插件工厂的默认实现同口径(2026-12-15 修「假模型」):
+          // 「没有上游目录能力」= 空清单。旧实现回传 `{ models: [], extra }`,
+          // `extra` 是凭据 raw(不是模型目录),宿主侧把对象键名当模型 id ⇒
+          // 刷出 `extra`/`models` 两个假模型。这里只回空包装,不回凭据元数据。
+          void ctx;
+          return { models: [] };
         },
       },
     };

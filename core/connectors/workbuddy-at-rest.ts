@@ -66,6 +66,33 @@ export class WorkbuddyAtRestError extends Error {
 export interface WorkbuddyDesktopAccount {
   /** 账号标识:优先解密出的昵称,回退 JWT sub(`d6daadce-…`)。 */
   username: string;
+  /**
+   * 上游账号 id(auth 文件 `account.uid`;解不出时回退 JWT `sub`)。
+   *
+   * ⚠️ **必须有它**(2026-12-15 用户报「WorkBuddy 重复导入客户端的账号」):
+   * 面板的账号判重(`core/plugin-protocol/login.ts` 的 `accountKeyOf`)只按
+   * `uid` / `accountId` 比对 —— 桌面端这条如果不产出 uid,扫码登录同一个账号时
+   * 判重必然失败,于是**同一个账号开了两个座位**(实测:桌面端导入的 `1118` 与
+   * 扫码登录的 `workbuddy`,两条 access token 的 JWT `sub` 完全相同)。
+   *
+   * `null` = 上游没给(真读不到);**不等于**「这个账号没有身份」。
+   */
+  uid: string | null;
+  /**
+   * 上游 uin(auth 文件 `account.uin`,如 `330134472138`)。
+   *
+   * 与 {@link uid} 是同一账号的另一个标识维度;作为**兜底判重键**用 ——
+   * 有的客户端版本只给 uin 不给 uid(或反之)。
+   */
+  uin: string | null;
+  /**
+   * 昵称(auth 文件 `account.nickname` 解密后的值;顶层 `nickname` 是旧字段)。
+   *
+   * 用途:**展示**。桌面端 auth 文件里 `account.nickname` 有值而顶层
+   * `nickname` 可能为空 —— 空昵称会让采纳后的账号行显示成一段无意义的 id。
+   * `null` = 上游没给昵称(不是「昵称为空串」)。
+   */
+  nickname: string | null;
   /** 访问令牌(调用方展示必须脱敏)。 */
   token: string;
   /** 刷新令牌(自动续期用,写 vault 的 refresh_secret)。 */
@@ -274,6 +301,16 @@ export function parseWorkbuddyAuthFile(text: string): WorkbuddyAuthFile {
   // 数组也是 object,必须显式排除(否则 `[]` 会被当成合法空账号)。
   if (!auth || typeof auth !== "object" || Array.isArray(auth)) {
     throw new WorkbuddyAtRestError("auth-unreadable", "WorkBuddy 登录态文件结构不认识(不是对象)");
+  }
+  // ⚠️ **身份字段在外层 root 上**(2026-12-15 用户报「重复导入客户端的账号」):
+  // 真实桌面端 auth 文件的形状是 `{auth:{…}, account:{uid,uin,nickname,…}}`
+  // —— `account` 与 `auth` **平级**,不在 auth 里。这里取 `root.auth` 会把
+  // account 整个丢掉 ⇒ 发现阶段产出不了 uid ⇒ 面板判重失败 ⇒ 同一个账号
+  // 开了第二个座位。auth 自己没带这些字段时,把 root 上的透传进去。
+  for (const key of ["account", "accounts", "allAccounts"] as const) {
+    if (auth[key] === undefined && root[key] !== undefined) {
+      auth[key] = root[key];
+    }
   }
   return auth;
 }
@@ -537,6 +574,30 @@ export function discoverWorkbuddyDesktopAccounts(options: WorkbuddyDiscoverOptio
           ? claims.name
           : null);
   const username = (nickname ?? claimNick ?? claimSub ?? "").trim() || `workbuddy-${domain ?? "account"}`;
+  // ⚠️ **身份字段必须从 `account` 对象里取**(2026-12-15 用户报「WorkBuddy 重复
+  // 导入客户端的账号」):桌面端 auth 文件的顶层 `nickname`/`accountName` 常常是空
+  // 的(实测顶层 nickname 是加密信封、account 对象里才有真正的 `uid`/`uin`/昵称),
+  // 只看顶层 ⇒ 产出不了 uid ⇒ 面板判重失败 ⇒ 同一个账号开了两个座位。
+  //
+// 读取顺序:auth 文件 `account.uid` → JWT `sub`;uin 只认 `account.uin`。
+  // 昵称:auth 文件 `account.nickname`(加密) → 顶层 `nickname`/`accountName`
+  // → JWT 的 nickname 族字段。
+  const accountObj = (
+    auth.account && typeof auth.account === "object" && !Array.isArray(auth.account)
+      ? (auth.account as Record<string, unknown>)
+      : {}
+  );
+  const accountUid = typeof accountObj["uid"] === "string" ? accountObj["uid"].trim() : "";
+  const accountUin = typeof accountObj["uin"] === "string" ? accountObj["uin"].trim() : "";
+  const accountNickname = openCredentialField(accountObj["nickname"], keyBuffer);
+  const uid = (accountUid !== "" ? accountUid : (claimSub ?? "").trim()) || null;
+  const uin = accountUin !== "" ? accountUin : null;
+  const displayNickname =
+    (accountNickname ?? "").trim() !== ""
+      ? (accountNickname as string).trim()
+      : (nickname ?? claimNick ?? "").trim() !== ""
+        ? ((nickname ?? claimNick) as string).trim()
+        : null;
   const tokenExpiresAtMs =
     toEpochMsOrNull(auth.expiresAt) ??
     (claims && typeof claims.exp === "number" ? claims.exp * 1000 : null);
@@ -545,6 +606,9 @@ export function discoverWorkbuddyDesktopAccounts(options: WorkbuddyDiscoverOptio
   return [
     {
       username,
+      uid,
+      uin,
+      nickname: displayNickname,
       token: accessToken,
       refreshToken,
       region,

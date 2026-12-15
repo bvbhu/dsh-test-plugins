@@ -109,7 +109,7 @@ describe("自带 workbuddy 插件", () => {
     expect(out.stream_options).toEqual({ include_usage: true });
   });
 
-  it("provider.models 返回 {models:[], extra}（面板走 real_model）", async () => {
+  it("provider.models 返回空包装 {models: []}（无目录能力，不回凭据 extra）", async () => {
     const p = loadPlugin();
     const hooks = p.server({}, {}) as Record<string, unknown>;
     const provider = hooks["provider"] as Record<string, unknown>;
@@ -117,7 +117,9 @@ describe("自带 workbuddy 插件", () => {
       {},
       { auth: Promise.resolve({ key: "x", raw: {} }) },
     );
-    expect(models).toEqual({ models: [], extra: {} });
+    // 2026-12-15:旧实现回 `extra`(=凭据 raw),宿主把对象键名当模型 id ⇒
+    // 刷出 `models`/`extra` 两个假模型。无能力就只回空清单。
+    expect(models).toEqual({ models: [] });
   });
 
   it("auth.methods 提供 oauth+auto 扫码登录（keyless），不改桌面端认证文件", async () => {

@@ -24,6 +24,7 @@ import {
   sensenova_username,
   parse_pool_usage,
   schedule_expiry_of,
+  display_window_of,
   jwt_expiry_epoch_s,
   type SensenovaPoolUsageParsed,
 } from "@as-one/core/src/connectors/sensenova.js";
@@ -694,13 +695,45 @@ const snQuotaFetch = async (username: string): Promise<SensenovaQuota | null> =>
       // 按「未知排已知后」处理。通用池不存在时两个字段都给 null:平局裁决
       // 退回通用 remaining 口径,而不是拿专属池(dedicated)的数字冒充。
       const generalPool = quota.pools.find((p) => p.pool_type === "default") ?? null;
+      // ⚠️ **面板展示口径**（用户 2026-12-15 报「SenseNova 卡头显示 1,111,501」）：
+      // `quota.remaining` = `parse_pool_usage` 的 `grant_total + 周窗口余量`
+      // —— **两窗口累加**（实测 grant=0、w7=1,111,501 ⇒ 1,111,501）。
+      // 用户要的是「5h/7d 里**剩余较小**的那个」（先见底的窗口才是真上限），
+      // 所以这里改用 `display_window_of` 算出的窗口，与**插件路径**
+      // （`panel/channels-sync.ts` 的 `pluginQuotaSnapshotOf` → `usageOf` →
+      // 同一个 `display_window_of`）**算同一个数**。
+      //
+      // 为什么必须两边一致：两条路径写的是**同一个缓存键**
+      // `sensenova/<username>`，而卡头只读这一个键 ⇒ 谁后写谁说了算。
+      // 口径不一致时，卡头显示的数取决于「刷新顺序」，而不是「哪个口径对」。
+      //
+      // `expires_at` 同理改用**被选中窗口自己的** `reset_at`（用户 2026-12-14
+      // 定案：显示「较小值 + **该值对应的**到期时间」）。
+      const displayWindow = display_window_of({
+        w5: generalPool?.w5_remaining !== null && generalPool?.w5_remaining !== undefined
+          ? {
+              remaining: generalPool.w5_remaining,
+              reset_at: generalPool.w5_reset_at,
+              limit: generalPool.w5_limit,
+            }
+          : null,
+        w7: generalPool?.w7_remaining !== null && generalPool?.w7_remaining !== undefined
+          ? {
+              remaining: generalPool.w7_remaining,
+              reset_at: generalPool.w7_reset_at,
+              limit: generalPool.w7_limit,
+            }
+          : null,
+      });
       quotaHub.set(`sensenova/${username}`, {
         fetchedAtMs: Date.now(),
         snapshot: {
           credentialKey: `sensenova/${username}`,
-          remaining: quota.remaining,
-          limit: parsed.limit,
-          expires_at: quota.expires_at,
+          // ⚠️ 展示口径的「可用」= 5h/7d 较小值（不是两窗口累加）。
+          remaining: displayWindow?.remaining ?? null,
+          limit: displayWindow?.limit ?? null,
+          // ⚠️ 到期 = **被选中窗口自己的**重置点（与那个数同源）。
+          expires_at: displayWindow?.reset_at ?? null,
           fetched_at: Math.floor(Date.now() / 1000),
           packs: [],
           error: null,
@@ -1338,14 +1371,37 @@ const snLogin = async (
     // `quotaHub.set()` 已在 `fetchPoolWith` 里写过(带 remaining/limit);
     // 这里返回同一份数据供 `runQuotaSegment` 判「有没有到期」。
     const general = quota.pools.find((p) => p.pool_type === "default");
+    // ⚠️ **展示口径**（用户 2026-12-15 报「卡头显示 1,111,501」）：与
+    // `fetchPoolWith` 写进 `quotaHub` 的那一份**保持一致** —— 「5h/7d 较小值
+    // + 该窗口自己的 reset_at」。这里若还回 `quota.remaining`（两窗口累加），
+    // `runQuotaSegment` 判「有没有到期」用的就是另一套口径，两处对不上。
+    const displayWindow = display_window_of({
+      w5: general?.w5_remaining !== null && general?.w5_remaining !== undefined
+        ? {
+            remaining: general.w5_remaining,
+            reset_at: general.w5_reset_at,
+            limit: general.w5_limit,
+          }
+        : null,
+      w7: general?.w7_remaining !== null && general?.w7_remaining !== undefined
+        ? {
+            remaining: general.w7_remaining,
+            reset_at: general.w7_reset_at,
+            limit: general.w7_limit,
+          }
+        : null,
+    });
     return {
       credentialKey: `sensenova/${username}`,
-      remaining: quota.remaining,
-      limit: general?.w7_limit ?? null,
-      expires_at: quota.expires_at,
+      remaining: displayWindow?.remaining ?? null,
+      limit: displayWindow?.limit ?? null,
+      expires_at: displayWindow?.reset_at ?? null,
       fetched_at: Math.floor((quota.fetched_at ?? Date.now()) / 1000),
       packs: [],
       error: null,
+      // 分层窗口剩余(调度器平局裁决用):两窗口各一份,不参与展示口径的取小。
+      w5_remaining: general?.w5_remaining ?? null,
+      w7_remaining: general?.w7_remaining ?? null,
     };
   };
 

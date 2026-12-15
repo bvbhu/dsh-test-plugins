@@ -258,6 +258,26 @@ export function createChannelsSyncDomain(
       });
       // 插件的 usage 不带「积分包」（magpie 契约没有这个结构）→ packs 恒空；
       // error 的缺省口径与原生一致（null = 没出错）。
+      // ⚠️ **保留上一轮的 sensenova 分层窗口剩余**(2026-12-15 修「卡头显示
+      // 1,111,501」时发现):sensenova 的额度快照有**两个写入口** —— 插件路径
+      // (本函数)与原生路径(`panel/sensenova.ts` 的 `snQuotaFetch`),两者写的是
+      // **同一个缓存键** `sensenova/<username>` ⇒ 谁后写谁说了算。
+      //
+      // 插件路径拿不到分层窗口(magpie 的 usage 契约没有这个字段,两个窗口回给
+      // 桥会被**累加**),所以它若把 `w5_remaining`/`w7_remaining` 抹成 null,
+      // 调度器的「同到期平局裁决」(先比 5h 再比周,用户 2026-12-13 定案)就退化成
+      // 通用 `remaining` 口径 ⇒ 同到期的 sensenova 账号排序错乱。
+      //
+      // 所以这里**继承**缓存里已有的分层字段(原生路径写进去的那份),而不是清空。
+      // 「没有数据 ≠ 0」:绝不凭空造一个数,也不把已知的抹掉。
+      const prevSnapshot = chQuotaCache.get(key)?.snapshot;
+      const inheritedLayers: { w5_remaining?: number; w7_remaining?: number } = {};
+      if (typeof prevSnapshot?.w5_remaining === "number") {
+        inheritedLayers.w5_remaining = prevSnapshot.w5_remaining;
+      }
+      if (typeof prevSnapshot?.w7_remaining === "number") {
+        inheritedLayers.w7_remaining = prevSnapshot.w7_remaining;
+      }
       const snapshot: QuotaSnapshot = {
         credentialKey: mapped.credentialKey,
         remaining: mapped.remaining,
@@ -266,6 +286,7 @@ export function createChannelsSyncDomain(
         fetched_at: mapped.fetched_at,
         packs: [],
         error: mapped.error ?? null,
+        ...inheritedLayers,
       };
       chQuotaCache.set(key, { fetchedAtMs: Date.now(), snapshot });
       try {
@@ -290,7 +311,21 @@ export function createChannelsSyncDomain(
     const auth = ctx.pluginAuth;
     if (auth === undefined) return undefined; // 老装配点 → 原生（不报错）
     const result = await auth.pluginModels(binding.pluginProvider);
+    // ⚠️ **「插件没有目录能力」⇒ 走原生目录**（2026-12-15 修「SenseNova 刷出
+    // `extra`/`models` 两个假模型」的连带收尾）:
+    //
+    // 插件工厂的默认 `provider.models` 现在如实返回**空清单**（旧实现回
+    // `{models:[], extra}`，宿主把对象键名当模型 id ⇒ 两个假模型）。空清单在
+    // `pluginModels` 里是 `ok:false` + 「插件 models 返回空清单」—— 那不是
+    // 「目录坏了」，是「**这条插件没有目录能力**」（sensenova/minimax/astudio/
+    // workbuddy 都如此）。它们的原生目录（token 站 /v1/models、/v3/config…）
+    // 一直都能拉 ⇒ 必须回落原生，而不是把「无能力」抛成刷新失败。
+    //
+    // 判据只认**空清单签名**（宿主 `pluginModels` 在收窄出 0 个 id 时固定给这
+    // 句）；真失败（超时/插件抛错/钩子缺失）保持原口径**抛错**—— 插件明明有
+    // 目录能力却拉失败，静默回落原生会把故障藏起来。
     if (!result.ok) {
+      if (/空清单/.test(result.error ?? "")) return undefined; // 无能力 → 原生目录
       // 与原生 chCatalogFetch 的失败口径一致：抛错，由调用方转 ApiResult.message。
       throw new Error(result.error ?? "插件目录读取失败");
     }
@@ -346,7 +381,6 @@ export function createChannelsSyncDomain(
     // 不注入 → 返回 null(如实「没读到」,不伪造成功)。
     if (pid === "sensenova") {
       const probe = deps.probeSensenovaQuota;
-      console.warn(`[as-one][DIAG] chQuotaFetch(sensenova, ${username}) probe=${typeof probe}`);
       if (typeof probe !== "function") return null;
       try {
         const snap = await probe(username);

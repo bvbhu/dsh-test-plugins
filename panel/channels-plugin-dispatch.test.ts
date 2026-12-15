@@ -231,6 +231,24 @@ describe("② 插件渠道 chCatalogFetch → 目录（带逐模型方言）", (
     );
     await expect(sync.chCatalogFetch("minimax-code", "u")).rejects.toThrow(/插件未加载/);
   });
+
+  it("插件没有目录能力（空清单签名）→ 回落原生目录（2026-12-15 修假模型的连带）", async () => {
+    // sensenova/minimax/astudio/workbuddy 的自带插件都走工厂默认 `provider.models`
+    // —— 修复后如实返回空清单 ⇒ 宿主收窄出 0 个 id ⇒ 「插件 models 返回空清单」。
+    // 那是「无目录能力」，不是故障：必须回落原生目录（token 站 /v1/models 等），
+    // 否则这些渠道的「刷新模型列表」会被「无能力」误伤成刷新失败。
+    // 断言方式：错误是**原生路径**给的（本 fixture 没有可用密钥 ⇒
+    // 「没有可用密钥」），而不是插件那句「空清单」—— 证明确实回落了原生。
+    const sync = makeSync(
+      makeCtx({
+        binding: { pluginProvider: "sensenova", vendor: "sensenova" },
+        pluginAuth: pluginAuthWith({
+          pluginModels: async () => ({ ok: false, error: "插件 models 返回空清单" }),
+        }),
+      }),
+    );
+    await expect(sync.chCatalogFetch("sensenova", "u")).rejects.toThrow(/没有可用密钥/);
+  });
 });
 
 describe("③ 插件未配置 → 回落原生（与改动前逐字一致）", () => {
@@ -388,10 +406,50 @@ describe("⑤ 插件渠道签到（auth.checkin）", () => {
       provider: { get: () => undefined },
       credential: { get: () => null, list: () => [] },
     };
+    // ⚠️ vault 里要有**一个账号**(2026-12-15 起 claim 走逐账号):
+    // 旧 fixture 空库时 claim 按新逻辑如实返回「没有凭据」,而不是调插件。
     (ctx as unknown as { vault: unknown }).vault = {
-      get: async () => null,
-      list: async () => [],
-      secret: async () => null,
+      get: async (_p: string, u: string) => ({ provider: "minimax-code", username: u, secret: `sk-${u}`, raw: {} }),
+      list: async () => [{ provider: "minimax-code", username: "u" }],
+      secret: async (_p: string, u: string) => `sk-${u}`,
+    };
+    return createChannelsDomain(ctx, {
+      realModelMap: () => new Map(),
+      modelViewOf: () => undefined,
+      stripMemberFromLogicalModels: () => 0,
+    });
+  }
+
+  /**
+   * 多账号场景（2026-12-15 用户报「MiniMax 1/2 已签」）。
+   *
+   * vault 里两个号 ⇒ `checkinClaim`（不传 index）必须**逐账号**各签一次 ——
+   * 旧实现只调一次 `auth.pluginCheckin(providerId, true)`（不传 account），
+   * 宿主侧取 rows[0] ⇒ 只有第一个号领到奖励。
+   */
+  function multiAccountCtx(
+    pluginCheckin: NonNullable<PanelContext["pluginAuth"]>["pluginCheckin"],
+    usernames: string[],
+  ) {
+    const ctx = makeCtx({
+      binding: { pluginProvider: "minimax", vendor: "minimax" },
+      pluginAuth: pluginAuthWith({ pluginCheckin }),
+    });
+    (ctx as unknown as { registry: unknown }).registry = {
+      getProvider: () => ({ protocol: "plugin", baseUrl: null }),
+      listProviders: () => [],
+      getAccount: () => null,
+      listAccounts: () => [],
+    };
+    (ctx as unknown as { db: unknown }).db = {
+      setting: { get: () => null, set: () => undefined },
+      provider: { get: () => undefined },
+      credential: { get: async () => null, list: () => [] },
+    };
+    (ctx as unknown as { vault: unknown }).vault = {
+      get: async (_p: string, u: string) => ({ provider: "minimax", username: u, secret: `sk-${u}`, raw: {} }),
+      list: async () => usernames.map((u) => ({ provider: "minimax", username: u })),
+      secret: async (_p: string, u: string) => `sk-${u}`,
     };
     return createChannelsDomain(ctx, {
       realModelMap: () => new Map(),
@@ -464,6 +522,55 @@ describe("⑤ 插件渠道签到（auth.checkin）", () => {
       .methods.checkinClaim("minimax-code", false);
     expect(res.message).toContain("干跑");
     expect(res.message).toContain("已调用");
+  });
+
+  // ── 2026-12-15 修「MiniMax 1/2 已签」：插件渠道必须**逐账号**签 ─────────────
+
+  it("claim（多账号）：两个号各签一次，插件收到的 account 是各自 username", async () => {
+    const seen: Array<string | undefined> = [];
+    const domain = multiAccountCtx(async (_providerId, _claim, account) => {
+      seen.push(account);
+      return { ok: true, supported: true, outcome: "claimed", credit: 400 };
+    }, ["1118", "7565"]);
+    const res = await domain.methods.checkinClaim("minimax", true);
+    expect(res.ok).toBe(true);
+    // ⚠️ 逐账号：插件钩子被调了**两次**，account 分别是两个 username。
+    // 旧实现只调一次（不传 account ⇒ rows[0]）⇒ 面板「1/2 已签」。
+    expect(seen).toEqual(["1118", "7565"]);
+    expect(res.count).toBe(2);
+    expect(res.claimed).toBe(2);
+    expect(String(res.message)).toContain("已领取 2 个账号");
+    // 积分合计：400 + 400（各账号求和，与原生口径一致）。
+    expect(String(res.message)).toContain("800");
+  });
+
+  it("claim（多账号）：一个失败不遮蔽另一个（失败原因带账号名）", async () => {
+    const domain = multiAccountCtx(async (_providerId, _claim, account) => {
+      if (account === "1118") {
+        return { ok: true, supported: true, outcome: "claimed", credit: 400 };
+      }
+      return { ok: true, supported: true, outcome: "failed", message: "上游 500" };
+    }, ["1118", "7565"]);
+    const res = await domain.methods.checkinClaim("minimax", true);
+    expect(res.ok).toBe(false);
+    expect(res.claimed).toBe(1);
+    // 失败明细必须点名是哪个账号（用户定案：失败要输出完整信息）。
+    expect(String(res.message)).toContain("7565");
+    expect(String(res.message)).toContain("500");
+  });
+
+  it("claim（点名 index）：只签那一个账号（显式选择照办）", async () => {
+    const seen: Array<string | undefined> = [];
+    const domain = multiAccountCtx(async (_providerId, _claim, account) => {
+      seen.push(account);
+      return { ok: true, supported: true, outcome: "claimed", credit: 400 };
+    }, ["1118", "7565"]);
+    // index=1 ⇒ 第二个号（7565）。
+    const res = await domain.methods.checkinClaim("minimax", true, 1);
+    expect(res.ok).toBe(true);
+    expect(seen).toEqual(["7565"]);
+    expect(res.count).toBe(1);
+    expect(res.claimed).toBe(1);
   });
 
   it("未绑定插件的渠道仍走原来的「不支持签到」短路（protocol=plugin 但没绑定）", async () => {
