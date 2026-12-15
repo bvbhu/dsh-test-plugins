@@ -11,8 +11,12 @@
  *   只认这一个键。本组件只改数组里 `provider === 当前渠道` 的**第一个**条目的
  *   `rules`,其余条目**原样保留** —— merge 时绝不能按 UI 过滤后写回,否则会把
  *   别的供应商的策略删掉。
- * - `scheduler.cooldown_overrides`:{"<provider>": 分钟},只读写当前 provider
- *   那一项(已有的独立键,沿用它的全局冷却覆盖语义)。
+ * - `scheduler.cooldown_overrides`:{"<provider>": 冷却覆盖},只读写当前 provider
+ *   那一项。2026-12-15 起值扩成三种形态(用户定案「固定时间段 + 固定时间点 +
+ *   北京时间」,docs/cooldown-persistence-task.md §3.1):正数分钟 / `"HH:MM"` 北京
+ *   时间点 / `"utc HH:MM"` UTC 时间点。时间点语义是「下一个该时刻」(mrouter 北京
+ *   0 点、openrouter UTC 0 点这类日界额度用它;固定时长硬凑固定时刻,早上 8 点撞
+ *   了冷到 8:10,而真正恢复点是次日 0 点,中间还要白撞 8 次)。
  *
  * ## 为什么规则要支持「消息匹配」(实测 requests-20261215.jsonl,984 种失败形态)
  * 同一 kind/status 下语义完全不同,只看错误码无法分流:
@@ -58,6 +62,90 @@ const KIND_OPTIONS = [
   "connection",
   "quota_exhausted",
 ] as const;
+
+/* ── 默认冷却覆盖三形态(2026-12-15,与引擎 core/scheduler/cooldown-target.ts 同口径) ── */
+
+/**
+ * 冷却覆盖值的形态。
+ * - `minutes`:固定时长(分钟),写回时是正数(number);
+ * - `beijing`:北京时间点,写回时是 `"HH:MM"`(裸写 = 北京);
+ * - `utc`:UTC 时间点,写回时是 `"utc HH:MM"`。
+ */
+type CooldownMode = "minutes" | "beijing" | "utc";
+
+/** 默认冷却的草稿:形态 + 文本值(空串 = 删除该 provider 的覆盖,回落全局 floor)。 */
+interface CooldownDraft {
+  mode: CooldownMode;
+  value: string;
+}
+
+/** HH:MM(允许单位数小时 "8:00")→ 当日分钟数 0..1439;不合法 → null。与引擎 minuteOfDayOf 同口径。 */
+function parseHHMM(text: string): number | null {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(text.trim());
+  if (m === null) return null;
+  const hour = Number(m[1]);
+  const minute = Number(m[2]);
+  if (!Number.isInteger(hour) || !Number.isInteger(minute)) return null;
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
+  return hour * 60 + minute;
+}
+
+/** 默认冷却草稿 → 前端校验(与后端 validateCooldownOverrides 同口径)。null = 通过。 */
+function cooldownDraftProblem(d: CooldownDraft): string | null {
+  if (d.value.trim() === "") return null; // 留空 = 删除覆盖(合法)
+  if (d.mode === "minutes") {
+    const n = Number(d.value.trim());
+    if (!Number.isFinite(n) || n <= 0) return "固定时长必须是正数分钟(如 15)";
+    return null;
+  }
+  if (parseHHMM(d.value) === null) {
+    return d.mode === "utc"
+      ? `UTC 时间点必须是 HH:MM(00:00–23:59),如 00:00`
+      : `北京时间点必须是 HH:MM(00:00–23:59),如 00:00`;
+  }
+  return null;
+}
+
+/**
+ * 默认冷却草稿 → 写进 `scheduler.cooldown_overrides[provider]` 的值(shape 见引擎
+ * `parseCooldownOverride`):时长 → number;北京 → `"HH:MM"`;UTC → `"utc HH:MM"`。
+ *
+ * 归一化为补零 HH:MM(与引擎的 `padHHMM` 输出一致),让同一时刻的不同写法落库同形。
+ */
+function cooldownValueOf(d: CooldownDraft): number | string {
+  const text = d.value.trim();
+  if (d.mode === "minutes") return Number(text);
+  const minuteOfDay = parseHHMM(text)!;
+  const hh = String(Math.floor(minuteOfDay / 60)).padStart(2, "0");
+  const mm = String(minuteOfDay % 60).padStart(2, "0");
+  return d.mode === "utc" ? `utc ${hh}:${mm}` : `${hh}:${mm}`;
+}
+
+/** 存储值 → 草稿(读入回显);数字 → minutes,字符串 → 解析 utc/beijing 前缀与 HH:MM。 */
+function cooldownDraftFromValue(value: unknown): CooldownDraft {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    return { mode: "minutes", value: String(value) };
+  }
+  if (typeof value === "string") {
+    const text = value.trim();
+    const prefixed = /^(beijing|utc)\s+(.+)$/i.exec(text);
+    if (prefixed !== null) {
+      return {
+        mode: prefixed[1]!.toLowerCase() === "utc" ? "utc" : "beijing",
+        value: prefixed[2]!.trim(),
+      };
+    }
+    if (text !== "") return { mode: "beijing", value: text };
+  }
+  return { mode: "minutes", value: "" };
+}
+
+/** 冷却覆盖的三种形态下拉(标签/值域见 CooldownMode)。 */
+const COOLDOWN_MODE_OPTIONS: ReadonlyArray<{ value: CooldownMode; label: string }> = [
+  { value: "minutes", label: "固定时长" },
+  { value: "beijing", label: "北京时间点" },
+  { value: "utc", label: "UTC 时间点" },
+];
 
 /* ── 存储形状(引擎 ProviderRetryPolicy 的 JSON 形态;只声明本组件用到的字段) ── */
 
@@ -206,14 +294,14 @@ function parsePolicies(text: string | undefined): PolicyEntryJson[] {
   }
 }
 
-/** 解析 cooldown_overrides;空串/坏 JSON → 空 map。 */
-function parseOverrides(text: string | undefined): Record<string, number> {
+/** 解析 cooldown_overrides;空串/坏 JSON → 空 map(值是 number | "HH:MM" | "utc HH:MM")。 */
+function parseOverrides(text: string | undefined): Record<string, unknown> {
   const t = (text ?? "").trim();
   if (t === "") return {};
   try {
     const parsed: unknown = JSON.parse(t);
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    return parsed as Record<string, number>;
+    return parsed as Record<string, unknown>;
   } catch {
     return {};
   }
@@ -230,8 +318,11 @@ export function ProviderRetryCooldown(props: { provider: string }): React.JSX.El
   const [error, setError] = React.useState("");
   /** 保存中(只作状态提示;控件不禁用 —— 实时保存口径下禁用会打断连续输入)。 */
   const [saving, setSaving] = React.useState(false);
-  /** 该 provider 的默认冷却分钟文本;空串 = 未覆盖(回落全局)。 */
-  const [cooldownDraft, setCooldownDraft] = React.useState("");
+  /** 该 provider 的默认冷却草稿(形态 + 值);value 空串 = 未覆盖(回落全局)。 */
+  const [cooldownDraft, setCooldownDraft] = React.useState<CooldownDraft>({
+    mode: "minutes",
+    value: "",
+  });
   /** 该 provider 的规则草稿。 */
   const [rules, setRules] = React.useState<RuleDraft[]>([]);
 
@@ -245,7 +336,7 @@ export function ProviderRetryCooldown(props: { provider: string }): React.JSX.El
    */
   const baseRef = React.useRef<{
     policies: PolicyEntryJson[];
-    overrides: Record<string, number>;
+    overrides: Record<string, unknown>;
     entryIndex: number | null;
   }>({ policies: [], overrides: {}, entryIndex: null });
 
@@ -268,8 +359,7 @@ export function ProviderRetryCooldown(props: { provider: string }): React.JSX.El
       const entryRules: unknown =
         entryIndex >= 0 ? (policies[entryIndex]!["rules"] as unknown) : undefined;
       setRules(Array.isArray(entryRules) ? (entryRules as unknown[]).map((r) => ruleFromJson(r)) : []);
-      const minutes = overrides[provider];
-      setCooldownDraft(typeof minutes === "number" ? String(minutes) : "");
+      setCooldownDraft(cooldownDraftFromValue(overrides[provider]));
       setError("");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -345,24 +435,28 @@ export function ProviderRetryCooldown(props: { provider: string }): React.JSX.El
     void flush();
   }
 
-  /** 提交默认冷却分钟(空串 = 删除该 provider 的覆盖,回落全局)。 */
-  function commitCooldown(raw: string): void {
-    const text = raw.trim();
-    if (text === "") {
-      const next: Record<string, number> = { ...baseRef.current.overrides };
+  /**
+   * 提交默认冷却(空值 = 删除该 provider 的覆盖,回落全局 floor)。
+   *
+   * 三形态(2026-12-15,与引擎 parseCooldownOverride 同口径):时长 → number;
+   * 北京点 → "HH:MM"(裸写 = 北京);UTC 点 → "utc HH:MM"。坏值 → 提示 + **不保存**
+   * (保留草稿让用户改,不静默吞掉)。
+   */
+  function commitCooldown(draft: CooldownDraft): void {
+    const problem = cooldownDraftProblem(draft);
+    if (problem !== null) {
+      // 只在提示行显示问题(见渲染):error 是「保存失败」级别,不拿它当输入提示。
+      return;
+    }
+    if (draft.value.trim() === "") {
+      const next: Record<string, unknown> = { ...baseRef.current.overrides };
       delete next[provider];
       baseRef.current = { ...baseRef.current, overrides: next };
       pendingRef.current = { ...pendingRef.current, cooldownOverrides: JSON.stringify(next) };
       void flush();
       return;
     }
-    const minutes = Number(text);
-    if (!Number.isInteger(minutes) || minutes <= 0) {
-      // 与后端 validateCooldownOverrides 同口径(正数分钟);非整数直接拒绝。
-      setError("默认冷却必须是正整数分钟(留空 = 删除覆盖,回落全局)");
-      return;
-    }
-    const next = { ...baseRef.current.overrides, [provider]: minutes };
+    const next = { ...baseRef.current.overrides, [provider]: cooldownValueOf(draft) };
     baseRef.current = { ...baseRef.current, overrides: next };
     pendingRef.current = { ...pendingRef.current, cooldownOverrides: JSON.stringify(next) };
     void flush();
@@ -423,27 +517,60 @@ export function ProviderRetryCooldown(props: { provider: string }): React.JSX.El
         <p className="chan-hint">加载中…</p>
       ) : (
         <>
-          {/* 段一:默认冷却时长(分钟)。scheduler.cooldown_overrides 里该 provider
-              那一项;空 = 未覆盖(全局冷却生效)。上游「抖一下就好」的常规失败用它调。 */}
+          {/* 段一:默认冷却。scheduler.cooldown_overrides 里该 provider 那一项,三形态
+              (2026-12-15 用户定案:固定时长 / 北京时间点 / UTC 时间点);空 = 未覆盖
+              (全局冷却生效)。时间点语义 = 「下一个该时刻」,日界额度(mrouter 北京 0 点、
+              openrouter UTC 0 点)用它,别拿固定时长硬凑。 */}
           <div className="rowHead">
             <label className="chan-hint" htmlFor={`rc-cooldown-${provider}`}>
               默认冷却
             </label>
+            <select
+              className="input selectInput ruleField"
+              aria-label="默认冷却形态"
+              title="时长 = 等 N 分钟;时间点 = 等下一个该时刻(早上 8 点撞额度,北京 0 点重置就写 00:00)"
+              value={cooldownDraft.mode}
+              onChange={(ev) => {
+                const mode = ev.target.value as CooldownMode;
+                // 形态切换后旧值可能不再合法(如 15 分钟切到北京时间点 → "15" 不是 HH:MM):
+                // 不替用户清空/换算,保留原值让提示行说清楚,改对了才保存。
+                setCooldownDraft({ ...cooldownDraft, mode });
+                commitCooldown({ ...cooldownDraft, mode });
+                // 切走时旧形态的「保存失败」横幅已不适用,清掉免得误导。
+                setError("");
+              }}
+            >
+              {COOLDOWN_MODE_OPTIONS.map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
             <input
               id={`rc-cooldown-${provider}`}
-              type="number"
-              min={1}
+              type={cooldownDraft.mode === "minutes" ? "number" : "text"}
+              min={cooldownDraft.mode === "minutes" ? 1 : undefined}
               className="input ruleField ruleNum"
-              title="该供应商失败后的常规冷却时长(分钟);留空 = 删除覆盖,用全局冷却"
-              value={cooldownDraft}
-              onChange={(ev) => setCooldownDraft(ev.target.value)}
+              placeholder={cooldownDraft.mode === "minutes" ? "如 15" : "如 00:00"}
+              title={
+                cooldownDraft.mode === "minutes"
+                  ? "失败后常规冷却分钟数;留空 = 删除覆盖,回落全局冷却"
+                  : cooldownDraft.mode === "utc"
+                    ? "UTC 时间点(HH:MM):失败后冷到下一个该 UTC 时刻;留空 = 删除覆盖"
+                    : "北京时间点(HH:MM,裸写即北京):失败后冷到下一个该北京时刻;留空 = 删除覆盖"
+              }
+              value={cooldownDraft.value}
+              onChange={(ev) => setCooldownDraft({ ...cooldownDraft, value: ev.target.value })}
               onBlur={() => commitCooldown(cooldownDraft)}
               onKeyDown={(ev) => {
                 if (ev.key === "Enter") commitCooldown(cooldownDraft);
               }}
             />
-            <span className="ruleUnit">分钟</span>
+            {cooldownDraft.mode === "minutes" ? <span className="ruleUnit">分钟</span> : null}
           </div>
+          {cooldownDraftProblem(cooldownDraft) !== null ? (
+            <p className="chan-hint warn-line">{cooldownDraftProblem(cooldownDraft)}</p>
+          ) : null}
 
           {/* 段二:消息级规则表。一行一条,按序首个命中生效,优先于错误码白名单。 */}
           {rules.length === 0 ? (

@@ -489,21 +489,60 @@ export function createOverviewDomain(ctx: PanelContext, deps: OverviewDomainDeps
   };
 
 /**
- * `scheduler.cooldown_overrides` 的深校验 —— `{"<provider>": 分钟}`。
+ * `scheduler.cooldown_overrides` 的深校验 —— `{"<provider>": 冷却覆盖}`。
  *
  * 从 `scheduler.rules` 拆出来的独立键(2026-10-21):冷却熔断是失败恢复语义,
  * 与档位调度(priority)正交。写进 rules 里会让人以为改冷却就是改优先级。
+ *
+ * 值形态(2026-12-15,用户定案「固定时间段 + 固定时间点 + 北京时间」,
+ * docs/cooldown-persistence-task.md §3.1)扩成三种,旧值(纯数字分钟)**继续可用**:
+ *
+ * | 写法          | 形态                        |
+ * |---------------|-----------------------------|
+ * | `15`          | 固定时长(正数分钟)          |
+ * | `"08:00"`     | 北京时间点(裸写 = 北京)     |
+ * | `"utc 05:30"` | UTC 时间点                  |
+ * | `"beijing 08:00"` | 北京时间点(显式前缀)        |
+ *
+ * ⚠️ 判定必须与引擎 `core/scheduler/cooldown-target.ts` 的 `parseCooldownOverride`
+ * 对齐(引擎对坏值丢弃 + warn):这里放行的值引擎才会认,否则就是「保存成功但不生效」。
  */
 function validateCooldownOverrides(parsed: unknown): string | null {
   const KEY = "scheduler.cooldown_overrides";
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return `${KEY} 应为对象 {"<provider>": 分钟},收到 ${Array.isArray(parsed) ? "array" : typeof parsed}`;
+    return `${KEY} 应为对象 {"<provider>": 分钟或时刻},收到 ${Array.isArray(parsed) ? "array" : typeof parsed}`;
   }
-  for (const [pid, minutes] of Object.entries(parsed as Record<string, unknown>)) {
+  for (const [pid, value] of Object.entries(parsed as Record<string, unknown>)) {
     if (pid.trim() === "") return `${KEY} 有空 provider 名`;
-    if (typeof minutes !== "number" || !Number.isFinite(minutes) || minutes <= 0) {
-      return `${KEY}.${pid} 必须是正数(分钟),收到 ${JSON.stringify(minutes)}`;
+    // 固定时长:正数分钟(与引擎同口径;旧值纯数字继续可用)。
+    if (typeof value === "number") {
+      if (!Number.isFinite(value) || value <= 0) {
+        return `${KEY}.${pid} 必须是正数(分钟),收到 ${JSON.stringify(value)}`;
+      }
+      continue;
     }
+    // 时间点形态:`"HH:MM"`(裸写 = 北京)/ `"utc HH:MM"` / `"beijing HH:MM"`。
+    if (typeof value === "string") {
+      const text = value.trim();
+      if (text === "") {
+        return `${KEY}.${pid} 时间点形态必须是非空字符串(如 "08:00" 或 "utc 05:30"),收到空字符串`;
+      }
+      let body = text;
+      const prefixed = /^(beijing|utc)\s+(\S.*)$/i.exec(text);
+      if (prefixed !== null) body = prefixed[2]!;
+      // 否则若文本以空格分隔但前缀不合法,下面的 HH:MM 判定会自然拒绝(如 "xyz 08:00")。
+      const m = /^(\d{1,2}):(\d{2})$/.exec(body.trim());
+      if (m === null) {
+        return `${KEY}.${pid} 必须是正数分钟(如 15)或时刻 "HH:MM"(如 "08:00" / "utc 05:30"),收到 ${JSON.stringify(value)}`;
+      }
+      const hour = Number(m[1]);
+      const minute = Number(m[2]);
+      if (hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+        return `${KEY}.${pid} 时刻超出范围(必须 00:00–23:59),收到 ${JSON.stringify(value)}`;
+      }
+      continue;
+    }
+    return `${KEY}.${pid} 必须是正数分钟(如 15)或时刻 "HH:MM"(如 "08:00" / "utc 05:30"),收到 ${JSON.stringify(value)}`;
   }
   return null;
 }

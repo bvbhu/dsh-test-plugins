@@ -30,6 +30,7 @@ import {
   CooldownRuleRow,
   RULES_PRIORITY_KEYS,
   RuleRow,
+  cooldownRuleFromValue,
   freshGroups,
   parseProfiles,
   parseRules,
@@ -2036,13 +2037,21 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     updateRules({ ...ruleGroups, cooldown: ruleGroups.cooldown.map((r, at) => (at === i ? { ...r, ...patch } : r)) });
   }
   function addCooldown(): void {
-    updateRules({ ...ruleGroups, cooldown: [...ruleGroups.cooldown, { provider: "", cooldown: 15 }] });
+    updateRules({
+      ...ruleGroups,
+      cooldown: [...ruleGroups.cooldown, { provider: "", mode: "minutes", cooldown: "15" }],
+    });
   }
   function removeCooldown(i: number): void {
     updateRules({ ...ruleGroups, cooldown: ruleGroups.cooldown.filter((_, at) => at !== i) });
   }
 
-  /** 从独立键 `scheduler.cooldown_overrides` 读冷却覆盖,覆盖 rules 里旧数据搬来的那份。 */
+  /**
+   * 从独立键 `scheduler.cooldown_overrides` 读冷却覆盖,覆盖 rules 里旧数据搬来的那份。
+   *
+   * 2026-12-15:值扩成三形态(正数分钟 / `"HH:MM"` 北京 / `"utc HH:MM"`),
+   * 用 `cooldownRuleFromValue` 统一转成 CooldownRule(旧值纯数字归 minutes 形态)。
+   */
   function parseCooldowns(raw: string | undefined, base: RuleGroups): RuleGroups {
     if (!raw) return base;
     let obj: unknown;
@@ -2053,9 +2062,9 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     }
     if (typeof obj !== "object" || obj === null || Array.isArray(obj)) return base;
     const cooldown: CooldownRule[] = [];
-    for (const [provider, minutes] of Object.entries(obj as Record<string, unknown>)) {
-      if (typeof minutes !== "number" || !Number.isFinite(minutes) || minutes <= 0) continue;
-      cooldown.push({ provider, cooldown: minutes });
+    for (const [provider, value] of Object.entries(obj as Record<string, unknown>)) {
+      const rule = cooldownRuleFromValue(provider, value);
+      if (rule !== null) cooldown.push(rule);
     }
     return { ...base, cooldown };
   }
