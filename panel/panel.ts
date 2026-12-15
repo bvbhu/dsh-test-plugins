@@ -414,7 +414,12 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
       countExact: false,
       checkedIn: claimed ? 1 : result.outcome === undefined ? null : 0,
       pending: claimed ? 0 : result.outcome === undefined ? null : 1,
-      dailyCredit: result.credit ?? null,
+      // ⚠️ `credit <= 0` 一律记 null（2026-12-15 用户定案「读不到直接不显示，
+      // 而不是显示 0」）：AStudio 今天没弹窗时插件回 `credit: 0`，那是「没领到、
+      // 也没读到今天该发多少」，不是「今天发了 0 分」。同文件其它几条签到分支
+      // 已经用 `dailyCredit > 0 ? dailyCredit : null` 的写法，这里对齐。
+      dailyCredit:
+        typeof result.credit === "number" && result.credit > 0 ? result.credit : null,
       perAccountCredit: null,
       streak: result.streak ?? null,
       reason:

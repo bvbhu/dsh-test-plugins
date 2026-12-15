@@ -60,6 +60,14 @@ describe("formatCheckinCredit", () => {
     expect(formatCheckinCredit(status({ dailyCredit: null, perAccountCredit: null }))).toBe("");
   });
 
+  it("0 按「读不到」处理 → 空串(2026-12-15 用户定案「AStudio 已签 · 今日 0」不该出现)", () => {
+    // AStudio 今天没弹窗时插件回 credit: 0，那是「没读到」而不是「发了 0 分」。
+    expect(formatCheckinCredit(status({ dailyCredit: 0, perAccountCredit: 0 }))).toBe("");
+    expect(
+      formatCheckinCredit(status({ accounts: 1, checkedIn: 0, pending: 1, dailyCredit: 0, perAccountCredit: null })),
+    ).toBe("");
+  });
+
   it("千分位保留", () => {
     expect(
       formatCheckinCredit(status({ accounts: 2, dailyCredit: 2400, perAccountCredit: 1200 })),
@@ -110,6 +118,10 @@ describe("formatCheckinCreditInline(总览卡)", () => {
 
   it("没有数字 → null(不显示「今日 +null」)", () => {
     expect(formatCheckinCreditInline(status({ dailyCredit: null, perAccountCredit: null }))).toBeNull();
+  });
+
+  it("0 按「读不到」处理 → null(总览卡也不显示 +0)", () => {
+    expect(formatCheckinCreditInline(status({ dailyCredit: 0, perAccountCredit: 0 }))).toBeNull();
   });
 
   it("状态词与积分的组合:0/2 未签 + 400×2", () => {

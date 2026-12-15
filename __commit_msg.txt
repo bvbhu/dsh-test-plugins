@@ -1,0 +1,28 @@
+fix(panel): 签到「今日 0」按读不到处理，不再显示 0
+
+用户 2026-12-15 截图报「AStudio 已签 · 今日 0」：上游今天没给每日
+奖励弹窗时，签到结果的 `credit` 就是 0（`core/connectors/astudio-usage.ts`
+的「无弹窗」分支），但 0 分不是「今天真发了 0」，而是**没读到**。
+用户定案：读不到直接不显示，而不是显示 0。
+
+两层一起改（数据层说真话 + 展示层兜底）：
+
+- `panel/panel.ts` 插件签到分支：`dailyCredit` 由 `result.credit ?? null`
+  改为「`credit > 0` 才取值，否则 null」，与同文件其它几条签到分支已有的
+  `dailyCredit > 0 ? dailyCredit : null` 口径对齐。
+- `panel/checkin-chip-format.ts`：
+  - `formatCheckinCredit` / `formatCheckinCreditInline` 把
+    `dailyCredit <= 0` 同 `null` 处理（返回空串 / null）；
+  - `perAccountCredit` 也要求 `> 0` 才走「单账号值×账号数」，
+    否则会拼出 `0×2`。
+
+补 3 条用例（chip 文案 0 不显示、总览卡 0 不显示、非零仍照常显示），
+`panel/checkin-chip-format.test.ts` 18/18 通过；`pnpm verify` 全绿
+（243 文件 / 3751 passed + 1 skipped / 卫生检查 lib 64 件）；
+`pnpm build` 重建 lib 一并提交。
+
+另：SenseNova「5h/7d 较小值 + 该窗口重置时间」已在更早的
+`d5f411c` 落地（`core/connectors/sensenova-usage.ts` 的
+`display_window_of()` + `src/plugin-builtin-sensenova.ts` 的
+`usageOf` 只回选中窗口），本轮核对仓库与安装态产物均含该实现，
+无需再改。

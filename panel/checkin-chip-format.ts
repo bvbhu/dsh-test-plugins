@@ -28,8 +28,14 @@ function n(value: number | null | undefined): string {
 export function formatCheckinCredit(
   c: Pick<CheckinChannelStatus, "accounts" | "countExact" | "dailyCredit" | "perAccountCredit">,
 ): string {
-  if (c.dailyCredit === null) return "";
-  const perAccount = c.countExact && c.accounts > 1 && c.perAccountCredit != null;
+  // ⚠️ 0 也按「读不到」处理（2026-12-15 用户定案）：
+  // 截图里出现过「AStudio 已签 · 今日 0」—— 上游今天没给每日奖励弹窗时，
+  // 签到结果里的 `credit` 就是 0（`core/connectors/astudio-usage.ts` 的
+  // 「无弹窗」分支），但 0 分不是「今天真发了 0」，而是**没读到**。
+  // 用户要求「读不到直接不显示，而不是显示 0」。
+  if (!(typeof c.dailyCredit === "number" && c.dailyCredit > 0)) return "";
+  const perAccount =
+    c.countExact && c.accounts > 1 && c.perAccountCredit != null && c.perAccountCredit > 0;
   if (perAccount) {
     return ` · 今日 ${n(c.perAccountCredit)}×${c.accounts}`;
   }
@@ -106,8 +112,9 @@ export function formatCheckinCreditInline(c: {
   dailyCredit: number | null;
   perAccountCredit?: number | null;
 }): string | null {
-  if (c.dailyCredit === null) return null;
-  if (c.countExact && c.accounts > 1 && c.perAccountCredit != null) {
+  // 0 同 null：读不到就不显示（口径见 formatCheckinCredit 的注释）。
+  if (!(typeof c.dailyCredit === "number" && c.dailyCredit > 0)) return null;
+  if (c.countExact && c.accounts > 1 && c.perAccountCredit != null && c.perAccountCredit > 0) {
     return `+${n(c.perAccountCredit)}×${c.accounts}`;
   }
   return `+${n(c.dailyCredit)}`;
