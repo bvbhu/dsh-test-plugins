@@ -224,17 +224,23 @@ describe("stream 空闲超时:上游吐一块后挂住不再吐", () => {
 
     const resolve = buildResolveUpstream(runtime);
     // 上游恒 SSE ⇒ complete() 走 SSE 聚合分支(与 stream() 读的是同一条流)。
-    const pending = resolve("logical-model")!.complete({
+    // ⚠️ 立刻挂上处理器:否则超时抛出的 rejection 在断言挂上之前会被
+    // 记成「未处理的 promise 拒绝」(vitest 报 unhandled error,整轮红)。
+    const settled = resolve("logical-model")!.complete({
       messages: [{ role: "user", content: "hi" }],
       model: "logical-model",
       stream: true,
-    });
+    }).then(
+      (value) => ({ ok: true as const, value }),
+      (err: unknown) => ({ ok: false as const, err }),
+    );
     // 挂住期间租约占着。
     await vi.advanceTimersByTimeAsync(1);
     expect(router.snapshot().inflightTotal).toBe(1);
 
     await vi.advanceTimersByTimeAsync(IDLE_MS);
-    await expect(pending).rejects.toBeTruthy();
+    const outcome = await settled;
+    expect(outcome.ok).toBe(false);
     // 租约归还了（否则下一次同模型请求会一直 503 并发已满）。
     expect(router.snapshot().inflightTotal).toBe(0);
   });
