@@ -257,20 +257,43 @@ export function parse_astudio_pending_popups(body: unknown): AstudioPendingPopup
   return out;
 }
 
-/** 当日积分明细里是否已有「每日登录赠送」GRANT（零写短路）。 */
+/**
+ * 当日积分明细里是否已有「每日登录赠送」GRANT（零写短路）。
+ *
+ * ⚠️ 2026-12-15 修（用户报「AStudio 签到显示活动结束」，实为判据 bug）：
+ * 上游 `points/details?direction=CREDIT` 的真实返回是
+ * `{data: {total, pageNum, pageSize, items: [{operation:"GRANT", amount:100,
+ * reason:"每日登录赠送", createTime:"2026-12-15T00:26:48", ...}]}}` ——
+ * 明细数组在 **`data.items`**，类型字段叫 **`operation`**（不是 `type`）。
+ * 旧实现只认 `list`/`records` + `type` ⇒ rows 永远为空 ⇒ 零写短路恒不命中
+ * ⇒ 落到步骤②「pending 无弹窗」⇒ 报「当前没有可领取的每日奖励弹窗」
+ * ⇒ 面板把「今天已经签到了」显示成待签。
+ *
+ * 兼容：`list`/`records` 与 `type` 仍保留 —— 上游换形态/旧数据/单测替身都可能用旧名。
+ * 日期比对沿用 `createTime.startsWith(today)`（实测 `2026-12-15T00:26:48` 匹配
+ * `2026-12-15`；today 按 Asia/Shanghai 取，与签到日界一致）。
+ */
 export function astudioDailyGrantExists(body: unknown): boolean {
   const root = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : {};
   const data = root["data"] !== null && typeof root["data"] === "object"
     ? (root["data"] as Record<string, unknown>)
     : root;
-  const rows = Array.isArray(data["list"]) ? data["list"] : Array.isArray(data["records"]) ? data["records"] : [];
+  const rows = Array.isArray(data["items"])
+    ? data["items"]
+    : Array.isArray(data["list"])
+      ? data["list"]
+      : Array.isArray(data["records"])
+        ? data["records"]
+        : [];
   const today = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
   for (const row of rows) {
     if (row === null || typeof row !== "object") continue;
     const r = row as Record<string, unknown>;
     const title = typeof r["title"] === "string" ? r["title"] : typeof r["reason"] === "string" ? r["reason"] : "";
     const when = typeof r["createTime"] === "string" ? r["createTime"] : typeof r["time"] === "string" ? r["time"] : "";
-    if (String(r["type"] ?? "").toUpperCase() !== "GRANT") continue;
+    // 上游实测是 `operation`（"GRANT"）；`type` 仅兼容旧形态/替身。
+    const op = String(r["operation"] ?? r["type"] ?? "").toUpperCase();
+    if (op !== "GRANT") continue;
     if (!title.includes(ASTUDIO_DAILY_GRANT_TITLE)) continue;
     if (when !== "" && !when.startsWith(today)) continue;
     return true;
@@ -396,7 +419,10 @@ export async function astudioCheckin(
     credit: 0,
   };
 
-  // ① 零写短路：当日已有「每日登录赠送」GRANT → 不领取。
+  // ① 签到与否的唯一判据（用户 2026-12-15 09:02 定案「可以仅按有没有收到签到判断」）：
+  //    当天的明细里有「每日登录赠送」GRANT ⇒ 已签到；没有 ⇒ 按没有签到处理。
+  //    pending 弹窗只服务「领取」步骤，不再参与判定（之前把它当判定会把「已领过
+  //    就没有待领弹窗」误判成「没有签到」）。
   const details = await checkinGet(`${ASTUDIO_POINTS_DETAILS_PATH}?direction=CREDIT`, o);
   if (astudioDailyGrantExists(details)) {
     return {
@@ -411,7 +437,8 @@ export async function astudioCheckin(
     };
   }
 
-  // ② pending 找有效弹窗；没有弹窗 = 今日无奖励可领（不构造请求）。
+  // ② 明细里没有今天的赠送 → 先看还有没有可领取的弹窗（只有存在时才可能存在补偿性
+  //    领取；有弹窗且 confirm=true 才发 complete 请求）。
   const pending = await checkinGet(ASTUDIO_POPUPS_PENDING_PATH, o);
   const popups = parse_astudio_pending_popups(pending);
   const popup = popups[0] ?? null;
@@ -423,7 +450,9 @@ export async function astudioCheckin(
       would_claim: false,
       enabled: false,
       code: null,
-      message: "当前没有可领取的每日奖励弹窗",
+      // 文案明确说「今天没发」而不是「报错」——用户看到「没有可领取的弹窗」会以为
+      // 是接口出错；「今日未收到签到奖励」才是他要的结论（2026-12-15 定案）。
+      message: "今日未收到签到奖励（明细无每日登录赠送）",
       popup: null,
     };
   }

@@ -210,6 +210,81 @@ describe("pending / details 解析", () => {
     })).toBe(false);
     expect(astudioDailyGrantExists({ data: { list: [{ type: "CONSUME", title: "每日登录赠送" }] } })).toBe(false);
   });
+
+  /**
+   * 2026-12-15 实测形态（真实响应）：明细在 `data.items`、类型字段是 `operation`
+   * —— 旧实现只认 `list`/`records` + `type`，所以「今日已签」永远判不中。
+   */
+  it("实测形态 data.items + operation=GRANT → 今日已签（修字段错配）", () => {
+    const today = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+    const details = {
+      flag: true,
+      code: 0,
+      data: {
+        total: 5,
+        pageNum: 1,
+        pageSize: 20,
+        items: [
+          {
+            assetCode: "GENERAL_POINTS",
+            direction: "CREDIT",
+            operation: "GRANT",
+            amount: 100,
+            balanceAfter: 1148,
+            sourceType: "ACTIVITY",
+            reason: "每日登录赠送",
+            createTime: `${today}T00:26:48`,
+            expireTime: "2027-01-15T00:26:48",
+          },
+        ],
+      },
+    };
+    expect(astudioDailyGrantExists(details)).toBe(true);
+  });
+
+  it("实测形态操作是 operation=CONSUME → 不算今日签到", () => {
+    const today = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+    expect(
+      astudioDailyGrantExists({
+        data: {
+          items: [{ operation: "CONSUME", reason: "每日登录赠送", createTime: `${today}T09:00:00` }],
+        },
+      }),
+    ).toBe(false);
+  });
+
+  it("实测形态：只有旧日期（12-14）的 GRANT → 不算今天", () => {
+    expect(
+      astudioDailyGrantExists({
+        data: {
+          items: [
+            {
+              operation: "GRANT",
+              reason: "每日登录赠送",
+              createTime: "2026-12-14T00:10:00",
+            },
+          ],
+        },
+      }),
+    ).toBe(false);
+  });
+
+  it("实测形态：data.items 为空 → 不走短路（走 pending 分支）", async () => {
+    const { fetchFn, calls } = fakeFetch({
+      [`${ASTUDIO_POINTS_DETAILS_PATH}?direction=CREDIT`]: {
+        flag: true,
+        code: 0,
+        data: { total: 0, items: [] },
+      },
+      [ASTUDIO_POPUPS_PENDING_PATH]: { flag: true, code: 0, data: [] },
+    });
+    await astudioCheckin(ACCOUNT, { confirm: true, fetchFn });
+    // 空明细 ⇒ 必须继续打 pending 去判断有没有弹窗。
+    expect(calls.map((c) => c.url)).toEqual([
+      `${ASTUDIO_POINTS_DETAILS_PATH}?direction=CREDIT`,
+      ASTUDIO_POPUPS_PENDING_PATH,
+    ]);
+  });
 });
 
 const ACCOUNT = {
