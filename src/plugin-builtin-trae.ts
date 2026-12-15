@@ -186,6 +186,26 @@ function dedupeHeaders(headers: Record<string, string>): Record<string, string> 
   return out;
 }
 
+/**
+ * 一次 read 吐出的事件对里混着 done 与后续帧时，把 done 剥离出来。
+ *
+ * 为什么不能整批喂给 builder 再事后判断：
+ * - `TraeChunkBuilder.feed` 见到 done 帧会立刻置 `finished`，之后的帧全部吞掉，
+ *   但若 done 之后混着 **error 帧**，feed 仍会抛错 —— 上游说完之后流已结束，
+ *   收尾阶段的任何后续噪音（包括 trae 在 `event: done` 后补发的
+ *   `data: [DONE]`）都不该再影响本次响应；
+ * - `TraeChunkBuilder.finished` 是私有字段，插件侧控制不了喂入，只能在喂之前切。
+ */
+function splitTraeDoneEvents(pairs: Array<[string, string]>): { before: TraeEvent[]; done: boolean } {
+  const before: TraeEvent[] = [];
+  for (const [event, data] of pairs) {
+    const decoded = decodeTraeEvent(event, data);
+    if (decoded.kind === "done") return { before, done: true };
+    before.push(decoded);
+  }
+  return { before, done: false };
+}
+
 /** 把 trae 的事件流翻成 OpenAI chunk（供非流式聚合用）。 */
 async function* traeChunks(
   body: ReadableStream<Uint8Array>,
@@ -205,7 +225,18 @@ async function* traeChunks(
       const { done, value } = await reader.read();
       if (done) break;
       const pairs = parser.push(decoder.decode(value, { stream: true }));
-      for (const chunk of feed(pairs)) yield chunk;
+      const { before, done: sawDone } = splitTraeDoneEvents(pairs);
+      for (const chunk of builder.feed(before)) yield chunk;
+      if (sawDone) {
+        // trae 说完之后 socket 常挂着 keep-alive（插件化前 rawLines 见到 [DONE]
+        // 就 cancel 并 return）：若继续等上游 FIN，非流式聚合也会永久悬挂。
+        // 先把已经读到的字节里遗留的帧冲完，再 cancel 上游连接。
+        for (const chunk of builder.finish()) yield chunk;
+        // 这里不等 cancel() resolve：若上游 read 侧还挂着未消费的读，
+        // cancel() 的 promise 可能滞后；流一关闭消费者就应拿到完整结果。
+        void reader.cancel().catch(() => {});
+        break;
+      }
     }
     for (const chunk of feed(parser.finish())) yield chunk;
     for (const chunk of builder.finish()) yield chunk;
@@ -213,7 +244,7 @@ async function* traeChunks(
     try {
       reader.releaseLock();
     } catch {
-      // 已关闭：忽略。
+      // 已 cancel / 已释放：无锁可还。
     }
   }
 }
@@ -257,10 +288,20 @@ function openAiChunkStream(body: ReadableStream<Uint8Array>, model: string): Rea
             return;
           }
           const pairs = parser.push(decoder.decode(value, { stream: true }));
-          emit(
-            controller,
-            builder.feed(pairs.map(([event, data]) => decodeTraeEvent(event, data))),
-          );
+          const { before, done: sawDone } = splitTraeDoneEvents(pairs);
+          emit(controller, builder.feed(before));
+          if (sawDone) {
+            // ⚠️ 不能等上游 FIN：trae 说完之后 socket 常挂着 keep-alive，
+            // 插件继续 pull() 会让网关的 rawLines() 永远等不到 [DONE]，
+            // 生成器悬挂 ⇒ router.finish 不执行 ⇒ 并发租约不释放。
+            // 插件化前原生 trae 分支的 rawLines 见到 [DONE] 就 cancel + return，
+            // 这里恢复同一收尾语义（event: done 也算）。
+            flushed = true;
+            emit(controller, builder.finish());
+            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+            controller.close();
+            void reader.cancel().catch(() => {});
+          }
           return;
         }
       } catch (err) {

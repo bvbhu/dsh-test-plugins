@@ -41,6 +41,62 @@ interface RecordedCall {
   body: string;
 }
 
+/**
+ * 构造「说完但连接不关」的上游体：断言插件自己收尾，不被上游 FIN 卡住。
+ *
+ * chunks 全部送完后 pull 既不 enqueue 也不 close（模拟上游 socket 挂着），
+ * `cancelled` 标记插件是否主动 `reader.cancel()` 收掉了上游。
+ */
+function neverClosingTraeBody(chunks: string[]): {
+  body: ReadableStream<Uint8Array>;
+  reads: () => number;
+  cancelled: () => boolean;
+} {
+  const encoder = new TextEncoder();
+  let index = 0;
+  let reads = 0;
+  let cancelled = false;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      reads += 1;
+      if (index < chunks.length) {
+        controller.enqueue(encoder.encode(chunks[index++]!));
+        return;
+      }
+      // 上游 socket 挂住：既不 enqueue 也不 close，直到插件 cancel。
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  return { body, reads: () => reads, cancelled: () => cancelled };
+}
+
+/**
+ * 完整的 `event: done` 事件（带终止空行），但**不带** `data: [DONE]`、不关 body。
+ *
+ * ⚠️ 必须带终止空行：SSE 事件以空行分隔，`data:` 行之后没有空行时
+ * `TraeSseParser` 会把它留在缓冲里等下一个分块 —— 那是 SSE 的正确语义，
+ * 不是 parser 缺陷（2026-12-15 复测定案，见任务卡「先决条件」段）。
+ */
+const TRAE_DONE_ONLY = [
+  `event: output`,
+  `data: {"response":"你好"}`,
+  ``,
+  `event: done`,
+  `data: {"finish_reason":"stop"}`,
+  ``,
+].join("\n") + "\n";
+
+/** 完整的裸 `data: [DONE]`（无 `event: done`），同样不关 body。 */
+const TRAE_BARE_DONE = [
+  `event: output`,
+  `data: {"response":"你好"}`,
+  ``,
+  `data: [DONE]`,
+  ``,
+].join("\n") + "\n";
+
 function recorder(): { calls: RecordedCall[]; fetch: typeof fetch } {
   const calls: RecordedCall[] = [];
   const fake = (async (input: unknown, init?: RequestInit) => {
@@ -168,6 +224,120 @@ describe("自带 trae 插件", () => {
     expect(Array.isArray(choices)).toBe(true);
     const message = choices[0]!["message"] as Record<string, unknown>;
     expect(message["content"]).toBe("你好世界");
+  });
+
+  // 2026-12-15 livelock 回归（任务卡缺陷 1）：上游说完（done 事件完整到达）之后
+  // socket 挂着不关 —— 修复前插件会一直等上游 FIN，网关侧 rawLines 等不到
+  // [DONE]、生成器悬在 reader.read()，并发租约永不释放。下面三条用例里
+  // `res.text()` / `res.json()` 能 resolve 本身就是断言：等不到插件主动收尾就是 5s 超时。
+  it("流式：上游 event: done 后 body 不关闭，插件也要自己发 [DONE] 并结束", async () => {
+    const upstream = neverClosingTraeBody([TRAE_DONE_ONLY]);
+    const fake = (async () =>
+      new Response(upstream.body, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      })) as unknown as typeof fetch;
+    const hooks = await resolveHooks(traePluginModule, { fetch: fake });
+    const pluginFetch = createPluginFetch({
+      hooks,
+      account: ACCOUNT,
+      provider: { id: "trae" },
+      providerId: "trae",
+      sessionId: "sess-1",
+    });
+
+    const res = await pluginFetch("http://127.0.0.1:9/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "deepseek-v4.1-flash",
+        messages: [{ role: "user", content: "hi" }],
+        stream: true,
+      }),
+    });
+
+    // 上游没有 FIN、也没有 `data: [DONE]`；插件必须在 done 事件处自己收尾。
+    const text = await res.text();
+    expect(text.trimEnd().endsWith("data: [DONE]")).toBe(true);
+    // 翻译后的 OpenAI chunk 序列里必须有 finish_reason 收尾块（带 stop）。
+    const finishChunk = text
+      .split("\n")
+      .filter((line) => line.startsWith("data: ") && !line.includes("[DONE]"))
+      .map((line) => JSON.parse(line.slice("data: ".length)) as Record<string, unknown>)
+      .find((p) => (p["choices"] as Array<Record<string, unknown>> | undefined)?.[0]?.["finish_reason"]);
+    expect(finishChunk).toMatchObject({
+      choices: [expect.objectContaining({ finish_reason: "stop" })],
+    });
+    // 上游不关 socket，插件必须主动 cancel 收掉它（不 cancel = 还在等 FIN）。
+    expect(upstream.cancelled()).toBe(true);
+  });
+
+  it("流式：上游只发裸 data: [DONE]（无 event: done）body 不关闭，同样自己收尾", async () => {
+    const upstream = neverClosingTraeBody([TRAE_BARE_DONE]);
+    const fake = (async () =>
+      new Response(upstream.body, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      })) as unknown as typeof fetch;
+    const hooks = await resolveHooks(traePluginModule, { fetch: fake });
+    const pluginFetch = createPluginFetch({
+      hooks,
+      account: ACCOUNT,
+      provider: { id: "trae" },
+      providerId: "trae",
+      sessionId: "sess-1",
+    });
+
+    const res = await pluginFetch("http://127.0.0.1:9/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "deepseek-v4.1-flash",
+        messages: [{ role: "user", content: "hi" }],
+        stream: true,
+      }),
+    });
+
+    // decodeTraeEvent 对裸 [DONE] 也归为 done：插件不认 event: done 一种形态。
+    const text = await res.text();
+    expect(text.trimEnd().endsWith("data: [DONE]")).toBe(true);
+    expect(text).toContain("你好");
+    expect(upstream.cancelled()).toBe(true);
+  });
+
+  it("非流式：上游 event: done 后 body 不关闭，也能聚合出完整 ChatCompletion", async () => {
+    const upstream = neverClosingTraeBody([TRAE_DONE_ONLY]);
+    const fake = (async () =>
+      new Response(upstream.body, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      })) as unknown as typeof fetch;
+    const hooks = await resolveHooks(traePluginModule, { fetch: fake });
+    const pluginFetch = createPluginFetch({
+      hooks,
+      account: ACCOUNT,
+      provider: { id: "trae" },
+      providerId: "trae",
+      sessionId: "sess-1",
+    });
+
+    const res = await pluginFetch("http://127.0.0.1:9/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "deepseek-v4.1-flash",
+        messages: [{ role: "user", content: "hi" }],
+        stream: false,
+      }),
+    });
+
+    const json = (await res.json()) as Record<string, unknown>;
+    const choices = json["choices"] as Array<Record<string, unknown>>;
+    expect(choices[0]!["finish_reason"]).toBe("stop");
+    const message = choices[0]!["message"] as Record<string, unknown>;
+    expect(message["content"]).toBe("你好");
+    // 非流式聚合路径同样不等上游 FIN：读完 done 就 cancel 收尾。
+    expect(upstream.cancelled()).toBe(true);
   });
 
   // ⚠️ 2026-12-14 实机踩的坑（插件化第一版）：桥给的 `content-type`（小写）与插件

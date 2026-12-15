@@ -159,8 +159,9 @@ export interface UpstreamRuntime {
    * ⚠️ 2026-11-18 语义变更(用户定案):它**不再是**单次连接额度。每次真发上游
    * 前的连接超时取「剩余总预算」(见 `remainingBudgetS`),归零即总预算耗尽。
    *
-   * ⚠️ 对单次调用只覆盖「拿到响应头之前」;头到手后 timer 就被清掉,之后的
-   * 流式读取靠 {@link STREAM_IDLE_TIMEOUT_MS} 那条路(见 iterUpstreamChunks)。
+    * ⚠️ 对单次调用只覆盖「拿到响应头之前」;头到手后 timer 就被清掉,之后的
+    * 流式读取靠 {@link STREAM_IDLE_TIMEOUT_MS} 那条路(见 stream() 里的
+    * `armStreamIdleTimeout` / `resetStreamIdleTimeout`),那是真实接线的空闲超时。
    */
   requestTimeoutMs?: () => number;
   /**
@@ -308,6 +309,69 @@ const STREAM_IDLE_TIMEOUT_MS = 300_000;
 function armConnectTimeout(abort: AbortController, seconds: number): ReturnType<typeof setTimeout> | null {
   if (!(seconds > 0)) return null;
   return setTimeout(() => abort.abort(), Math.round(seconds * 1000));
+}
+
+/**
+ * 流式读取的**真实空闲超时**：拿到响应头后另起一根计时器，每收到一块就重置。
+ *
+ * ⚠️ 为什么不能用连接超时那根：连接超时在拿到响应头时就被 `clearTimeout` 了，
+ * 而 trae 等上游说完内容后 socket 常挂着不 FIN（任务卡 trae-stream-livelock）；
+ * 没有这根兜底，生成器会一直悬在 `await reader.read()`，租约不释放 → 同模型
+ * 新请求 503「并发已满」。`STREAM_IDLE_TIMEOUT_MS` 以前只是个没接线的常量。
+ *
+ * ⚠️ 语义是「空闲」而不是「总时长」：每块数据都重置，长流只要持续有字节
+ * 就不受影响；只有连续 5 分钟没有任何新 chunk 才 abort 这一轮上游调用。
+ * abort 会让 `reader.read()` 抛错，落进既有 catch → `router.finish` 归还租约、
+ * 按 timeout 记账换档，不另造一套收尾逻辑。
+ *
+ * 返回 `null` 表达「没有句柄可清」，与 `armConnectTimeout` 同款（避免
+ * `clearTimeout(null)` 的 TS2769），调用点必须在所有退出路径清掉它。
+ */
+function armStreamIdleTimeout(abort: AbortController): ReturnType<typeof setTimeout> {
+  return setTimeout(() => abort.abort(), STREAM_IDLE_TIMEOUT_MS);
+}
+
+/**
+ * 把空闲计时器清零后重新计时；有数据时调用，相当于续期 5 分钟。
+ */
+function resetStreamIdleTimeout(
+  timer: ReturnType<typeof setTimeout> | null,
+  abort: AbortController,
+): ReturnType<typeof setTimeout> {
+  if (timer !== null) clearTimeout(timer);
+  return armStreamIdleTimeout(abort);
+}
+
+/**
+ * 给上游响应体包一层「读到字节就回调」的探针 —— 空闲计时器靠它续期。
+ *
+ * ⚠️ 为什么按**字节**而不是按**解析出来的 chunk**续期：心跳/注释帧
+ * （`:` 注释、空 keep-alive）在 SSE 层不产 chunk，但它们证明上游**还活着**。
+ * 只按 chunk 续期会把「上游在慢慢说话」的长流误判成挂死而砍掉。
+ * ⚠️ 字节口径也不会漏判：真挂住时上游一个字节都发不出来。
+ *
+ * `cancel` 必须透传给底层 reader —— `rawLines()` 见到 `data: [DONE]` 就
+ * `reader.cancel()`，不透传的话上游 socket 收不掉（那正是老 TTFT 事故的成因）。
+ */
+function tapStreamBytes(
+  body: ReadableStream<Uint8Array>,
+  onBytes: () => void,
+): ReadableStream<Uint8Array> {
+  const reader = body.getReader();
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const { done, value } = await reader.read();
+      if (done) {
+        controller.close();
+        return;
+      }
+      onBytes();
+      controller.enqueue(value);
+    },
+    cancel(reason) {
+      void reader.cancel(reason).catch(() => {});
+    },
+  });
 }
 
 /**
@@ -1030,7 +1094,8 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             // 本次上游调用照跑不误,抢占等于没做。
             //
             // ⚠️ 超时只覆盖「拿到响应头之前」:头到手后 timer 就被清掉,之后
-            // 的流式读取靠 `STREAM_IDLE_TIMEOUT_MS` 那条路(见 iterUpstreamChunks)。
+            // 的流式读取靠 `STREAM_IDLE_TIMEOUT_MS` 那条路(见下面
+            // `armStreamIdleTimeout` 的逐块 reset)。
             // ⚠️ 时长来自设置项「请求超时时间(秒)」(`real.wait_budget_s`),
             // 0 = 不设超时 → `armConnectTimeout` 返回 null(没有句柄可清)。
             const timer = armConnectTimeout(abort, remainingBudgetS(t0));
@@ -1131,11 +1196,26 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
           // iterUpstreamChunks 放行,yield 出来的最后一个 chunk 带着 usage。
           // 以前只给 complete() 传 token 三件套,流式请求的实时日志 token 恒为 0。
           let usage: ChatCompletionChunk["usage"] = null;
-          for await (const chunk of iterUpstreamChunks(res.body, wireProtocolOf(item.endpoint.protocol), chunkMeta, item.endpoint.provider, pluginFamilyForOf(runtime, item.endpoint.provider, item.endpoint.protocol, item.endpoint.model))) {
-            if (chunk.usage) usage = chunk.usage;
-            if (ttftMs === null) ttftMs = performance.now() - t0;
-            firstChunkEmitted = true;
-            yield chunk;
+          // ⚠️ 拿到响应头后连接超时已清掉 —— 这里才是真正守流式读取的闸门:
+          // 上游说完不关 socket / 中途挂住时,连续 STREAM_IDLE_TIMEOUT_MS 没有
+          // 新字节就 abort 自己,让下面 for-await 的 read 抛错 → 既有 catch 收尾。
+          // timer 用 let:每收到一批字节 resetStreamIdleTimeout 会换成新句柄。
+          let idleTimer: ReturnType<typeof setTimeout> | null = armStreamIdleTimeout(abort);
+          try {
+            const tapped = tapStreamBytes(res.body, () => {
+              idleTimer = resetStreamIdleTimeout(idleTimer, abort);
+            });
+            for await (const chunk of iterUpstreamChunks(tapped, wireProtocolOf(item.endpoint.protocol), chunkMeta, item.endpoint.provider, pluginFamilyForOf(runtime, item.endpoint.provider, item.endpoint.protocol, item.endpoint.model))) {
+              if (chunk.usage) usage = chunk.usage;
+              if (ttftMs === null) ttftMs = performance.now() - t0;
+              firstChunkEmitted = true;
+              yield chunk;
+            }
+          } finally {
+            // 正常读完 / iter 抛错 / 生成器被 .return() 终止 —— 所有退出路径
+            // 都必须清掉计时器,免得一个已结束请求的 timer 去 abort 下一轮。
+            // 与 armConnectTimeout 同款:`null` 表示没有句柄(理论分支,防御)。
+            if (idleTimer !== null) clearTimeout(idleTimer);
           }
 
           // ⚠️ **上游 200 但零 chunk**(2026-12-01 用户报 hyperai/deepseek-v4.1-flash
@@ -1768,8 +1848,20 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               // 因此:非流式在内部聚合同一条解析路径)。
               const completionId = completionIdOf();
               const created = createdOf();
-              const chunks = iterUpstreamChunks(res.body!, wireProtocolOf(protocol), { completionId, created, model: req.model }, item.endpoint.provider, pluginFamilyForOf(runtime, item.endpoint.provider, protocol, item.endpoint.model));
-              data = await aggregateCompletion(chunks, { model: req.model, completionId, created });
+              // ⚠️ 非流式聚合读的是**同一条 SSE 流** —— 它同样可能挂在
+              // `await reader.read()` 上(上游说完不关 socket)。连接超时在拿到
+              // 响应头时就清掉了,这里必须自己另起一根空闲计时器,否则租约
+              // 同样不释放(与 stream() 同款缺陷、同款修法)。
+              let idleTimer: ReturnType<typeof setTimeout> | null = armStreamIdleTimeout(abort);
+              try {
+                const tapped = tapStreamBytes(res.body!, () => {
+                  idleTimer = resetStreamIdleTimeout(idleTimer, abort);
+                });
+                const chunks = iterUpstreamChunks(tapped, wireProtocolOf(protocol), { completionId, created, model: req.model }, item.endpoint.provider, pluginFamilyForOf(runtime, item.endpoint.provider, protocol, item.endpoint.model));
+                data = await aggregateCompletion(chunks, { model: req.model, completionId, created });
+              } finally {
+                if (idleTimer !== null) clearTimeout(idleTimer);
+              }
             }
             // 🧮 **按上游口径校准估算**(2026-11-26):同 stream() 口径。
             if (data.usage?.prompt_tokens) {
@@ -2018,9 +2110,3 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
 
 
 /* ── 上游 SSE 解析(按协议) ─────────────────────────────────────────────── */
-
-
-
-
-
-
