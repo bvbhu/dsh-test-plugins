@@ -27,21 +27,18 @@
 import React from "react";
 import { rendererApi } from "../api";
 import {
-  CooldownRuleRow,
   RULES_PRIORITY_KEYS,
   RuleRow,
-  cooldownRuleFromValue,
   freshGroups,
   parseProfiles,
   parseRules,
   ruleCard,
   rulesProblem,
-  serializeCooldowns,
   serializeGroups,
   serializeProfiles,
   serializeRulesByKey,
 } from "./settings-rules";
-import type { CooldownRule, RuleGroups, TierRule, WindowProfileRow } from "./settings-rules";
+import type { RuleGroups, TierRule, WindowProfileRow } from "./settings-rules";
 import { moveItemTo, insertIndexAt, outsideRect } from "../components/logical-model-dnd.js";
 import { sanitizeBoundedInt, BOT_SETTING_FIELDS } from "../../panel/constants.js";
 import { SettingsSelect, SuggestionInput } from "../components/SettingsSelect.js";
@@ -1515,11 +1512,12 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
       return;
     }
     // 子代理映射卡形状校验（lead m13018）：切了 Provider 没选 Model 的行（from="openai/"）
-    // 永远匹配不上父会话键，留着就是配置静默失效。保存这一刻拦下并指出行号；
-    // 冷却覆盖是独立键:保存时按卡片视图重算,避免 JSON 视图编辑后它与 rules 脱节。
+    // 永远匹配不上父会话键，留着就是配置静默失效。保存这一刻拦下并指出行号。
     // ⚠️ 不能只 setDraft 再读 draft —— React 状态是异步的,changedPayload() 会读到旧值。
+    // ⚠️ 2026-12-15 用户定案:**设置页不再写 `scheduler.cooldown_overrides`** ——
+    // 冷却卡已删,逐 provider 冷却在渠道页配。若这里继续写,`serializeCooldowns`
+    // 会产出 `{}` 并把库里用户亲手配的 6 条覆盖值**全部清空**(数据丢失事故)。
     const rulesFields = serializeRulesByKey(groups);
-    const cooldownJson = serializeCooldowns(groups);
     const profilesJson = serializeProfiles(groups);
     // 用户要求:保存时打印/导出清洗后的最终 JSON(净化:空 model / 空到期时间 / 空 window 均省略)。
     console.log(
@@ -1527,7 +1525,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
       JSON.stringify(
         {
           ...JSON.parse(serializeGroups(groups)),
-          "scheduler.cooldown_overrides": JSON.parse(cooldownJson),
           "scheduler.window_profiles": JSON.parse(profilesJson),
         },
         null,
@@ -1539,7 +1536,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
       scheduler: {
         ...(d.scheduler ?? {}),
         ...rulesFields,
-        "scheduler.cooldown_overrides": cooldownJson,
         "scheduler.window_profiles": profilesJson,
       },
     }));
@@ -1551,9 +1547,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
       if (JSON.stringify(rulesFields[key]) !== JSON.stringify(origScheduler[key] ?? "")) {
         schedOut[key] = rulesFields[key];
       }
-    }
-    if (JSON.stringify(cooldownJson) !== JSON.stringify(origScheduler["scheduler.cooldown_overrides"] ?? "")) {
-      schedOut["scheduler.cooldown_overrides"] = cooldownJson;
     }
     if (JSON.stringify(profilesJson) !== JSON.stringify(origScheduler["scheduler.window_profiles"] ?? "")) {
       schedOut["scheduler.window_profiles"] = profilesJson;
@@ -1713,7 +1706,12 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   /* 会话绑定编辑辅助（patch / add / remove 三条写路径）已随绑定只读化
      移除（用户 2026-12-01 批 2）：绑定关系由 `/绑定` 指令维护。 */
 
-  /** 字段行:复用全站 `.kv-grid`(左 140px 标签 / 右控件),紧凑整齐。 */
+  /** 字段行:复用全站 `.kv-grid`(左 140px 标签 / 右控件),紧凑整齐。
+   *
+   * 2026-12-15「所有策略可见化」:help **直接显示文字**(不只是 hover title)——
+   * 用户要「避免黑盒」,说明必须看得见。渲染成控件下方一行 `.field-help`。
+   * `str` 带 suggestions 时走 `SuggestionInput`(可搜索弹层,仍可自由输入)。
+   */
   function field(section: string, spec: SettingSpec, wide = false): React.JSX.Element {
     const value = draft[section]?.[spec.key] ?? "";
     const kind = spec.kind;
@@ -1758,23 +1756,45 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     } else {
       // 数字/文本输入统一成裸 .input(不再包 .setting-input-unit、不再挂单位后缀),
       // 这样它与下拉框同为 180px、右端严格对齐。
-      control = (
-        <input
-          className="input"
-          type={kind === "int" || kind === "float" ? "number" : "text"}
-          min={spec.min}
-          max={spec.max}
-          step={kind === "float" ? "0.1" : undefined}
-          value={value}
-          disabled={busy}
-          onChange={(ev) => setValue(section, spec, ev.target.value)}
-        />
-      );
+      //
+      // ⚠️ 2026-12-15:带 suggestions 的 str 字段走 `SuggestionInput`(可搜索 portal
+      // 弹层)—— 设置页**禁用原生候选下拉**(test/settings-layout-classes.test.ts
+      // 的哨兵:原生下拉长选项会被截断,2026-11-30 用户定案改弹层)。
+      const suggestions = spec.suggestions ?? [];
+      if (suggestions.length > 0) {
+        control = (
+          <SuggestionInput
+            label={spec.label}
+            value={value}
+            busy={busy}
+            suggestions={suggestions.map((s) => ({ value: s.value, label: s.label }))}
+            onChange={(next) => setValue(section, spec, next)}
+          />
+        );
+      } else {
+        control = (
+          <input
+            className="input"
+            type={kind === "int" || kind === "float" ? "number" : "text"}
+            min={spec.min}
+            max={spec.max}
+            step={kind === "float" ? "0.1" : undefined}
+            value={value}
+            disabled={busy}
+            onChange={(ev) => setValue(section, spec, ev.target.value)}
+          />
+        );
+      }
     }
     return (
       <React.Fragment key={spec.key}>
         <span className="k">{spec.label}</span>
-        <span className="v">{control}</span>
+        <span className="v">
+          {control}
+          {spec.help !== undefined && spec.help !== "" ? (
+            <span className="field-help">{spec.help}</span>
+          ) : null}
+        </span>
       </React.Fragment>
     );
   }
@@ -1789,18 +1809,42 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     return [
       {
         title: "退避形状",
-        fields: pick(["retry.base_backoff_s", "retry.max_backoff_s", "retry.jitter_ratio"]),
+        fields: pick([
+          "retry.base_backoff_s",
+          "retry.max_backoff_s",
+          "retry.factor",
+          "retry.jitter_ratio",
+        ]),
+      },
+      // 429 专用等待(2026-12-15 用户定案「所有重试策略可见化」):原为代码常量,
+      // 现设置化;零配置缺省逐字等于旧常量。等待受 real.wait_budget_s 预算约束。
+      {
+        title: "429 等待",
+        fields: pick([
+          "retry.rate_limit_floor_s",
+          "retry.rate_limit_base_s",
+          "retry.rate_limit_factor",
+          "retry.rate_limit_cap_s",
+          "retry.rate_limit_max_retries",
+        ]),
       },
       // ⭐「请求超时时间」(real.wait_budget_s)归在本小节;契约无此字段时 pick 过滤后自然缺席。
       // ⚠️ 2026-11-09:WorkBuddy 的「账号最小请求间隔」已从设置项**移除**
       // (写死在 core 的 `ACCOUNT_MIN_INTERVAL_MS` = 4 秒)—— 它是账号安全下限,
       // 不该让用户调成 0 把节流关掉(那正是 11140 封号的成因)。
+      // ⚠️ `retry.logical_cooldown`(泛用冷却兜底)2026-12-15 起**不在设置页**:
+      // hidden=true,引擎自动处理(规则没匹配时用它的值,缺省 15 分钟)。
       {
-        // ⚠️ `retry.logical_cooldown` **不在这里** —— 2026-11 用户定案移到「冷却」卡
-        // （同为「失败后多久不选」的语境）。`specOf` 只按 key 查、不看 section，
-        // 所以两边都写就会重复渲染同一个字段。
         title: "重试次数",
-        fields: pick(["real.wait_budget_s", "retry.logical_max", "retry.real_max"]),
+        fields: pick([
+          "real.wait_budget_s",
+          "retry.logical_max",
+          "retry.real_max",
+          "retry.max_failover_attempts",
+          "retry.logical_switch_delay_s",
+          "retry.reset_deadline_min_lead_s",
+          "retry.max_honored_retry_after_s",
+        ]),
       },
     ];
   }
@@ -1946,12 +1990,13 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   function updateRules(next: RuleGroups): void {
     setRuleGroups(next);
     const rulesFields = serializeRulesByKey(next);
+    // ⚠️ 2026-12-15:不再写 "scheduler.cooldown_overrides" —— 设置页无冷却入口,
+    // 写回会用空对象清掉库里逐 provider 的覆盖值(逐 provider 冷却在渠道页配)。
     setDraft((d) => ({
       ...d,
       scheduler: {
         ...(d.scheduler ?? {}),
         ...rulesFields,
-        "scheduler.cooldown_overrides": serializeCooldowns(next),
         "scheduler.window_profiles": serializeProfiles(next),
       },
     }));
@@ -2033,41 +2078,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   function removeTier(key: TierKey, i: number): void {
     updateRules({ ...ruleGroups, [key]: tierList(key).filter((_, at) => at !== i) });
   }
-  function patchCooldown(i: number, patch: Partial<CooldownRule>): void {
-    updateRules({ ...ruleGroups, cooldown: ruleGroups.cooldown.map((r, at) => (at === i ? { ...r, ...patch } : r)) });
-  }
-  function addCooldown(): void {
-    updateRules({
-      ...ruleGroups,
-      cooldown: [...ruleGroups.cooldown, { provider: "", mode: "minutes", cooldown: "15" }],
-    });
-  }
-  function removeCooldown(i: number): void {
-    updateRules({ ...ruleGroups, cooldown: ruleGroups.cooldown.filter((_, at) => at !== i) });
-  }
-
-  /**
-   * 从独立键 `scheduler.cooldown_overrides` 读冷却覆盖,覆盖 rules 里旧数据搬来的那份。
-   *
-   * 2026-12-15:值扩成三形态(正数分钟 / `"HH:MM"` 北京 / `"utc HH:MM"`),
-   * 用 `cooldownRuleFromValue` 统一转成 CooldownRule(旧值纯数字归 minutes 形态)。
-   */
-  function parseCooldowns(raw: string | undefined, base: RuleGroups): RuleGroups {
-    if (!raw) return base;
-    let obj: unknown;
-    try {
-      obj = JSON.parse(raw);
-    } catch {
-      return base;
-    }
-    if (typeof obj !== "object" || obj === null || Array.isArray(obj)) return base;
-    const cooldown: CooldownRule[] = [];
-    for (const [provider, value] of Object.entries(obj as Record<string, unknown>)) {
-      const rule = cooldownRuleFromValue(provider, value);
-      if (rule !== null) cooldown.push(rule);
-    }
-    return { ...base, cooldown };
-  }
 
   function parseDraftRules(s: Record<string, Record<string, string>>): void {
     // JSON 坏了不炸卡片 —— 卡片保持空/上次(无 JSON 视图后,坏键由保存时后端深校验兜底)。
@@ -2084,9 +2094,12 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     }
     const raw = JSON.stringify(merged, null, 2);
     const res = parseRules(raw);
-    const base = parseCooldowns(s.scheduler?.["scheduler.cooldown_overrides"], res.ok ? res.groups : freshGroups());
-    // 命名时段表(独立键):规则通过 window.profile 引用它。
-    const groups: RuleGroups = { ...base, profiles: parseProfiles(s.scheduler?.["scheduler.window_profiles"]) };
+    // ⚠️ 2026-12-15:不再从 `scheduler.cooldown_overrides` 读冷却行 —— 设置页
+    // 已无冷却入口(逐 provider 冷却在渠道页配)。只读档位规则 + 命名时段表。
+    const groups: RuleGroups = {
+      ...(res.ok ? res.groups : freshGroups()),
+      profiles: parseProfiles(s.scheduler?.["scheduler.window_profiles"]),
+    };
     setRuleGroups(groups);
   }
 
@@ -2269,63 +2282,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     );
   }
 
-
-  /**
-   * 冷却卡 —— 供应商级冷却覆盖 + 逻辑模型成员（冷却分钟），合成一张。
-   *
-   * 2026-11 用户定案:
-   * - 样式参考调度卡（行式，但**没有拖动排序** —— 冷却顺序无意义）;
-   * - `retry.logical_cooldown` 从重试卡移到这里（同为「失败后多久不选」语境）。
-   */
-  function cooldownCard(): React.JSX.Element {
-    const g = ruleGroups;
-    const memberSpec = specOf("retry.logical_cooldown");
-    return (
-      <section className="card setting-card">
-        <div className="card-head">
-          <h2>冷却</h2>
-          <button type="button" className="btn btn-sm" onClick={addCooldown}>
-            ＋ 添加供应商
-          </button>
-        </div>
-        <ul className="rows sched-rows cooldownRows">
-          {/* 逻辑模型成员（冷却分钟）—— 与供应商行**同构**(同一个 .rowCard + .ruleRowLine,
-           * 同样带边框、同一列宽,只是没有拖动与删除)。
-           * 2026-11 用户定案(参考图):标签本身是**带边框的框**(视觉上等同供应商
-           * 下拉框那一格),单位「分钟」落在输入框右侧,与供应商行一致。 */}
-          {memberSpec !== undefined ? (
-            <li className="rowCard ruleRowCard">
-              <div className="ruleRowLine">
-                <span className="cooldownFieldLabel" title={memberSpec.label}>
-                  {memberSpec.label}
-                </span>
-                <input
-                  type="number"
-                  min={memberSpec.min}
-                  max={memberSpec.max}
-                  className="input ruleField ruleNum"
-                  title={`${memberSpec.label}(分钟)`}
-                  value={draft[sectionOf(memberSpec)]?.[memberSpec.key] ?? ""}
-                  disabled={busy}
-                  onChange={(ev) => setValue(sectionOf(memberSpec), memberSpec, ev.target.value)}
-                />
-                <span className="ruleUnit">分钟</span>
-              </div>
-            </li>
-          ) : null}
-          {g.cooldown.map((r, i) => (
-            <CooldownRuleRow
-              key={i}
-              rule={r}
-              providerOptions={providerOptions}
-              onPatch={(patch) => patchCooldown(i, patch)}
-              onRemove={() => removeCooldown(i)}
-            />
-          ))}
-        </ul>
-      </section>
-    );
-  }
 
   /* ── 辅助请求路由(route.*)─────────────────────────────────────── */
 
@@ -2544,11 +2500,14 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                 {miscSchedCard()}
               </>
             ) : null}
-            {/* 策略:怎么请求(重试+退避 / 冷却) */}
+            {/* 策略:怎么请求(重试+退避 / 429 等待)。
+                ⚠️ 2026-12-15 用户定案:**独立的「冷却」卡已移除** —— 逐 provider 冷却
+                改在渠道页/兼容供应商页的「重试与冷却」卡里(那里有每供应商的规则表),
+                设置页不再有冷却入口,也不再写 scheduler.cooldown_overrides(避免
+                保存时把库里逐 provider 覆盖值清空)。泛用冷却兜底由引擎自动处理。 */}
             {activeTab === "policy" ? (
               <>
                 {sectionCard("retry")}
-                {cooldownCard()}
               </>
             ) : null}
             {/* 其他:原先的「集成 / 界面 / 系统」零散项合并到此 */}

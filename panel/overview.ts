@@ -40,6 +40,8 @@ import {
 // 消息正则的防护(长度上限 / 嵌套量词 ReDoS / 编译失败)复用引擎**同一个**判定函数。
 // 面板这里若另写一套就会漂移:面板放行、引擎丢弃 = 静默死规则(任务卡 §3.3-3)。
 import { compileMessageRegex } from "@as-one/core/src/scheduler/retry-policy.js";
+// action.cooldown 时间点形态的判定复用引擎(2026-12-15 (A)),与引擎同一口径。
+import { parseCooldownOverride } from "@as-one/core/src/scheduler/cooldown-target.js";
 import { getAllConnectors } from "@as-one/core/src/connectors/index.js";
 import { dayKey, parseContentMode } from "@as-one/core/src/request-log/index.js";
 import { beijingDayKey } from "@as-one/core/src/scheduler/daily-quota.js";
@@ -713,13 +715,10 @@ function validateProviderRetryPolicies(parsed: unknown): string | null {
         return `${rtag}:match 必填且为对象 —— 缺了 match 的规则会被引擎整条丢弃(静默死规则)`;
       }
       const m = match as Record<string, unknown>;
+      // 2026-12-15 用户定案:match:{} (四项全空) = **合法的兜底规则** —— 匹配
+      // 该 provider 的一切错误,用来表达「provider 级默认冷却」,必须放最后。
+      // 仍拒绝「match 字段缺失」(那是形状错误,引擎会整条丢弃)。
       const matchKeys = Object.keys(m).filter((k) => m[k] !== undefined && m[k] !== null);
-      if (matchKeys.length === 0) {
-        return (
-          `${rtag}:match 不能为空对象 —— 空匹配会命中该供应商的一切错误` +
-          `(引擎按「匹配一切」处理),至少填一个匹配条件(kind / status / code / message)`
-        );
-      }
       const kind = m["kind"];
       if (kind !== undefined && kind !== null && (typeof kind !== "string" || kind.trim() === "")) {
         return `${rtag}:match.kind 必须是非空字符串(如 rate_limit),收到 ${JSON.stringify(kind)}`;
@@ -764,13 +763,22 @@ function validateProviderRetryPolicies(parsed: unknown): string | null {
       }
       const cooldown = a["cooldown"];
       if (cooldown !== undefined && cooldown !== null) {
-        const ok =
+        const choice =
           cooldown === "none" ||
           cooldown === "short" ||
           cooldown === "long" ||
           (typeof cooldown === "number" && Number.isFinite(cooldown) && cooldown >= 0);
-        if (!ok) {
-          return `${rtag}:action.cooldown 必须是 "none" / "short" / "long" 或非负秒数,收到 ${JSON.stringify(cooldown)}`;
+        // 2026-12-15 (A):时间点形态("HH:MM" 北京 / "utc HH:MM" / "beijing HH:MM")
+        // 复用引擎 parseCooldownOverride 的判定,与引擎同一口径。裸数字串("15")
+        // 不认:action 的数字语义是秒,字符串数字分钟会造成双语义。
+        const timePoint =
+          typeof cooldown === "string" &&
+          (() => {
+            const parsed = parseCooldownOverride(cooldown);
+            return parsed !== null && typeof parsed !== "number";
+          })();
+        if (!choice && !timePoint) {
+          return `${rtag}:action.cooldown 必须是 "none" / "short" / "long" / 非负秒数 / 时间点("HH:MM" 或 "utc HH:MM"),收到 ${JSON.stringify(cooldown)}`;
         }
       }
     }
@@ -1776,6 +1784,8 @@ function validateSettingWrites(
         ...(f.section === undefined ? {} : { section: f.section }),
         ...(f.options === undefined ? {} : { options: f.options.map((o) => ({ ...o })) }),
         ...(f.suggestions === undefined ? {} : { suggestions: f.suggestions.map((o) => ({ ...o })) }),
+        ...(f.help === undefined ? {} : { help: f.help }),
+        ...(f.hidden === undefined || !f.hidden ? {} : { hidden: f.hidden }),
       }));
       return {
         sections,

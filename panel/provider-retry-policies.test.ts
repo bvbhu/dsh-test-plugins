@@ -209,13 +209,21 @@ describe("retry.provider_policies 拒绝用例(逐条校验规则)", () => {
     expect(res.message).toContain("整条丢弃");
   });
 
-  it("match 空对象 → 拒绝并说明「会匹配一切」", async () => {
+  it("match 空对象 → **通过**(2026-12-15 定案:合法兜底规则,匹配一切)", async () => {
+    // 四项全空 = 匹配该 provider 的一切错误,用来表达「provider 级默认冷却」。
+    // 必须放最后(首个命中即止)——那是使用约定,校验只保证形状合法。
     const res = await savePolicies(
-      JSON.stringify([{ provider: "trae", rules: [{ match: {}, action: { retry: false } }] }]),
+      JSON.stringify([
+        {
+          provider: "mrouter",
+          rules: [
+            { match: { kind: "rate_limit" }, action: { retry: true } },
+            { match: {}, action: { cooldown: "00:00" } }, // 兜底放最后
+          ],
+        },
+      ]),
     );
-    expect(res.ok).toBe(false);
-    expect(res.message).toContain("match 不能为空对象");
-    expect(res.message).toContain("匹配一切");
+    expect(res.ok).toBe(true);
   });
 
   it("match.status 非整数 → 拒绝;429 通过", async () => {
@@ -294,7 +302,7 @@ describe("retry.provider_policies 拒绝用例(逐条校验规则)", () => {
       ]),
     );
     expect(bad1.ok).toBe(false);
-    expect(bad1.message).toContain('action.cooldown 必须是 "none" / "short" / "long" 或非负秒数');
+    expect(bad1.message).toContain("action.cooldown 必须是");
     const bad2 = await savePolicies(
       JSON.stringify([
         { provider: "trae", rules: [{ match: { kind: "auth" }, action: { cooldown: -5 } }] },
@@ -302,6 +310,13 @@ describe("retry.provider_policies 拒绝用例(逐条校验规则)", () => {
     );
     expect(bad2.ok).toBe(false);
     expect(bad2.message).toContain("action.cooldown 必须是");
+    // 裸数字串("15")不认:数字语义是秒,字符串数字分钟会造成双语义。
+    const bad3 = await savePolicies(
+      JSON.stringify([
+        { provider: "trae", rules: [{ match: { kind: "auth" }, action: { cooldown: "15" } }] },
+      ]),
+    );
+    expect(bad3.ok).toBe(false);
     const good = await savePolicies(
       JSON.stringify([
         {
@@ -315,6 +330,22 @@ describe("retry.provider_policies 拒绝用例(逐条校验规则)", () => {
       ]),
     );
     expect(good.ok).toBe(true);
+  });
+
+  it("action.cooldown 时间点形态 \"HH:MM\" / \"utc HH:MM\" 通过(2026-12-15 (A))", async () => {
+    const res = await savePolicies(
+      JSON.stringify([
+        {
+          provider: "mrouter",
+          rules: [
+            { match: {}, action: { cooldown: "00:00" } }, // 北京 0 点(裸写)
+            { match: { code: "6004" }, action: { cooldown: "utc 05:30" } },
+            { match: { kind: "auth" }, action: { cooldown: "beijing 08:00" } },
+          ],
+        },
+      ]),
+    );
+    expect(res.ok).toBe(true);
   });
 
   it("拒用的报错都指明第几项第几条规则(可定位)", async () => {

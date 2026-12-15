@@ -60,55 +60,13 @@ interface WindowProfileRow {
   segments: WindowProfileSegmentRow[];
 }
 /**
- * 冷却覆盖(设置键 `scheduler.cooldown_overrides` 的一条)。
+ * 状态统计:五档 + 时段 (+ other 兜底)。
  *
- * 2026-12-15 用户定案扩成三形态(docs/cooldown-persistence-task.md §3.1):
- * - `minutes`:固定时长,写回为**正数**(分钟);
- * - `beijing`:北京时间点,写回为 `"HH:MM"`(裸写 = 北京);
- * - `utc`:UTC 时间点,写回为 `"utc HH:MM"`。
- * 旧值(纯数字)继续可用,读入时归到 `minutes` 形态。
+ * ⚠️ 2026-12-15 用户定案:独立的冷却卡已从设置页移除(逐 provider 冷却改在
+ * 渠道页的 ProviderRetryCooldown 里配,写 `retry.provider_policies` 的兜底
+ * 规则),所以本文件不再有 CooldownRule 模型 —— 设置页也不写
+ * `scheduler.cooldown_overrides`(避免保存时清空库里的逐 provider 覆盖值)。
  */
-interface CooldownRule {
-  provider: string;
-  /** 形态;`minutes` 是旧值形态(缺省)。 */
-  mode: "minutes" | "beijing" | "utc";
-  /** 草稿文本:minutes 形态是分钟文本,时间段形态是 `HH:MM`(留空 = 尚未填)。 */
-  cooldown: string;
-}
-
-/** `HH:MM`(允许单位数小时 `8:00`)→ 当日分钟数 0..1439;不合法 → null(与引擎 minuteOfDayOf 同口径)。 */
-function parseCooldownHHMM(text: string): number | null {
-  const m = /^(\d{1,2}):(\d{2})$/.exec(text.trim());
-  if (m === null) return null;
-  const hour = Number(m[1]);
-  const minute = Number(m[2]);
-  if (!Number.isInteger(hour) || !Number.isInteger(minute)) return null;
-  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
-  return hour * 60 + minute;
-}
-
-/** 存储值(`number` / `"HH:MM"` / `"utc HH:MM"` / `"beijing HH:MM"`)→ CooldownRule(读入)。 */
-function cooldownRuleFromValue(provider: string, value: unknown): CooldownRule | null {
-  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
-    return { provider, mode: "minutes", cooldown: String(value) };
-  }
-  if (typeof value === "string") {
-    const text = value.trim();
-    if (text === "") return null;
-    const prefixed = /^(beijing|utc)\s+(.+)$/i.exec(text);
-    if (prefixed !== null) {
-      return {
-        provider,
-        mode: prefixed[1]!.toLowerCase() === "utc" ? "utc" : "beijing",
-        cooldown: prefixed[2]!.trim(),
-      };
-    }
-    return { provider, mode: "beijing", cooldown: text };
-  }
-  return null;
-}
-
-/** 状态统计:五档 + 冷却 + 时段 (+ other 兜底)。 */
 interface RuleGroups {
   /** priority 1:免费档(键 scheduler.rules_p1)。 */
   free: TierRule[];
@@ -120,7 +78,6 @@ interface RuleGroups {
   degrade: TierRule[];
   /** priority 0:禁用(键 scheduler.rules_p0,时段规则)。 */
   disabled: TierRule[];
-  cooldown: CooldownRule[];
   /** 命名时段表(settings 键 `scheduler.window_profiles`);规则用 profile id 引用。 */
   profiles: WindowProfileRow[];
   /** 不匹配五类的规则:原样保留,保证往返不丢数据。 */
@@ -128,7 +85,7 @@ interface RuleGroups {
 }
 
 function freshGroups(): RuleGroups {
-  return { free: [], expiry: [], consume: [], degrade: [], disabled: [], cooldown: [], profiles: [], other: [] };
+  return { free: [], expiry: [], consume: [], degrade: [], disabled: [], profiles: [], other: [] };
 }
 
 /** 档位键常量(顺序 = 1,2,3,4,0)。 */
@@ -236,9 +193,8 @@ function parseRules(text: string): { ok: true; groups: RuleGroups } | { ok: fals
         continue;
       }
       if (hasCooldown) {
-        // 旧数据迁移:cooldown 已拆到 scheduler.cooldown_overrides。
-        const legacy = cooldownRuleFromValue(provider, r.cooldown);
-        if (legacy !== null) groups.cooldown.push(legacy);
+        // 旧数据迁移:cooldown 已拆到 scheduler.cooldown_overrides;设置页已无
+        // 冷却入口(2026-12-15),旧内联 cooldown 字段由引擎侧迁移,这里不处理。
         continue;
       }
       // 2026-10-24 起五个档位统一形状:无 times 的规则也归各自档位。
@@ -292,27 +248,6 @@ function serializeGroups(g: RuleGroups): string {
     if (!(key in obj)) obj[key] = [];
   }
   return JSON.stringify(obj, null, 2);
-}
-
-/**
- * 冷却覆盖独立键:`{"<provider>": 冷却覆盖}`(2026-10-21 从 rules 拆出;
- * 2026-12-15 值扩三形态:正数分钟 / `"HH:MM"` 北京 / `"utc HH:MM"`)。
- */
-function serializeCooldowns(g: RuleGroups): string {
-  const out: Record<string, unknown> = {};
-  for (const r of g.cooldown) {
-    if (r.provider.trim() === "") continue;
-    if (cooldownErr(r) !== null) continue;
-    if (r.mode === "minutes") {
-      out[r.provider.trim()] = Number(r.cooldown.trim());
-      continue;
-    }
-    const minuteOfDay = parseCooldownHHMM(r.cooldown)!;
-    const hh = String(Math.floor(minuteOfDay / 60)).padStart(2, "0");
-    const mm = String(minuteOfDay % 60).padStart(2, "0");
-    out[r.provider.trim()] = r.mode === "utc" ? `utc ${hh}:${mm}` : `${hh}:${mm}`;
-  }
-  return JSON.stringify(out, null, 2);
 }
 
 /**
@@ -436,21 +371,6 @@ function tierErr(r: TierRule): string | null {
   return null;
 }
 
-function cooldownErr(r: CooldownRule): string | null {
-  if (!r.provider.trim()) return "provider 必填";
-  if (r.mode === "minutes") {
-    const n = Number(r.cooldown.trim());
-    if (!Number.isFinite(n) || n <= 0) return "固定时长须为正数(分钟)";
-    return null;
-  }
-  if (parseCooldownHHMM(r.cooldown) === null) {
-    return r.mode === "utc"
-      ? "UTC 时间点须为 HH:MM(00:00–23:59)"
-      : "北京时间点须为 HH:MM(00:00–23:59)";
-  }
-  return null;
-}
-
 function rulesProblem(g: RuleGroups): string | null {
   for (const [group, name] of [
     [g.free, "P1 调度优先级"],
@@ -463,10 +383,6 @@ function rulesProblem(g: RuleGroups): string | null {
       const e = tierErr(r);
       if (e) return `${name}:${e}`;
     }
-  }
-  for (const r of g.cooldown) {
-    const e = cooldownErr(r);
-    if (e) return `冷却:${e}`;
   }
   return null;
 }
@@ -911,74 +827,6 @@ function RuleRow(props: {
 }
 
 /**
- * 冷却覆盖 = 一行(参考调度规则行样式,但**不需要拖动排序**)。
- *
- * 用户 2026-11:冷却卡参考调度卡的形态,只是没有 ⠿ 与跨段拖动。
- */
-function CooldownRuleRow(props: {
-  rule: CooldownRule;
-  providerOptions: string[];
-  onPatch: (patch: Partial<CooldownRule>) => void;
-  onRemove: () => void;
-}): React.JSX.Element {
-  const err = cooldownErr(props.rule);
-  return (
-    <li className={"rowCard ruleRowCard" + (err ? " hasError" : "")}>
-      <div className="ruleRowLine">
-        <select
-          className="input selectInput ruleField ruleProvider"
-          value={props.rule.provider}
-          title="供应商(必填)"
-          onChange={(ev) => props.onPatch({ provider: ev.target.value })}
-        >
-          <option value="">— 选供应商 —</option>
-          {withCurrent(props.providerOptions, props.rule.provider).map((p) => (
-            <option key={p} value={p}>
-              {p}
-            </option>
-          ))}
-        </select>
-
-        <select
-          className="input selectInput ruleField"
-          aria-label="冷却形态"
-          title="固定时长 = 等 N 分钟;时间点 = 等下一个该时刻(日界额度用它)"
-          value={props.rule.mode}
-          onChange={(ev) => props.onPatch({ mode: ev.target.value as CooldownRule["mode"] })}
-        >
-          <option value="minutes">固定时长</option>
-          <option value="beijing">北京时间点</option>
-          <option value="utc">UTC 时间点</option>
-        </select>
-
-        <input
-          type={props.rule.mode === "minutes" ? "number" : "text"}
-          min={props.rule.mode === "minutes" ? 1 : undefined}
-          className="input ruleField ruleNum"
-          placeholder={props.rule.mode === "minutes" ? "如 15" : "如 00:00"}
-          value={props.rule.cooldown}
-          title={
-            props.rule.mode === "minutes"
-              ? "失败后多久不再选该供应商(分钟)"
-              : props.rule.mode === "utc"
-                ? "UTC 时间点(HH:MM):失败后冷到下一个该 UTC 时刻"
-                : "北京时间点(HH:MM):失败后冷到下一个该北京时刻"
-          }
-          onChange={(ev) => props.onPatch({ cooldown: ev.target.value })}
-        />
-        {/* 单位与「逻辑模型成员」行一致：都落在输入框右侧。 */}
-        {props.rule.mode === "minutes" ? <span className="ruleUnit">分钟</span> : null}
-
-        <button type="button" className="rowBtn danger ruleDel" title="删除这条冷却" onClick={props.onRemove}>
-          删除
-        </button>
-      </div>
-      {err ? <p className="rule-err">{err}</p> : null}
-    </li>
-  );
-}
-
-/**
  * 一个调度规则面板 —— 与「外部数据刷新」同级的独立卡片。
  *
  * 2026-11-03 用户定案:原先五档(P1~P4 + 禁用)+ 冷却全塞在一个「调度规则」总卡里,
@@ -1028,24 +876,19 @@ export {
   pushTier,
   parseRules,
   serializeGroups,
-  serializeCooldowns,
   serializeProfiles,
   parseProfiles,
   serializeRulesByKey,
   validDate,
   tierErr,
-  cooldownErr,
-  cooldownRuleFromValue,
-  parseCooldownHHMM,
   rulesProblem,
   withCurrent,
   DayPicker,
   TimeSummary,
   TimeEditor,
   TierRuleRow,
-  CooldownRuleRow,
   RuleRow,
   TIER_CHOICES,
   ruleCard,
 };
-export type { TimeSpan, TierRule, WindowProfileRow, CooldownRule, RuleGroups, TierKeyName };
+export type { TimeSpan, TierRule, WindowProfileRow, RuleGroups, TierKeyName };

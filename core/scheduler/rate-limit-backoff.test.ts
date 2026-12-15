@@ -13,10 +13,22 @@ import {
   RATE_LIMIT_BACKOFF_BASE_S,
   RATE_LIMIT_BACKOFF_CAP_S,
   RATE_LIMIT_BACKOFF_FLOOR_S,
+  RATE_LIMIT_BACKOFF_FACTOR,
   RetryPolicy,
   SeededRng,
   rateLimitBackoffDelay,
+  rateLimitBackoffParams,
 } from "./backoff.js";
+import type { SettingsRepo } from "./types.js";
+
+/** 零配置 repo(「读不到」走 retrySetting 的播种缺省,与 settings 表缺省逐字一致)。 */
+function emptyRepo(): SettingsRepo {
+  const rows = new Map<string, string>();
+  return {
+    getSetting: (key) => rows.get(key) ?? null,
+    setSetting: (key, value) => void rows.set(key, value),
+  };
+}
 
 function policy(codes: string, jitterRatio = 0.2): RetryPolicy {
   return new RetryPolicy({
@@ -32,30 +44,36 @@ function policy(codes: string, jitterRatio = 0.2): RetryPolicy {
 
 const USER_LEGACY_CODES = "timeout,connection,500,502,503,504";
 
-describe("RetryPolicy.shouldRetry:429 恒可重试(§2.7)", () => {
-  it("用户库值缺 429 的旧白名单下,限流仍然可重试", () => {
-    // ⚠️ 回归点:2026-12-15 实测——用户库 `retry.codes` 是
-    // `timeout,connection,500,502,503,504`(不含 429),直连 429 因此一次都
-    // 不重试,弹回 DSH 后 2~10s 连打 6 次。
-    const p = policy(USER_LEGACY_CODES);
-    // kind=rate_limit 走 kind 判据。
+describe("RetryPolicy.shouldRetry:429 由码表决定(2026-12-15 用户定案)", () => {
+  it("默认码表(含 429)⇒ 429 仍可重试(零配置逐字不变)", () => {
+    // 默认 DEFAULT_CODES 含 429 ⇒ 去掉恒真短路后行为不变。
+    const p = policy("timeout,connection,429,500,502,503,504");
     expect(p.shouldRetry({ kind: "rate_limit" })).toBe(true);
-    // 状态码兜底(裸对象调用方没有 kind 时)。
     expect(p.shouldRetry({ http_status: 429 })).toBe(true);
     expect(p.shouldRetry({ status_code: 429 })).toBe(true);
+    // RetryPolicy.of(空 repo)也走播种的默认码表(含 429)。
+    expect(RetryPolicy.of(emptyRepo(), { abstract: false }).shouldRetry({ kind: "rate_limit" })).toBe(true);
   });
 
-  it("其它错误族的白名单语义保持不变(429 的特例不外溢)", () => {
+  it("码表删掉 429 ⇒ 429 不再可重试(用户配置说了算)", () => {
+    // 用户库现值恰好缺 429 ⇒ 这里必须 respect 用户意志,不再恒真兜底。
+    const p = policy(USER_LEGACY_CODES);
+    expect(p.shouldRetry({ kind: "rate_limit" })).toBe(false);
+    expect(p.shouldRetry({ http_status: 429 })).toBe(false);
+    expect(p.shouldRetry({ status_code: 429 })).toBe(false);
+    // 规则层终审另算(见 gateway-upstream-errors.ts 的 ruleRetry 分支),本方法只管码表。
+  });
+
+  it("其它错误族的白名单语义保持不变", () => {
     const p = policy(USER_LEGACY_CODES);
     expect(p.shouldRetry({ kind: "weird" })).toBe(false);
     expect(p.shouldRetry({ http_status: 418 })).toBe(false);
-    // 在名单里的仍旧可重试。
     expect(p.shouldRetry({ kind: "timeout" })).toBe(true);
     expect(p.shouldRetry({ http_status: 503 })).toBe(true);
   });
 
-  it("retryable:false 仍是否决(429 也一样);reset_deadline 远期否决仍在前", () => {
-    const p = policy(USER_LEGACY_CODES);
+  it("retryable:false 仍是否决;reset_deadline 远期否决仍在前", () => {
+    const p = policy("timeout,connection,429,500,502,503,504");
     expect(p.shouldRetry({ kind: "rate_limit", retryable: false })).toBe(false);
     const now = 1_000_000;
     expect(
@@ -123,5 +141,59 @@ describe("5xx / timeout 退避行为不变(429 特例不扩散)", () => {
     // 同一个 attempt=1:5xx 1.5s,429 50s —— 刻意分开。
     expect(p.delayFor(1)).toBe(1.5);
     expect(p.rateLimitDelayFor(1)).toBe(50);
+  });
+});
+
+describe("429 等待参数可见化(2026-12-15 用户定案:避免黑盒)", () => {
+  it("零配置:三个设置缺省 == 旧常量,序列逐字不变", () => {
+    const params = rateLimitBackoffParams(emptyRepo());
+    expect(params).toEqual({
+      floorS: RATE_LIMIT_BACKOFF_FLOOR_S,
+      baseS: RATE_LIMIT_BACKOFF_BASE_S,
+      capS: RATE_LIMIT_BACKOFF_CAP_S,
+      factor: RATE_LIMIT_BACKOFF_FACTOR,
+    });
+    // 与老调用方(不传 params)的默认序列逐字一致。
+    for (const attempt of [1, 2, 3, 5, 9]) {
+      expect(rateLimitBackoffDelay(attempt, 0, undefined, params)).toBe(
+        rateLimitBackoffDelay(attempt, 0),
+      );
+    }
+    const p = RetryPolicy.of(emptyRepo(), { abstract: false });
+    expect(p.rateLimit).toEqual(params);
+    // RetryPolicy.of 用默认 jitter=0.2,首延迟被抖动到 [40,50] 区间(确定性断言用上面的 jitter=0)。
+    const d = p.rateLimitDelayFor(1);
+    expect(d).toBeGreaterThanOrEqual(RATE_LIMIT_BACKOFF_FLOOR_S);
+    expect(d).toBeLessThanOrEqual(RATE_LIMIT_BACKOFF_BASE_S);
+  });
+
+  it("设了值:rateLimitBackoffDelay 用新 floor/base/cap", () => {
+    const repo = emptyRepo();
+    repo.setSetting("retry.rate_limit_floor_s", "12");
+    repo.setSetting("retry.rate_limit_base_s", "15");
+    repo.setSetting("retry.rate_limit_cap_s", "30");
+    const params = rateLimitBackoffParams(repo);
+    expect(params).toEqual({ floorS: 12, baseS: 15, capS: 30, factor: 2 });
+    expect(rateLimitBackoffDelay(1, 0, undefined, params)).toBe(15);
+    expect(rateLimitBackoffDelay(2, 0, undefined, params)).toBe(30); // cap
+    // 抖动拉满也不跌破自定义地板(jitter=1 时 raw 的取值区间是 [0, base])。
+    expect(rateLimitBackoffDelay(1, 1, undefined, params)).toBeGreaterThanOrEqual(12);
+    // RetryPolicy.of 走同一份设置(默认 jitter 会向下抖,落在 [floor,base] 区间)。
+    const p = RetryPolicy.of(repo, { abstract: false });
+    const d = p.rateLimitDelayFor(1);
+    expect(d).toBeGreaterThanOrEqual(12);
+    expect(d).toBeLessThanOrEqual(15);
+  });
+
+  it("坏值写回缺省(与 retrySetting 同口径),floor 调大照样生效", () => {
+    const repo = emptyRepo();
+    repo.setSetting("retry.rate_limit_floor_s", "abc");
+    const params = rateLimitBackoffParams(repo);
+    expect(params.floorS).toBe(RATE_LIMIT_BACKOFF_FLOOR_S);
+    expect(repo.getSetting("retry.rate_limit_floor_s")).toBe(String(RATE_LIMIT_BACKOFF_FLOOR_S));
+    // floor 调到 90 > 总预算 60 时,等待会被预算闸挡掉(网关侧判定)——
+    // 这里只验证设置值本身被如实读出,预算闸的现有单测不动。
+    repo.setSetting("retry.rate_limit_floor_s", "90");
+    expect(rateLimitBackoffParams(repo).floorS).toBe(90);
   });
 });

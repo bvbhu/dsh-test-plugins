@@ -150,8 +150,8 @@ function failOnce(
     /** `cooldownUntil` 的出处,决定它压不压得过瞬时豁免(缺省 gateway)。 */
     cooldownUntilSource?: "upstream" | "gateway";
     logicalName?: string;
-    /** 冷却档位(2026-12-15 引擎接线:action.cooldown 透传)。 */
-    cooldown?: "none" | "short" | "long" | number;
+    /** 冷却处置(2026-12-15 引擎接线:action.cooldown 透传;时间点字符串 = 冷到下一个该时刻)。 */
+    cooldown?: "none" | "short" | "long" | number | string;
   } = {},
 ) {
   const plan = router.plan({ chain: ch, sessionId });
@@ -576,10 +576,12 @@ describe("负载感知策略", () => {
 // 4. 冷却:三层优先级 + 瞬时故障豁免
 // ===========================================================================
 
-describe("冷却的三层优先级(上游 until > 供应商覆盖 > 全局)", () => {
-  it("cooldown_overrides 只影响该 provider", () => {
-    // 冷却记录按 endpoint_id 存,覆盖按失败端点的 provider 查 ——
-    // 覆盖只该落在配了的那家,不该污染没配的供应商。
+describe("冷却优先级(上游 until > 规则处置 > 全局 floor;2026-12-15 定案)", () => {
+  // ⚠️ 规格变更(2026-12-15 用户定案):`scheduler.cooldown_overrides` **退出冷却兜底链** ——
+  // provider 级默认冷却改用「兜底规则(match:{})」写进 `retry.provider_policies`,
+  // 规则没匹配时用全局 `retry.logical_cooldown`。下面两条旧断言(覆盖压过全局)
+  // 改成新语义:没匹配规则 ⇒ 覆盖表不再生效 ⇒ 回落全局 floor。
+  it("没有规则匹配时 cooldown_overrides 不再影响冷却(回落全局 floor)", () => {
     const { router } = makeRouter(
       deps({
         [SETTING_COOLDOWN_OVERRIDES]: JSON.stringify({ sensenova: 1 }),
@@ -589,14 +591,35 @@ describe("冷却的三层优先级(上游 until > 供应商覆盖 > 全局)", ()
 
     const recA = failOnce(router, ch, "za");
     expect(recA.fails).toBe(1);
-    expect(recA.cooldownUntil - recA.updatedAt).toBeCloseTo(60, 6);
+    expect(recA.cooldownUntil - recA.updatedAt).toBeCloseTo(GLOBAL_FLOOR_S, 6);
 
     const chB = chain([{ provider: "otherp", model: "m-x" }]);
     const recB = failOnce(router, chB, "zb");
     expect(recB.cooldownUntil - recB.updatedAt).toBeCloseTo(GLOBAL_FLOOR_S, 6);
   });
 
-  it("cooldown_overrides 压过 retry.logical_cooldown(两级链)", () => {
+  it("兜底规则(match:{})的 cooldown 时间点才是 provider 级默认冷却(new 路径)", () => {
+    // 规则匹配上(空 match = 匹配一切)⇒ 用规则的处置:冷到下一个北京 0 点。
+    const { router } = makeRouter(
+      deps({
+        [SETTING_COOLDOWN_OVERRIDES]: JSON.stringify({ mrouter: 1 }),
+        "retry.provider_policies": JSON.stringify([
+          { provider: "mrouter", rules: [{ match: {}, action: { cooldown: "00:00" } }] },
+        ]),
+      }),
+    );
+    const rec = failOnce(router, chain([{ provider: "mrouter" }]), "s", {
+      status: 500,
+      kind: "upstream",
+      cooldown: "00:00",
+    });
+    // 北京 06:13(=UTC 22:13) → 下一个北京 0 点 = 1_700_064_000。
+    expect(rec.cooldownUntil).toBe(1_700_064_000);
+  });
+
+  it("cooldown_overrides 不再压过 retry.logical_cooldown(改回落全局)", () => {
+    // 2026-12-15 定案:provider 覆盖表退出冷却兜底链 ⇒ 覆盖值(2 分钟)不再生效,
+    // 回落全局 `retry.logical_cooldown` = 4 分钟 = 240 秒。
     const { router } = makeRouter(
       deps({
         [SETTING_COOLDOWN_OVERRIDES]: JSON.stringify({ sensenova: 2 }),
@@ -605,7 +628,7 @@ describe("冷却的三层优先级(上游 until > 供应商覆盖 > 全局)", ()
     );
     const ch = chain([{ provider: "sensenova", model: "deepseek-v4-flash" }]);
     const rec = failOnce(router, ch, "s");
-    expect(rec.cooldownUntil - rec.updatedAt).toBeCloseTo(120, 6);
+    expect(rec.cooldownUntil - rec.updatedAt).toBeCloseTo(240, 6);
   });
 
   it("rules 里没有该 provider → 回落 retry.logical_cooldown", () => {
@@ -1365,7 +1388,9 @@ describe("冷却档位(finish.cooldown)", () => {
     expect(rec.cooldownUntil - clock.wallNow()).toBeCloseTo(GLOBAL_FLOOR_S, 6);
   });
 
-  it("short = 现有链:provider 覆盖 > 全局 floor", () => {
+  it("short = 规则显式短冷却:全局 floor(不看 provider 覆盖)", () => {
+    // 2026-12-15 定案:规则匹配上 ⇒ 用规则自己的处置,provider 覆盖表
+    // 退出冷却链 ⇒ 不看覆盖(旧断言「覆盖 > 全局」已作废)。
     const withOverride = deps({
       [SETTING_LOGICAL_COOLDOWN]: "15",
       [SETTING_COOLDOWN_OVERRIDES]: JSON.stringify({ workbuddy: 3 }),
@@ -1376,7 +1401,7 @@ describe("冷却档位(finish.cooldown)", () => {
       kind: "upstream",
       cooldown: "short",
     });
-    expect(rec.cooldownUntil - rec.updatedAt).toBeCloseTo(3 * 60, 6);
+    expect(rec.cooldownUntil - rec.updatedAt).toBeCloseTo(GLOBAL_FLOOR_S, 6);
   });
 
   it("long = 下一个日界(缺省北京 0 点;2026-12-15 修订,不再是固定 24h)", () => {
@@ -1543,40 +1568,56 @@ describe("parseCooldownOverrides:三种形态", () => {
   });
 });
 
-describe("provider 时间点覆盖 → finish 的绝对时刻", () => {
-  it("普通失败(缺省档)也冷到日界,而不是回落全局 floor 反复撞", () => {
+describe("provider 时间点 → finish 的绝对时刻(兜底规则路径,2026-12-15 定案)", () => {
+  it("兜底规则(match:{})的时间点冷却:普通失败冷到日界,而不是回落全局 floor 反复撞", () => {
     // mrouter 定案:北京 00:00。旧值 600(分钟)是在拿固定时长硬凑固定时刻
     // —— 早上 8 点撞额度,冷却到 8:10,而真正恢复点是次日 0 点。
+    // ⚠️ 2026-12-15 定案后,provider 级默认冷却改由**兜底规则**表达
+    // (match:{} = 匹配一切),不再走 `scheduler.cooldown_overrides` 兜底链。
     const { router } = makeRouter(
-      deps({ [SETTING_COOLDOWN_OVERRIDES]: JSON.stringify({ mrouter: "00:00" }) }),
+      deps({
+        "retry.provider_policies": JSON.stringify([
+          { provider: "mrouter", rules: [{ match: {}, action: { cooldown: "00:00" } }] },
+        ]),
+      }),
     );
     const rec = failOnce(router, chain([{ provider: "mrouter" }]), "s", {
       status: 429,
       kind: "rate_limit",
+      cooldown: "00:00",
     });
     // 北京 06:13 → 下一个北京 0 点 = 1_700_064_000(不是 900s floor)。
     expect(rec.cooldownUntil).toBe(1_700_064_000);
   });
 
-  it("short 档同样吃时间点覆盖(它表达的就是该 provider 的冷却策略)", () => {
+  it("short 档用规则自己的时间点(规则优先,不看 provider 覆盖)", () => {
     const { router } = makeRouter(
-      deps({ [SETTING_COOLDOWN_OVERRIDES]: JSON.stringify({ mrouter: "00:00" }) }),
+      deps({
+        "retry.provider_policies": JSON.stringify([
+          { provider: "mrouter", rules: [{ match: {}, action: { cooldown: "00:00" } }] },
+        ]),
+      }),
     );
     const rec = failOnce(router, chain([{ provider: "mrouter" }]), "s", {
       status: 429,
       kind: "rate_limit",
-      cooldown: "short",
+      cooldown: "00:00",
     });
     expect(rec.cooldownUntil).toBe(1_700_064_000);
   });
 
-  it("UTC 时间点覆盖按 UTC 日界算(openrouter 定案)", () => {
+  it("UTC 时间点按 UTC 日界算(openrouter 定案)", () => {
     const { router } = makeRouter(
-      deps({ [SETTING_COOLDOWN_OVERRIDES]: JSON.stringify({ openrouter: "utc 00:00" }) }),
+      deps({
+        "retry.provider_policies": JSON.stringify([
+          { provider: "openrouter", rules: [{ match: {}, action: { cooldown: "utc 00:00" } }] },
+        ]),
+      }),
     );
     const rec = failOnce(router, chain([{ provider: "openrouter" }]), "s", {
       status: 429,
       kind: "rate_limit",
+      cooldown: "utc 00:00",
     });
     // UTC 22:13 → 下一个 UTC 0 点 = 1_700_006_400。
     expect(rec.cooldownUntil).toBe(1_700_006_400);
@@ -1586,11 +1627,16 @@ describe("provider 时间点覆盖 → finish 的绝对时刻", () => {
     // timeout 是 TRANSIENT_KINDS:即使 provider 配了日界,网络抖动不该把端点
     // 冷一整天 —— 时间点日界对「额度耗尽」才有意义。
     const { router } = makeRouter(
-      deps({ [SETTING_COOLDOWN_OVERRIDES]: JSON.stringify({ mrouter: "00:00" }) }),
+      deps({
+        "retry.provider_policies": JSON.stringify([
+          { provider: "mrouter", rules: [{ match: {}, action: { cooldown: "00:00" } }] },
+        ]),
+      }),
     );
     const rec = failOnce(router, chain([{ provider: "mrouter" }]), "s", {
       status: 504,
       kind: "timeout",
+      cooldown: "00:00",
     });
     expect(rec.fails).toBe(1);
     expect(rec.cooldownUntil).toBe(0);
@@ -1598,7 +1644,11 @@ describe("provider 时间点覆盖 → finish 的绝对时刻", () => {
 
   it("时间点只影响**配了它的 provider**(别的照旧全局 floor)", () => {
     const { router } = makeRouter(
-      deps({ [SETTING_COOLDOWN_OVERRIDES]: JSON.stringify({ mrouter: "00:00" }) }),
+      deps({
+        "retry.provider_policies": JSON.stringify([
+          { provider: "mrouter", rules: [{ match: {}, action: { cooldown: "00:00" } }] },
+        ]),
+      }),
     );
     const rec = failOnce(router, chain([{ provider: "sensenova" }]), "s", {
       status: 500,

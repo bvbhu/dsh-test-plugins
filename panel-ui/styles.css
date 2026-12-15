@@ -3924,6 +3924,32 @@ body {
 .chan-hint { color: var(--text-soft); font-size: 12px; line-height: 1.6; margin: 6px 0 0; }
 .chan-empty { color: var(--text-soft); font-size: 13px; }
 
+/* 设置项的 help 说明(2026-12-15「所有策略可见化」)——
+ * 直接显示在控件下方(不只靠 hover):用户要「看得见」的策略语义。
+ * 挂在 .kv-grid .v 里(与控件同一格),宽度跟着控件列走。 */
+.field-help {
+  display: block;
+  margin-top: 4px;
+  color: var(--text-soft);
+  font-size: 11px;
+  line-height: 1.55;
+}
+
+/* 「内置规则与瞬时豁免(只读)」折叠块(2026-12-15 可见化)——
+ * 默认收起:它们是「给用户看懂的说明」,不是每次都要操作的控件。 */
+.rc-details { margin-top: 10px; }
+.rc-details > summary { cursor: pointer; user-select: none; }
+.rc-list { margin: 6px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; }
+.rc-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--text-soft);
+}
+.rc-text { flex: 1 1 auto; min-width: 0; }
+
 .chan-banner { margin: 0 0 8px; padding: 7px 10px; border-radius: 6px; font-size: 12px; }
 .chan-banner.err { color: var(--bad); border: 1px solid color-mix(in srgb, var(--bad) 45%, transparent); background: var(--surface-bad); }
 .chan-banner.warn { color: var(--warn); border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent); background: var(--surface-warn); }

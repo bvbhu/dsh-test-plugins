@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 换档判据单测 —— `failoverDecision` / `canFailoverMember`。
  *
  * ## 为什么单独一个文件
@@ -600,8 +600,16 @@ describe("引擎接线:engineCooldownOptsOf 三档", () => {
 // 缺 429),弹回 DSH 后 2~10s 连打 6 次全白撞。恢复窗口实测 p50 39.7s。
 // ===========================================================================
 
-/** 用户库现值(`retry.codes` 缺 429 —— 历史遗留被改掉的旧值)。 */
-function userLegacyPolicy(): RetryPolicy {
+/**
+ * 用户**显式删掉 429** 的码表(2026-12-15 用户定案:「默认可重试错误写了 429,
+ * 429 才是可重试错误」⇒ 用户把 429 从 retry.codes 删掉 ⇒ 429 不再重试)。
+ *
+ * ⚠️ 旧版这里叫 `userLegacyPolicy`、注释说它是「用户库现值(缺 429 的历史遗留)」;
+ * 语义变了之后它**不再是默认配置**,而是「用户主动关掉 429 重试」的样例:
+ * 默认码表 DEFAULT_CODES = "timeout,connection,429,500,502,503,504" 含 429 ⇒
+ * 零配置下 429 仍然重试(见下一条断言)。
+ */
+function policyWithout429(): RetryPolicy {
   return new RetryPolicy({
     maxAttempts: 10,
     cooldownFloorS: 900,
@@ -609,7 +617,20 @@ function userLegacyPolicy(): RetryPolicy {
     factor: 2,
     capS: 24,
     jitterRatio: 0.2,
-    codes: new Set("timeout,connection,500,502,503,504".split(",")),
+    codes: new Set("timeout,500,502,503,504".split(",")),
+  });
+}
+
+/** 默认配置的码表(含 429)—— 零配置时网关实际拿到的策略。 */
+function defaultCodesPolicy(): RetryPolicy {
+  return new RetryPolicy({
+    maxAttempts: 10,
+    cooldownFloorS: 900,
+    baseS: 1.5,
+    factor: 2,
+    capS: 24,
+    jitterRatio: 0.2,
+    codes: new Set("timeout,connection,429,500,502,503,504".split(",")),
   });
 }
 
@@ -618,18 +639,32 @@ function rateLimitErr(detail = "The rolling token quota has been reached."): Ups
 }
 
 describe("直连 429:可重试 + 专用退避(§2.7)", () => {
-  it("直连 429 **会重试**(用户库 retry.codes 缺 429 也照重试)", () => {
-    // ⚠️ 回归点:旧口径下 shouldRetry 查 retry.codes(用户库没有 429)→
-    // allowed=false → 一次都不重试,直接把 429 弹回客户端。
+  it("默认码表(含 429)⇒ 直连 429 会重试(零配置行为逐字不变)", () => {
+    // 2026-12-15 用户定案:429 是否重试由 `retry.codes` 说了算。默认码表含 429 ⇒
+    // 默认配置下 429 仍然重试(与旧口径「恒可重试」的零配置结果一致)。
     const d = failoverDecision({
       gerr: rateLimitErr(),
       provider: "fortytwo",
       direct: true,
-      policy: userLegacyPolicy(),
+      policy: defaultCodesPolicy(),
       attempt: 1,
       alternativeChannel: false,
     });
     expect(d.allowed).toBe(true);
+  });
+
+  it("码表删掉 429 ⇒ 直连 429 不重试(用户配置说了算)", () => {
+    // 规格变更(2026-12-15):旧口径「429 恒可重试、不看 retry.codes」已被用户定案
+    // 推翻 ——「默认可重试错误写了 429 才重试 429」。这里断言的是**用户显式关闭**。
+    const d = failoverDecision({
+      gerr: rateLimitErr(),
+      provider: "fortytwo",
+      direct: true,
+      policy: policyWithout429(),
+      attempt: 1,
+      alternativeChannel: false,
+    });
+    expect(d.allowed).toBe(false);
   });
 
   it("直连 429 的退避 ≥ 实测 p50 39.7s(断言实际延迟值,不是「有重试」)", () => {
@@ -637,7 +672,7 @@ describe("直连 429:可重试 + 专用退避(§2.7)", () => {
       gerr: rateLimitErr(),
       provider: "fortytwo",
       direct: true,
-      policy: userLegacyPolicy(),
+      policy: defaultCodesPolicy(),
       attempt: 1,
       alternativeChannel: false,
     });
@@ -648,7 +683,7 @@ describe("直连 429:可重试 + 专用退避(§2.7)", () => {
   });
 
   it("退避随 attempt 指数增长(不是恒定 40s)", () => {
-    const p = userLegacyPolicy();
+    const p = defaultCodesPolicy();
     const d2 = failoverDecision({
       gerr: rateLimitErr(),
       provider: "fortytwo",
@@ -667,7 +702,7 @@ describe("直连 429:可重试 + 专用退避(§2.7)", () => {
       gerr: rateLimitErr(),
       provider: "fortytwo",
       direct: true,
-      policy: userLegacyPolicy(),
+      policy: defaultCodesPolicy(),
       attempt: 1,
       alternativeChannel: false,
       remainingBudgetS: 10,
@@ -680,7 +715,7 @@ describe("直连 429:可重试 + 专用退避(§2.7)", () => {
       gerr: rateLimitErr(),
       provider: "fortytwo",
       direct: true,
-      policy: userLegacyPolicy(),
+      policy: defaultCodesPolicy(),
       attempt: 1,
       alternativeChannel: false,
       remainingBudgetS: 60,
@@ -693,7 +728,7 @@ describe("直连 429:可重试 + 专用退避(§2.7)", () => {
       gerr: rateLimitErr(),
       provider: "fortytwo",
       direct: true,
-      policy: userLegacyPolicy(),
+      policy: defaultCodesPolicy(),
       attempt: 1,
       alternativeChannel: false,
     });
@@ -701,7 +736,7 @@ describe("直连 429:可重试 + 专用退避(§2.7)", () => {
   });
 
   it("5xx / timeout 的退避行为不变(429 特例不扩散)", () => {
-    const p = userLegacyPolicy();
+    const p = defaultCodesPolicy();
     const fivexx = failoverDecision({
       gerr: new UpstreamError("upstream" as never, "internal server error", { statusCode: 500 }),
       provider: "fortytwo",
@@ -732,7 +767,7 @@ describe("直连 429:可重试 + 专用退避(§2.7)", () => {
       gerr: rateLimitErr(),
       provider: "fortytwo",
       direct: false,
-      policy: userLegacyPolicy(),
+      policy: defaultCodesPolicy(),
       attempt: 1,
       alternativeChannel: true,
       remainingBudgetS: 5, // 即使预算紧,逻辑模型也不吃 429 预算闸
@@ -759,7 +794,7 @@ describe("直连 429:可重试 + 专用退避(§2.7)", () => {
       gerr,
       provider: "workbuddy",
       direct: true,
-      policy: userLegacyPolicy(),
+      policy: defaultCodesPolicy(),
       attempt: 1,
       alternativeChannel: true,
       engineDecision: providerDecisionOf(gerr, "workbuddy", { policies, globalCodes: CODES }),

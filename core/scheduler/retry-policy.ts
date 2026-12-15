@@ -97,8 +97,17 @@ export const MAX_MESSAGE_REGEX_LENGTH = 512;
  *
  * ⚠️ 裸数字串(`"15"`)不认:action 的数字语义是**秒**,字符串数字分钟
  * 会造成双语义,直接拒绝。
+ *
+ * ⚠️ 时间点形态在**类型层**只表达形状(`HH:MM` / 带 utc/beijing 前缀),
+ * 不表达取值范围(`25:00` 这类由解析层 `parseCooldownOverride` 拒绝)——
+ * 类型系统做不了时刻范围判定,硬要在类型里表达只会写一堆假精确。
  */
-export type CooldownChoice = "none" | "short" | "long" | number | string;
+export type CooldownTimePoint =
+  | `${number}:${string}`
+  | `utc ${string}`
+  | `beijing ${string}`;
+
+export type CooldownChoice = "none" | "short" | "long" | number | CooldownTimePoint;
 
 /** 命中规则后的处置(存储形状)。 */
 export interface RetryRuleAction {
@@ -548,7 +557,12 @@ function parseAction(raw: unknown, label: string): RetryRuleAction | null {
         // 归一成补零写法,让同一时刻的不同书写落库同形。
         const parsed = parseCooldownOverride(cooldown);
         if (parsed !== null && typeof parsed !== "number") {
-          action.cooldown = parsed.tz === "utc" ? `utc ${parsed.at}` : parsed.at;
+          // 归一成补零写法,让同一时刻的不同书写落库同形。
+          // 类型层只表达形状(`HH:MM` / 带前缀),取值范围由解析层把关。
+          action.cooldown =
+            parsed.tz === "utc"
+              ? (`utc ${parsed.at}` as CooldownTimePoint)
+              : (parsed.at as CooldownTimePoint);
         } else {
           warn(
             `${label}.action.cooldown 必须是 none/short/long、非负秒数或时间点("HH:MM"/"utc HH:MM"),已跳过该规则`,
