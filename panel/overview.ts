@@ -715,9 +715,10 @@ function validateProviderRetryPolicies(parsed: unknown): string | null {
         return `${rtag}:match 必填且为对象 —— 缺了 match 的规则会被引擎整条丢弃(静默死规则)`;
       }
       const m = match as Record<string, unknown>;
-      // 2026-12-15 用户定案:match:{} (四项全空) = **合法的兜底规则** —— 匹配
-      // 该 provider 的一切错误,用来表达「provider 级默认冷却」,必须放最后。
-      // 仍拒绝「match 字段缺失」(那是形状错误,引擎会整条丢弃)。
+      // 2026-12-16 用户定案:match:{} (四项全空) = **合法的不限条件规则** —— 匹配
+      // 该 provider 的一切错误。它是一条普通规则(引擎里「全 undefined ⇒ 恒命中」的
+      // 自然结果),没有专门机制;UI 不主动生成,手写 JSON 仍可表达(想匹配一切错误
+      // 就放最后,免得吃掉窄规则)。仍拒绝「match 字段缺失」(形状错误,引擎整条丢弃)。
       const matchKeys = Object.keys(m).filter((k) => m[k] !== undefined && m[k] !== null);
       const kind = m["kind"];
       if (kind !== undefined && kind !== null && (typeof kind !== "string" || kind.trim() === "")) {

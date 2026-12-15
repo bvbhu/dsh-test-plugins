@@ -7,16 +7,17 @@
  *
  * | 设置键 | 默认 | 归属模块 |
  * |---|---|---|
- * | `retry.factor` | 2 | core/scheduler/backoff.ts(5xx 序列倍率) |
+ * | `retry.factor` | 2 | core/scheduler/backoff.ts(退避序列倍率) |
  * | `retry.reset_deadline_min_lead_s` | 60 | core/scheduler/backoff.ts(reset 提前量) |
- * | `retry.rate_limit_factor` | 2 | core/scheduler/backoff.ts(429 序列倍率) |
  * | `retry.logical_switch_delay_s` | 0.2 | src/gateway-upstream-errors.ts |
  * | `retry.max_honored_retry_after_s` | 86400 | src/gateway-upstream-errors.ts |
  * | `retry.max_failover_attempts` | 10 | src/gateway-upstream.ts |
  * | `retry.rate_limit_max_retries` | 2 | src/gateway-upstream.ts |
  *
- * ⚠️ 429 的「恒可重试 → 码表说了算」与 429 四项等待参数由
- * `core/scheduler/rate-limit-backoff.test.ts`(settings-page 建)锁死,本文件不重复。
+ * ⚠️ 2026-12-16 用户定案「429 重试策略仅按我提供的配置方法,按设定间隔重试」:
+ * 429 的专用退避序列与 `retry.rate_limit_{floor,base,cap}_s` / `_factor` 四项已删;
+ * 429 的等待间隔 = 规则 `action.cooldown` 秒数(没配走通用退避)。相关断言在
+ * `core/scheduler/rate-limit-backoff.test.ts`(settings-page 建),本文件不重复。
  */
 
 import { describe, expect, it } from "vitest";
@@ -24,8 +25,6 @@ import {
   DEFAULT_FACTOR,
   RESET_DEADLINE_MIN_LEAD_S,
   RetryPolicy,
-  rateLimitBackoffDelay,
-  rateLimitBackoffParams,
 } from "@as-one/core/src/scheduler/backoff.js";
 import type { SettingsRepo } from "@as-one/core/src/scheduler/types.js";
 import { UpstreamError, UpstreamErrorKind } from "@as-one/core/src/gateway/types.js";
@@ -149,23 +148,6 @@ describe("retry.reset_deadline_min_lead_s(reset 提前量)", () => {
   });
 });
 
-describe("retry.rate_limit_factor(429 序列倍率)", () => {
-  it("零配置:缺省 == 2,429 序列逐字不变(50 → 100 → 200 …)", () => {
-    const params = rateLimitBackoffParams(repoOf());
-    expect(params.factor).toBe(2);
-    expect(rateLimitBackoffDelay(1, 0, undefined, params)).toBe(50);
-    expect(rateLimitBackoffDelay(2, 0, undefined, params)).toBe(100);
-    expect(rateLimitBackoffDelay(3, 0, undefined, params)).toBe(200);
-    expect(rateLimitBackoffDelay(5, 0, undefined, params)).toBe(600); // cap
-  });
-
-  it("设了值:倍率真的生效", () => {
-    const params = rateLimitBackoffParams(repoOf({ "retry.rate_limit_factor": "3" }));
-    expect(params.factor).toBe(3);
-    expect(rateLimitBackoffDelay(1, 0, undefined, params)).toBe(50);
-    expect(rateLimitBackoffDelay(2, 0, undefined, params)).toBe(150);
-  });
-});
 
 describe("retry.max_honored_retry_after_s(上游 Retry-After 封顶)", () => {
   it("零配置:封顶 == 86400(一天),逐字不变", () => {

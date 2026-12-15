@@ -1816,30 +1816,22 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
           "retry.jitter_ratio",
         ]),
       },
-      // 429 专用等待(2026-12-15 用户定案「所有重试策略可见化」):原为代码常量,
-      // 现设置化;零配置缺省逐字等于旧常量。等待受 real.wait_budget_s 预算约束。
-      {
-        title: "429 等待",
-        fields: pick([
-          "retry.rate_limit_floor_s",
-          "retry.rate_limit_base_s",
-          "retry.rate_limit_factor",
-          "retry.rate_limit_cap_s",
-          "retry.rate_limit_max_retries",
-        ]),
-      },
       // ⭐「请求超时时间」(real.wait_budget_s)归在本小节;契约无此字段时 pick 过滤后自然缺席。
       // ⚠️ 2026-11-09:WorkBuddy 的「账号最小请求间隔」已从设置项**移除**
       // (写死在 core 的 `ACCOUNT_MIN_INTERVAL_MS` = 4 秒)—— 它是账号安全下限,
       // 不该让用户调成 0 把节流关掉(那正是 11140 封号的成因)。
       // ⚠️ `retry.logical_cooldown`(泛用冷却兜底)2026-12-15 起**不在设置页**:
       // hidden=true,引擎自动处理(规则没匹配时用它的值,缺省 15 分钟)。
+      // ⚠️ 2026-12-16 用户定案「429 重试策略仅按我提供的配置方法,按设定间隔重试」
+      // ⇒ 429 的全局等待参数已移除(429 的等待由规则里的冷却秒数决定),只留
+      // 「429 同端点重试上限」(次数上限,不是等待间隔)。
       {
         title: "重试次数",
         fields: pick([
           "real.wait_budget_s",
           "retry.logical_max",
           "retry.real_max",
+          "retry.rate_limit_max_retries",
           "retry.max_failover_attempts",
           "retry.logical_switch_delay_s",
           "retry.reset_deadline_min_lead_s",
@@ -2500,11 +2492,14 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                 {miscSchedCard()}
               </>
             ) : null}
-            {/* 策略:怎么请求(重试+退避 / 429 等待)。
+            {/* 策略:怎么请求(重试+退避)。
                 ⚠️ 2026-12-15 用户定案:**独立的「冷却」卡已移除** —— 逐 provider 冷却
                 改在渠道页/兼容供应商页的「重试与冷却」卡里(那里有每供应商的规则表),
                 设置页不再有冷却入口,也不再写 scheduler.cooldown_overrides(避免
-                保存时把库里逐 provider 覆盖值清空)。泛用冷却兜底由引擎自动处理。 */}
+                保存时把库里逐 provider 覆盖值清空)。泛用冷却由引擎自动处理
+                (规则没匹配时用 retry.logical_cooldown)。
+                ⚠️ 2026-12-16 用户定案「429 重试策略仅按我提供的配置方法」:
+                429 的全局等待参数已移除,只留「429 同端点重试上限」。 */}
             {activeTab === "policy" ? (
               <>
                 {sectionCard("retry")}

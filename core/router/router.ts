@@ -38,14 +38,6 @@ import {
   parseCooldownOverride,
   type CooldownOverride,
 } from "../scheduler/cooldown-target.js";
-// 兜底规则(match:{})的 action.cooldown 是 `long` 档日界的首选来源(2026-12-15
-// 定案:provider 级默认冷却迁到兜底规则)。复用引擎的解析与策略选择 —— 另写
-// 一份必漂移;retry-policy 不 import router,方向单向无环。
-import {
-  SETTING_RETRY_PROVIDER_POLICIES,
-  parseProviderRetryPolicies,
-  resolvePolicy,
-} from "../scheduler/retry-policy.js";
 import {
   DEFAULT_LOGICAL_COOLDOWN_MIN,
   DEFAULT_PIN_SECONDS,
@@ -738,12 +730,10 @@ export class Router {
         * `CooldownChoice`,这里用内联联合类型避免 core/router ↔ core/scheduler
         * 互相 import —— `TRANSIENT_KINDS` 的双份就是同一纪律)。
         *
-        * ⚠️ **规则优先、默认冷却兜底**(2026-12-15 用户定案):
+        * ⚠️ **规则优先、全局兜底**(2026-12-16 用户定案删除「兜底规则」机制):
         * 规则匹配上 ⇒ 用规则自己的处置;规则没匹配 ⇒ 全局
-        * `retry.logical_cooldown`(缺省 15 分钟)。provider 级默认冷却
-        * 用「兜底规则(match:{})」表达 —— `scheduler.cooldown_overrides`
-        * 退出冷却兜底链,仅剩 `long` 档的日界来源(见 cooldownTargetFor)。
-       *
+        * `retry.logical_cooldown`(缺省 15 分钟)。`scheduler.cooldown_overrides`
+        * 不进冷却兜底链,仅作 `long` 档的日界来源(见 longTierTarget)。
        * - `"none"`  → **只记账不熔断**:`ok:false` + kind 照进健康账本(fails++),
        *   但不落 `cooldownUntil` —— 与 `voidAttempt`(完全不记账)的差别:
        *   「端点没做错,但这次失败该被统计」(如我们自己的报文 bug);
@@ -753,7 +743,7 @@ export class Router {
        *   实测定论见 `cooldownTargetFor` 的注释);
         * - `number`  → 显式秒数;
         * - **时间点字符串**("HH:MM" = 北京 / "utc HH:MM" / "beijing HH:MM",
-        *   2026-12-15 (A))→ 冷到**下一个**该时刻(兜底规则的日界冷却用它表达)。
+        *   2026-12-15 (A))→ 冷到**下一个**该时刻(不限条件规则用它表达日界冷却)。
        *
         * 与 `cooldownUntil`(绝对时刻)同时给时**时刻优先**(更精确)。
         */
@@ -907,10 +897,9 @@ export class Router {
    * 端点熔断是**端点**自己的事,不该跟着「这次谁在调用」换时长:同一个端点被
    * 两个逻辑模型共用时,分档只会让同一个故障被冷却两次不一样久。
    *
-   * ⚠️ **供应商级冷却覆盖已退出冷却兜底链**(2026-12-15 用户定案):
-   * `scheduler.cooldown_overrides` 现在只供 `long` 档取日界(见 `longTierTarget`);
-   * provider 级默认冷却改用**兜底规则**(`match:{}`)表达。本方法保留只为
-   * `engine-planner.ts` 的历史调用(死代码),router 主链不再用它。
+   * ⚠️ **供应商级冷却覆盖不进冷却兜底链**(2026-12-16 用户定案):
+   * `scheduler.cooldown_overrides` 只供 `long` 档取日界(见 `longTierTarget`)。
+   * 本方法保留只为 `engine-planner.ts` 的历史调用(死代码),router 主链不再用它。
    *
    * ⚠️ **配置读不动时返回 `null` 而不是抛**:那是「不熔断」(0 秒),而不是让一次
    * 记账把请求路径炸掉 —— 与「配置问题不升级成请求失败」是同一条原则。
@@ -922,12 +911,11 @@ export class Router {
   /**
    * `cooldownPolicy` + **冷却处置**(2026-12-15 引擎接线,(A) 扩时间点)。
    *
-   * ## 规则优先、默认冷却兜底(2026-12-15 用户定案)
+   * ## 规则优先、全局兜底(2026-12-15 用户定案;2026-12-16 删除兜底规则机制)
    *
    * `tier` 由规则裁决填写:**有 tier = 规则匹配上了**,用规则自己的处置,
    * `tier === undefined` = **没有规则匹配**,只走全局 `retry.logical_cooldown`。
-   * provider 级默认冷却现在用**兜底规则**(`match:{}`)表达,`scheduler.
-   * cooldown_overrides` 不再进冷却兜底链。
+   * `scheduler.cooldown_overrides` 不进冷却兜底链(仅作 `long` 档日界来源)。
    *
    * 处置解析:
    * - `"none"`   → finish 里的「只记账不熔断」分支,policy 数值不会被用到;
@@ -973,55 +961,19 @@ export class Router {
   }
 
   /**
-   * 一条 provider 策略里的「兜底规则」(`match:{}`,四项全空 = 匹配一切)的
-   * `action.cooldown` —— `long` 档日界的**首选来源**(2026-12-15 (A) 定案)。
-   *
-   * 只认「时间点形态」:秒数 / "none" / "short" / "long" 不能当日界(它们是
-   * 时长/档位,不是时刻)。读取走与网关同一份 `retry.provider_policies`
-   * (引擎选择口径 `resolvePolicy`:精确 provider > "*" > 数组序),不另写一份。
-   */
-  private fallbackCooldownChoiceOf(provider: string): string | null {
-    if (!provider) return null;
-    const raw = this.readSetting(SETTING_RETRY_PROVIDER_POLICIES);
-    if (raw === null || raw.trim() === "") return null;
-    const policies = parseProviderRetryPolicies(raw);
-    const selection = resolvePolicy(policies, { provider });
-    if (selection === null) return null;
-    for (const rule of selection.policy.rules) {
-      const m = rule.match;
-      // 兜底规则 = 四项全空且没有其它未知键(与引擎 matchesRuleMatch 的
-      // 「undefined 才跳过」口径一致:全是 undefined ⇒ 匹配一切)。
-      const allKeys = Object.keys(m);
-      if (allKeys.length > 0) continue;
-      const choice = rule.action.cooldown;
-      return typeof choice === "string" &&
-        choice !== "none" &&
-        choice !== "short" &&
-        choice !== "long"
-        ? choice
-        : null;
-    }
-    return null;
-  }
-
-  /**
-   * `long` 档日界来源(2026-12-15 (A) 定案,优先级由高到低):
-   * 1. 兜底规则(`match:{}`)的 `action.cooldown` 时间点形态 —— 渠道页①新写入口;
-   * 2. `scheduler.cooldown_overrides[provider]` 的时间点形态 —— 旧数据兼容
-   *    (迁移脚本执行前,用户库里的 5 条日界在这里继续生效);
-   * 3. 缺省北京 00:00(`DEFAULT_LONG_DAY_BOUNDARY`)。
+   * `long` 档日界来源(2026-12-16 用户定案删除兜底规则后,回到单一来源):
+   * 1. `scheduler.cooldown_overrides[provider]` 的时间点形态 —— provider 日界的
+   *    唯一配置处(脚本/手写;面板不写这个键);
+   * 2. 缺省北京 00:00(`DEFAULT_LONG_DAY_BOUNDARY`)。
    *
    * 分钟形态的旧表值(如 sensenova:1)**不**是日界,忽略。
+   * ⚠️ 2026-12-16 起规则里也可以直接给时间点形态的 `action.cooldown`
+   * (`"00:00"` / `"utc 00:00"`),那是规则自己的处置、与本档位无关。
    */
   private longTierTarget(provider: string, now: number): number {
-    const choice = this.fallbackCooldownChoiceOf(provider);
-    const fromRule =
-      choice === null ? null : parseCooldownOverride(choice);
     const override = this.cooldownOverrideOf(provider);
     const boundary =
-      fromRule !== null && typeof fromRule !== "number"
-        ? fromRule
-        : override !== null && typeof override !== "number"
+      override !== null && typeof override !== "number"
           ? override
           : { ...DEFAULT_LONG_DAY_BOUNDARY };
     return cooldownTargetOf(boundary, now);

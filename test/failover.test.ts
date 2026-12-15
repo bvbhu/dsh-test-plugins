@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 换档判据单测 —— `failoverDecision` / `canFailoverMember`。
  *
  * ## 为什么单独一个文件
@@ -667,7 +667,11 @@ describe("直连 429:可重试 + 专用退避(§2.7)", () => {
     expect(d.allowed).toBe(false);
   });
 
-  it("直连 429 的退避 ≥ 实测 p50 39.7s(断言实际延迟值,不是「有重试」)", () => {
+  // ⚠️ 2026-12-16 用户定案「429 重试策略仅按我提供的配置方法,按设定间隔重试」:
+  // 429 的**专用退避序列(40s 地板)已整段删除**。等待间隔的唯一来源是规则
+  // `action.cooldown` 秒数;没配规则走**通用退避** `delayFor`(base 1.5 → 3 → 6 …,
+  // 与 5xx 同一条序列)。原来的「≥ 39.7s 地板」断言已按新规格改写。
+  it("没配规则时直连 429 的等待 = 通用退避序列(delayFor 1.5s 起步,不是 40s 地板)", () => {
     const d = failoverDecision({
       gerr: rateLimitErr(),
       provider: "fortytwo",
@@ -676,13 +680,12 @@ describe("直连 429:可重试 + 专用退避(§2.7)", () => {
       attempt: 1,
       alternativeChannel: false,
     });
-    expect(d.delayS).toBeGreaterThanOrEqual(39.7);
-    // 首延迟落在 [40,50](50 × 2^0 ± 20% 向下 jitter)。
-    expect(d.delayS).toBeGreaterThanOrEqual(40);
-    expect(d.delayS).toBeLessThanOrEqual(50);
+    // jitter 0.2 向下抖动:1.5 × [0.8,1] ⇒ [1.2,1.5]。
+    expect(d.delayS).toBeGreaterThanOrEqual(1.2);
+    expect(d.delayS).toBeLessThanOrEqual(1.5);
   });
 
-  it("退避随 attempt 指数增长(不是恒定 40s)", () => {
+  it("没配规则时 429 退避随 attempt 指数增长(通用序列:3 → 6)", () => {
     const p = defaultCodesPolicy();
     const d2 = failoverDecision({
       gerr: rateLimitErr(),
@@ -692,45 +695,76 @@ describe("直连 429:可重试 + 专用退避(§2.7)", () => {
       attempt: 2,
       alternativeChannel: false,
     });
-    expect(d2.delayS).toBeGreaterThanOrEqual(80);
-    expect(d2.delayS).toBeLessThanOrEqual(100);
+    expect(d2.delayS).toBeGreaterThanOrEqual(2.4); // 3 × 0.8
+    expect(d2.delayS).toBeLessThanOrEqual(3); // 3 × 1
   });
 
-  it("预算耗尽 → 交回最后一次错误(allowed=false, delayS=0),不无限等", () => {
-    // 剩余预算 10s < 本轮 429 退避(≥40s):等不起 → 不做半截等待,直接交回。
+  it("规则配了 action.cooldown 秒数 ⇒ 429 等待用该秒数(唯一来源,越过通用退避)", () => {
+    const policies = policiesOf([
+      {
+        provider: "fortytwo",
+        rules: [{ match: { kind: "rate_limit", status: 429 }, action: { retry: true, cooldown: 60 } }],
+      },
+    ]);
+    const gerr = rateLimitErr();
+    const d = failoverDecision({
+      gerr,
+      provider: "fortytwo",
+      direct: true,
+      policy: defaultCodesPolicy(),
+      attempt: 1,
+      alternativeChannel: false,
+      engineDecision: providerDecisionOf(gerr, "fortytwo", { policies, globalCodes: CODES }),
+    });
+    expect(d.allowed).toBe(true);
+    expect(d.delayS).toBe(60);
+  });
+
+  it("预算闸仍生效:剩余预算 < 本轮等待 ⇒ 交回(allowed=false, delayS=0),不半截等待", () => {
+    // 规则给 60s 等待:剩余预算 10s ⇒ 等不起 ⇒ 不做半截等待,直接交回。
+    const policies = policiesOf([
+      {
+        provider: "fortytwo",
+        rules: [{ match: { kind: "rate_limit", status: 429 }, action: { retry: true, cooldown: 60 } }],
+      },
+    ]);
+    const gerr = rateLimitErr();
     const tight = failoverDecision({
-      gerr: rateLimitErr(),
+      gerr,
       provider: "fortytwo",
       direct: true,
       policy: defaultCodesPolicy(),
       attempt: 1,
       alternativeChannel: false,
       remainingBudgetS: 10,
+      engineDecision: providerDecisionOf(gerr, "fortytwo", { policies, globalCodes: CODES }),
     });
     expect(tight.allowed).toBe(false);
     expect(tight.delayS).toBe(0);
 
-    // 预算够(60s ≥ 本轮退避)→ 等。
+    // 预算够(60s ≥ 本轮等待 60)→ 等。
     const ok = failoverDecision({
-      gerr: rateLimitErr(),
+      gerr,
       provider: "fortytwo",
       direct: true,
       policy: defaultCodesPolicy(),
       attempt: 1,
       alternativeChannel: false,
       remainingBudgetS: 60,
+      engineDecision: providerDecisionOf(gerr, "fortytwo", { policies, globalCodes: CODES }),
     });
     expect(ok.allowed).toBe(true);
-    expect(ok.delayS).toBeGreaterThanOrEqual(40);
+    expect(ok.delayS).toBe(60);
 
     // 未设总预算(undefined)→ 不设闸,照常重试。
     const unbounded = failoverDecision({
-      gerr: rateLimitErr(),
+      gerr,
       provider: "fortytwo",
       direct: true,
       policy: defaultCodesPolicy(),
       attempt: 1,
       alternativeChannel: false,
+      engineDecision: providerDecisionOf(gerr, "fortytwo", { policies, globalCodes: CODES }),
     });
     expect(unbounded.allowed).toBe(true);
   });

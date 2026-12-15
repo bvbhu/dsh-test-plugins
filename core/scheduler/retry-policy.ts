@@ -27,8 +27,9 @@
  *
  * ### 第二道:策略内选规则(firstRuleMatch)
  * **按数组序,首个命中的生效**。一条规则的多个 match 条件是**与**关系,
- * 留空 = 不限;`match: {}`(四项全空)= **匹配一切的兜底规则** —— 供「provider
- * 级默认冷却」表达,必须放最后(放前面会把窄规则吃掉)。
+ * 留空 = 不限;`match: {}`(四项全空)= **不限条件规则**(匹配该供应商的一切
+ * 错误)。它是一条普通规则,放前面会把窄规则吃掉 —— 想要「全部错误都命中」
+ * 就放在**最后**(2026-12-16 起不再有专门的「兜底」机制与叙事)。
  *
  * ### 裁决链(decideRetry)
  * ① 网关自造错误硬闸(isGatewaySelfError)→ 短路:不重试、不冷却、不受任何
@@ -38,12 +39,13 @@
  * ④ 合并处置(mergeActions):内置 → 用户 → **锁定字段回填内置**(11140 的
  *    retry:false / banAccount:true,用户配错翻不掉);
  * ⑤ 重试裁决:内置给了 retry 且(用户没给或该字段被锁)→ 内置;否则用户 →
- *    provider 的 retryableCodes(白名单,不回落全局)→ 全局 retry.codes。
- *    ⚠️ 429(kind=rate_limit)恒可重试(backoff.ts,不看码表);
+ *    provider 的 retryableCodes(白名单,不回落全局)→ 全局 retry.codes
+ *    (429 是否重试由码表是否含 429 决定,见 backoff.ts);
  * ⑥ 冷却裁决:规则匹配上 ⇒ 规则自己的处置(action.cooldown,含时间点形态,
  *    2026-12-15 (A));没匹配 ⇒ 全局 `retry.logical_cooldown`(缺省 15 分钟)。
- *    provider 级默认冷却用「兜底规则(match:{})」表达,`scheduler.
- *    cooldown_overrides` 退出冷却兜底链(仅剩 `long` 档的日界来源,见 router)。
+ *    `scheduler.cooldown_overrides` 不进冷却兜底链(仅作 `long` 档的日界来源,
+ *    见 router)。429 的等待间隔 = 规则 `action.cooldown` 秒数(2026-12-16 定案,
+ *    没配走通用退避)。
  *
  * 两条**压过一切**的关系(noteFailure 保证):上游明说的恢复时刻
  * (untilSource:"upstream")、瞬时豁免(TRANSIENT_KINDS:timeout/connection)。
@@ -87,13 +89,12 @@ export const MAX_MESSAGE_REGEX_LENGTH = 512;
  *
  * - `"none"`  = 不冷却
  * - `"short"` / `"long"` = 走冷却接线解析(`long` = 下一个日界,日界来源见
- *   `core/router/router.ts` 的 `longTierTarget`:兜底规则时间点 > 旧表
- *   `scheduler.cooldown_overrides` > 缺省北京 0 点);
- * - `number`  = 明确秒数
+ *   `core/router/router.ts` 的 `longTierTarget`:旧表
+ *   `scheduler.cooldown_overrides` 的时间点 > 缺省北京 0 点);
+ * - `number`  = 明确秒数(429 的等待间隔也用它 —— 2026-12-16 定案)
  * - **时间点字符串**(2026-12-15 (A)):`"HH:MM"` = 北京 / `"utc HH:MM"` /
  *   `"beijing HH:MM"` = 冷到**下一个**该时刻 —— 与 `scheduler.cooldown_overrides`
  *   同一套写法(`core/scheduler/cooldown-target.ts` 的 `parseCooldownOverride`)。
- *   兜底规则(空 match)用它表达「该 provider 的默认冷却冷到日界」。
  *
  * ⚠️ 裸数字串(`"15"`)不认:action 的数字语义是**秒**,字符串数字分钟
  * 会造成双语义,直接拒绝。
@@ -125,7 +126,7 @@ export interface RetryRuleAction {
   banAccount?: boolean;
 }
 
-/** 匹配条件:全部满足才命中;空对象 = 匹配一切。 */
+/** 匹配条件:全部满足才命中;空对象 = 不限条件(匹配一切,是普通规则不是特例机制)。 */
 export interface RetryRuleMatch {
   /** 上游错误族(小写:rate_limit / auth / upstream / bad_request / timeout / connection / quota_exhausted …) */
   kind?: string;

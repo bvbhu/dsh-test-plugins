@@ -3935,21 +3935,6 @@ body {
   line-height: 1.55;
 }
 
-/* 「内置规则与瞬时豁免(只读)」折叠块(2026-12-15 可见化)——
- * 默认收起:它们是「给用户看懂的说明」,不是每次都要操作的控件。 */
-.rc-details { margin-top: 10px; }
-.rc-details > summary { cursor: pointer; user-select: none; }
-.rc-list { margin: 6px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; }
-.rc-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  font-size: 12px;
-  color: var(--text-soft);
-}
-.rc-text { flex: 1 1 auto; min-width: 0; }
-
 .chan-banner { margin: 0 0 8px; padding: 7px 10px; border-radius: 6px; font-size: 12px; }
 .chan-banner.err { color: var(--bad); border: 1px solid color-mix(in srgb, var(--bad) 45%, transparent); background: var(--surface-bad); }
 .chan-banner.warn { color: var(--warn); border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent); background: var(--surface-warn); }

@@ -6,17 +6,22 @@
  * minimax/codearts/astudio/插件渠道,ChannelPage)与兼容供应商页(qiniu/
  * sensenova/openrouter/…,ProvidersPage)。两边各写一套必然漂移。
  *
- * ## 数据落点(两个全局键,组件只编辑「当前 provider」那一份)
+ * ## 数据落点(一个全局键,组件只编辑「当前 provider」那一份)
  * - `retry.provider_policies`:JSON 数组,引擎(core/scheduler/retry-policy.ts)
  *   只认这一个键。本组件只改数组里 `provider === 当前渠道` 的**第一个**条目的
  *   `rules`,其余条目**原样保留** —— merge 时绝不能按 UI 过滤后写回,否则会把
  *   别的供应商的策略删掉。
- * - `scheduler.cooldown_overrides`:{"<provider>": 冷却覆盖},只读写当前 provider
- *   那一项。2026-12-15 起值扩成三种形态(用户定案「固定时间段 + 固定时间点 +
- *   北京时间」,docs/cooldown-persistence-task.md §3.1):正数分钟 / `"HH:MM"` 北京
- *   时间点 / `"utc HH:MM"` UTC 时间点。时间点语义是「下一个该时刻」(mrouter 北京
- *   0 点、openrouter UTC 0 点这类日界额度用它;固定时长硬凑固定时刻,早上 8 点撞
- *   了冷到 8:10,而真正恢复点是次日 0 点,中间还要白撞 8 次)。
+ * - `scheduler.cooldown_overrides` 本组件**不读不写**(2026-12-16 用户定案):
+ *   该键不再承载 provider 冷却,引擎只把它当 `long` 档日界来源读。想要「冷到
+ *   下一个日界」就在规则里给时间点形态的 `action.cooldown`(`"00:00"` 北京 /
+ *   `"utc 00:00"`)—— 通过**匹配机制**表达,而不是隐式的全局覆盖表。
+ *
+ * ## ⚠️ 2026-12-16 用户定案「删除兜底规则和对应机制,只通过匹配机制匹配主要错误」
+ * - 「兜底规则」(`match:{}`)机制已删:本组件不再有「兜底冷却」编辑块;库里
+ *   残留的空匹配规则读入时**丢弃**(正式清理走 `scripts/remove-fallback-rules.mjs`),
+ *   保存后自然消失 —— 与用户「清掉,兜底规则也清」一致。
+ * - 429 的等待间隔 = 规则 `action.cooldown` 秒数(没配走通用退避);全局
+ *   `retry.rate_limit_*` 四项设置已删。
  *
  * ## 为什么规则要支持「消息匹配」(实测 requests-20261215.jsonl,984 种失败形态)
  * 同一 kind/status 下语义完全不同,只看错误码无法分流:
@@ -33,8 +38,9 @@
  * - 本地基底**乐观更新**:连续快速编辑时后一次 merge 必须包含前一次的改动
  *   (否则 latest-wins 会把前一次丢掉);保存失败则 load() 从库里重读 = 回滚,
  *   界面不撒谎。
- * - 一行规则四个匹配条件全空时不允许保存(空 match 会命中该供应商的一切错误,
- *   后端深校验也会拦;前端先拦,免得整卡报错)。
+ * - 一行规则四个匹配条件全空时不允许保存(不限条件规则要靠手写 JSON 表达,
+ *   后端深校验接受它,但 UI 不主动生成 —— 免得「新增规则」一键写出吃掉全部
+ *   窄规则的宽规则)。
  *
  * ## 已知限制(有意为之,范围约束)
  * 规则级只序列化本组件认识的字段;手写进库的规则级未知字段在下次保存时会被
@@ -63,170 +69,22 @@ const KIND_OPTIONS = [
   "quota_exhausted",
 ] as const;
 
-/* ── 默认冷却覆盖三形态(2026-12-15,与引擎 core/scheduler/cooldown-target.ts 同口径) ── */
+/* ── 空匹配规则(已废弃)的识别 ── */
 
 /**
- * 冷却覆盖值的形态。
- * - `minutes`:固定时长(分钟),写回时是正数(number);
- * - `beijing`:北京时间点,写回时是 `"HH:MM"`(裸写 = 北京);
- * - `utc`:UTC 时间点,写回时是 `"utc HH:MM"`。
- */
-type CooldownMode = "minutes" | "beijing" | "utc";
-
-/**
- * 「兜底冷却」的草稿:形态 + 文本值(空串 = 不设,回落全局 15 分钟)。
+ * 是不是「空匹配规则」(`match` 四项全空)。
  *
- * ⚠️ 2026-12-15 用户定案:provider 级默认冷却不再写 `scheduler.cooldown_overrides`
- * (它已退出引擎冷却兜底链),改写成该 provider 的一条**兜底规则**
- * (`match: {}` = 四项全空 = 匹配该供应商的一切错误)。见组件头的说明。
+ * ⚠️ 2026-12-16 用户定案「删除兜底规则和对应机制」:这种规则不再由 UI 生成,
+ * 库里残留的(迁移脚本 `migrate-cooldown-to-fallback-rules.mjs` 写入的或手写的)
+ * 读入时**丢弃** —— 保存后自然消失;正式清理走 `scripts/remove-fallback-rules.mjs`。
+ * 判据与引擎 `matchesRuleMatch` 一致:四个条件全是 undefined ⇒ 匹配一切。
  */
-interface CooldownDraft {
-  mode: CooldownMode;
-  value: string;
+function isUnconditionalRuleJson(rule: unknown): boolean {
+  if (rule === null || typeof rule !== "object" || Array.isArray(rule)) return false;
+  const match = (rule as Record<string, unknown>)["match"];
+  if (match === null || typeof match !== "object" || Array.isArray(match)) return false;
+  return Object.keys(match as Record<string, unknown>).length === 0;
 }
-
-/** HH:MM(允许单位数小时 "8:00")→ 当日分钟数 0..1439;不合法 → null。与引擎 minuteOfDayOf 同口径。 */
-function parseHHMM(text: string): number | null {
-  const m = /^(\d{1,2}):(\d{2})$/.exec(text.trim());
-  if (m === null) return null;
-  const hour = Number(m[1]);
-  const minute = Number(m[2]);
-  if (!Number.isInteger(hour) || !Number.isInteger(minute)) return null;
-  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
-  return hour * 60 + minute;
-}
-
-/** 默认冷却草稿 → 前端校验(与后端 validateCooldownOverrides 同口径)。null = 通过。 */
-function cooldownDraftProblem(d: CooldownDraft): string | null {
-  if (d.value.trim() === "") return null; // 留空 = 删除覆盖(合法)
-  if (d.mode === "minutes") {
-    const n = Number(d.value.trim());
-    if (!Number.isFinite(n) || n <= 0) return "固定时长必须是正数分钟(如 15)";
-    return null;
-  }
-  if (parseHHMM(d.value) === null) {
-    return d.mode === "utc"
-      ? `UTC 时间点必须是 HH:MM(00:00–23:59),如 00:00`
-      : `北京时间点必须是 HH:MM(00:00–23:59),如 00:00`;
-  }
-  return null;
-}
-
-/**
- * 兜底冷却草稿 → 兜底规则的 `action.cooldown`(shape 见引擎
- * `parseCooldownOverride`):时长 → number(秒);北京 → `"HH:MM"`;UTC → `"utc HH:MM"`。
- *
- * ⚠️ **单位换算**:旧 `scheduler.cooldown_overrides` 的数字语义是**分钟**;
- * 规则 `action.cooldown` 的数字语义是**秒**(引擎 `parseAction` 认秒)。
- * ⇒ 分钟形态在这里 ×60 转秒 —— 不转就是「15 分钟」变成「15 秒」。
- *
- * 归一化为补零 HH:MM(与引擎的 `padHHMM` 输出一致),让同一时刻的不同写法落库同形。
- */
-function cooldownValueOf(d: CooldownDraft): number | string {
-  const text = d.value.trim();
-  if (d.mode === "minutes") return Number(text) * 60;
-  const minuteOfDay = parseHHMM(text)!;
-  const hh = String(Math.floor(minuteOfDay / 60)).padStart(2, "0");
-  const mm = String(minuteOfDay % 60).padStart(2, "0");
-  return d.mode === "utc" ? `utc ${hh}:${mm}` : `${hh}:${mm}`;
-}
-
-/**
- * 存储值 → 草稿(读入回显)。
- * ⚠️ 兜底规则的 `action.cooldown` 数字语义是**秒**,草稿展示换算回**分钟**
- * (用户填的单位是分钟);时间点字符串原样拆出形态与时刻。
- */
-function cooldownDraftFromValue(value: unknown): CooldownDraft {
-  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
-    // 秒 → 分钟(不足一分钟的向上取整到 1 分钟,免得显示 0 分钟像「没配」)。
-    return { mode: "minutes", value: String(Math.max(1, Math.round(value / 60))) };
-  }
-  if (typeof value === "string") {
-    const text = value.trim();
-    const prefixed = /^(beijing|utc)\s+(.+)$/i.exec(text);
-    if (prefixed !== null) {
-      return {
-        mode: prefixed[1]!.toLowerCase() === "utc" ? "utc" : "beijing",
-        value: prefixed[2]!.trim(),
-      };
-    }
-    if (text !== "") return { mode: "beijing", value: text };
-  }
-  return { mode: "minutes", value: "" };
-}
-
-/** 冷却覆盖的三种形态下拉(标签/值域见 CooldownMode)。 */
-const COOLDOWN_MODE_OPTIONS: ReadonlyArray<{ value: CooldownMode; label: string }> = [
-  { value: "minutes", label: "固定时长" },
-  { value: "beijing", label: "北京时间点" },
-  { value: "utc", label: "UTC 时间点" },
-];
-
-/**
- * 内置规则表(只读展示,2026-12-15「顺序可见化」)。
- *
- * ⚠️ 抄自 `core/scheduler/retry-policy.ts` 的 `BUILTIN_RETRY_RULES`(5 条,表序即优先级)。
- * 内置规则**不可删除**,其中 4 条的关键字段被锁定(locked)—— 用户规则翻不掉它们
- * (11140 封号处理是安全闸:翻掉 = 封号后继续换号打,整个账号池连坐封掉)。
- * `reasoning-effort` 那条 locked 为空 ⇒ 用户可以改它的处置。
- *
- * ⚠️ 这份清单是**只读副本**:真正生效的是引擎那份;两边漂移的风险由本文件的
- * 注释指明出处(改引擎时这里要同步)。
- */
-const BUILTIN_RULES_READONLY: ReadonlyArray<{
-  id: string;
-  provider: string;
-  match: string;
-  action: string;
-  locked: string;
-}> = [
-  {
-    id: "workbuddy-ban-11140",
-    provider: "全部",
-    match: "消息含 11140",
-    action: "不重试 · 账号级终态(不换号)",
-    locked: "retry / banAccount",
-  },
-  {
-    id: "workbuddy-channel-reject-11128",
-    provider: "workbuddy",
-    match: "bad_request + 消息含 11128/渠道校验",
-    action: "重试 · 不冷却",
-    locked: "cooldown",
-  },
-  {
-    id: "trae-risk-control-4015",
-    provider: "trae",
-    match: "消息含 4015/4019",
-    action: "不续期凭据",
-    locked: "refreshCredential",
-  },
-  {
-    id: "context-overflow",
-    provider: "全部",
-    match: "上下文超窗文案",
-    action: "不重试 · 不冷却",
-    locked: "retry / cooldown",
-  },
-  {
-    id: "reasoning-effort",
-    provider: "全部",
-    match: "文案点名 reasoning_effort",
-    action: "重试 · 丢参重试(可改)",
-    locked: "无(可覆盖)",
-  },
-];
-
-/**
- * 瞬时豁免的 kind(只读展示)。
- * ⚠️ 抄自 `core/router/types.ts` 的 `TRANSIENT_KINDS`(3 个)—— `core/scheduler/
- * engine-constants.ts` 的同名副本只有 2 个(行隔离纪律导致的双份),**不要**用那份。
- */
-const TRANSIENT_KINDS_READONLY: ReadonlyArray<{ kind: string; note: string }> = [
-  { kind: "timeout", note: "上游超时" },
-  { kind: "connection", note: "连接失败" },
-  { kind: "client_disconnected", note: "客户端断开" },
-];
 
 /* ── 存储形状(引擎 ProviderRetryPolicy 的 JSON 形态;只声明本组件用到的字段) ── */
 
@@ -329,7 +187,7 @@ function ruleToJson(d: RuleDraft): RetryRuleJson {
 /** 行级校验(保存前的前端闸;后端深校验兜底同一套口径)。返回 null = 通过。 */
 function ruleProblem(r: RuleDraft): string | null {
   if (r.kind === "" && r.status.trim() === "" && r.code.trim() === "" && r.message.trim() === "") {
-    return "至少填一个匹配条件 —— 四项全空的规则会命中该供应商的一切错误";
+    return "至少填一个匹配条件(要匹配该供应商的一切错误,手写 match:{} 的 JSON)";
   }
   if (r.status.trim() !== "" && !/^\d+$/.test(r.status.trim())) {
     return "状态码必须是整数(如 429),留空 = 不限";
@@ -366,53 +224,6 @@ function parsePolicies(text: string | undefined): PolicyEntryJson[] {
 }
 
 /**
- * ⚠️ 2026-12-15:provider 级默认冷却改由**兜底规则**表达(`match:{}`),
- * `scheduler.cooldown_overrides` 已退出引擎冷却兜底链(引擎仍读它作 `long` 档的
- * 日界来源,见 core/router/router.ts 的 longTierTarget)⇒ 组件不再解析它。
- */
-/**
- * 是不是**兜底规则**(`match` 四项全空 = 匹配该供应商的一切错误)。
- *
- * 判据与引擎 `matchesRuleMatch` 一致:四个条件全是 undefined ⇒ 全部跳过 ⇒ 匹配一切。
- * ⚠️ 只看 `match` 的键:引擎的 `parseMatch` 会把非法字段整条丢弃,这里只判形状。
- */
-function isFallbackRuleJson(rule: unknown): boolean {
-  if (rule === null || typeof rule !== "object" || Array.isArray(rule)) return false;
-  const match = (rule as Record<string, unknown>)["match"];
-  if (match === null || typeof match !== "object" || Array.isArray(match)) return false;
-  return Object.keys(match as Record<string, unknown>).length === 0;
-}
-
-/** 规则 JSON 里的 `action` 对象(不是兜底规则时返回 null)。 */
-function actionOfJson(rule: unknown): Record<string, unknown> | null {
-  if (rule === null || typeof rule !== "object" || Array.isArray(rule)) return null;
-  const action = (rule as Record<string, unknown>)["action"];
-  if (action === null || typeof action !== "object" || Array.isArray(action)) return null;
-  return action as Record<string, unknown>;
-}
-
-/**
- * 策略数组里该 provider 的兜底规则的 `action.cooldown` 原值(undefined = 没有兜底)。
- *
- * 用它做 merge 的基底:改普通规则时兜底规则原样带走(不丢用户配的日界冷却)。
- */
-function fallbackCooldownOf(
-  policies: PolicyEntryJson[],
-  entryIndex: number | null,
-): number | string | undefined {
-  if (entryIndex === null) return undefined;
-  const rules = policies[entryIndex]?.["rules"];
-  if (!Array.isArray(rules)) return undefined;
-  for (const rule of rules as unknown[]) {
-    if (!isFallbackRuleJson(rule)) continue;
-    const action = actionOfJson(rule);
-    const cd = action?.["cooldown"];
-    if (typeof cd === "number" || typeof cd === "string") return cd;
-  }
-  return undefined;
-}
-
-/**
  * 组件本体。props 只有 provider —— 数据自取自存(getSettings / saveSettings),
  * 不依赖父页面的任何状态(两类入口的数据形态完全不同,组件自包含最稳)。
  */
@@ -423,12 +234,7 @@ export function ProviderRetryCooldown(props: { provider: string }): React.JSX.El
   const [error, setError] = React.useState("");
   /** 保存中(只作状态提示;控件不禁用 —— 实时保存口径下禁用会打断连续输入)。 */
   const [saving, setSaving] = React.useState(false);
-  /** 兜底冷却草稿(形态 + 值);value 空串 = 不设(回落全局 15 分钟)。 */
-  const [cooldownDraft, setCooldownDraft] = React.useState<CooldownDraft>({
-    mode: "minutes",
-    value: "",
-  });
-  /** 该 provider 的规则草稿(**不含**兜底规则 —— 兜底规则单独由上面那块编辑)。 */
+  /** 该 provider 的规则草稿。 */
   const [rules, setRules] = React.useState<RuleDraft[]>([]);
 
   /**
@@ -462,17 +268,10 @@ export function ProviderRetryCooldown(props: { provider: string }): React.JSX.El
       const entryRules: unknown =
         entryIndex >= 0 ? (policies[entryIndex]!["rules"] as unknown) : undefined;
       const list: unknown[] = Array.isArray(entryRules) ? (entryRules as unknown[]) : [];
-      // 兜底规则(match 四项全空)单独拎出来:它在 UI 里有自己的位置
-      // (「兜底冷却」那块),不混在规则表里。
-      const fallback = list.find((r) => isFallbackRuleJson(r));
-      const normal = list.filter((r) => !isFallbackRuleJson(r));
+      // 空匹配规则(已废弃的「兜底规则」,2026-12-16 删除)读入时丢弃:
+      // UI 不再有它的编辑块,留在表里只会挡保存(全空行不合法)。
+      const normal = list.filter((r) => !isUnconditionalRuleJson(r));
       setRules(normal.map((r) => ruleFromJson(r)));
-      const action = fallback === undefined ? null : actionOfJson(fallback);
-      setCooldownDraft(
-        action !== null && action !== undefined
-          ? cooldownDraftFromValue(action["cooldown"])
-          : { mode: "minutes", value: "" },
-      );
       setError("");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -519,23 +318,10 @@ export function ProviderRetryCooldown(props: { provider: string }): React.JSX.El
     }
   }
 
-  /**
-   * 组装完整 rules 数组 = 规则表(按序)+ **兜底规则放最后**。
-   *
-   * ⚠️ 兜底规则必须最后:引擎「首个命中即止」(数组序)—— 兜底在前会把窄规则吃掉。
-   */
-  function buildRulesJson(nextRules: RuleDraft[], fallbackCooldown?: number | string): unknown[] {
-    const json = nextRules.map(ruleToJson);
-    if (fallbackCooldown !== undefined) {
-      json.push({ match: {}, action: { cooldown: fallbackCooldown } });
-    }
-    return json;
-  }
-
-  /** 把完整 rules 数组写回策略数组(merge:其它 provider 的条目原样带走)。 */
-  function writeRules(nextRules: RuleDraft[], fallbackCooldown?: number | string): void {
+  /** 把规则数组写回策略数组(merge:其它 provider 的条目原样带走)。 */
+  function writeRules(nextRules: RuleDraft[]): void {
     const base = baseRef.current;
-    const jsonRules = buildRulesJson(nextRules, fallbackCooldown);
+    const jsonRules = nextRules.map(ruleToJson);
     let nextPolicies: PolicyEntryJson[];
     if (base.entryIndex !== null) {
       // 编辑现有条目:保留该条目策略级的其它字段(model/maxRetries/backoff/…)。
@@ -560,27 +346,7 @@ export function ProviderRetryCooldown(props: { provider: string }): React.JSX.El
   function commitRules(nextRules: RuleDraft[]): void {
     setRules(nextRules);
     if (nextRules.some((r) => ruleProblem(r) !== null)) return;
-    // 兜底规则原样带过去(它在另一块 UI 里编辑,这里不能弄丢)。
-    const current = fallbackCooldownOf(baseRef.current.policies, baseRef.current.entryIndex);
-    writeRules(nextRules, current);
-  }
-
-  /**
-   * 提交兜底冷却(空值 = 不设兜底,回落全局 15 分钟)。
-   *
-   * 2026-12-15 用户定案:provider 级默认冷却写成一条**兜底规则**
-   * (`match: {}` = 四项全空 = 匹配该供应商的一切错误),放在 rules 末尾。
-   * 三形态(与引擎 parseCooldownOverride 同口径):时长 → 秒数;北京点 → "HH:MM";
-   * UTC 点 → "utc HH:MM"。坏值 → 提示 + **不保存**(保留草稿让用户改)。
-   */
-  function commitCooldown(draft: CooldownDraft): void {
-    const problem = cooldownDraftProblem(draft);
-    if (problem !== null) {
-      // 只在提示行显示问题(见渲染):error 是「保存失败」级别,不拿它当输入提示。
-      return;
-    }
-    const value = draft.value.trim() === "" ? undefined : cooldownValueOf(draft);
-    writeRules(rules, value);
+    writeRules(nextRules);
   }
 
   /* ── 行编辑(patch 只改草稿;文本控件在 blur/回车才 commit 整表) ── */
@@ -638,62 +404,8 @@ export function ProviderRetryCooldown(props: { provider: string }): React.JSX.El
         <p className="chan-hint">加载中…</p>
       ) : (
         <>
-          {/* 段一:兜底冷却 —— 该 provider 的一条兜底规则(match 四项全空 = 匹配一切),
-              排在规则表之后。三形态(2026-12-15 用户定案:固定时长 / 北京时间点 /
-              UTC 时间点);空 = 不设兜底(回落全局 15 分钟)。时间点语义 =「下一个该时刻」,
-              日界额度(mrouter 北京 0 点、openrouter UTC 0 点)用它,别拿固定时长硬凑。 */}
-          <div className="rowHead">
-            <label className="chan-hint" htmlFor={`rc-cooldown-${provider}`}>
-              兜底冷却
-            </label>
-            <select
-              className="input selectInput ruleField"
-              aria-label="兜底冷却形态"
-              title="时长 = 等 N 分钟;时间点 = 等下一个该时刻(早上 8 点撞额度,北京 0 点重置就写 00:00)。这是兜底规则:匹配该供应商的一切错误,排在规则表之后"
-              value={cooldownDraft.mode}
-              onChange={(ev) => {
-                const mode = ev.target.value as CooldownMode;
-                // 形态切换后旧值可能不再合法(如 15 分钟切到北京时间点 → "15" 不是 HH:MM):
-                // 不替用户清空/换算,保留原值让提示行说清楚,改对了才保存。
-                setCooldownDraft({ ...cooldownDraft, mode });
-                commitCooldown({ ...cooldownDraft, mode });
-                // 切走时旧形态的「保存失败」横幅已不适用,清掉免得误导。
-                setError("");
-              }}
-            >
-              {COOLDOWN_MODE_OPTIONS.map((o) => (
-                <option key={o.value} value={o.value}>
-                  {o.label}
-                </option>
-              ))}
-            </select>
-            <input
-              id={`rc-cooldown-${provider}`}
-              type={cooldownDraft.mode === "minutes" ? "number" : "text"}
-              min={cooldownDraft.mode === "minutes" ? 1 : undefined}
-              className="input ruleField ruleNum"
-              placeholder={cooldownDraft.mode === "minutes" ? "如 15" : "如 00:00"}
-              title={
-                cooldownDraft.mode === "minutes"
-                  ? "该供应商失败后的兜底冷却分钟数;留空 = 不设兜底,回落全局冷却"
-                  : cooldownDraft.mode === "utc"
-                    ? "UTC 时间点(HH:MM):失败后冷到下一个该 UTC 时刻;留空 = 不设兜底"
-                    : "北京时间点(HH:MM,裸写即北京):失败后冷到下一个该北京时刻;留空 = 不设兜底"
-              }
-              value={cooldownDraft.value}
-              onChange={(ev) => setCooldownDraft({ ...cooldownDraft, value: ev.target.value })}
-              onBlur={() => commitCooldown(cooldownDraft)}
-              onKeyDown={(ev) => {
-                if (ev.key === "Enter") commitCooldown(cooldownDraft);
-              }}
-            />
-            {cooldownDraft.mode === "minutes" ? <span className="ruleUnit">分钟</span> : null}
-          </div>
-          {cooldownDraftProblem(cooldownDraft) !== null ? (
-            <p className="chan-hint warn-line">{cooldownDraftProblem(cooldownDraft)}</p>
-          ) : null}
-
-          {/* 段二:消息级规则表。一行一条,按序首个命中生效,优先于错误码白名单。 */}
+          {/* 消息级规则表(2026-12-16 用户定案「只通过匹配机制匹配主要错误」:
+              一行一条,按序首个命中生效,优先于错误码白名单)。 */}
           {rules.length > 0 ? (
             <ul className="rows">
               {rules.map((r, i) => {
@@ -762,7 +474,7 @@ export function ProviderRetryCooldown(props: { provider: string }): React.JSX.El
                       </select>
                       <select
                         className="input selectInput ruleField"
-                        title="冷却档位:none 只记账不熔断 / short 常规冷却 / long 24 小时(额度耗尽用) / 自定义秒数;不限 = 不裁决"
+                        title="冷却处置:none 只记账不熔断 / short 常规冷却 / long 到下一个日界 / 自定义秒数(429 的重试等待也用它);不限 = 不裁决。日界冷却(如冷到北京 0 点)把 action.cooldown 手写成 00:00 或 utc 00:00"
                         value={r.cooldown}
                         onChange={(ev) =>
                           commitPatch(i, { cooldown: ev.target.value as RuleDraft["cooldown"] })
@@ -837,32 +549,6 @@ export function ProviderRetryCooldown(props: { provider: string }): React.JSX.El
               规则按顺序首个命中；封号等内置规则优先且不可覆盖。
             </span>
           </div>
-
-          {/* 内置规则 + 瞬时豁免:只读列出(用户看得见,但改不了 —— 改它们是代码的事)。 */}
-          <details className="rc-details">
-            <summary className="chan-hint">内置规则与瞬时豁免(只读)</summary>
-            <ul className="rc-list">
-              {BUILTIN_RULES_READONLY.map((r) => (
-                <li key={r.id} className="rc-item">
-                  <code className="setting-key">{r.id}</code>
-                  <span className="rc-text">
-                    {r.provider} · {r.match} → {r.action}
-                  </span>
-                  <span className="pill" title="用户规则翻不掉的内置字段(安全闸)">
-                    {r.locked === "无(可覆盖)" ? "可改" : `锁定 ${r.locked}`}
-                  </span>
-                </li>
-              ))}
-              {TRANSIENT_KINDS_READONLY.map((t) => (
-                <li key={t.kind} className="rc-item">
-                  <code className="setting-key">{t.kind}</code>
-                  <span className="rc-text">
-                    {t.note} —— 瞬时故障只记账不冷却(压过上面的冷却处置)。
-                  </span>
-                </li>
-              ))}
-            </ul>
-          </details>
         </>
       )}
     </article>

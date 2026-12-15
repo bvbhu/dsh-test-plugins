@@ -490,23 +490,27 @@ export function failoverDecision(input: {
       ? ed.retry
       : null;
   if (input.direct) {
-    // 🔁 限流(429)专用退避 + 预算闸(2026-12-15,docs/cooldown-persistence-task.md
-    // §2.7):实测 429 的恢复窗口 p50 39.7s / p90 64.8s,而 5xx 用的
-    // `retry.base_backoff_s=1.5` 序列(1.5→3→6→12→24)前几档全落在窗口内 ——
-    // 拿它打 429 等于白撞(实测「429 后同模型 120s 内重试:成功 137 / 连续
-    // 失败 555」)。所以 429 走独立序列(≥40s 地板,见 backoff.ts 的
-    // rateLimitBackoffDelay);5xx/timeout 的 delayFor 口径原样,**别把 429 的
-    // 特殊处理扩散到别的错误族**。只认 kind=RateLimit —— quota_exhausted 虽然
-    // 对外也是 429,但它的处置是换号(额度不会自己回来),不吃限流退避。
+    // 🔁 限流(429)等待(2026-12-16 用户定案「429 重试策略仅按我提供的配置方法,
+    // 按设定间隔重试」):**429 不再有专用退避序列**(40s 地板已废)。等待间隔的
+    // 唯一来源是**规则里的 `action.cooldown` 秒数**(规则命中即终审);没配规则
+    // (或规则没给数字秒数)`⇒ 走通用退避 `delayFor(attempt)`(base/factor/cap 与
+    // 5xx 同一条序列)。只认 kind=RateLimit —— quota_exhausted 对外也是 429,
+    // 但它的处置是换号(额度不会自己回来),走这里的同一条等待口径即可。
     if (input.gerr.kind === UpstreamErrorKind.RateLimit) {
-      const delayS = input.policy.rateLimitDelayFor(input.attempt);
-      // ⏱️ 预算闸:「等 ≥40s 才有意义」与「总预算默认 60s」的取舍:
-      // - 等得起(剩余预算 ≥ 本轮退避)→ 等。踩在 p50 之后的一次重试,胜过
-      //   六次全落在窗口内的白撞(§2.7 的实测形态);
-      // - 等不起 → **不半截等待**:等 10s 就去敲实测 80% 白撞,还把剩余预算
-      //   烧光,客户端只是更晚拿到同一个 429。立刻交回,客户端重发自带**全新
-      //   预算**(DSH 重发是新请求,会重新走一遍同样的 429 退避),不损失重试
-      //   机会,只损失白撞。delayS 一并清零,调用方不会拿到「等 0 秒」的假重试。
+      // 规则显式给了数字秒数 cooldown ⇒ 用它当等待间隔(用户「按设定间隔重试」)。
+      const ruleCooldownS =
+        ed !== undefined &&
+        ed.matchedRule !== null &&
+        typeof ed.action.cooldown === "number" &&
+        Number.isFinite(ed.action.cooldown) &&
+        ed.action.cooldown >= 0
+          ? ed.action.cooldown
+          : null;
+      const delayS =
+        ruleCooldownS !== null ? ruleCooldownS : input.policy.delayFor(input.attempt);
+      // ⏱️ 预算闸(通用原则:不做半截等待):剩余预算 < 本轮等待 ⇒ 立刻交回,
+      // 不做半截等待把预算烧光、客户端只是更晚拿到同一个 429。客户端重发自带
+      // 全新预算,不损失重试机会。
       if (input.remainingBudgetS !== undefined && input.remainingBudgetS < delayS) {
         return { allowed: false, delayS: 0 };
       }

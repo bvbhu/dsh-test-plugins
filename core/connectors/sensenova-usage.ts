@@ -500,7 +500,9 @@ export interface SensenovaResetSnapshot {
  * 命中限流时，**是哪个窗口耗尽了**决定了什么时候能恢复：
  * - `w5_remaining === 0`（5h 见底）⇒ 给 **5h 的 reset_at**（5h 窗口重置即恢复）；
  * - `w7_remaining === 0`（周见底）⇒ 给 **7d 的 reset_at**；
- * - 两侧都见底 ⇒ 给**较早**的那个（先恢复的那个）；
+ * - 两侧都见底 ⇒ 给**较晚**的那个（2026-12-16 用户改主意：两个窗口都见底时
+ *   要等**两个都回满**才算真恢复 —— 给较早的那个会在另一个仍见底时醒过来
+ *   继续白撞）；
  * - 两侧都没见底（限流但额度还够 —— 典型是 TPM/RPM 限流，不是额度耗尽）
    ⇒ 给 `expires_at`（被选中窗口的 reset_at）：那是**最近的一次窗口刷新**，
    语义上最接近「额度会恢复」；仍拿不到 ⇒ null（不给就是不给，绝不编）。
@@ -526,9 +528,10 @@ export function rate_limit_reset_at(
   if (w7Spent && typeof snapshot.w7_reset_at === "number" && snapshot.w7_reset_at > 0) {
     candidates.push(snapshot.w7_reset_at);
   }
-  // 两侧都见底 ⇒ 先恢复的那个（较早的 reset_at）。
+  // 两侧都见底 ⇒ 等两个窗口都回满（2026-12-16 用户定案：取较晚的 reset_at）。
+  // 取较早的那个会在另一个窗口仍见底时醒来继续撞 —— 那正是要避免的白撞。
   if (candidates.length > 0) {
-    const picked = Math.min(...candidates);
+    const picked = Math.max(...candidates);
     return picked > nowEpochS ? picked : null;
   }
   // 没有窗口明确见底（限流但额度还够 / 快照读不到分层）⇒ 回落被选中窗口的

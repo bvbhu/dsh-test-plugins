@@ -343,8 +343,11 @@ describe("插件：sensenova", () => {
       },
     });
     try {
+      // ⚠️ 2026-12-16 定案:只有「额度耗尽」才附窗口时刻,繁忙限流不附。
+      // 这里必须用真正的额度耗尽文案(token plan entitlement exhausted)——
+      // 旧的 "resource pool tpm exhausted" 按 classify_rate_limit 是 ATTR_RPM(繁忙限流)。
       const realBody = JSON.stringify({
-        error: { message: "resource pool tpm exhausted", type: "quota_exceeded_error", code: "8" },
+        error: { message: "token plan entitlement exhausted", type: "quota_exceeded_error", code: "8" },
       });
       const hostFetch = makeRecorder();
       hostFetch.setRespond(() => new Response(realBody, { status: 429 }));
@@ -370,6 +373,58 @@ describe("插件：sensenova", () => {
       expect(header).toBeTruthy();
       expect(Number(header)).toBe(resetAt);
       expect(Number(header)).toBeGreaterThan(nowSec);
+    } finally {
+      quotaHub.clear();
+      vi.useRealTimers();
+    }
+  });
+
+  it("繁忙限流（非额度耗尽）交回时**不附** x-as-one-reset-at（2026-12-16 定案）", async () => {
+    // 用户原话:「sensenova 需要根据内容判断是额度耗尽还是繁忙导致的限流」。
+    // 繁忙限流（TPM/RPM 这类，body 没有 quota_exceeded_error）应「按规则冷却、
+    // 不附窗口时刻」—— 窗口 reset_at 对「几分钟就缓过来」的限流没有意义。
+    vi.useFakeTimers();
+    const nowSec = Math.floor(Date.now() / 1000);
+    // 故意在额度中心放一条「5h 见底」的快照：若代码无脑附头，这条会冒出 header。
+    quotaHub.set("sensenova/buhhuv", {
+      fetchedAtMs: Date.now(),
+      snapshot: {
+        credentialKey: "sensenova/buhhuv",
+        remaining: 0,
+        limit: 120000,
+        expires_at: nowSec + 600,
+        fetched_at: nowSec,
+        packs: [],
+        error: null,
+        w5_remaining: 0,
+        w7_remaining: 500_000,
+        w5_reset_at: nowSec + 600,
+        w7_reset_at: nowSec + 86_400,
+      },
+    });
+    try {
+      // 繁忙限流文案:只提到 tpm/rpm 速率,不是 quota_exceeded_error。
+      const busyBody = JSON.stringify({
+        error: { message: "resource pool tpm rate limit reached, please retry later", code: "429" },
+      });
+      const hostFetch = makeRecorder();
+      hostFetch.setRespond(() => new Response(busyBody, { status: 429 }));
+      const plugin = await loadPlugin();
+      const hooks = (await plugin.server({} as never, { fetch: hostFetch })) as Record<string, unknown>;
+      const loader = (hooks.auth as PluginAuthHooks).loader as PluginAuthHooks["loader"];
+      const auth = await loader(async () => ({ type: "api", key: TEST_API_KEY, username: "buhhuv" }));
+      const ac = new AbortController();
+      const promise = auth.fetch(`${TEST_BASE}/chat/completions`, {
+        method: "POST",
+        body: "{}",
+        signal: ac.signal,
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      ac.abort();
+      const res = await promise;
+      expect(res.status).toBe(429);
+      expect(await res.text()).toBe(busyBody);
+      expect(res.headers.get(SENSENOVA_RESET_AT_HEADER)).toBeNull();
     } finally {
       quotaHub.clear();
       vi.useRealTimers();

@@ -9,7 +9,8 @@
  * 判据（core/connectors/sensenova-usage.ts 的 rate_limit_reset_at）：
  * - 5h 窗口见底 ⇒ 给 5h 的 reset_at；
  * - 7d 窗口见底 ⇒ 给 7d 的 reset_at；
- * - 两侧都见底 ⇒ 给**较早**的（先恢复的那个）；
+ * - 两侧都见底 ⇒ 给**较晚**的（2026-12-16 用户改主意：两个窗口都见底要等
+ *   两个都回满，给较早的那个会在另一个仍见底时醒来继续白撞）；
  * - 都没见底 ⇒ 给 expires_at（被选中窗口的，最近一次窗口刷新）；
  * - 给不出 ⇒ null（**绝不编**）。
  */
@@ -67,7 +68,7 @@ describe("rate_limit_reset_at：限流 ⇒ 恢复时刻（绝对 epoch 秒）", 
     expect(at).toBe(NOW + 3_600);
   });
 
-  it("两侧都见底 ⇒ 给较早的那个（先恢复的那个）", () => {
+  it("两侧都见底 ⇒ 给较晚的那个（两个都回满才算真恢复，2026-12-16 定案）", () => {
     const at = rate_limit_reset_at(
       {
         w5_remaining: 0,
@@ -78,7 +79,8 @@ describe("rate_limit_reset_at：限流 ⇒ 恢复时刻（绝对 epoch 秒）", 
       },
       NOW,
     );
-    expect(at).toBe(NOW + 600);
+    // 取较晚的 3600（不是较早的 600）—— 只等 5h 窗口回满时 7d 仍见底，会继续撞。
+    expect(at).toBe(NOW + 3_600);
   });
 
   it("都没见底（限流但额度还够，如 TPM/RPM 限流）⇒ 给 expires_at", () => {

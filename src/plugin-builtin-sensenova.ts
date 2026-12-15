@@ -268,7 +268,13 @@ const spec: BuiltinChannelSpec = {
        * 拿不到时刻 ⇒ 不加这个 header（网关照旧用自己的冷却口径）。
        */
       const withResetAt = async (body: string): Promise<Response> => {
-        const resetAt = await resetAtOf();
+        // ⚠️ 2026-12-16 用户定案:「sensenova 需要根据内容判断是额度耗尽还是
+        // 繁忙导致的限流」⇒ **只有额度耗尽(ATTR_ENTITLEMENT)才附窗口重置时刻**;
+        // 繁忙限流(ATTR_RPM / ATTR_SHARED / ATTR_UNKNOWN)按规则冷却、**不附**
+        // 窗口时刻 —— 窗口 `reset_at` 是「额度回满」的时刻,对 TPM/RPM 这种
+        // 「过几分钟就缓过来」的繁忙限流毫无意义,附上去只会让网关白冷到窗口刷新。
+        const resetAt =
+          classify_rate_limit(body) === ATTR_ENTITLEMENT ? await resetAtOf() : null;
         return new Response(body, {
           status: 429,
           headers: {
@@ -290,7 +296,15 @@ const spec: BuiltinChannelSpec = {
           if (response.status !== 429) return response;
           const bodyText = await response.clone().text().catch(() => "");
           lastRateLimitBody = bodyText;
-          if (!isRetryableRateLimit(response.status, bodyText)) return response;
+          // 额度耗尽(ATTR_ENTITLEMENT)不内部重试(交给网关换号),但**仍要**把
+          // 窗口恢复时刻用 header 带出去 —— 要走 withResetAt(它只对
+          // ATTR_ENTITLEMENT 附头)。旧代码直接 return response ⇒ 恰恰把
+          // 「额度耗尽」这一种最需要时刻的形态漏掉了(2026-12-16 修)。
+          if (!isRetryableRateLimit(response.status, bodyText)) {
+            return classify_rate_limit(bodyText) === ATTR_ENTITLEMENT
+              ? await withResetAt(bodyText)
+              : response;
+          }
           const attr = classify_rate_limit(bodyText);
           if (attr === ATTR_RPM || attr === ATTR_SHARED) windowedRounds += 1;
           const delay = backoffSeconds(bodyText, Math.max(0, windowedRounds - 1));

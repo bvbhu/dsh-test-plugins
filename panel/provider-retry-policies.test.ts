@@ -209,16 +209,16 @@ describe("retry.provider_policies 拒绝用例(逐条校验规则)", () => {
     expect(res.message).toContain("整条丢弃");
   });
 
-  it("match 空对象 → **通过**(2026-12-15 定案:合法兜底规则,匹配一切)", async () => {
-    // 四项全空 = 匹配该 provider 的一切错误,用来表达「provider 级默认冷却」。
-    // 必须放最后(首个命中即止)——那是使用约定,校验只保证形状合法。
+  it("match 空对象 → **通过**(2026-12-16 定案:合法的不限条件规则,匹配一切)", async () => {
+    // 四项全空 = 一条普通的不限条件规则(匹配该 provider 的一切错误);
+    // 「兜底规则」机制已删,校验层只判形状合法。建议放最后(首个命中即止)。
     const res = await savePolicies(
       JSON.stringify([
         {
           provider: "mrouter",
           rules: [
             { match: { kind: "rate_limit" }, action: { retry: true } },
-            { match: {}, action: { cooldown: "00:00" } }, // 兜底放最后
+            { match: {}, action: { cooldown: "00:00" } }, // 不限条件规则放最后
           ],
         },
       ]),

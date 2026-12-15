@@ -576,12 +576,11 @@ describe("负载感知策略", () => {
 // 4. 冷却:三层优先级 + 瞬时故障豁免
 // ===========================================================================
 
-describe("冷却优先级(上游 until > 规则处置 > 全局 floor;2026-12-15 定案)", () => {
-  // ⚠️ 规格变更(2026-12-15 用户定案):`scheduler.cooldown_overrides` **退出冷却兜底链** ——
-  // provider 级默认冷却改用「兜底规则(match:{})」写进 `retry.provider_policies`,
-  // 规则没匹配时用全局 `retry.logical_cooldown`。下面两条旧断言(覆盖压过全局)
-  // 改成新语义:没匹配规则 ⇒ 覆盖表不再生效 ⇒ 回落全局 floor。
-  it("没有规则匹配时 cooldown_overrides 不再影响冷却(回落全局 floor)", () => {
+describe("冷却优先级(上游 until > 规则处置 > 全局 floor;2026-12-16 定案)", () => {
+  // ⚠️ 规格变更(2026-12-15/16 用户定案):`scheduler.cooldown_overrides` 不进冷却
+  // 兜底链 —— 规则没匹配时用全局 `retry.logical_cooldown`;「兜底规则(match:{})」
+  // 机制也已删除(2026-12-16)。provider 想给某类错误特定冷却,就在规则里 match 它。
+  it("没有规则匹配时 cooldown_overrides 不影响冷却(回落全局 floor)", () => {
     const { router } = makeRouter(
       deps({
         [SETTING_COOLDOWN_OVERRIDES]: JSON.stringify({ sensenova: 1 }),
@@ -598,19 +597,19 @@ describe("冷却优先级(上游 until > 规则处置 > 全局 floor;2026-12-15 
     expect(recB.cooldownUntil - recB.updatedAt).toBeCloseTo(GLOBAL_FLOOR_S, 6);
   });
 
-  it("兜底规则(match:{})的 cooldown 时间点才是 provider 级默认冷却(new 路径)", () => {
-    // 规则匹配上(空 match = 匹配一切)⇒ 用规则的处置:冷到下一个北京 0 点。
+  it("规则给时间点形态 cooldown(\"00:00\")⇒ 冷到下一个北京 0 点", () => {
+    // 规则匹配上(例:rate_limit 429)⇒ 用规则的处置:冷到下一个北京 0 点。
     const { router } = makeRouter(
       deps({
         [SETTING_COOLDOWN_OVERRIDES]: JSON.stringify({ mrouter: 1 }),
         "retry.provider_policies": JSON.stringify([
-          { provider: "mrouter", rules: [{ match: {}, action: { cooldown: "00:00" } }] },
+          { provider: "mrouter", rules: [{ match: { kind: "rate_limit" }, action: { cooldown: "00:00" } }] },
         ]),
       }),
     );
     const rec = failOnce(router, chain([{ provider: "mrouter" }]), "s", {
-      status: 500,
-      kind: "upstream",
+      status: 429,
+      kind: "rate_limit",
       cooldown: "00:00",
     });
     // 北京 06:13(=UTC 22:13) → 下一个北京 0 点 = 1_700_064_000。
@@ -1568,16 +1567,15 @@ describe("parseCooldownOverrides:三种形态", () => {
   });
 });
 
-describe("provider 时间点 → finish 的绝对时刻(兜底规则路径,2026-12-15 定案)", () => {
-  it("兜底规则(match:{})的时间点冷却:普通失败冷到日界,而不是回落全局 floor 反复撞", () => {
+describe("规则时间点 → finish 的绝对时刻(2026-12-15 (A) 定案)", () => {
+  it("规则给时间点冷却:普通失败冷到日界,而不是回落全局 floor 反复撞", () => {
     // mrouter 定案:北京 00:00。旧值 600(分钟)是在拿固定时长硬凑固定时刻
     // —— 早上 8 点撞额度,冷却到 8:10,而真正恢复点是次日 0 点。
-    // ⚠️ 2026-12-15 定案后,provider 级默认冷却改由**兜底规则**表达
-    // (match:{} = 匹配一切),不再走 `scheduler.cooldown_overrides` 兜底链。
+    // 规则自己配 match(这里 429)→ 它的 action.cooldown 是规则显式处置。
     const { router } = makeRouter(
       deps({
         "retry.provider_policies": JSON.stringify([
-          { provider: "mrouter", rules: [{ match: {}, action: { cooldown: "00:00" } }] },
+          { provider: "mrouter", rules: [{ match: { kind: "rate_limit" }, action: { cooldown: "00:00" } }] },
         ]),
       }),
     );
@@ -1590,27 +1588,11 @@ describe("provider 时间点 → finish 的绝对时刻(兜底规则路径,2026-
     expect(rec.cooldownUntil).toBe(1_700_064_000);
   });
 
-  it("short 档用规则自己的时间点(规则优先,不看 provider 覆盖)", () => {
-    const { router } = makeRouter(
-      deps({
-        "retry.provider_policies": JSON.stringify([
-          { provider: "mrouter", rules: [{ match: {}, action: { cooldown: "00:00" } }] },
-        ]),
-      }),
-    );
-    const rec = failOnce(router, chain([{ provider: "mrouter" }]), "s", {
-      status: 429,
-      kind: "rate_limit",
-      cooldown: "00:00",
-    });
-    expect(rec.cooldownUntil).toBe(1_700_064_000);
-  });
-
   it("UTC 时间点按 UTC 日界算(openrouter 定案)", () => {
     const { router } = makeRouter(
       deps({
         "retry.provider_policies": JSON.stringify([
-          { provider: "openrouter", rules: [{ match: {}, action: { cooldown: "utc 00:00" } }] },
+          { provider: "openrouter", rules: [{ match: { kind: "rate_limit" }, action: { cooldown: "utc 00:00" } }] },
         ]),
       }),
     );
@@ -1629,7 +1611,7 @@ describe("provider 时间点 → finish 的绝对时刻(兜底规则路径,2026-
     const { router } = makeRouter(
       deps({
         "retry.provider_policies": JSON.stringify([
-          { provider: "mrouter", rules: [{ match: {}, action: { cooldown: "00:00" } }] },
+          { provider: "mrouter", rules: [{ match: { kind: "rate_limit" }, action: { cooldown: "00:00" } }] },
         ]),
       }),
     );
@@ -1646,7 +1628,7 @@ describe("provider 时间点 → finish 的绝对时刻(兜底规则路径,2026-
     const { router } = makeRouter(
       deps({
         "retry.provider_policies": JSON.stringify([
-          { provider: "mrouter", rules: [{ match: {}, action: { cooldown: "00:00" } }] },
+          { provider: "mrouter", rules: [{ match: { kind: "rate_limit" }, action: { cooldown: "00:00" } }] },
         ]),
       }),
     );
