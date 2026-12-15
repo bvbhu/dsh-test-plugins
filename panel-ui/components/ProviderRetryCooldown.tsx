@@ -573,12 +573,7 @@ export function ProviderRetryCooldown(props: { provider: string }): React.JSX.El
           ) : null}
 
           {/* 段二:消息级规则表。一行一条,按序首个命中生效,优先于错误码白名单。 */}
-          {rules.length === 0 ? (
-            <p className="chan-hint">
-              还没有消息级规则 —— 同一 429 下「tpm 限额」该短退避重试、「积分已耗尽」
-              该长冷却换号、「将在 X 重置」该按消息时刻冷却,只看错误码分不出来。
-            </p>
-          ) : (
+          {rules.length > 0 ? (
             <ul className="rows">
               {rules.map((r, i) => {
                 const problem = ruleProblem(r);
@@ -732,17 +727,12 @@ export function ProviderRetryCooldown(props: { provider: string }): React.JSX.El
                 );
               })}
             </ul>
-          )}
+          ) : null}
 
           <div className="rowHead">
             <button type="button" className="btn btn-sm" onClick={addRule}>
               ＋ 新增规则
             </button>
-            {/* 为什么需要消息匹配:一行实测对照,配置者不必翻文档(任务卡 §2.2)。 */}
-            <span className="chan-hint">
-              例:429 +「积分已耗尽」→ 不重试 + 长冷却;429 +「将在.*重置」→ 不重试 +
-              按消息时刻冷却;429 +「tpm exhausted」→ 重试 + 短冷却。
-            </span>
           </div>
         </>
       )}

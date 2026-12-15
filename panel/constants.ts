@@ -324,7 +324,11 @@ export const SETTING_FIELDS: SettingFieldSpec[] = [
     key: "retry.codes",
     def: "timeout,connection,429,500,502,503,504",
     kind: "str",
-    label: "可重试错误码",
+    // 标签写清「全局兜底」:逐 provider 的精确控制在渠道页/兼容供应商页的
+    // 「重试与冷却」卡里(优先级更高),这里只管**没配 provider 规则时**的兜底。
+    // 另:429 现在恒可重试(core/scheduler/backoff.ts 的 shouldRetry),
+    // 写进这里只是展示一致、不影响功能 —— 别让用户以为改它能关掉 429 重试。
+    label: "可重试错误码(全局兜底)",
   },
   {
     // 每供应商重试与冷却策略(2026-12-15,docs/provider-retry-policy-task.md §3.1)。
