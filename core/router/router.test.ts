@@ -24,7 +24,7 @@
  * 行内标注);本文件不逐行抄 Python,只锁行为。
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { mutableClock, type MutableClock } from "./clock.js";
 import { HealthRegistry } from "./health.js";
@@ -1379,18 +1379,53 @@ describe("冷却档位(finish.cooldown)", () => {
     expect(rec.cooldownUntil - rec.updatedAt).toBeCloseTo(3 * 60, 6);
   });
 
-  it("long = 24h 独立档:不被 provider 覆盖/全局 floor 改写", () => {
+  it("long = 下一个日界(缺省北京 0 点;2026-12-15 修订,不再是固定 24h)", () => {
+    // 固定时钟 1_700_000_000 = UTC 2023-11-14T22:13:20 = 北京 11-15 06:13:20。
+    // 下一个北京 0 点 = UTC 11-15T16:00:00 = 1_700_064_000(手算锚点:
+    // shifted=1_700_028_800 → dayStart=1_700_006_400,secOfDay=22_400,
+    // 目标 0:00 已过 → dayStart+86_400−28_800)。
+    // 与固定 24h 的差别:17.8 小时(不是 24)—— 早上撞额度不再白等到次日同时。
     const withOverride = deps({
       [SETTING_LOGICAL_COOLDOWN]: "15",
+      // workrally 配的是**分钟**形态:long 不吃它(积分耗尽该冷到日界,
+      // 不是 60 秒)。
       [SETTING_COOLDOWN_OVERRIDES]: JSON.stringify({ workrally: 1 }),
     });
-    const { router } = makeRouter(withOverride);
+    const { router, clock } = makeRouter(withOverride);
     const rec = failOnce(router, chain([{ provider: "workrally" }]), "s", {
       status: 402,
       kind: "bad_request",
       cooldown: "long",
     });
-    expect(rec.cooldownUntil - rec.updatedAt).toBeCloseTo(24 * 3600, 6);
+    expect(rec.cooldownUntil).toBe(1_700_064_000);
+    expect(clock.wallNow()).toBe(1_700_000_000); // 锚点时钟未走
+  });
+
+  it("long 吃 provider 配的时间点日界(utc 00:00 / 北京 08:00 各按各算)", () => {
+    const withUtc = deps({
+      [SETTING_LOGICAL_COOLDOWN]: "15",
+      // openrouter 定案:UTC 00:00(任务卡 §2.6)。
+      [SETTING_COOLDOWN_OVERRIDES]: JSON.stringify({ openrouter: "utc 00:00" }),
+    });
+    const utcRec = failOnce(makeRouter(withUtc).router, chain([{ provider: "openrouter" }]), "s", {
+      status: 429,
+      kind: "rate_limit",
+      cooldown: "long",
+    });
+    // UTC 22:13 → 下一个 UTC 0 点 = 1_700_006_400(UTC 11-15T00:00)。
+    expect(utcRec.cooldownUntil).toBe(1_700_006_400);
+
+    const withBeijing = deps({
+      [SETTING_LOGICAL_COOLDOWN]: "15",
+      [SETTING_COOLDOWN_OVERRIDES]: JSON.stringify({ probe: "08:00" }),
+    });
+    const bjRec = failOnce(makeRouter(withBeijing).router, chain([{ provider: "probe" }]), "s", {
+      status: 429,
+      kind: "rate_limit",
+      cooldown: "long",
+    });
+    // 北京 06:13,今天 08:00 未过 → 北京今天 08:00 = UTC 11-15T00:00。
+    expect(bjRec.cooldownUntil).toBe(1_700_006_400);
   });
 
   it("显式秒数 = 终审(不看 provider 覆盖)", () => {
@@ -1469,3 +1504,272 @@ describe("冷却档位(finish.cooldown)", () => {
     expect(rec.cooldownUntil).toBe(until);
   });
 });
+
+// ===========================================================================
+// 冷却覆盖三形态(2026-12-15 用户定案「固定时间段 / 北京时间点 / UTC 时间点」,
+// 任务卡 cooldown-persistence-task.md §3.1)。
+//
+// 固定时钟锚点:1_700_000_000 = UTC 2023-11-14T22:13:20 = 北京 11-15 06:13:20。
+// ===========================================================================
+
+describe("parseCooldownOverrides:三种形态", () => {
+  it("数字 / 北京时间点 / UTC 时间点混排,坏值丢弃且不拖垮其它条目", () => {
+    const table = parseCooldownOverrides(
+      JSON.stringify({
+        sensenova: 1,
+        mrouter: "00:00",
+        openrouter: "utc 00:00",
+        amdtokenfactory: "beijing 00:00",
+        // 坏值:0 / 负数 / 非法时刻 —— 丢弃(其余照常)。
+        zero: 0,
+        negative: -5,
+        badClock: "25:00",
+        badUtc: "utc 12:60",
+        junk: "nonsense",
+      }),
+    );
+    expect(table).toEqual({
+      sensenova: 1,
+      mrouter: { tz: "beijing", at: "00:00" },
+      openrouter: { tz: "utc", at: "00:00" },
+      amdtokenfactory: { tz: "beijing", at: "00:00" },
+    });
+  });
+
+  it("坏 JSON / 非对象 → 空表(与旧口径一致)", () => {
+    expect(parseCooldownOverrides("{not json")).toEqual({});
+    expect(parseCooldownOverrides("[1,2]")).toEqual({});
+    expect(parseCooldownOverrides(null)).toEqual({});
+  });
+});
+
+describe("provider 时间点覆盖 → finish 的绝对时刻", () => {
+  it("普通失败(缺省档)也冷到日界,而不是回落全局 floor 反复撞", () => {
+    // mrouter 定案:北京 00:00。旧值 600(分钟)是在拿固定时长硬凑固定时刻
+    // —— 早上 8 点撞额度,冷却到 8:10,而真正恢复点是次日 0 点。
+    const { router } = makeRouter(
+      deps({ [SETTING_COOLDOWN_OVERRIDES]: JSON.stringify({ mrouter: "00:00" }) }),
+    );
+    const rec = failOnce(router, chain([{ provider: "mrouter" }]), "s", {
+      status: 429,
+      kind: "rate_limit",
+    });
+    // 北京 06:13 → 下一个北京 0 点 = 1_700_064_000(不是 900s floor)。
+    expect(rec.cooldownUntil).toBe(1_700_064_000);
+  });
+
+  it("short 档同样吃时间点覆盖(它表达的就是该 provider 的冷却策略)", () => {
+    const { router } = makeRouter(
+      deps({ [SETTING_COOLDOWN_OVERRIDES]: JSON.stringify({ mrouter: "00:00" }) }),
+    );
+    const rec = failOnce(router, chain([{ provider: "mrouter" }]), "s", {
+      status: 429,
+      kind: "rate_limit",
+      cooldown: "short",
+    });
+    expect(rec.cooldownUntil).toBe(1_700_064_000);
+  });
+
+  it("UTC 时间点覆盖按 UTC 日界算(openrouter 定案)", () => {
+    const { router } = makeRouter(
+      deps({ [SETTING_COOLDOWN_OVERRIDES]: JSON.stringify({ openrouter: "utc 00:00" }) }),
+    );
+    const rec = failOnce(router, chain([{ provider: "openrouter" }]), "s", {
+      status: 429,
+      kind: "rate_limit",
+    });
+    // UTC 22:13 → 下一个 UTC 0 点 = 1_700_006_400。
+    expect(rec.cooldownUntil).toBe(1_700_006_400);
+  });
+
+  it("瞬时豁免压得过时间点目标(gateway 推算没有上游权威)", () => {
+    // timeout 是 TRANSIENT_KINDS:即使 provider 配了日界,网络抖动不该把端点
+    // 冷一整天 —— 时间点日界对「额度耗尽」才有意义。
+    const { router } = makeRouter(
+      deps({ [SETTING_COOLDOWN_OVERRIDES]: JSON.stringify({ mrouter: "00:00" }) }),
+    );
+    const rec = failOnce(router, chain([{ provider: "mrouter" }]), "s", {
+      status: 504,
+      kind: "timeout",
+    });
+    expect(rec.fails).toBe(1);
+    expect(rec.cooldownUntil).toBe(0);
+  });
+
+  it("时间点只影响**配了它的 provider**(别的照旧全局 floor)", () => {
+    const { router } = makeRouter(
+      deps({ [SETTING_COOLDOWN_OVERRIDES]: JSON.stringify({ mrouter: "00:00" }) }),
+    );
+    const rec = failOnce(router, chain([{ provider: "sensenova" }]), "s", {
+      status: 500,
+      kind: "upstream",
+    });
+    expect(rec.cooldownUntil - rec.updatedAt).toBeCloseTo(GLOBAL_FLOOR_S, 6);
+  });
+});
+
+// ===========================================================================
+// 冷却持久化(2026-12-15 用户定案「持久化按端点」,任务卡 §3.3)——
+// 动机:DSH 行重载(HMR)重建 HealthRegistry,纯内存的冷却全部清零,
+// 刚冷却的端点立刻又被选中重新撞。SQLite 适配器的实机 round-trip 在
+// src/setup.test.ts,这里用内存假 store 锁 HealthRegistry 的契约。
+// ===========================================================================
+
+/** 内存假 store(记录调用供断言;save/remove 可注入抛错)。 */
+class FakeCooldownStore {
+  rows = new Map<string, {
+    endpointId: string;
+    cooldownUntil: number;
+    fails: number;
+    lastKind: string | null;
+    lastStatus: number | null;
+    lastError: string | null;
+    updatedAt: number;
+  }>();
+  failOnSave = false;
+  load() {
+    if (this.failOnSave) throw new Error("load boom");
+    return [...this.rows.values()];
+  }
+  save(entry: FakeCooldownStore["rows"] extends Map<string, infer V> ? V : never) {
+    if (this.failOnSave) throw new Error("save boom");
+    this.rows.set(entry.endpointId, entry);
+  }
+  remove(endpointId: string) {
+    if (this.failOnSave) throw new Error("remove boom");
+    this.rows.delete(endpointId);
+  }
+}
+
+describe("冷却持久化(HealthRegistry × CooldownStore)", () => {
+  const EP = "probe/m0@probe/u0";
+
+  it("失败过但此刻不冷却的记录**照样落库**(不能被当成空行删掉)", () => {
+    // ⚠️ 这条锁的是真实的数据丢失风险:瞬时故障(timeout/connection)只记账、
+    // 不落冷却(cooldownUntil=0),但它**失败过** —— 若持久化层按「冷却截止为空」
+    // 判空行删掉,重启后连续失败数归零、错误摘要也丢了(诊断信息永久消失)。
+    const store = new FakeCooldownStore();
+    const a = new HealthRegistry({ wallNow: () => 1_700_000_000, store });
+    a.note(EP, {
+      ok: false,
+      error: "上游连接超时",
+      kind: "timeout",
+      status: 504,
+      now: 1_700_000_000,
+    });
+    expect(store.rows.size).toBe(1);
+    expect(store.rows.get(EP)?.fails).toBe(1);
+    expect(store.rows.get(EP)?.lastError).toBe("上游连接超时");
+
+    // 重启后读回:fails 与错误摘要仍在(虽然此刻不在冷却)。
+    const b = new HealthRegistry({ wallNow: () => 1_700_000_100, store });
+    expect(b.get(EP).fails).toBe(1);
+    expect(b.get(EP).lastError).toBe("上游连接超时");
+  });
+
+  it("写入后重建 HealthRegistry(模拟重启)→ 冷却仍在,fails/lastError 一并读回", () => {
+    const store = new FakeCooldownStore();
+    const a = new HealthRegistry({ wallNow: () => 1_700_000_000, store });
+    // ⚠️ 必须给 until:没有 policy 也没有 until 时 floor=0,`note` 记的冷却
+    // 截止 = now —— `inCooldown` 要求 cooldownUntil > now(严格大于),
+    // 于是它**不算冷却中**(那是「只记账不熔断」,不是本用例要测的)。
+    a.note(EP, {
+      ok: false,
+      error: "积分不足",
+      kind: "bad_request",
+      status: 402,
+      now: 1_700_000_000,
+      until: 1_700_000_900,
+    });
+    expect(store.rows.size).toBe(1);
+
+    // 模拟重启(HMR):同一个 store,全新的 registry。
+    const b = new HealthRegistry({ wallNow: () => 1_700_000_000, store });
+    const rec = b.get(EP);
+    expect(rec.fails).toBe(1);
+    expect(rec.lastError).toBe("积分不足");
+    expect(rec.lastKind).toBe("bad_request");
+    expect(rec.cooldownUntil).toBe(1_700_000_900);
+    // 未到期 → 仍在冷却(cooling 判定跨实例成立)。
+    expect(b.cooled(1_700_000_000).map((r) => r.lastError)).toContain("积分不足");
+  });
+
+  it("过期的冷却行 → 读回后 inCooldown 为 false(fails 保留诊断价值)", () => {
+    const store = new FakeCooldownStore();
+    const a = new HealthRegistry({ wallNow: () => 1_700_000_000, store });
+    a.note(EP, { ok: false, error: "boom", kind: "upstream", status: 500, now: 1_700_000_000, until: 1_700_000_100 });
+    const b = new HealthRegistry({ wallNow: () => 1_700_000_200, store });
+    expect(b.get(EP).fails).toBe(1);
+    expect(b.cooled(1_700_000_200)).toHaveLength(0);
+  });
+
+  it("成功 / 空记录 → 删行(「没有记录 = 可用」,表不无限增长)", () => {
+    const store = new FakeCooldownStore();
+    const a = new HealthRegistry({ wallNow: () => 1_700_000_000, store });
+    a.note(EP, { ok: false, error: "boom", kind: "upstream", status: 500, now: 1_700_000_000 });
+    expect(store.rows.size).toBe(1);
+    a.note(EP, { ok: true, now: 1_700_000_010 });
+    expect(store.rows.size).toBe(0);
+    // clear / clearWhere / purgeExpired 同样删行(重启不得复活已解除的冷却)。
+    a.note(EP, { ok: false, error: "boom", kind: "upstream", status: 500, now: 1_700_000_000 });
+    a.clear(EP);
+    expect(store.rows.size).toBe(0);
+    a.note(EP, { ok: false, error: "boom", kind: "upstream", status: 500, now: 1_700_000_000, until: 1_700_000_050 });
+    a.purgeExpired(1_700_000_100);
+    expect(store.rows.size).toBe(0);
+  });
+
+  it("store 读写抛错 → 只 warn,内存态照常(持久化挂了 ≠ 网关挂了)", () => {
+    const spy = viWarn();
+    const store = new FakeCooldownStore();
+    store.failOnSave = true;
+    const a = new HealthRegistry({ wallNow: () => 1_700_000_000, store });
+    // load 抛错(seed)→ 空表起步。
+    const b = new HealthRegistry({ wallNow: () => 1_700_000_000, store });
+    expect(b.snapshot().tracked).toBe(0);
+    // save 抛错 → note 照常返回记录,内存可用。
+    const rec = b.note(EP, {
+      ok: false,
+      error: "boom",
+      kind: "upstream",
+      status: 500,
+      now: 1_700_000_000,
+      until: 1_700_000_900,
+    });
+    expect(rec.fails).toBe(1);
+    expect(b.cooled(1_700_000_000)).toHaveLength(1);
+    spy.mockRestore();
+  });
+
+  it("读回坏行(非法数字 / 空 endpointId)→ 跳过,不挡整个表", () => {
+    const spy = viWarn();
+    const store = new FakeCooldownStore();
+    (store.rows as Map<string, unknown>).set("bad-1", {
+      endpointId: "",
+      cooldownUntil: 123,
+      fails: 1,
+      lastKind: null,
+      lastStatus: null,
+      lastError: null,
+      updatedAt: 1,
+    });
+    (store.rows as Map<string, unknown>).set("good", {
+      endpointId: "good",
+      cooldownUntil: 9_999_999_999,
+      fails: 3,
+      lastKind: "bad_request",
+      lastStatus: 402,
+      lastError: "积分不足",
+      updatedAt: 1,
+    });
+    const b = new HealthRegistry({ wallNow: () => 1_700_000_000, store });
+    expect(b.snapshot().tracked).toBe(1);
+    expect(b.get("good").fails).toBe(3);
+    spy.mockRestore();
+  });
+});
+
+/** console.warn 间谍(持久化失败只 warn 不抛,断言要能抓到)。 */
+function viWarn() {
+  return vi.spyOn(console, "warn").mockImplementation(() => {});
+}

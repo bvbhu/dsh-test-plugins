@@ -198,6 +198,28 @@ CREATE TABLE IF NOT EXISTS bot_identity (
     updated_at         INTEGER NOT NULL,         -- epoch ms
     PRIMARY KEY (kind, openid)
 );
+
+-- ============================================================
+-- endpoint_cooldown 表 —— 端点冷却状态持久化(2026-12-15 用户定案
+-- 「持久化按端点」,任务卡 cooldown-persistence-task.md §3.3)
+-- ============================================================
+-- 为什么新开一张表而不是塞进 setting 表:setting 是 k-v **配置**表,冷却状态是
+-- **运行期状态**(按端点一条、每次 finish 都可能写)—— 混进 setting 会让
+-- 「改配置」与「运行时状态」搅在一起,也会让 getSettings() 的播种逻辑误碰。
+-- 为什么现在才持久化:DSH 行重载(HMR)会重建 HealthRegistry,纯内存的冷却
+-- 全部清零 —— 刚冷却 15 分钟的端点立刻又被选中重新撞(qiniu 429 被放大:
+-- 撞 → 冷却 → 热重载 → 冷却没了 → 又撞)。
+-- CREATE TABLE IF NOT EXISTS 语句随 SCHEMA_V7 每次开库执行 ⇒ 老库直接生效,
+-- 不需要迁移脚本。
+CREATE TABLE IF NOT EXISTS endpoint_cooldown (
+    endpoint_id     TEXT PRIMARY KEY,            -- 'provider/model@provider/username'
+    cooldown_until  REAL NOT NULL,               -- epoch 秒(与 EndpointHealth.cooldownUntil 同口径)
+    fails           INTEGER NOT NULL DEFAULT 0, -- 连续失败数(读回后继续累计)
+    last_kind       TEXT,                        -- 最后一次失败的 kind(可 NULL = 无失败)
+    last_status     INTEGER,                     -- 最后一次失败的 HTTP 状态码
+    last_error      TEXT,                        -- 最后一次失败摘要(截断由写方负责)
+    updated_at      REAL NOT NULL                -- epoch 秒
+);
 `;
 
 /**

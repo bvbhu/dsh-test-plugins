@@ -15,7 +15,7 @@ afterEach(() => {
 });
 
 describe("openDatabase(:memory:)", () => {
-	it("建出 9 张表并种上版本行", () => {
+	it("建出 10 张表并种上版本行", () => {
 		const rows = db.raw
 			.prepare(
 				"SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
@@ -25,6 +25,7 @@ describe("openDatabase(:memory:)", () => {
 			"bot_identity",
 			"bot_setting",
 			"credential",
+			"endpoint_cooldown",
 			"logical_model",
 			"provider",
 			"real_model",

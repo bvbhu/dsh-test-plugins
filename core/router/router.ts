@@ -33,6 +33,12 @@ import { HealthRegistry } from "./health.js";
 import { InflightLedger } from "./inflight-ledger.js";
 import { SessionPinTable } from "./session-pin.js";
 import {
+  DEFAULT_LONG_DAY_BOUNDARY,
+  cooldownTargetOf,
+  parseCooldownOverride,
+  type CooldownOverride,
+} from "../scheduler/cooldown-target.js";
+import {
   DEFAULT_LOGICAL_COOLDOWN_MIN,
   DEFAULT_PIN_SECONDS,
   DEFAULT_RECENT_LIMIT,
@@ -77,8 +83,17 @@ export interface SettingSource {
   getSetting(key: string): string | null | undefined;
 }
 
-/** 供应商冷却覆盖表:`{provider: 分钟}`(`scheduler.cooldown_overrides` 键)。 */
-export type CooldownRuleMap = Readonly<Record<string, number>>;
+/**
+ * 供应商冷却覆盖表:`{provider: CooldownOverride}`(`scheduler.cooldown_overrides` 键)。
+ *
+ * 2026-12-15 起值从「纯分钟数」扩成三种形态(任务卡 cooldown-persistence-task.md
+ * §3.1):固定时长(分钟)/ 北京时间点 / UTC 时间点。**旧值(纯数字)继续可用**
+ * —— 解析层向后兼容,升级不要求用户改配置。
+ */
+export type CooldownRuleMap = Readonly<Record<string, CooldownOverride>>;
+
+// 再导出形态类型(调用方不用跨文件 import cooldown-target)。
+export type { CooldownOverride } from "../scheduler/cooldown-target.js";
 
 /**
  * Router 的外部依赖(DB + provider 注册表)。
@@ -144,13 +159,15 @@ export class InMemoryRouterDeps implements RouterDeps {
 }
 
 /**
- * `scheduler.cooldown_overrides` → `{provider: 分钟}`(**无缓存**,纯解析)。
+ * `scheduler.cooldown_overrides` → `{provider: CooldownOverride}`(**无缓存**,纯解析)。
  *
  * 2026-10-21 起冷却覆盖从 `scheduler.rules` 拆出独立键,形状是
- * `{"<provider>": 分钟}`(与引擎 `validCooldownOverrides` 同口径)。
+ * `{"<provider>": 值}`。2026-12-15 起值扩成三种形态(数字分钟 / `"HH:MM"` 北京
+ * 时间点 / `"utc HH:MM"` UTC 时间点,见 `parseCooldownOverride`);坏值跳过 +
+ * warn,不拖垮整份(与引擎 `validCooldownOverrides` 的容错口径一致)。
  */
 export function parseCooldownOverrides(raw: string | null | undefined): CooldownRuleMap {
-  const out: Record<string, number> = {};
+  const out: Record<string, CooldownOverride> = {};
   if (!raw) {
     return out;
   }
@@ -163,14 +180,15 @@ export function parseCooldownOverrides(raw: string | null | undefined): Cooldown
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     return out;
   }
-  for (const [provider, minutes] of Object.entries(parsed as Record<string, unknown>)) {
+  for (const [provider, value] of Object.entries(parsed as Record<string, unknown>)) {
     if (typeof provider !== "string" || provider.trim() === "") {
       continue;
     }
-    if (typeof minutes !== "number" || !Number.isFinite(minutes) || minutes <= 0) {
-      continue;
+    const override = parseCooldownOverride(value);
+    if (override === null) {
+      continue; // 坏值已被 parseCooldownOverride warn 过,这里只跳过
     }
-    out[provider] = minutes;
+    out[provider] = override;
   }
   return out;
 }
@@ -712,8 +730,11 @@ export class Router {
        * - `"none"`  → **只记账不熔断**:`ok:false` + kind 照进健康账本(fails++),
        *   但不落 `cooldownUntil` —— 与 `voidAttempt`(完全不记账)的差别:
        *   「端点没做错,但这次失败该被统计」(如我们自己的报文 bug);
-       * - `"short"` → provider 覆盖 / 全局 floor(缺省同一条链);
-       * - `"long"`  → 24h 独立档(见 {@link LONG_COOLDOWN_FLOOR_S});
+       * - `"short"` → provider 覆盖 / 全局 floor(缺省同一条链);provider 覆盖
+       *   是**时间点形态**时改为「冷到下一个该时刻」(见 {@link Router.finish});
+       * - `"long"`  → **下一个日界**(2026-12-15 修订,不再是固定 24h):该
+       *   provider 配了时间点就用它的日界,缺省北京 00:00(缺省出处与各家
+       *   实测定论见 `cooldownTargetFor` 的注释);
        * - `number`  → 显式秒数。
        *
        * 与 `cooldownUntil`(绝对时刻)同时给时**时刻优先**(更精确)。
@@ -797,16 +818,22 @@ export class Router {
       this.ledger.releaseBucket(ep.endpointId);
     }
 
+    // 🔌 时间点形态(2026-12-15):provider 覆盖 / long 档可给「绝对时刻」
+    // (下一个日界 / 下一个配置时刻)。它压过 floor(noteFailure 的 until
+    // 分支先于 floor),但**压不过**调用方给的 `cooldownUntil`(上游明说的
+    // 时刻仍是权威)与瞬时豁免(untilSource = "gateway",网关推算没有豁免权)。
+    const tierTarget = this.cooldownTargetFor(
+      ep.provider,
+      opts.cooldown,
+      this.clock.wallNow(),
+    );
     const hint: CooldownHint | null = ok
       ? { until: null, policy: null }
       : {
-          until: opts.cooldownUntil ?? null,
-          // 只有上游**明确**给了恢复时刻(`Retry-After`)才有资格压过
-          // 「瞬时故障不冷却」的豁免;没给就是网关推算(缺省)。
+          until: opts.cooldownUntil ?? tierTarget,
+          // 只有上游**明确**给了恢复时刻(`Retry-After` / 消息里的重置点)才有
+          // 资格压过「瞬时故障不冷却」的豁免;tierTarget 是本网关推算的。
           untilSource: opts.cooldownUntilSource ?? "gateway",
-          // 🔌 冷却档位(2026-12-15 引擎接线):"long" 不走 provider 覆盖/全局
-          // floor,而是 24h 独立档 —— 覆盖是给「上游抖一下」调的,额度耗尽
-          // 的号按它冷却(最长 60 分钟)天黑前就又被选回来白打几枪。
           policy: this.cooldownPolicyFor(ep.provider, opts.cooldown),
         };
     // ⚠️ **被抢占 ≠ 上游失败**(m02240):端点一次都没失败过,只是「直连优先级
@@ -880,8 +907,11 @@ export class Router {
    * 档位解析(`tier` 缺省 = 现有链,一字不改):
    * - `"none"`   → 交给 finish 里的「只记账不熔断」分支,policy 本身不重要
    *   (传现有链,让 hint.policy 保持非 null —— 数值不会被用到);
-   * - `"short"`  → 现有链(provider 覆盖 > 全局 floor);
-   * - `"long"`  → 24h 独立档(见 {@link LONG_COOLDOWN_FLOOR_S});
+   * - `"short"`  → 现有链(provider 覆盖 > 全局 floor;时间点形态的 provider
+   *   覆盖不走 floor,由 {@link cooldownTargetFor} 给出绝对时刻);
+   * - `"long"`  → **下一个日界**(不是固定 24h):绝对时刻同样来自
+   *   `cooldownTargetFor`,floor 本身不会被用到 —— 保留全局链只为让
+   *   `hint.policy` 形状完整;
    * - `number`  → 显式秒数。
    *
    * ⚠️ 显式秒数**不看** provider 覆盖:用户在规则里写 `cooldown: 120` 是
@@ -902,17 +932,8 @@ export class Router {
         codes: EMPTY_CODES,
       };
     }
-    if (tier === "long") {
-      return {
-        maxAttempts: 0,
-        cooldownFloorS: LONG_COOLDOWN_FLOOR_S,
-        baseS: 0,
-        factor: 0,
-        capS: 0,
-        jitterRatio: 0,
-        codes: EMPTY_CODES,
-      };
-    }
+    // "long" 的时刻由 cooldownTargetFor 给出(下一个日界),floor 不会被用到;
+    // 缺省链只是兜底形状。时间点形态的 provider 覆盖同理(不进 floor)。
     const floor = this.globalCooldownFloorS();
     if (floor === null) {
       return null;
@@ -927,6 +948,54 @@ export class Router {
       jitterRatio: 0,
       codes: EMPTY_CODES,
     };
+  }
+
+  /**
+   * 档位 / provider 覆盖里的**时间点形态** → 绝对截止时刻(epoch 秒)。
+   *
+   * 什么时候返回非 null:
+   * - `tier === "long"` → **下一个日界**:该 provider 在 `cooldown_overrides`
+   *   里配了时间点形态就用它的日界;否则用缺省(北京 00:00,见
+   *   {@link DEFAULT_LONG_DAY_BOUNDARY} —— 那是缺省不是实测,各家真实日界
+   *   按 §2.6 的定论配进 `cooldown_overrides`:mrouter/amdtokenfactory
+   *   北京 00:00、openrouter UTC 00:00;sensenova 限流 / workrally/codearts
+   *   积分耗尽**无日界**,不该走 long 的日界语义);
+   * - `tier` 缺省 / `"short"` → 该 provider 的时间点覆盖(用户为日界额度
+   *   provider 直接配 `"00:00"` 时,普通失败也该冷到日界,而不是回落全局
+   *   floor 反复撞墙);
+   * - `"none"` / 显式秒数 → null(各自有自己的语义,不需要时刻)。
+   *
+   * 返回的时刻是**本网关推算**的(不算上游权威),落库时 `untilSource` 按
+   * `"gateway"` 走 —— 瞬时故障豁免压得过它(时间点日界对 timeout/connection
+   * 没有意义,那些不是额度问题)。
+   */
+  private cooldownTargetFor(
+    provider: string,
+    tier: "none" | "short" | "long" | number | undefined,
+    now: number,
+  ): number | null {
+    const override = this.cooldownOverrideOf(provider);
+    if (tier === "long") {
+      // 配了时间点 → 按它的日界;配了分钟 / 没配 → 缺省北京 0 点。
+      return cooldownTargetOf(
+        override !== null && typeof override !== "number"
+          ? override
+          : { ...DEFAULT_LONG_DAY_BOUNDARY },
+        now,
+      );
+    }
+    if (tier === undefined || tier === "short") {
+      return override !== null && typeof override !== "number"
+        ? cooldownTargetOf(override, now)
+        : null;
+    }
+    return null;
+  }
+
+  /** 该 provider 的冷却覆盖原始形态(时间点 / 分钟;没配 → null)。 */
+  private cooldownOverrideOf(provider: string): CooldownOverride | null {
+    if (!provider) return null;
+    return this.cooldownRules()[provider] ?? null;
   }
 
   /**
@@ -960,8 +1029,9 @@ export class Router {
    * 供应商级冷却时长覆盖(**分钟**,`null` = 不覆盖)。
    *
    * 优先级(命中即停,**两级**):
-   * 1. `scheduler.rules` 里该 provider 的 `cooldown` 规则
-   *    (`{"provider": "<id>", "cooldown": 分钟}`),只对写了的供应商生效;
+   * 1. `scheduler.cooldown_overrides` 里该 provider 的**数字分钟**形态
+   *    (时间点形态不进本方法 —— 它不产生 floor,绝对时刻走
+   *    {@link cooldownTargetFor});
    * 2. 没写到 → `null`,调用方回落全局 `retry.logical_cooldown`。
    *
    * ⚠️ **只做两级**(2026-10-17 用户定案:「逻辑模型成员冷却优先级只做两级,
@@ -971,7 +1041,8 @@ export class Router {
     if (!provider) {
       return null;
     }
-    return this.cooldownRules()[provider] ?? null;
+    const override = this.cooldownRules()[provider];
+    return typeof override === "number" ? override : null;
   }
 
   /**
@@ -1080,20 +1151,6 @@ export interface HealthSnapshot {
 }
 
 const EMPTY_CODES: ReadonlySet<string> = new Set<string>();
-
-/**
- * `cooldown: "long"` 的独立档位秒数:**24 小时**(2026-12-15 引擎接线)。
- *
- * 为什么不是 floor 的倍数、也不走 provider 覆盖:它服务的是**额度耗尽/账号级
- * 终态**一类 —— 实测恢复周期是小时~天级(workbuddy 6004 的重置在 9 小时后、
- * 日额度类要等次日重置);标准 floor(15 分钟)或 provider 覆盖(为「上游抖
- * 一下」调的短值,如 sensenova 60s)都会在恢复前反复撞墙,白烧尝试预算。
- *
- * 为什么封顶在一天:对齐上游权威时刻的既有封顶口径
- * (`MAX_HONORED_RETRY_AFTER_S = 86400`,src/gateway-upstream-errors.ts)——
- * 超过一天的处置不该由「一次失败」自动决定,该走人工(面板)或断路器。
- */
-const LONG_COOLDOWN_FLOOR_S = 24 * 3600;
 
 /** 空健康记录(避免每次 new 一个对象;字段全同默认值)。 */
 function emptyHealthRecord(): EndpointHealth {

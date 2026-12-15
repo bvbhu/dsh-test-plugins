@@ -12,17 +12,98 @@
 import type { EndpointHealth, RetryPolicy } from "./types.js";
 import { emptyHealth, inCooldown, noteFailure, noteSuccess } from "./types.js";
 
+/**
+ * 冷却状态的持久化后端(2026-12-15 用户定案「持久化按端点」,任务卡 §3.3)。
+ *
+ * 为什么需要:HealthRegistry 原先是纯内存 Map,DSH 每次行重载(HMR)都把全部
+ * 端点的冷却清零 —— 刚冷却 15 分钟的端点立刻又被选中,重新撞一遍(qiniu 429
+ * 被这个放大:撞 429 → 冷却 → 热重载 → 冷却没了 → 又撞)。
+ *
+ * 契约(全部**容错**:任何一个方法抛错都只 warn,绝不拖垮请求路径 ——
+ * 持久化是可用性增强,不是正确性前提;读写失败的最坏结果 = 回到旧行为):
+ * - {@link CooldownStore.load}:启动时读回全部端点行(坏行跳过,不让一条
+ *   脏数据挡住整个表);
+ * - {@link CooldownStore.save}:变更即落库(upsert);
+ * - {@link CooldownStore.remove}:记录清零 / 清除时删行 —— 「没有记录 = 可用」,
+ *   留着 fails=0 的空行没有意义,删掉还能控制表大小。
+ */
+export interface CooldownStore {
+  /** 持久化行(`cooldownUntil` 为 epoch 秒,与 EndpointHealth 同口径)。 */
+  load(): Array<{
+    endpointId: string;
+    cooldownUntil: number;
+    fails: number;
+    lastKind: string | null;
+    lastStatus: number | null;
+    lastError: string | null;
+    updatedAt: number;
+  }>;
+  save(entry: {
+    endpointId: string;
+    cooldownUntil: number;
+    fails: number;
+    lastKind: string | null;
+    lastStatus: number | null;
+    lastError: string | null;
+    updatedAt: number;
+  }): void;
+  remove(endpointId: string): void;
+}
+
 export interface HealthRegistryOptions {
   /** 墙钟(epoch 秒);测试注入固定时钟。 */
   wallNow?: () => number;
+  /** 持久化后端;缺省 = 纯内存(旧行为,测试 / 离线场景)。 */
+  store?: CooldownStore | null;
 }
 
 export class HealthRegistry {
   private readonly items = new Map<string, EndpointHealth>();
   private readonly wallNow: () => number;
+  private readonly store: CooldownStore | null;
 
   constructor(opts: HealthRegistryOptions = {}) {
     this.wallNow = opts.wallNow ?? (() => Date.now() / 1000);
+    this.store = opts.store ?? null;
+    if (this.store !== null) {
+      this.seedFromStore();
+    }
+  }
+
+  /**
+   * 启动读回(模拟「进程重启后冷却仍在」)。
+   *
+   * 逐行清洗:数字列非法 / endpointId 为空的行直接跳过 —— 一条脏数据不该
+   * 挡住整个表的恢复。读回失败(库打不开 / 表损坏)只 warn,内存表按空表
+   * 起步:**持久化挂了 ≠ 网关挂了**。
+   */
+  private seedFromStore(): void {
+    let rows: ReturnType<CooldownStore["load"]>;
+    try {
+      rows = this.store!.load();
+    } catch (err) {
+      console.warn(
+        "[as-one] endpoint_cooldown 读回失败(冷却不持久化,按空表起步):",
+        err instanceof Error ? err.message : err,
+      );
+      return;
+    }
+    for (const row of rows) {
+      if (typeof row.endpointId !== "string" || row.endpointId === "") continue;
+      const cooldownUntil = Number(row.cooldownUntil);
+      const fails = Number(row.fails);
+      if (!Number.isFinite(cooldownUntil) || !Number.isFinite(fails)) continue;
+      this.items.set(row.endpointId, {
+        fails: Math.max(0, Math.trunc(fails)),
+        // 过期行读回后 inCooldown 自然为 false(cooldownUntil > now 不成立),
+        // 不必在这里清 —— 记录保留 fails/lastError 的诊断价值。
+        cooldownUntil: Number.isFinite(cooldownUntil) ? cooldownUntil : 0,
+        lastError: typeof row.lastError === "string" ? row.lastError : "",
+        lastKind: typeof row.lastKind === "string" ? row.lastKind : "",
+        lastStatus: Number.isFinite(Number(row.lastStatus)) ? Math.trunc(Number(row.lastStatus)) : 0,
+        updatedAt: Number.isFinite(Number(row.updatedAt)) ? Number(row.updatedAt) : 0,
+      });
+    }
   }
 
   /**
@@ -41,9 +122,10 @@ export class HealthRegistry {
     return this.items.has(endpointId);
   }
 
-  /** 显式写入一条记录(表内替换 / 新增)。 */
+  /** 显式写入一条记录(表内替换 / 新增;非空记录变更即落库,空记录删行)。 */
   put(endpointId: string, rec: EndpointHealth): void {
     this.items.set(endpointId, rec);
+    this.persist(endpointId, rec);
   }
 
   /** 记一次成败(成功清零并解冻;失败 +1 并进入冷却)。 */
@@ -73,13 +155,14 @@ export class HealthRegistry {
           hint: { until: opts.until ?? null, policy: opts.policy ?? null },
           provider: opts.provider,
         });
-    this.items.set(endpointId, rec);
+    this.put(endpointId, rec);
     return rec;
   }
 
   /** 强制解冻(凭据刷新成功后由维护循环调用)—— 直接删记录,回到「没有记录 = 可用」。 */
   clear(endpointId: string): void {
     this.items.delete(endpointId);
+    this.storeRemove(endpointId);
   }
 
   /**
@@ -103,6 +186,7 @@ export class HealthRegistry {
       }
       if (!hit) continue;
       this.items.delete(key);
+      this.storeRemove(key);
       n += 1;
     }
     return n;
@@ -147,7 +231,67 @@ export class HealthRegistry {
       .map(([key]) => key);
     for (const key of stale) {
       this.items.delete(key);
+      this.storeRemove(key);
     }
     return stale.length;
+  }
+
+  // ---------------- 持久化(全部容错:写挂了只 warn,不影响内存态) ----------------
+
+  /**
+   * 单条落库 / 删行。
+   *
+   * 「空记录」判据 = **这个端点确实没有任何失败痕迹**(fails / 冷却 / 错误摘要 /
+   * kind / 状态码全空)才删行 —— 它与「没有记录」在所有读路径上等价(get 缺表
+   * 返回的就是空记录),留着只会让表越长越大。
+   *
+   * ⚠️ 判据必须**逐字段查全**:一个「失败过但此刻不冷却」的记录
+   * (fails=1、cooldownUntil=0,例如瞬时故障豁免后的记账)仍然是**有记录**的
+   * —— 若只看 cooldownUntil 就会把它当空行删掉,下次重启连续失败数归零、
+   * 诊断信息(错误摘要)也丢了。只看「冷却截止」是错的。
+   */
+  private persist(endpointId: string, rec: EndpointHealth): void {
+    const store = this.store;
+    if (store === null) return;
+    const empty =
+      rec.fails <= 0 &&
+      rec.cooldownUntil <= 0 &&
+      rec.lastError === "" &&
+      rec.lastKind === "" &&
+      rec.lastStatus === 0;
+    try {
+      if (empty) {
+        store.remove(endpointId);
+      } else {
+        store.save({
+          endpointId,
+          cooldownUntil: rec.cooldownUntil,
+          fails: rec.fails,
+          lastKind: rec.lastKind === "" ? null : rec.lastKind,
+          lastStatus: rec.lastStatus === 0 ? null : rec.lastStatus,
+          lastError: rec.lastError === "" ? null : rec.lastError,
+          updatedAt: rec.updatedAt,
+        });
+      }
+    } catch (err) {
+      console.warn(
+        `[as-one] endpoint_cooldown 写回失败(${endpointId};内存态不受影响):`,
+        err instanceof Error ? err.message : err,
+      );
+    }
+  }
+
+  /** 删行的容错包装(删除失败不影响内存态)。 */
+  private storeRemove(endpointId: string): void {
+    const store = this.store;
+    if (store === null) return;
+    try {
+      store.remove(endpointId);
+    } catch (err) {
+      console.warn(
+        `[as-one] endpoint_cooldown 删行失败(${endpointId};内存态不受影响):`,
+        err instanceof Error ? err.message : err,
+      );
+    }
   }
 }

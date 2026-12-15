@@ -31,6 +31,7 @@ import { RetryPolicy } from "@as-one/core/src/scheduler/backoff.js";
 // 每供应商重试/冷却策略表的读取器(setting 表 → 解析后的策略;只读不写)。
 import { providerRetryPolicies } from "@as-one/core/src/scheduler/retry-policy.js";
 import { Router } from "@as-one/core/src/router/router.js";
+import { HealthRegistry } from "@as-one/core/src/router/health.js";
 import {
   AccountThrottle,
   accountThrottleKey,
@@ -573,6 +574,72 @@ function parseAllowsOff(raw: boolean | number | null | undefined): boolean | nul
   return null;
 }
 
+/**
+ * `endpoint_cooldown` 表的 `CooldownStore` 适配器(2026-12-15 冷却持久化,
+ * 任务卡 cooldown-persistence-task.md §3.3)。
+ *
+ * 为什么在 setup 而不在 core/db:core/router 到目前为止**不 import 任何 DB
+ * 代码**(RouterDeps 只有设置读取 + 覆盖表回调),持久化契约以
+ * `CooldownStore` 接口表达 —— SQLite 的实现留在装配层,与 `AppSchedulerRepo`
+ * 的分层同款。导出是为了测试(就近的 health 持久化单测直接喂 node:sqlite)。
+ */
+export function createEndpointCooldownStore(
+  db: AsOneDatabase,
+): import("@as-one/core/src/router/health.js").CooldownStore {
+  const SELECT_ALL =
+    "SELECT endpoint_id, cooldown_until, fails, last_kind, last_status, last_error, updated_at FROM endpoint_cooldown";
+  const UPSERT = `INSERT INTO endpoint_cooldown
+    (endpoint_id, cooldown_until, fails, last_kind, last_status, last_error, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(endpoint_id) DO UPDATE SET
+      cooldown_until = excluded.cooldown_until,
+      fails = excluded.fails,
+      last_kind = excluded.last_kind,
+      last_status = excluded.last_status,
+      last_error = excluded.last_error,
+      updated_at = excluded.updated_at`;
+  // last_error 截断:表列是 TEXT 没上限,但一行失败摘要没必要无限长
+  // (内存态 EndpointHealth.lastError 本来就截 200,见 noteFailure)。
+  const clip = (text: string | null): string | null =>
+    text === null ? null : text.slice(0, 200);
+  return {
+    load: () =>
+      (
+        db.raw.prepare(SELECT_ALL).all() as Array<{
+          endpoint_id: string;
+          cooldown_until: number;
+          fails: number;
+          last_kind: string | null;
+          last_status: number | null;
+          last_error: string | null;
+          updated_at: number;
+        }>
+      ).map((row) => ({
+        endpointId: row.endpoint_id,
+        cooldownUntil: Number(row.cooldown_until),
+        fails: Number(row.fails),
+        lastKind: row.last_kind,
+        lastStatus: row.last_status === null ? null : Number(row.last_status),
+        lastError: row.last_error,
+        updatedAt: Number(row.updated_at),
+      })),
+    save: (entry) =>
+      db.raw
+        .prepare(UPSERT)
+        .run(
+          entry.endpointId,
+          entry.cooldownUntil,
+          entry.fails,
+          entry.lastKind,
+          entry.lastStatus,
+          clip(entry.lastError),
+          entry.updatedAt,
+        ),
+    remove: (endpointId) =>
+      db.raw.prepare("DELETE FROM endpoint_cooldown WHERE endpoint_id = ?").run(endpointId),
+  };
+}
+
 export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRuntime> {
   const { dbPath } = options;
   const env = options.env ?? process.env;
@@ -867,7 +934,14 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
       : () => quotaHub.table() as never,
   });
   const scheduler = new Scheduler(repo, {});
+  // 🔌 端点冷却持久化(2026-12-15 用户定案「持久化按端点」,任务卡 §3.3):
+  // HealthRegistry 从纯内存改为「启动读回 + 变更即落库」—— DSH 行重载(HMR)
+  // 重建 HealthRegistry 时冷却不再清零(此前每次热重载都把刚冷却的端点放回
+  // 候选池重新撞,qiniu 429 就是被这个放大的)。读写全部容错:库挂了只 warn,
+  // 退回纯内存行为,绝不拖垮请求路径。
+  const routerHealth = new HealthRegistry({ store: createEndpointCooldownStore(db) });
   const router = new Router(repo, {
+    health: routerHealth,
     // 会话粘性活读设置项(与 electron 同口径:default 900s;0 = 关掉粘性)。
     pinSecondsOf: () => numSetting(db, "scheduler.pin_seconds", 900),
     onCommit: () => {
