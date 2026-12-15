@@ -14,6 +14,11 @@
  * 所以默认**自动发现**：枚举 "DeepSeek Harness" 进程的监听端口，逐个探
  * `/as-one/api/getDataDir`，命中即用。
  *
+ * 鉴权（2026-12-15 用户定案）：DSH 0.3.0-rc.2 起 webServer 路由默认要浏览器 cookie，
+ * 本机脚本没有 cookie 会 401。插件侧已对面板路由声明 `auth: "anonymous"`（宿主官方
+ * 豁免入口：去掉 cookie 要求，来源检查 loopback/Origin 仍生效）。若仍 401，多半是
+ * 安装态 as-one 还是旧版 —— 先 `node scripts/update-as-one.mjs`。
+ *
  * 用法：
  *   node scripts/checkin-all.mjs              # 真签到
  *   node scripts/checkin-all.mjs --dry-run    # 只看状态，不领取
@@ -66,6 +71,14 @@ async function rpc(base, method, args = [], timeoutMs = CALL_TIMEOUT_MS) {
     signal: AbortSignal.timeout(timeoutMs),
   });
   const text = await res.text();
+  // 2026-12-15：DSH 0.3.0-rc.2 起面板路由默认要浏览器 cookie（缺 cookie → 401）。
+  // 插件侧已声明 auth:'anonymous' 豁免；若仍 401，多半是安装态的 as-one 还是旧版 ——
+  // 先 `node scripts/update-as-one.mjs` 更新安装态再跑。
+  if (res.status === 401) {
+    throw new Error(
+      `${method} 被宿主 401 拒绝（DSH 0.3.0-rc.2 起面板路由需浏览器 cookie）。若安装态 as-one 是旧版，先运行 node scripts/update-as-one.mjs 更新后再跑`,
+    );
+  }
   let body;
   try {
     body = JSON.parse(text);

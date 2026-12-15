@@ -27,7 +27,7 @@ interface Sent {
 function fakeCtx(services: Record<string, unknown>, agents?: unknown) {
   const listeners = new Map<string, ((...args: unknown[]) => void)[]>();
   const disposers: (() => void)[] = [];
-  const routes: Array<{ path: string; handler: (req: unknown, res: unknown) => void }> = [];
+  const routes: Array<{ path: string; auth?: string; handler: (req: unknown, res: unknown) => void }> = [];
   const ctx = {
     agents,
     logger: { info: (): void => {}, warn: (): void => {} },
@@ -46,7 +46,7 @@ function fakeCtx(services: Record<string, unknown>, agents?: unknown) {
       for (const listener of listeners.get(event) ?? []) listener(...args);
     },
     webServer: {
-      register: (route: { path: string; handler: (req: unknown, res: unknown) => void }): (() => void) => {
+      register: (route: { path: string; auth?: string; handler: (req: unknown, res: unknown) => void }): (() => void) => {
         routes.push(route);
         return () => {};
       },
@@ -222,6 +222,12 @@ describe("聊天 HTTP 接口：最小鉴权与报文校验", () => {
     const r = await callApi(route, { bot: "yunzai", target: { kind: "private", id: "1" }, text: "hi" }, { remoteAddress: "192.168.1.9" });
     expect(r.status).toBe(403);
     expect(String(r.json.error)).toContain("回环");
+  });
+
+  it("路由声明 auth:'anonymous'（yunzai 本机调用无浏览器 cookie；handler 内回环+token 鉴权照常）", () => {
+    fixture([]);
+    const { route } = run();
+    expect(route?.auth).toBe("anonymous");
   });
 
   it("配置 bot.api.token 后缺失/错误 → 401，正确 → 通过鉴权", async () => {

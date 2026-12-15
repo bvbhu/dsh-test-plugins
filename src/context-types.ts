@@ -36,6 +36,12 @@ export interface AsOneHttpResponse {
 export interface AsOneWebRoute {
   kind: "exact" | "prefix";
   path: string;
+  /**
+   * 宿主 auth 策略(DSH 0.3.0-rc.2 起 webServer 路由默认 `required`=要浏览器 cookie)。
+   * `anonymous` 免 cookie,但宿主仍对匿名路由做来源检查(loopback/Origin)。
+   * 见 dsh-host-webserver/src/index.ts 的 WebRoute.auth。
+   */
+  auth?: "anonymous" | "required" | "deny";
   handler: (request: AsOneHttpRequest, response: AsOneHttpResponse) => void | Promise<void>;
 }
 

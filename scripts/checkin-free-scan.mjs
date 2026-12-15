@@ -16,6 +16,11 @@
  *
  * ⚠️ 需要 DSH 应用在运行。端口自动发现（同 checkin-all.mjs）。
  *
+ * 鉴权（2026-12-15 用户定案）：DSH 0.3.0-rc.2 起 webServer 路由默认要浏览器 cookie，
+ * 本机脚本无 cookie 会 401。插件侧已对面板路由声明 `auth: "anonymous"`（官方豁免；
+ * 来源检查 loopback/Origin 仍生效）。若仍 401，多半是安装态 as-one 还是旧版 ——
+ * 先 `node scripts/update-as-one.mjs`。
+ *
  * 用法：
  *   node scripts/checkin-free-scan.mjs              # 全量：签到 + 目录
  *   node scripts/checkin-free-scan.mjs --dry-run    # 不签到，只刷目录
@@ -71,6 +76,14 @@ async function rpc(base, method, args = [], timeoutMs = 120_000) {
     signal: AbortSignal.timeout(timeoutMs),
   });
   const text = await res.text();
+  // 2026-12-15：DSH 0.3.0-rc.2 起面板路由默认要浏览器 cookie（缺 cookie → 401）。
+  // 插件侧已声明 auth:'anonymous' 豁免；若仍 401，多半是安装态的 as-one 还是旧版 ——
+  // 先 `node scripts/update-as-one.mjs` 更新安装态再跑。
+  if (res.status === 401) {
+    throw new Error(
+      `${method} 被宿主 401 拒绝（DSH 0.3.0-rc.2 起面板路由需浏览器 cookie）。若安装态 as-one 是旧版，先运行 node scripts/update-as-one.mjs 更新后再跑`,
+    );
+  }
   let body;
   try {
     body = JSON.parse(text);

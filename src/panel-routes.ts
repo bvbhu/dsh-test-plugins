@@ -190,6 +190,18 @@ export function createPanelMethods(rt: AsOneRuntime, options: PanelHostOptions =
   return createPanelHost(rt, options).panel;
 }
 
+/**
+ * 面板方法路由的宿主鉴权策略：`anonymous`。
+ *
+ * 2026-12-15 用户定案：DSH 0.3.0-rc.2 起 `/as-one/api/*` 被纳入浏览器 cookie 鉴权
+ * （缺 cookie → 401），导致 `scripts/checkin-all.mjs` / `checkin-free-scan.mjs`
+ * 等本机脚本全部失败。宿主 `WebRoute.auth` 是官方豁免入口（dsh-host-webserver
+ * src/index.ts:94-124）：`anonymous` 去掉 cookie 要求，但 Connection 的来源检查
+ * （loopback/Origin/sec-fetch-site）照常生效 —— 只放行本机同源请求，不是裸奔。
+ * 面板路由本身已有 `restartGateway` 等目录/刷新/签到方法，脚本是它们的消费者。
+ */
+export const PANEL_ROUTE_AUTH = "anonymous" as const;
+
 /** 把面板方法包成 POST exact 路由(每方法一条,body 见文件头参数约定)。 */
 export function buildPanelRoutes(rt: AsOneRuntime, options: PanelHostOptions = {}): AsOneWebRoute[] {
   const host = createPanelHost(rt, options);
@@ -198,6 +210,7 @@ export function buildPanelRoutes(rt: AsOneRuntime, options: PanelHostOptions = {
     ({
       kind: "exact",
       path,
+      auth: PANEL_ROUTE_AUTH,
       handler: async (req, res) => {
         if ((req.method ?? "GET").toUpperCase() !== "POST") {
           writeJson(res, 405, fail("method_not_allowed", `expected POST, got ${req.method ?? "?"}`));

@@ -735,6 +735,9 @@ export function applyNotifyAssembly(
 		const disposePoll = ctx.webServer.register({
 			kind: "exact",
 			path: "/as-one/chime/poll",
+			// 2026-12-15：DSH 0.3.0-rc.2 起 webServer 路由默认要浏览器 cookie；
+			// chime 轮询/资产是 client 半在**本机会话**里取的，走匿名豁免（来源检查仍生效）。
+			auth: "anonymous",
 			handler: (_req, res) => {
 				try {
 					const now = Date.now();
@@ -751,6 +754,7 @@ export function applyNotifyAssembly(
 		const disposeAssets = ctx.webServer.register({
 			kind: "prefix",
 			path: "/as-one/chime/sounds/",
+			auth: "anonymous",
 			handler: (req, res) => {
 				try {
 					const file = String(req.url ?? "").slice("/as-one/chime/sounds/".length);
@@ -773,6 +777,7 @@ export function applyNotifyAssembly(
 		const disposeExternal = ctx.webServer.register({
 			kind: "exact",
 			path: "/as-one/chime/external",
+			auth: "anonymous",
 			handler: (req, res) => {
 				try {
 					const qs = String(req.url ?? "").split("?")[1] ?? "";
@@ -841,6 +846,8 @@ export function applyNotifyAssembly(
 		const disposeStatus = ctx.webServer.register({
 			kind: "exact",
 			path: "/as-one/bot/commands",
+			// 2026-12-15：本机诊断/脚本直接读，无 cookie；来源检查仍生效。
+			auth: "anonymous",
 			handler: (_req, res) => {
 				try {
 					res.writeHead(200, { "Content-Type": "application/json" });
@@ -854,6 +861,7 @@ export function applyNotifyAssembly(
 		const disposeSync = ctx.webServer.register({
 			kind: "exact",
 			path: "/as-one/bot/commands/sync",
+			auth: "anonymous",
 			handler: (_req, res) => {
 				void (async () => {
 					try {

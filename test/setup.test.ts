@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { openDatabase } from "@as-one/core/src/db/database.js";
 import { chQuotaTableForScheduler, dispatchPanel } from "@as-one/panel/src/index.js";
 import { setupAsOne } from "../src/setup.js";
-import { createPanelMethods, PANEL_INTERNAL_METHODS } from "../src/panel-routes.js";
+import { buildPanelRoutes, createPanelMethods, PANEL_INTERNAL_METHODS } from "../src/panel-routes.js";
 import { createPanelHost } from "../src/panel-host.js";
 
 function makeTmpDir(): string {
@@ -393,6 +393,21 @@ describe("setupAsOne", () => {
     unknown.forEach((method) => unroutable.push(method));
 
     expect(unroutable).toEqual([]);
+
+    rt.dispose();
+  });
+
+  it("面板路由声明 auth:'anonymous'（DSH 0.3.0-rc.2 起缺 cookie → 401，脚本需官方豁免）", async () => {
+    const dir = makeTmpDir();
+    const rt = await setupAsOne({ dbPath: join(dir, "as-one.db"), env: {} });
+
+    // 2026-12-15 用户定案：checkin-all/checkin-free-scan 等本机脚本不走浏览器 cookie，
+    // 宿主 WebRoute.auth 的 anonymous 是唯一正路（去 cookie 要求，来源检查仍生效）。
+    // 缺这个声明时脚本会 401：签到全部失败，所以必须锁住。
+    const routes = buildPanelRoutes(rt, { gatewayPort: 4000 });
+    expect(routes.length).toBeGreaterThan(0);
+    const missing = routes.filter((r) => r.auth !== "anonymous").map((r) => r.path);
+    expect(missing).toEqual([]);
 
     rt.dispose();
   });

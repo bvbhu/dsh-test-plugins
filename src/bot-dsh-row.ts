@@ -2848,6 +2848,8 @@ export function apply(ctx: Context): void {
         const personaRouteDispose = ctx.webServer.register({
           kind: "exact",
           path: "/as-one/persona",
+          // 2026-12-15：本机脚本/诊断（无浏览器 cookie）要读人设卡；宿主来源检查仍生效。
+          auth: "anonymous",
           handler: (_req, res) => {
             try {
               res.writeHead(200, { "Content-Type": "application/json" });

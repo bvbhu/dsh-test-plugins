@@ -551,7 +551,12 @@ export function applyChatAssembly(
 
 		const webServer = (ctx as unknown as {
 			webServer?: {
-				register(route: { kind: "exact"; path: string; handler: (req: unknown, res: unknown) => void }): () => void;
+				register(route: {
+					kind: "exact";
+					path: string;
+					auth?: "anonymous" | "required" | "deny";
+					handler: (req: unknown, res: unknown) => void;
+				}): () => void;
 			};
 		}).webServer;
 		const handleChatApi = async (reqRaw: unknown, resRaw: unknown): Promise<void> => {
@@ -641,6 +646,10 @@ export function applyChatAssembly(
 		const disposeRoute = webServer?.register({
 			kind: "exact",
 			path: CHAT_API_PATH,
+			// 2026-12-15：DSH 0.3.0-rc.2 起宿主 webServer 路由默认要浏览器 cookie；
+			// yunzai 侧插件是**本机进程调用**（无 cookie），必须走匿名豁免，
+			// 自带的回环 + bot.api.token 鉴权（checkBotChatAuth）仍在 handler 里照常执行。
+			auth: "anonymous",
 			handler: (req, res) => {
 				void handleChatApi(req, res).catch((err: unknown) => {
 					ctx.logger?.warn?.("[as-one] bot-chat HTTP 接口异常:", err);
