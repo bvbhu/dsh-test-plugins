@@ -683,8 +683,13 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
       return { ok: false, provider: pid, message: err instanceof Error ? err.message : String(err) };
     }
     if (result.supported === false) {
+      // ⚠️ **能力缺失，不是失败**（plugin-auth.ts 的契约原文）：
+      // 「插件没有钩子时返回 {ok:true, supported:false}（能力缺失，不是失败）」。
+      // 这里用 `unsupported: true` 标出来，让「全部签到」能把它**跳过**（不摆失败行）——
+      // 与概览卡的口径一致（pluginCheckinRowOf 在 supported===false 时返回 null → 整行隐藏）。
       return {
         ok: false,
+        unsupported: true,
         provider: pid,
         message: `插件 ${binding.pluginProvider} 不支持签到（无 auth.checkin 钩子）`,
       };

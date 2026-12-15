@@ -30,6 +30,7 @@ import { createModelsDomain } from "./models.js";
 import { createOverviewDomain } from "./overview.js";
 import { createPluginAuthDomain } from "./plugin-auth.js";
 import { getCachedCheckin, setCachedCheckin, invalidateCheckinCache } from "./checkin-cache.js";
+import { inCheckinScope } from "./checkin-scope.js";
 import type {
   ApiResult,
   ChannelModelPatch,
@@ -1086,7 +1087,26 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
       for (const pid of CHECKIN_PROVIDERS) {
         const pdef = ctx.registry.getProvider(pid);
         const protocol = pdef?.protocol?.toLowerCase() ?? "";
-        if (!pdef || !checkinSupported(protocol)) continue;
+        // ⚠️ 插件渠道必须**先于** `checkinSupported(protocol)` 判定(2026-12-15 修)。
+        //
+        // 六渠道插件化后 protocol 恒为 `"plugin"`，而 `checkinSupported` 判的是
+        // provider **名**是否在 CHECKIN_PROVIDERS 里 —— 对插件渠道永远 false ⇒
+        // 这里整轮 continue ⇒ 概览里明明显示「待签」，「全部签到」却报
+        // 「没有可签到的渠道(未配置或没有账号)」，当天奖励一个都领不到。
+        //
+        // 与概览卡的 `pluginCheckinRowOf`（本文件上方）同一口径：**先看是不是
+        // 插件渠道**（绑定了插件且插件有 auth.checkin 钩子）→ 是就交给
+        // `checkinClaim` 的插件分支（channels-methods.ts 的 pluginCheckinClaimOf）；
+        // 不是插件渠道才走原生 `checkinSupported(protocol)` 那道门，行为逐字不变。
+        const inScope = inCheckinScope(
+          {
+            providerExists: pdef !== undefined,
+            protocol,
+            pluginBound: ctx.pluginChannelOf?.(pid) !== undefined,
+          },
+          checkinSupported,
+        );
+        if (!inScope) continue;
         // ⚠️ **没有凭据的渠道直接跳过**(2026-11-09 用户报「提示太长太乱」):
         // WorkBuddy 因 11140 熔断被物理删光凭据后,每次「全部签到」都会往
         // 摘要里塞一句「该渠道没有凭据,无法签到」—— 那不是签到结果,是噪音。
@@ -1095,6 +1115,9 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
         if (accounts.length === 0) continue;
         try {
           const r = await chd.methods.checkinClaim(pid, confirmOn);
+          // ⚠️ 插件没有签到钩子 = **能力缺失，不是失败**（plugin-auth.ts 契约）。
+          // 跳过（不摆失败行），与概览卡「整行隐藏」同一口径。
+          if (r.unsupported === true) continue;
           if (r.ok) {
             anyOk = true;
           } else {
