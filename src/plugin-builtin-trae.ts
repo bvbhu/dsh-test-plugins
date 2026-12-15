@@ -258,20 +258,44 @@ function completionIdOf(): string {
  *
  * 末尾补 `data: [DONE]`：网关见到它立刻收连接（否则上游 keep-alive 会拖到读超时）。
  */
-function openAiChunkStream(body: ReadableStream<Uint8Array>, model: string): ReadableStream<Uint8Array> {
+function openAiChunkStream(
+  body: ReadableStream<Uint8Array>,
+  model: string,
+  signal?: AbortSignal,
+): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
   const reader = body.getReader();
   const decoder = new TextDecoder();
   const parser = new TraeSseParser();
   const builder = new TraeChunkBuilder(completionIdOf(), Math.floor(Date.now() / 1000), model);
   let flushed = false;
+  let controllerRef: ReadableStreamDefaultController<Uint8Array> | null = null;
   const emit = (controller: ReadableStreamDefaultController<Uint8Array>, chunks: ChatCompletionChunk[]): void => {
     for (const chunk of chunks) {
       controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
     }
   };
+  // ⚠️ 上游「接了请求、回了 200 头、然后一字节不吐」的静默形态下，
+  // `reader.read()` 既不 reject 也不 done，pull 永久悬停。网关侧 abort
+  // （空闲超时 / connect 超时）会 signal 这个 fetch，但外层包装流若不接住
+  // 就永远不 error、不 close ⇒ 消费者 read() 永远挂着 ⇒ router.finish 不执行
+  // ⇒ 并发租约不释放（最长拖到 600s ledger purge）。这里把 abort 直接透到
+  // 包装流：主动 cancel 上游 reader + controller.error，让网关立刻收连接。
+  const onAbort = () => {
+    void reader.cancel().catch(() => {});
+    controllerRef?.error(new DOMException("The operation was aborted.", "AbortError"));
+  };
+  if (signal) {
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  }
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
+      controllerRef = controller;
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
       try {
         if (!flushed) {
           const { done, value } = await reader.read();
@@ -309,6 +333,7 @@ function openAiChunkStream(body: ReadableStream<Uint8Array>, model: string): Rea
       }
     },
     cancel(reason) {
+      if (signal) signal.removeEventListener("abort", onAbort);
       void reader.cancel(reason).catch(() => {});
     },
   });
@@ -394,7 +419,9 @@ async function pluginFetchOf(
         headers: { "content-type": "application/json" },
       });
     }
-    return new Response(openAiChunkStream(response.body, model), {
+    // 第三参把网关的 abort 透进包装流：上游静默（200 头后零字节）时，
+    // 空闲超时 abort 必须能打断 `reader.read()`，否则租约不释放。
+    return new Response(openAiChunkStream(response.body, model, init?.signal ?? undefined), {
       status: 200,
       headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
     });

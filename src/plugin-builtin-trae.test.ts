@@ -272,6 +272,47 @@ describe("自带 trae 插件", () => {
     expect(upstream.cancelled()).toBe(true);
   });
 
+  it("流式：上游静默（200 头后零字节）时 abort 必须打断包装流并 cancel 上游", async () => {
+    // 上游永不吐数据：模拟「接了请求、回了 200、之后一字节不吐」。
+    const upstream = neverClosingTraeBody([]);
+    const fake = (async () =>
+      new Response(upstream.body, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      })) as unknown as typeof fetch;
+    const hooks = await resolveHooks(traePluginModule, { fetch: fake });
+    const pluginFetch = createPluginFetch({
+      hooks,
+      account: ACCOUNT,
+      provider: { id: "trae" },
+      providerId: "trae",
+      sessionId: "sess-1",
+    });
+    const ctrl = new AbortController();
+    const res = await pluginFetch("http://127.0.0.1:9/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      signal: ctrl.signal,
+      body: JSON.stringify({
+        model: "deepseek-v4.1-flash",
+        messages: [{ role: "user", content: "hi" }],
+        stream: true,
+      }),
+    });
+
+    // 读第一块：上游永不吐数据 ⇒ 会悬停，直到 abort 把它打断。
+    const reader = res.body!.getReader();
+    const readPromise = reader.read();
+    // 让 pull 先跑到上游 reader.read() 上（否则 abort 时包装流还没挂上挂起点）。
+    await new Promise((r) => setTimeout(r, 0));
+    ctrl.abort();
+
+    // 包装流必须 error（否则网关的 reader.read() 永久悬停 ⇒ 租约不释放）。
+    await expect(readPromise).rejects.toThrow(/aborted/i);
+    // 上游 reader 必须被 cancel（不 cancel = 上游 socket 一直挂着）。
+    expect(upstream.cancelled()).toBe(true);
+  });
+
   it("流式：上游只发裸 data: [DONE]（无 event: done）body 不关闭，同样自己收尾", async () => {
     const upstream = neverClosingTraeBody([TRAE_BARE_DONE]);
     const fake = (async () =>
