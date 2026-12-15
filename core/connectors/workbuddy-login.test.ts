@@ -199,6 +199,35 @@ describe("登录会话生命周期", () => {
     expect(workbuddyLoginCount()).toBe(0);
   });
 
+  it("多次 11217「login ing...」都应 done:false 继续等（未授权不是失败）", async () => {
+    // 2026-12-15：WorkBuddy 扫码登录卡「进行中…」排查 —— 上游未授权时回
+    // HTTP 200 + {"code":11217,"msg":"login ing..."}；parseTokenResponse 对
+    // 非 0/200 返回 null ⇒ done:false，插件 callback 继续轮询，不该第一轮就退出。
+    const responses = [
+      jsonResponse({ code: 0, data: { state: "st-11217", authUrl: "https://www.codebuddy.cn/login?state=st-11217" } }),
+      jsonResponse({ code: 11217, msg: "login ing..." }),
+      jsonResponse({ code: 11217, msg: "login ing..." }),
+      jsonResponse({ code: 11217, msg: "login ing..." }),
+      jsonResponse({
+        code: 0,
+        data: { accessToken: fakeJwt({ sub: "uuid-11217" }), refreshToken: "rt-11217", expiresIn: 3600, domain: "d" },
+      }),
+      jsonResponse({ code: 0, data: { uid: "uuid-11217", nickname: "测试号" } }),
+    ];
+    const fetchImpl = vi.fn(async () => responses.shift() ?? jsonResponse({ code: 1 }));
+    const started = await startWorkbuddyLogin("cn", { fetchImpl: fetchImpl as unknown as typeof fetch });
+    if ("error" in started) throw new Error(started.error);
+    for (let i = 0; i < 3; i += 1) {
+      expect(await pollWorkbuddyLogin(started.loginId, "cn", { fetchImpl: fetchImpl as unknown as typeof fetch })).toEqual({
+        done: false,
+      });
+    }
+    const done = await pollWorkbuddyLogin(started.loginId, "cn", { fetchImpl: fetchImpl as unknown as typeof fetch });
+    expect(done.done).toBe(true);
+    if (done.done && "account" in done) expect(done.account.uid).toBe("uuid-11217");
+    else throw new Error("应当拿到账号");
+  });
+
   it("区域不匹配 / 未知 id:不发请求就报错(拿错的 state 不该白打上游)", async () => {
     const fetchImpl = vi.fn(async () => jsonResponse({ code: 0, data: { state: "st-1" } }));
     const started = await startWorkbuddyLogin("cn", { fetchImpl: fetchImpl as unknown as typeof fetch });

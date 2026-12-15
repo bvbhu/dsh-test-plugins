@@ -144,6 +144,73 @@ export default function PluginAccountAccess({
   const ui = pluginSessionUi(session, error || loadError || null);
   const formMethod = methods.find((m) => m.index === formIndex);
 
+  // ── 会话状态轮询（2026-12-15 修「扫码登录卡在『进行中…』」）──────────────
+  // oauth+auto 的 callback 在宿主后台跑；面板拿到 polling 视图后**必须**定时
+  // 查 `pluginLoginStatus`，否则用户完成授权后界面不会动（只能手动刷页面），
+  // 失败原因也永远看不到。间隔 2s：对宿主只是读内存 Map，零上游请求。
+  React.useEffect(() => {
+    const sessionId = session?.sessionId;
+    const state = session?.state;
+    if (!sessionId || state !== "polling") return;
+    let stop = false;
+    let failures = 0;
+    const timer = setInterval(() => {
+      void (async () => {
+        if (stop) return;
+        try {
+          const r = await rendererApi.pluginLoginStatus(sessionId);
+          if (stop) return;
+          failures = 0;
+          if (r.session && r.session.state !== "polling") {
+            setSession(r.session);
+            if (r.session.state === "success") onChanged?.();
+            return;
+          }
+          // ok:false 且没有会话（被取消 / 终态过期被清扫）→ 停止轮询并显示原因，
+          // 不能永远转圈。
+          if (!r.session && !r.ok) {
+            stop = true;
+            setError(r.error ?? "登录会话已结束");
+          }
+        } catch (e) {
+          failures += 1;
+          // 连续 3 次（≈6s）连不上才报错停止：偶发抖动不该把正在进行的登录打断。
+          if (failures >= 3) {
+            stop = true;
+            setError(e instanceof Error ? e.message : String(e));
+          }
+        }
+      })();
+    }, 2000);
+    return () => {
+      stop = true;
+      clearInterval(timer);
+    };
+  }, [session?.sessionId, session?.state, onChanged]);
+
+  // ── 自动打开授权页（2026-12-15）──────────────────────────────────────────
+  // DSH 主窗口的 `setWindowOpenHandler` 把 http(s) 的 window.open 转给
+  // `shell.openExternal`（系统浏览器）并拒绝应用内弹窗 —— 所以这里 window.open
+  // 就是「自动弹出授权页」。`session.opened === true` 表示插件已自己开过，
+  // 面板不重复开（magpie 契约）；链接仍保留在下方供用户手动再点一次。
+  const openedSessionId = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    const s = session;
+    if (!s || !s.url || s.opened === true) return;
+    if (s.state !== "polling" && s.state !== "awaiting_code") return;
+    if (openedSessionId.current === s.sessionId) return;
+    openedSessionId.current = s.sessionId;
+    try {
+      // 只认 http(s)：插件给的 URL 不该把别的协议交给系统（file: 等）。
+      const target = new URL(s.url);
+      if (target.protocol === "http:" || target.protocol === "https:") {
+        window.open(s.url, "_blank", "noopener,noreferrer");
+      }
+    } catch {
+      /* URL 解析不了就不自动开，下方手动链接仍可点 */
+    }
+  }, [session]);
+
   return (
     <article className="chan-card">
       <header className="chan-head">
@@ -200,6 +267,7 @@ export default function PluginAccountAccess({
               {ui.detail ? <p className="chan-hint">{ui.detail}</p> : null}
               {ui.hasUrl && session.url ? (
                 <p className="chan-hint">
+                  {ui.urlHint ? <strong>{ui.urlHint} </strong> : null}
                   <a href={session.url} target="_blank" rel="noreferrer">
                     打开授权页面
                   </a>

@@ -232,6 +232,8 @@ export interface AsOneRuntime {
     pluginLogin(providerId: string, methodIndex: number, inputs: Record<string, unknown>): Promise<PluginLoginResult>;
     pluginLoginCallback(sessionId: string, code: string | undefined): Promise<PluginLoginResult>;
     pluginLoginCancel(sessionId: string): Promise<PluginLoginResult>;
+    /** 查询会话状态（2026-12-15）：面板轮询 polling 会话直到 success/failed。 */
+    pluginLoginStatus(sessionId: string): Promise<PluginLoginResult>;
     /** 可选账号参数（task-24）：传 secret/username 精确匹配，不传取第一条。 */
     pluginModels(providerId: string, account?: string): Promise<PluginModelsResult>;
     /** 额度窗口（`auth.usage`，L2）—— 面板链路，不进推理桥。可选账号参数同上。 */
@@ -1332,6 +1334,7 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
         pluginLoginHost.pluginLogin(providerId, methodIndex, inputs),
       pluginLoginCallback: (sessionId, code) => pluginLoginHost.pluginLoginCallback(sessionId, code),
       pluginLoginCancel: (sessionId) => pluginLoginHost.pluginLoginCancel(sessionId),
+      pluginLoginStatus: (sessionId) => pluginLoginHost.pluginLoginStatus(sessionId),
       // 可选账号参数（task-24，2026-12-14）：面板可指定用哪条凭据（secret 或
       // username）—— 首条死号不再堵死整条渠道。不传维持 rows[0] 旧口径。
       pluginModels: (providerId, account) => pluginLoginHost.pluginModels(providerId, account),

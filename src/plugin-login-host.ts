@@ -118,6 +118,14 @@ const CALLBACK_TIMEOUT_MS = 600_000;
  */
 const WORKBUDDY_QR_CALLBACK_TIMEOUT_MS = 660_000;
 const MODELS_TIMEOUT_MS = 30_000;
+/**
+ * 终态会话（failed/success）在内存里保留多久（2026-12-15）。
+ *
+ * 为什么保留：面板要靠 `pluginLoginStatus` 轮询才能看见「失败/成功」；
+ * 早先 terminal 即删 ⇒ 失败原因被吞、界面永远「进行中…」。保留一段时间让面板
+ * 读到终态，之后由每次写入顺手清扫，Map 不会无限膨胀。
+ */
+const RETIRED_SESSION_TTL_MS = 10 * 60_000;
 const AUTH_METHODS_TIMEOUT_MS = 10_000;
 /** 额度查询（L2）：打上游，比读本地元数据慢，给 30s。 */
 const USAGE_TIMEOUT_MS = 30_000;
@@ -193,6 +201,15 @@ export interface PluginLoginHost {
   ): Promise<PluginLoginResult>;
   /** 提交 code（method:"code" 流程）。 */
   pluginLoginCallback(sessionId: string, code: string | undefined): Promise<PluginLoginResult>;
+  /**
+   * 查询会话当前状态（README：2026-12-15 修「扫码登录卡在『进行中…』」）。
+   *
+   * 为什么必须有：oauth+auto 的 callback 在后台跑，面板拿到 polling 视图后
+   * **没有任何办法知道它后来成了还是败了** —— 早先会话在 callback 终态就删，
+   * 面板查不到、界面永远停在「进行中…」。会话终态仍留在内存里（见 `settle`
+   * 与 `RETIRED_SESSION_TTL_MS`），面板轮询这个方法直到看到 success / failed。
+   */
+  pluginLoginStatus(sessionId: string): Promise<PluginLoginResult>;
   /** 取消会话（abort 在途 authorize/callback，如实结束；用户取消不是错误）。 */
   pluginLoginCancel(sessionId: string): Promise<PluginLoginResult>;
   /** 调 provider.models 列模型。可选账号参数（2026-12-14 task-24）：传 secret/username 精确匹配，不传取第一条。 */
@@ -238,6 +255,8 @@ interface SessionRecord {
   controller: AbortController;
   /** 成功落库后的 credential username（多账号展示用；不进会话状态本身）。 */
   username?: string;
+  /** 进入终态的时刻（ms）；undefined = 还在等用户/在途（不算过期）。 */
+  retiredAtMs?: number;
 }
 
 /** 会话不存在/已结束时面板用的兜底视图（回显 id 便于前端关联）。 */
@@ -499,10 +518,32 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
     return { ok: true, methods: Array.isArray(hooks.auth.methods) ? hooks.auth.methods : [] };
   };
 
-  /** 把终态会话落成视图 + 按需删会话（终态 = success/failed，Map 只留等用户动作的）。 */
+  /**
+   * 把终态会话落成视图 + **标记退役**（2026-12-15 修）。
+   *
+   * 旧实现：终态即 `sessions.delete` ⇒ 面板那 2s 一次的状态轮询只会得到
+   * 「会话不存在或已结束」—— 失败原因被吞、界面永远停在「进行中…」（用户截图
+   * 报的现象）。现在保留终态视图（带 error / username），由 `pluginLoginStatus`
+   * 交给面板；过期由 `sweepRetired` 清扫。
+   */
+  const retire = (record: SessionRecord): void => {
+    if (record.retiredAtMs === undefined) record.retiredAtMs = Date.now();
+  };
+
+  /** 进入终态的会话保留 `RETIRED_SESSION_TTL_MS`，之后丢弃。 */
+  const sweepRetired = (nowMs = Date.now()): void => {
+    for (const [id, record] of sessions) {
+      if (record.retiredAtMs !== undefined && nowMs - record.retiredAtMs > RETIRED_SESSION_TTL_MS) {
+        sessions.delete(id);
+      }
+    }
+  };
+
+  /** 把终态会话落成视图（保留会话供面板查询）。 */
   const settle = (record: SessionRecord): PluginLoginResult => {
     const { session } = record;
-    if (session.state === "success" || session.state === "failed") sessions.delete(session.id);
+    if (session.state === "success" || session.state === "failed") retire(record);
+    sweepRetired();
     return { ok: session.state !== "failed", session: loginSessionView(session, record.username) };
   };
 
@@ -700,7 +741,13 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
             session.state = "failed";
             session.error = err instanceof Error ? err.message : String(err);
           } finally {
-            sessions.delete(session.id);
+            // ⚠️ 2026-12-15 修（用户截图：扫码登录卡在「进行中…」）：旧实现这里
+            // **无条件** `sessions.delete` ⇒ callback 失败/超时后会话没了，面板
+            // 轮询只会得到「会话不存在」、永远转圈、错误也看不到。现在终态
+            // （failed/success）会话保留 TTL 让 `pluginLoginStatus` 读到；
+            // 只有用户取消（pluginLoginCancel = 面板已经放弃）才删。
+            retire(record);
+            sweepRetired();
           }
         })();
         // 立刻把带 URL 的视图交给调用方（不等 callback）。
@@ -790,7 +837,34 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
       record.controller.abort();
       record.session.state = "failed";
       record.session.error = "已取消";
-      return settle(record);
+      const result = settle(record);
+      // 取消是用户主动放弃：会话直接丢掉（不是被吞掉的错误）。
+      sessions.delete(sessionId);
+      return result;
+    },
+
+    /**
+     * 查询会话状态（2026-12-15）—— 面板拿到 polling 视图后的状态轮询入口。
+     *
+     * 返回规则：
+     * - 会话不存在（从未有过 / 已被取消 / 终态过期被清扫）→ failed 视图，
+     *   error「会话不存在或已结束」（面板据此停止轮询并显示，不再永远转圈）；
+     * - 会话在途（polling / awaiting_code）→ 当前视图，ok:true；
+     * - 会话终态（success / failed）→ 终态视图（带 username / error），ok 跟随状态。
+     *
+     * ⚠️ 这里**只读**：不改会话状态、不触发落库（落库在后台 callback 里做）。
+     */
+    async pluginLoginStatus(sessionId: string): Promise<PluginLoginResult> {
+      const record = sessions.get(sessionId);
+      if (!record) {
+        const error = "会话不存在或已结束";
+        return { ok: false, session: pluginLoginMissingView(sessionId, error), error };
+      }
+      const { session } = record;
+      return {
+        ok: session.state !== "failed",
+        session: loginSessionView(session, record.username),
+      };
     },
 
     async pluginModels(

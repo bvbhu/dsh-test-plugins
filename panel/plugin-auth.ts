@@ -123,6 +123,8 @@ export interface PluginAuthMethods {
   pluginLoginCallback(sessionId: string, code: string | undefined): Promise<PluginLoginResult>;
   /** 取消登录会话（abort 在途插件调用）。 */
   pluginLoginCancel(sessionId: string): Promise<PluginLoginResult>;
+  /** 查询登录会话状态（2026-12-15）：面板轮询 polling 会话直到 success/failed。 */
+  pluginLoginStatus(sessionId: string): Promise<PluginLoginResult>;
   /** 调 provider.models 列模型。可选账号参数（task-24）：传 secret/username 精确匹配，不传取第一条。 */
   pluginModels(providerId: string, account?: string): Promise<PluginModelsResult>;
   /** 调 auth.usage 取额度窗口与动作按钮（L2；面板链路，不是推理链路）。可选账号参数同上。 */
@@ -181,6 +183,11 @@ export function createPluginAuthDomain(ctx: PanelContext): { methods: PluginAuth
         const cap = ctx.pluginAuth;
         if (!cap) return { ok: false, error: UNAVAILABLE };
         return cap.pluginLoginCancel(sessionId);
+      },
+      async pluginLoginStatus(sessionId: string): Promise<PluginLoginResult> {
+        const cap = ctx.pluginAuth;
+        if (!cap) return { ok: false, error: UNAVAILABLE };
+        return cap.pluginLoginStatus(sessionId);
       },
       async pluginModels(providerId: string, account?: string): Promise<PluginModelsResult> {
         const cap = ctx.pluginAuth;

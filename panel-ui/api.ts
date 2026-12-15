@@ -296,6 +296,8 @@ export interface PanelRendererApi extends RendererApi {
   pluginLoginCallback(sessionId: string, code?: string): Promise<PluginLoginResult>;
   /** 取消登录会话（中止在途插件调用）。 */
   pluginLoginCancel(sessionId: string): Promise<PluginLoginResult>;
+  /** 查询登录会话状态（2026-12-15）：oauth+auto 面板靠它感知后台 callback 的终态。 */
+  pluginLoginStatus(sessionId: string): Promise<PluginLoginResult>;
   /** 调插件的 provider.models 列模型 id。可选账号参数（task-24）：username 或 secret。 */
   pluginModels(providerId: string, account?: string): Promise<PluginModelsResult>;
   /** 调插件的 auth.usage 取额度窗口与动作按钮（L2）。可选账号参数同上。 */
@@ -687,6 +689,10 @@ export function createPanelApi(): PanelRendererApi {
     },
     async pluginLoginCancel(sessionId: string) {
       return call<PluginLoginResult>("pluginLoginCancel", sessionId);
+    },
+    /** 查询登录会话状态（2026-12-15）：oauth+auto 面板轮询 polling 会话直到终态。 */
+    async pluginLoginStatus(sessionId: string) {
+      return call<PluginLoginResult>("pluginLoginStatus", sessionId);
     },
     async pluginModels(providerId: string, account?: string) {
       return call<PluginModelsResult>(

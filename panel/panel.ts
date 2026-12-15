@@ -130,6 +130,7 @@ export interface Panel extends RendererApi {
   pluginLogin: PluginAuthMethods["pluginLogin"];
   pluginLoginCallback: PluginAuthMethods["pluginLoginCallback"];
   pluginLoginCancel: PluginAuthMethods["pluginLoginCancel"];
+  pluginLoginStatus: PluginAuthMethods["pluginLoginStatus"];
   pluginModels: PluginAuthMethods["pluginModels"];
   /** 额度窗口（L2）：调插件 auth.usage；面板链路，不进推理桥。可选账号参数（task-24）。 */
   pluginUsage: PluginAuthMethods["pluginUsage"];
@@ -1477,6 +1478,7 @@ export function dispatchPanel(panel: Panel, method: string, args: unknown[]): Pr
     case "pluginLoginCallback":
       return panel.pluginLoginCallback(String(a[0] ?? ""), a[1] === undefined || a[1] === null ? undefined : String(a[1]));
     case "pluginLoginCancel": return panel.pluginLoginCancel(String(a[0] ?? ""));
+    case "pluginLoginStatus": return panel.pluginLoginStatus(String(a[0] ?? ""));
     // 可选账号参数（task-24）：第二参是账号（secret 或 username），空串按未传处理。
     case "pluginModels": {
       const acct = a[1] === undefined || a[1] === null ? "" : String(a[1]);

@@ -255,6 +255,26 @@ describe("插件登录：会话视图 → 界面提示", () => {
     const ui = pluginSessionUi(session({ state: "failed", error: "内层原因" }), "外层原因");
     expect(ui.detail).toBe("内层原因");
   });
+
+  it("polling 带 url → 给显著提示「若浏览器没有自动弹出授权页，请点这里…」（2026-12-15）", () => {
+    const ui = pluginSessionUi(session({ state: "polling", url: "https://www.codebuddy.cn/login?state=x" }));
+    expect(ui.hasUrl).toBe(true);
+    expect(ui.urlHint).toContain("浏览器没有自动弹出");
+    expect(ui.urlHint).toContain("确认登录");
+  });
+
+  it("polling 无 url → 不给链接提示（没链接就不该说「点这里」）", () => {
+    const ui = pluginSessionUi(session({ state: "polling" }));
+    expect(ui.hasUrl).toBe(false);
+    expect(ui.urlHint).toBeNull();
+  });
+
+  it("awaiting_code 带 url → 提示在授权页完成授权后点链接", () => {
+    const ui = pluginSessionUi(
+      session({ state: "awaiting_code", needsCode: true, url: "https://example.test/auth" }),
+    );
+    expect(ui.urlHint).toContain("授权页");
+  });
 });
 
 describe("插件登录：表单值 → 提交入参", () => {

@@ -104,6 +104,7 @@ export const PANEL_METHODS = [
   "pluginLogin",
   "pluginLoginCallback",
   "pluginLoginCancel",
+  "pluginLoginStatus",
   "pluginModels",
   "pluginReload",
   // 插件额度与动作（L2/L3）：面板链路，不进推理桥。

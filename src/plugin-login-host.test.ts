@@ -250,7 +250,9 @@ describe("createPluginLoginHost（假插件钩子，零网络）", () => {
     expect(res.session?.error).toContain("超时");
   });
 
-  it("callback 卡死 → 超时如实 failed；会话即删，二次提交报会话不存在", async () => {
+  it("callback 卡死 → 超时如实 failed；会话**保留**（面板轮询能读到错误），二次提交被拒", async () => {
+    // 2026-12-15 修：旧断言「会话即删」正是「扫码登录卡在『进行中…』」的根因 ——
+    // 终态会话删掉后 `pluginLoginStatus` 只能回「会话不存在」，失败原因被吞。
     const f = makeFixture();
     const started = await f.host.pluginLogin("demo", 5, {});
     expect(started.session?.state).toBe("awaiting_code");
@@ -258,9 +260,13 @@ describe("createPluginLoginHost（假插件钩子，零网络）", () => {
     const done = await f.host.pluginLoginCallback(sessionId, "111111");
     expect(done.session?.state).toBe("failed");
     expect(done.session?.error).toContain("超时");
+    // 会话被保留：面板轮询能读到 failed + error（不再永远停在「进行中…」）。
+    const status = await f.host.pluginLoginStatus(sessionId);
+    expect(status.session?.state).toBe("failed");
+    expect(status.session?.error).toContain("超时");
+    // 二次提交被拒（会话已终态）。
     const again = await f.host.pluginLoginCallback(sessionId, "111111");
     expect(again.ok).toBe(false);
-    expect(again.error).toContain("会话不存在");
   });
 
   it("callback 失败 → failed 带插件 error；二次提交报会话不存在", async () => {
@@ -389,6 +395,152 @@ describe("createPluginLoginHost（假插件钩子，零网络）", () => {
     const missing = await f.host.pluginLogin("demo", 0, {});
     expect(missing.ok).toBe(false);
     expect(missing.error).toContain("输入 API Key");
+  });
+});
+
+/**
+ * 2026-12-15：WorkBuddy 扫码登录卡在「进行中…」回归。
+ *
+ * 用户报：按钮变「进行中…」，授权页没自动弹，会话一直转圈，看不到任何错误。
+ * 三个方向：
+ * - A（真因）后台 callback 的 finally **无条件**删会话 ⇒ 失败/超时后会话没了，
+ *   面板查不到 ⇒ 永远转圈、错误被吞；
+ * - B 面板没有轮询 `pluginLoginStatus` ⇒ 后台跑完也不会刷新；
+ * - C 上游未授权 `code 11217` 是否被误当失败（实测没有：parseTokenResponse
+ *   判 !=0/200 → done:false，继续等）。
+ *
+ * 这里用**假插件**（oauth+auto，callback 内部模拟 workbuddy 的轮询循环）驱动宿主。
+ */
+describe("2026-12-15 扫码登录卡『进行中…』回归（假插件，零网络）", () => {
+  /** 造一个 oauth+auto 插件：callback 内部模拟 workbuddy 的「轮询直到授权完成」循环。 */
+  function pollPlugin(opts: {
+    /** 前 N 次轮询上游回「待定」（真实协议：HTTP 200 + code 11217），之后成功。 */
+    pendingPolls?: number;
+    /** 模拟 callback 永远卡死（宿主超时路径）。 */
+    hang?: boolean;
+    /** 模拟 callback 直接抛错。 */
+    throwError?: string;
+  }): PluginBridgeHooks {
+    return {
+      auth: {
+        methods: [
+          {
+            type: "oauth",
+            label: "扫码 / 网页登录",
+            keyless: true,
+            authorize: async () => ({
+              url: "https://www.codebuddy.cn/login?platform=workbuddy&state=st-1",
+              instructions: "在打开的页面里确认登录（未登录就扫码或输入账号）",
+              method: "auto",
+              opened: false,
+              callback: async (_code?: string, ctx?: { signal?: AbortSignal }) => {
+                if (opts.throwError) throw new Error(opts.throwError);
+                if (opts.hang) {
+                  await new Promise<void>((_resolve, reject) => {
+                    ctx?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+                  });
+                }
+                // 模拟 workbuddy 的 callback：轮询 N 次「待定」期间**继续循环**，
+                // 只有拿到终态才返回 success —— 这正是 C 方向要证明的：
+                // “未授权（11217）不是失败，继续等”。
+                let polls = 0;
+                for (;;) {
+                  if (ctx?.signal?.aborted) throw new Error("aborted");
+                  polls += 1;
+                  if (opts.pendingPolls !== undefined && polls <= opts.pendingPolls) {
+                    await new Promise((r) => setTimeout(r, 5));
+                    continue;
+                  }
+                  break;
+                }
+                return { type: "success", access: "wb-access", refresh: "wb-refresh", uid: "wb-uid-1" };
+              },
+            }),
+          },
+        ],
+        loader: async () => ({ baseURL: "http://127.0.0.1:9/v1" }),
+      },
+      provider: { id: "workbuddy", models: async () => ({}) },
+    };
+  }
+
+  /** 等后台 callback 跑到终态（或超时兜底）。 */
+  const waitUntil = async (check: () => Promise<boolean>, maxMs = 1000): Promise<void> => {
+    const deadline = Date.now() + maxMs;
+    while (Date.now() < deadline) {
+      if (await check()) return;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  };
+
+  it("C：callback 内部轮询遇到待定（模拟 code 11217）→ 继续等，不当失败；最终 success 落终态", async () => {
+    // 上游未授权返回 HTTP 200 + {"code":11217,"msg":"login ing..."}。workbuddy-login
+    // 的 parseTokenResponse 对非 0/200 返回 null → done:false → 插件 callback 继续
+    // 循环；宿主的 callback 不因「中间态」提前结束。这里前 2 次轮询「待定」，
+    // 第 3 次成功，证明宿主等到终态。
+    const f = makeFixture("workbuddy", {
+      hooks: pollPlugin({ pendingPolls: 2 }),
+    });
+    const res = await f.host.pluginLogin("workbuddy", 0, {});
+    expect(res.ok).toBe(true);
+    expect(res.session?.state).toBe("polling");
+    expect(res.session?.url).toContain("codebuddy.cn/login");
+    expect(res.session?.opened).toBe(false);
+    // 等后台 callback 跑完 → 终态 success 保留在内存里。
+    await waitUntil(async () => {
+      const s = await f.host.pluginLoginStatus(res.session!.sessionId);
+      return s.session?.state === "success";
+    });
+    const status = await f.host.pluginLoginStatus(res.session!.sessionId);
+    expect(status.ok).toBe(true);
+    expect(status.session?.state).toBe("success");
+    expect(status.session?.username).toBe("workbuddy");
+    expect((await f.vault.get("workbuddy", "workbuddy"))?.secret).toBe("wb-access");
+  });
+
+  it("A：callback 超时 → 会话**保留**且带 error，pluginLoginStatus 能读到（不再永远转圈）", async () => {
+    // 用非 workbuddy 的 provider 名：workbuddy 的 callback 超时被抬高到 660s
+    // （WorkBuddy 扫码的生死线），测试用 demo 型插件跑毫秒级超时分支。
+    const f = makeFixture("wbx", {
+      hooks: pollPlugin({ hang: true }),
+      timeouts: { authorizeMs: 60, callbackMs: 60, modelsMs: 500, authMethodsMs: 500 },
+    });
+    const res = await f.host.pluginLogin("wbx", 0, {});
+    expect(res.session?.state).toBe("polling");
+    const sessionId = res.session!.sessionId;
+    // 等宿主超时（callbackMs=60ms）把会话置 failed。
+    await waitUntil(async () => {
+      const s = await f.host.pluginLoginStatus(sessionId);
+      return s.session?.state === "failed";
+    }, 2000);
+    const status = await f.host.pluginLoginStatus(sessionId);
+    // 关键：会话还在（旧实现这里 sessions.delete → 只能拿到「会话不存在」）。
+    expect(status.session).toBeDefined();
+    expect(status.session?.state).toBe("failed");
+    expect(status.session?.error).toContain("超时");
+    // 失败不落库。
+    expect((await f.vault.list("wbx")).length).toBe(0);
+  });
+
+  it("A：callback 抛错 → 会话保留且带 error（原因如实回给面板）", async () => {
+    const f = makeFixture("wbx", { hooks: pollPlugin({ throwError: "上游炸了" }) });
+    const res = await f.host.pluginLogin("wbx", 0, {});
+    const sessionId = res.session!.sessionId;
+    await waitUntil(async () => {
+      const s = await f.host.pluginLoginStatus(sessionId);
+      return s.session?.state === "failed";
+    });
+    const status = await f.host.pluginLoginStatus(sessionId);
+    expect(status.session?.state).toBe("failed");
+    expect(status.session?.error).toBe("上游炸了");
+  });
+
+  it("轮询未知会话 → failed 视图 + error「会话不存在或已结束」（面板据此停止转圈）", async () => {
+    const f = makeFixture();
+    const status = await f.host.pluginLoginStatus("no-such-session");
+    expect(status.ok).toBe(false);
+    expect(status.session?.state).toBe("failed");
+    expect(status.error).toContain("会话不存在");
   });
 });
 

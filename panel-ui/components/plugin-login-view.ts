@@ -60,6 +60,11 @@ export interface PluginSessionUi {
   canCancel: boolean;
   /** 要不要显示授权链接。 */
   hasUrl: boolean;
+  /**
+   * 授权链接前的显著提示（2026-12-15：用户没意识到要自己点链接 / 等网页里
+   * 确认）。null = 不显示。polling 且带 url 时给「若浏览器没有自动弹开…」。
+   */
+  urlHint: string | null;
   /** 是不是终态（成功/失败）—— 终态不再显示「进行中」。 */
   done: boolean;
 }
@@ -84,6 +89,7 @@ export function pluginSessionUi(
       canCallback: false,
       canCancel: false,
       hasUrl: false,
+      urlHint: null,
       done: outer !== null,
     };
   }
@@ -98,6 +104,7 @@ export function pluginSessionUi(
         canCallback: false,
         canCancel: false,
         hasUrl: false,
+        urlHint: null,
         done: true,
       };
     case "failed":
@@ -108,6 +115,7 @@ export function pluginSessionUi(
         canCallback: false,
         canCancel: false,
         hasUrl: false,
+        urlHint: null,
         done: true,
       };
     case "awaiting_code":
@@ -118,6 +126,7 @@ export function pluginSessionUi(
         canCallback: true,
         canCancel: true,
         hasUrl: session.url !== undefined,
+        urlHint: session.url !== undefined ? "请在授权页完成授权后，点下面链接（若未自动打开）：" : null,
         done: false,
       };
     case "polling":
@@ -128,6 +137,10 @@ export function pluginSessionUi(
         canCallback: false,
         canCancel: true,
         hasUrl: session.url !== undefined,
+        urlHint:
+          session.url !== undefined
+            ? "若浏览器没有自动弹出授权页，请点这里打开并在页面里确认登录："
+            : null,
         done: false,
       };
     case "awaiting_input":
@@ -139,6 +152,7 @@ export function pluginSessionUi(
         canCallback: false,
         canCancel: true,
         hasUrl: session.url !== undefined,
+        urlHint: session.url !== undefined ? "请点下面链接打开授权页：" : null,
         done: false,
       };
   }

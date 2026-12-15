@@ -212,6 +212,11 @@ export interface PanelContext {
     pluginLoginCallback(sessionId: string, code: string | undefined): Promise<PluginLoginResult>;
     /** 取消会话。 */
     pluginLoginCancel(sessionId: string): Promise<PluginLoginResult>;
+    /**
+     * 查询登录会话状态（2026-12-15）：oauth+auto 的 callback 在后台跑，面板
+     * 拿到 polling 后靠它等到 success / failed —— 否则界面永远停在「进行中…」。
+     */
+    pluginLoginStatus(sessionId: string): Promise<PluginLoginResult>;
     /** 调 provider.models 列模型。可选账号参数（task-24）：传 secret/username 精确匹配，不传取第一条。 */
     pluginModels(providerId: string, account?: string): Promise<PluginModelsResult>;
     /** 调 auth.usage 取额度窗口与动作按钮（L2）。可选账号参数同上。 */
