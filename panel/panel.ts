@@ -973,6 +973,24 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
       const known = new Set(names);
       const labels = [...names, ...[...cached.keys()].filter((u) => !known.has(u))];
       const accounts: ChannelOverviewAccount[] = labels.map((username) => {
+        // ⚠️ 2026-12-15 修（用户报「SenseNova 没显示 5h/7d 较小值」）：
+        // 六渠道插件化后，sensenova 的额度刷新走**插件路径**写 `chQuotaCache`，
+        // 而 `snQuotaCache`（原生 `snQuotaFetch`）不再被刷新 ⇒ 卡头读到的是空或
+        // 插件化前那次拉的旧数（「未采集」/ 1,200,000 这种旧值）。
+        // 插件的 `usageOf` 已经把 5h/7d 预聚合成「较小值 + 该窗口自己的 resetsAt」
+        // （`core/connectors/sensenova-usage.ts` 的 `display_window_of`），
+        // 所以这里优先读 `chQuotaCache` —— 与 trae/workbuddy/minimax 同源。
+        // 只有插件缓存没有时才回落原生的 `generalPoolSummary`（保留旧路径兜底）。
+        const pluginCached = chd.chQuotaCache.get(`sensenova/${username}`);
+        if (pluginCached !== undefined) {
+          return {
+            label: username,
+            left: pluginCached.snapshot.remaining,
+            expiresAtMs: pluginCached.snapshot.expires_at ? pluginCached.snapshot.expires_at * 1000 : null,
+            expiresEstimated: false,
+            fetchedAtMs: pluginCached.fetchedAtMs,
+          };
+        }
         const hit = cached.get(username);
         const pool = generalPoolSummary(hit?.quota.pools ?? null);
         // ⚠️ 重置时间必须跟**主数字所属的那个窗口**走(用户 2026-12-14 定案):
