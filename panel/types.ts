@@ -115,6 +115,14 @@ export interface RecentRequest {
   cached_tokens: number | null;
   tps: number | null;
   finished_s_ago: number | null;
+  /**
+   * 连续相同失败的折叠次数（2026-12-16 用户定案「相同错误不连续记」）。
+   *
+   * 缺省 / 1 = 普通一行；>1 = 后端已把连续 N 次同会话、同真实模型、同 status、
+   * 归一化后同错误的失败折叠成一行。可选字段：老数据与未走新路径的行读不到，
+   * 面板按「无计数」处理（不显示 ×N），不要要求它必须存在。
+   */
+  repeat_count?: number;
 }
 
 export interface InflightLogicalGroup {
@@ -1872,4 +1880,3 @@ export interface RendererApi {
   // 数据目录
   getDataDir(): Promise<DataDirInfo>;
 }
-

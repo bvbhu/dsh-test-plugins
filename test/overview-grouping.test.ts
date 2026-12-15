@@ -15,6 +15,8 @@ import {
   parseExpandedGroups,
   prettySessionTitle,
   realModelSummary,
+  repeatCountOf,
+  repeatTotal,
   sessionLabel,
   sortRecentGroups,
   sourceLabel,
@@ -80,6 +82,26 @@ describe("median / cacheHitRate", () => {
     expect(cacheHitRate(40, 100)).toBe(40);
     expect(cacheHitRate(0, 0)).toBeNull();
     expect(cacheHitRate(33, 100)).toBeCloseTo(33, 5);
+  });
+});
+
+describe("repeatCountOf / repeatTotal：连续相同失败的折叠计数（2026-12-16）", () => {
+  it("缺省 / 1 / 非法值都按 1；>1 取整数", () => {
+    expect(repeatCountOf(req({ seq: 1 }))).toBe(1);
+    expect(repeatCountOf(req({ seq: 1, repeat_count: 1 }))).toBe(1);
+    expect(repeatCountOf(req({ seq: 1, repeat_count: 0 }))).toBe(1);
+    expect(repeatCountOf(req({ seq: 1, repeat_count: Number.NaN }))).toBe(1);
+    expect(repeatCountOf(req({ seq: 1, repeat_count: 8 }))).toBe(8);
+  });
+
+  it("repeatTotal 把一行代表的实际请求次数加总", () => {
+    const rows = [
+      req({ seq: 3, repeat_count: 8 }),
+      req({ seq: 2 }),
+      req({ seq: 1, repeat_count: 2 }),
+    ];
+    expect(repeatTotal(rows)).toBe(11);
+    expect(repeatTotal([])).toBe(0);
   });
 });
 

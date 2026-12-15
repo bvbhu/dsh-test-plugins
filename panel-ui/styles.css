@@ -1373,6 +1373,18 @@ body {
   gap: 6px;
   min-width: 0;
 }
+/* 连续相同失败的折叠计数（2026-12-16「相同错误不连续记」）。
+   与状态徽标同格显示 ×N，弱化字色，避免抢走错误状态本身的注意力。 */
+.ov-logTbl .ov-repeatBadge {
+  margin-left: 2px;
+  padding: 0 4px;
+  border-radius: 4px;
+  color: var(--text-soft);
+  background: var(--surface-deep);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 /* 错误一键复制(用户 2026-12-11:长错误串不该撑宽表格,只给短截断 + 复制)。 */
 /* 失败徽标本身就是复制按钮(用户 2026-12-11:点击状态码复制报错,表格里不显示错误文本)。 */
 .ov-logTbl .ov-copyBtn {
@@ -6002,4 +6014,3 @@ body {
   color: var(--text-soft, #8a93a3);
   overflow-wrap: anywhere;
 }
-

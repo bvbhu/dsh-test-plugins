@@ -136,6 +136,21 @@ export function isBillCompaction(r: RecentRequest): boolean {
   return typeof r.session_id === "string" && BILL_SESSION_RE.test(r.session_id);
 }
 
+/**
+ * 连续相同失败的折叠次数（2026-12-16 用户定案「相同错误不连续记」）。
+ *
+ * 缺省 / 旧数据 / 非法值一律按 1 —— 面板绝不能因为少一个可选字段就少显示一行。
+ */
+export function repeatCountOf(r: RecentRequest): number {
+  const n = r.repeat_count;
+  return typeof n === "number" && Number.isFinite(n) && n > 1 ? Math.trunc(n) : 1;
+}
+
+/** 一组里「实际请求次数」= 各行折叠次数之和（组头/元信息用）。 */
+export function repeatTotal(rows: RecentRequest[]): number {
+  return rows.reduce((n, r) => n + repeatCountOf(r), 0);
+}
+
 /** 会话分组键：bill 归一组；读不到标题的再归一组；其余按 session_id，缺失回落 conv / 真实模型。 */
 export function sessionGroupKey(r: RecentRequest): string {
   if (isBillCompaction(r)) return "bill";

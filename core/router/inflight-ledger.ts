@@ -57,6 +57,47 @@ export type RecentCapacityFn = () => number;
 
 /** 已过期 / 被租期扫掉的租约在保留区里的固定文案。 */
 export const LEASE_EXPIRED_ERROR = "lease expired (no outcome reported)";
+
+/**
+ * 错误文本归一化（2026-12-16 用户定案「相同错误不连续记」）。
+ *
+ * ⚠️ 目的是**判定「是不是同一个错误」**，不是把错误洗干净展示。上游（qiniu /
+ * workbuddy 等）会在错误串里塞每次请求都变的 `request_id` / `chatcmpl-xxx` /
+ * trace id / 时间戳；不剥掉这些一次性字段，429 重试链里每一条的 error 都不同，
+ * 去重永远不会命中，`recent` 还是会被重试刷屏。
+ *
+ * 纯函数、无 IO：单测直接喂两串只差 request_id/时间戳的错误，断言归一化后相等。
+ */
+export function normalizeRecentError(error: string): string {
+  if (error === "") {
+    return "";
+  }
+  let s = error;
+  // ISO 时间戳（含毫秒 / Z / 时区）—— 重试日志里最常见的「每次都变」字段。
+  s = s.replace(
+    /\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/g,
+    "<time>",
+  );
+  // UUID / 16 进制请求 id（不少上游直接回传 trace uuid）。
+  s = s.replace(
+    /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi,
+    "<uuid>",
+  );
+  // OpenAI 兼容上游的 completion id：`chatcmpl-...`。
+  s = s.replace(/\bchatcmpl-[A-Za-z0-9._-]+/gi, "<chatcmpl>");
+  // 自建网关常见的 `req_...`。
+  s = s.replace(/\breq_[A-Za-z0-9._-]+/gi, "<req>");
+  // 键值形式的 request_id / reqId / trace_id / span_id / x-request-id。
+  // 兼容 JSON（带引号）、`key: value`、`key=value` 与中文全角冒号。
+  s = s.replace(
+    /(["']?(?:request[_\s-]?id|req[_\s-]?id|trace[_\s-]?id|span[_\s-]?id|x-request-id)["']?\s*[:=：]\s*["']?)([^"'\s,;)}\]]+)/gi,
+    "$1<id>",
+  );
+  // 现代 epoch 秒 / 毫秒（10 / 13 位）。只认 16xx-19xx 开头，避免误伤普通数字。
+  s = s.replace(/\b(?:1[6-9]\d{11}|1[6-9]\d{8})\b/g, "<epoch>");
+  return s.trim().replace(/\s+/g, " ");
+}
+
 /** 被租期扫掉、未上报 outcome 的保留行(只进保留区、不进指标)。 */
 function archivedRow(lease: InflightLease, finishedAt: number): CompletedRequest {
   return {
@@ -70,6 +111,40 @@ function archivedRow(lease: InflightLease, finishedAt: number): CompletedRequest
     promptTokens: 0,
     completionTokens: 0,
     cachedTokens: 0,
+    repeatCount: 1,
+  };
+}
+
+/** 一条正常收尾的保留行（从 outcome 原样搬运）。 */
+function completedRow(
+  lease: InflightLease,
+  outcome: RequestOutcome,
+  finishedAt: number,
+): CompletedRequest {
+  return {
+    lease,
+    finishedAt,
+    ok: outcome.ok,
+    status: outcome.status,
+    error: outcome.error,
+    latencyMs: outcome.latencyMs,
+    ttftMs: outcome.ttftMs,
+    // 三段计时（任务卡 O）：可选字段，缺省=老数据/非流式。
+    firstByteMs: outcome.firstByteMs ?? null,
+    firstContentMs: outcome.firstContentMs ?? null,
+    firstReasoningMs: outcome.firstReasoningMs ?? null,
+    // 派单延迟（任务卡 Q）：可选字段，缺省=老数据/非流式。
+    dispatchMs: outcome.dispatchMs ?? null,
+    // 请求来源五字段(2026-12-10)：仅明细展示，缺省 null。
+    origin: outcome.origin ?? null,
+    purpose: outcome.purpose ?? null,
+    agent: outcome.agent ?? null,
+    conversation: outcome.conversation ?? null,
+    purposeSource: outcome.purposeSource ?? null,
+    promptTokens: outcome.promptTokens,
+    completionTokens: outcome.completionTokens,
+    cachedTokens: outcome.cachedTokens,
+    repeatCount: 1,
   };
 }
 
@@ -597,37 +672,55 @@ export class InflightLedger {
     outcome: RequestOutcome | null,
     now: number,
   ): void {
-    if (outcome !== null) {
-      this.recent.push({
-        lease,
-        finishedAt: now,
-        ok: outcome.ok,
-        status: outcome.status,
-        error: outcome.error,
-        latencyMs: outcome.latencyMs,
-        ttftMs: outcome.ttftMs,
-        // 三段计时（任务卡 O）：可选字段，缺省=老数据/非流式。
-        firstByteMs: outcome.firstByteMs ?? null,
-        firstContentMs: outcome.firstContentMs ?? null,
-        firstReasoningMs: outcome.firstReasoningMs ?? null,
-        // 派单延迟（任务卡 Q）：可选字段，缺省=老数据/非流式。
-        dispatchMs: outcome.dispatchMs ?? null,
-        // 请求来源五字段(2026-12-10):仅明细展示，缺省 null。
-        origin: outcome.origin ?? null,
-        purpose: outcome.purpose ?? null,
-        agent: outcome.agent ?? null,
-        conversation: outcome.conversation ?? null,
-        purposeSource: outcome.purposeSource ?? null,
-        promptTokens: outcome.promptTokens,
-        completionTokens: outcome.completionTokens,
-        cachedTokens: outcome.cachedTokens,
-      });
-    } else {
-      this.recent.push(archivedRow(lease, now));
-    }
+    const row = outcome !== null ? completedRow(lease, outcome, now) : archivedRow(lease, now);
+    // ⚠️ 只折叠**正常上报的 outcome**（2026-12-16）：被租期扫掉的租约 outcome
+    // 未知，每一条都代表一个「到底怎么了」的独立疑问；把一批 expired 折叠成
+    // 一行会掩盖「同时漏了多少条租约」这个运维信号。
+    this.pushRecent(row, outcome !== null);
     // 容量上限:从头砍,因为它最旧。**两条路都要砍** —— 被租期扫掉的租约同样会
     // 把保留区撑爆(旧代码只在有 outcome 的那一支砍)。
     this.trimRecent();
+  }
+
+  /**
+   * 写保留区（2026-12-16 用户定案「相同错误不连续记」）。
+   *
+   * ⚠️ 只折叠**连续**的**失败**：成功请求每次都要可见（用户可能想数成功次数），
+   * 不同会话 / 不同真实模型 / 不同 status / 归一化后不同错误都必须各占一行。
+   * 折叠只发生在保留区，`requests-*.jsonl` 与 `stats_daily` 照旧逐条写 —— 可读
+   * 日志不能被 429 重试淹没，但审计明细一条都不能少。
+   *
+   * ⚠️ 保留**最后一次**的 `lease.seq` / `finishedAt` / 计时与 token 值：折叠行
+   * 代表的是「最后一次失败」，排序键和「距今多久」都应该按最后一次算；拿第一次
+   * 的 seq 会让这条行排到重试链前面，拿第一次的 finishedAt 会让时间显示说谎。
+   */
+  private pushRecent(row: CompletedRequest, foldable: boolean): void {
+    const last = this.recent[this.recent.length - 1];
+    if (foldable && last !== undefined && this.isSameFailure(last, row)) {
+      row.repeatCount = (last.repeatCount ?? 1) + 1;
+      // 原地替换末条：保留区仍按完成顺序排列，且这张行升级为「最后一次」。
+      this.recent[this.recent.length - 1] = row;
+      return;
+    }
+    row.repeatCount = row.repeatCount ?? 1;
+    this.recent.push(row);
+  }
+
+  /** 两条失败是否属于「同一会话 + 同一真实模型 + 同一 status + 归一化后同一错误」。 */
+  private isSameFailure(a: CompletedRequest, b: CompletedRequest): boolean {
+    if (a.ok || b.ok) {
+      return false;
+    }
+    if (a.status !== b.status) {
+      return false;
+    }
+    if (a.lease.sessionId !== b.lease.sessionId) {
+      return false;
+    }
+    if (a.lease.realModelId !== b.lease.realModelId) {
+      return false;
+    }
+    return normalizeRecentError(a.error) === normalizeRecentError(b.error);
   }
 
   /**

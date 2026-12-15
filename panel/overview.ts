@@ -436,6 +436,10 @@ export function createOverviewDomain(ctx: PanelContext, deps: OverviewDomainDeps
         cached_tokens: r.cachedTokens ?? null,
         tps,
         finished_s_ago: Math.round((monotonic() - r.finishedAt) * 10) / 10,
+        // 连续相同失败的折叠次数（2026-12-16「相同错误不连续记」）。
+        // 后端的 folded 行已经把 lease/finishedAt 换成最后一次，所以 seq 与
+        // finished_s_ago 天然是「最后一次」的语义。
+        repeat_count: r.repeatCount ?? 1,
         // 会话标题(2026-12-11 用户定案「会话列尝试识别会话标题」):
         // 数据源是 DSH 投影缓存 `record.rows.title`(见 `session-title.ts`),
         // 拿不到就是 null —— 前端退化成 session_id 短名,绝不因此少一行。

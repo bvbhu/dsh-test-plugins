@@ -33,6 +33,8 @@ import {
   isBillCompaction,
   parseExpandedGroups,
   prettySessionTitle,
+  repeatCountOf,
+  repeatTotal,
   sortRecentGroups,
 } from "../recent-groups";
 
@@ -289,6 +291,7 @@ export default function OverviewPage(): React.JSX.Element {
 
   /** 单条请求行:8 列 <td>,列宽由 table-layout:fixed 的 colgroup 统一决定。 */
   const renderRecentRow = (r: RecentRequest): React.JSX.Element => {
+    const repeats = repeatCountOf(r);
     return (
       <tr key={`req:${r.seq}:${r.endpoint_id}`} className={`ov-logDetail${!r.ok ? " fail" : ""}`}>
         <td className="ov-num ov-dim" title="结束时间">
@@ -320,6 +323,14 @@ export default function OverviewPage(): React.JSX.Element {
               {r.ok ? r.status || "OK" : r.status || "失败"}
             </span>
           )}
+          {repeats > 1 ? (
+            <span
+              className="ov-repeatBadge"
+              title={`连续 ${repeats} 次相同错误，已合并为一行`}
+            >
+              ×{repeats}
+            </span>
+          ) : null}
         </td>
         <td className="ov-num" title="TTFT 首字延迟（首块口径）">{fmtMs(r.ttft_ms)}</td>
         <td className="ov-num" title="耗时(端到端)">{fmtMs(r.latency_ms)}</td>
@@ -527,6 +538,7 @@ export default function OverviewPage(): React.JSX.Element {
                   {recentGroups.map((g) => {
                     const open = expanded.has(g.id);
                     const isBill = g.id === "bill";
+                    const totalRepeats = repeatTotal(g.rows);
                     return (
                       <React.Fragment key={`grp:${g.id}`}>
                         <tr
@@ -539,6 +551,7 @@ export default function OverviewPage(): React.JSX.Element {
                             <span className="ov-logGroupName">{g.label}</span>
                             <span className="ov-logGroupMeta">
                               {g.rows.length} 条
+                              {totalRepeats > g.rows.length ? ` · 共 ${totalRepeats} 次` : ""}
                               {g.failCount > 0 ? ` · 失败 ${g.failCount}` : ""}
                               {` · 最后 ${fmtFinishedClock(g.finishedSago)}`}
                             </span>

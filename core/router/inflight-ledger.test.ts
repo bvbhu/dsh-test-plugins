@@ -14,7 +14,7 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { InflightLedger } from "./inflight-ledger.js";
+import { InflightLedger, normalizeRecentError } from "./inflight-ledger.js";
 import { mutableClock, type MutableClock } from "./clock.js";
 import { LEASE_EXPIRED_ERROR } from "./inflight-ledger.js";
 
@@ -27,13 +27,21 @@ const EP2 = "sensenova/deepseek-v4-flash@sensenova/u2";
 const EP3 = "sensenova/deepseek-v4-flash@sensenova/u3";
 
 /** 一条最简收尾数据(只给有值字段,验证保留区字段形状)。 */
-function outcome(opts: { ok?: boolean; status?: number } = {}) {
+function outcome(
+  opts: {
+    ok?: boolean;
+    status?: number;
+    error?: string;
+    latencyMs?: number;
+    ttftMs?: number | null;
+  } = {},
+) {
   return {
     ok: opts.ok ?? true,
     status: opts.status ?? 200,
-    error: "",
-    latencyMs: 1234,
-    ttftMs: 200,
+    error: opts.error ?? "",
+    latencyMs: opts.latencyMs ?? 1234,
+    ttftMs: opts.ttftMs ?? 200,
     promptTokens: 10,
     completionTokens: 20,
     cachedTokens: 0,
@@ -279,6 +287,156 @@ describe("InflightLedger 保留区", () => {
     ledger.release(c, { outcome: outcome(), now: 1000 });
     const rows = ledger.recentRows(100);
     expect(rows.map((r) => r.lease.seq)).toEqual([3, 2, 1]);
+  });
+});
+
+describe("InflightLedger 连续相同失败去重（2026-12-16「相同错误不连续记」）", () => {
+  /** 结束一条请求并写入保留区；`seq` 由账本分配，模拟真实重试链。 */
+  function finish(
+    ledger: InflightLedger,
+    clock: MutableClock,
+    opts: {
+      sessionId?: string;
+      realModelId?: string;
+      ok?: boolean;
+      status?: number;
+      error?: string;
+      latencyMs?: number;
+    } = {},
+  ): void {
+    const id = ledger.acquire(opts.realModelId ?? KEY, {
+      endpointId: EP1,
+      sessionId: opts.sessionId ?? "sess-A",
+      now: clock.now,
+    });
+    ledger.release(id, {
+      now: clock.now,
+      outcome: outcome({
+        ok: opts.ok,
+        status: opts.status,
+        error: opts.error,
+        latencyMs: opts.latencyMs,
+      }),
+    });
+  }
+
+  it("同会话+同模型+同错误连续 3 次 ⇒ 只留 1 行，repeatCount=3，且取最后一次", () => {
+    const clock = mutableClock(1000);
+    const ledger = new InflightLedger({ leaseSeconds: 600, clock, maxRecent: 100 });
+    for (let i = 0; i < 3; i++) {
+      finish(ledger, clock, {
+        ok: false,
+        status: 429,
+        error: `429 rate limited (request_id: req_${i})`,
+        latencyMs: 100 + i,
+      });
+      clock.advance(1);
+    }
+    const rows = ledger.recentRows(10);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].ok).toBe(false);
+    expect(rows[0].repeatCount).toBe(3);
+    // 排序键 / 距今 / 计时值都必须是**最后一次**的。
+    expect(rows[0].lease.seq).toBe(3);
+    expect(rows[0].finishedAt).toBe(1002);
+    expect(rows[0].latencyMs).toBe(102);
+  });
+
+  it("中间插入不同错误 ⇒ 分成两组（A×2 / B×1）", () => {
+    const clock = mutableClock(1000);
+    const ledger = new InflightLedger({ leaseSeconds: 600, clock, maxRecent: 100 });
+    finish(ledger, clock, { ok: false, status: 429, error: "429 rate limited" });
+    clock.advance(1);
+    finish(ledger, clock, { ok: false, status: 429, error: "429 rate limited" });
+    clock.advance(1);
+    finish(ledger, clock, { ok: false, status: 500, error: "500 upstream error" });
+    const rows = ledger.recentRows(10);
+    expect(rows).toHaveLength(2);
+    // 最新在前：B×1 在前，A×2 在后。
+    expect(rows[0].status).toBe(500);
+    expect(rows[0].repeatCount).toBe(1);
+    expect(rows[1].status).toBe(429);
+    expect(rows[1].repeatCount).toBe(2);
+  });
+
+  it("不同会话 / 不同真实模型 ⇒ 不去重", () => {
+    const clock = mutableClock(1000);
+    const ledger = new InflightLedger({ leaseSeconds: 600, clock, maxRecent: 100 });
+    finish(ledger, clock, {
+      sessionId: "sess-A",
+      ok: false,
+      status: 429,
+      error: "429 rate limited",
+    });
+    clock.advance(1);
+    finish(ledger, clock, {
+      sessionId: "sess-B",
+      ok: false,
+      status: 429,
+      error: "429 rate limited",
+    });
+    clock.advance(1);
+    finish(ledger, clock, {
+      sessionId: "sess-A",
+      ok: false,
+      realModelId: "workbuddy/hy4-preview",
+      status: 429,
+      error: "429 rate limited",
+    });
+    const rows = ledger.recentRows(10);
+    expect(rows).toHaveLength(3);
+    expect(rows.map((r) => r.repeatCount)).toEqual([1, 1, 1]);
+  });
+
+  it("成功请求即使连续 3 次也逐条保留（用户要能数成功次数）", () => {
+    const clock = mutableClock(1000);
+    const ledger = new InflightLedger({ leaseSeconds: 600, clock, maxRecent: 100 });
+    for (let i = 0; i < 3; i++) {
+      finish(ledger, clock, { ok: true, status: 200 });
+      clock.advance(1);
+    }
+    const rows = ledger.recentRows(10);
+    expect(rows).toHaveLength(3);
+    expect(rows.every((r) => r.repeatCount === 1)).toBe(true);
+  });
+
+  it("error 里 request_id / chatcmpl-xxx / 时间戳不同，归一化后仍判相同", () => {
+    const a =
+      "429 Too Many Requests (request_id: req_abc) at 2026-12-16T06:00:00Z chatcmpl-aaa111";
+    const b =
+      "429 Too Many Requests (request_id: req_def) at 2026-12-17T07:08:09.123+08:00 chatcmpl-bbb222";
+    expect(normalizeRecentError(a)).toBe(normalizeRecentError(b));
+    // 不同错误不能被抹平。
+    expect(normalizeRecentError("429 rate limited")).not.toBe(
+      normalizeRecentError("500 upstream error"),
+    );
+
+    const clock = mutableClock(1000);
+    const ledger = new InflightLedger({ leaseSeconds: 600, clock, maxRecent: 100 });
+    finish(ledger, clock, { ok: false, status: 429, error: a });
+    clock.advance(1);
+    finish(ledger, clock, { ok: false, status: 429, error: b });
+    const rows = ledger.recentRows(10);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].repeatCount).toBe(2);
+  });
+
+  it("recentRows(limit) 的 limit 按折叠后的行数裁剪", () => {
+    const clock = mutableClock(1000);
+    const ledger = new InflightLedger({ leaseSeconds: 600, clock, maxRecent: 100 });
+    for (let i = 0; i < 3; i++) {
+      finish(ledger, clock, { ok: false, status: 429, error: "429 rate limited" });
+      clock.advance(1);
+    }
+    for (let i = 0; i < 3; i++) {
+      finish(ledger, clock, { ok: false, status: 503, error: "503 unavailable" });
+      clock.advance(1);
+    }
+    expect(ledger.recentRows(100)).toHaveLength(2);
+    const top = ledger.recentRows(1);
+    expect(top).toHaveLength(1);
+    expect(top[0].status).toBe(503);
+    expect(top[0].repeatCount).toBe(3);
   });
 });
 

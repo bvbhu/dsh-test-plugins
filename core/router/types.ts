@@ -609,6 +609,13 @@ export interface CompletedRequest {
   agent?: string | null;
   conversation?: string | null;
   purposeSource?: "header" | "heuristic" | null;
+  /**
+   * 连续相同失败的折叠次数（2026-12-16 用户定案「相同错误不连续记」）。
+   *
+   * 1 / 缺省 = 普通一行；>1 = 这条保留行代表连续 N 次同会话、同真实模型、
+   * 同 status、归一化后同错误的失败。只对 `ok=false` 生效，成功请求永远逐条保留。
+   */
+  repeatCount?: number;
 }
 
 // ---------------------------------------------------------------------------
