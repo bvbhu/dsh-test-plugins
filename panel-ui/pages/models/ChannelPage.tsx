@@ -52,6 +52,7 @@ import type { ModelTableEdit } from "../../components/ModelTable";
 import { AccountRows } from "../../components/AccountRows";
 import type { AccountRow, AccountRowRight } from "../../components/AccountRows";
 import PluginAccountAccess from "../../components/PluginAccountAccess";
+import { ProviderRetryCooldown } from "../../components/ProviderRetryCooldown";
 import { usageBadgeOf, usageErrorText } from "../../components/plugin-usage-view";
 import type { PluginUsageResult } from "../../api";
 
@@ -597,6 +598,11 @@ export default function ChannelPage({ provider }: ChannelPageProps): React.JSX.E
               }
             />
           </article>
+
+          {/* 重试与冷却(2026-12-15 用户定案:逐供应商设置跟供应商走,不放设置页)。
+              放在「模型目录」之后 —— 它是运营语义(失败后怎么处置),调完目录再看它;
+              数据自取自存,不依赖本页状态。 */}
+          <ProviderRetryCooldown provider={provider} />
 
         </>
       )}

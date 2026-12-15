@@ -37,6 +37,9 @@ import {
   wallNow,
   windowProfilesDefaultsJson,
 } from "@as-one/core/src/scheduler/engine.js";
+// 消息正则的防护(长度上限 / 嵌套量词 ReDoS / 编译失败)复用引擎**同一个**判定函数。
+// 面板这里若另写一套就会漂移:面板放行、引擎丢弃 = 静默死规则(任务卡 §3.3-3)。
+import { compileMessageRegex } from "@as-one/core/src/scheduler/retry-policy.js";
 import { getAllConnectors } from "@as-one/core/src/connectors/index.js";
 import { dayKey, parseContentMode } from "@as-one/core/src/request-log/index.js";
 import { beijingDayKey } from "@as-one/core/src/scheduler/daily-quota.js";
@@ -584,6 +587,158 @@ function validateWindowProfiles(parsed: unknown): string | null {
   return null;
 }
 
+/**
+ * `retry.provider_policies` 的深校验(2026-12-15,docs/provider-retry-policy-task.md §3.1)。
+ *
+ * 存储形状 = 引擎 `ProviderRetryPolicy` 的 JSON 数组;编辑入口在渠道页/兼容
+ * 供应商页的 ProviderRetryCooldown 组件(用户 2026-12-15 定案:逐供应商设置跟
+ * 供应商走,不放设置页)。与 window_profiles 同一纪律:形状不对**直接拒绝并
+ * 指明第几项哪个字段错**,不静默修正 —— 引擎对坏条目只 warn + 丢弃,「保存成功
+ * 但规则不生效」的静默死配置正是要在这里拦下的东西。
+ *
+ * ⚠️ 判定必须与引擎的解析口径(core/scheduler/retry-policy.ts)对齐:这里放行、
+ * 引擎丢弃的字段都会变成死配置。消息正则直接调用引擎的 compileMessageRegex
+ * (长度 ≤512 / 无嵌套量词 / 可编译),保证两层永远同一个答案。
+ */
+function validateProviderRetryPolicies(parsed: unknown): string | null {
+  const KEY = "retry.provider_policies";
+  if (!Array.isArray(parsed)) {
+    return `${KEY} 应为 JSON 数组,收到 ${parsed === null ? "null" : typeof parsed}`;
+  }
+  for (let i = 0; i < parsed.length; i += 1) {
+    const n = i + 1;
+    const item = parsed[i];
+    if (item === null || typeof item !== "object" || Array.isArray(item)) {
+      return `${KEY} 第 ${n} 项应为对象,收到 ${Array.isArray(item) ? "array" : typeof item}`;
+    }
+    const p = item as Record<string, unknown>;
+    const provider = p["provider"];
+    if (typeof provider !== "string" || provider.trim() === "") {
+      return `${KEY} 第 ${n} 项:provider 必填且为非空字符串(或 "*" 兜底),收到 ${JSON.stringify(provider)}`;
+    }
+    const tag = `${KEY} 第 ${n} 项(provider=${JSON.stringify(provider)})`;
+    const model = p["model"];
+    if (model !== undefined && model !== null && (typeof model !== "string" || model.trim() === "")) {
+      return `${tag}:model 必须是非空字符串(glob,如 "glm-*"),收到 ${JSON.stringify(model)}`;
+    }
+    const maxRetries = p["maxRetries"];
+    if (
+      maxRetries !== undefined &&
+      maxRetries !== null &&
+      (typeof maxRetries !== "number" || !Number.isInteger(maxRetries) || maxRetries < 0)
+    ) {
+      return `${tag}:maxRetries 必须是非负整数,收到 ${JSON.stringify(maxRetries)}`;
+    }
+    const codes = p["retryableCodes"];
+    if (codes !== undefined && codes !== null) {
+      // 内核校验口径(DSH dsh-llm):非空、每项非空字符串;违反 → 引擎把该字段当未配置。
+      const ok =
+        Array.isArray(codes) &&
+        codes.length > 0 &&
+        codes.every((c) => typeof c === "string" && c.trim() !== "");
+      if (!ok) {
+        return `${tag}:retryableCodes 必须是非空字符串数组(如 ["rate_limit"]),收到 ${JSON.stringify(codes)}`;
+      }
+    }
+    const backoff = p["backoff"];
+    if (backoff !== undefined && backoff !== null) {
+      if (backoff === null || typeof backoff !== "object" || Array.isArray(backoff)) {
+        return `${tag}:backoff 必须是对象 {initialDelayMs?, maxDelayMs?, jitterRatio?}`;
+      }
+      const b = backoff as Record<string, unknown>;
+      for (const field of ["initialDelayMs", "maxDelayMs", "jitterRatio"] as const) {
+        const v = b[field];
+        if (v === undefined || v === null) continue;
+        const positive = field !== "jitterRatio";
+        const ok =
+          typeof v === "number" && Number.isFinite(v) && (positive ? v > 0 : v >= 0 && v <= 1);
+        if (!ok) {
+          return `${tag}:backoff.${field} 必须是 ${positive ? "正数(毫秒)" : "0..1 之间的数"},收到 ${JSON.stringify(v)}`;
+        }
+      }
+    }
+    const rules = p["rules"];
+    if (rules === undefined || rules === null) continue;
+    if (!Array.isArray(rules)) {
+      return `${tag}:rules 必须是数组,收到 ${typeof rules}`;
+    }
+    for (let ri = 0; ri < rules.length; ri += 1) {
+      const rule = rules[ri];
+      const rtag = `${tag} 第 ${ri + 1} 条规则`;
+      if (rule === null || typeof rule !== "object" || Array.isArray(rule)) {
+        return `${rtag} 应为对象 {match, action},收到 ${Array.isArray(rule) ? "array" : typeof rule}`;
+      }
+      const r = rule as Record<string, unknown>;
+      const match = r["match"];
+      if (match === undefined || match === null || typeof match !== "object" || Array.isArray(match)) {
+        return `${rtag}:match 必填且为对象 —— 缺了 match 的规则会被引擎整条丢弃(静默死规则)`;
+      }
+      const m = match as Record<string, unknown>;
+      const matchKeys = Object.keys(m).filter((k) => m[k] !== undefined && m[k] !== null);
+      if (matchKeys.length === 0) {
+        return (
+          `${rtag}:match 不能为空对象 —— 空匹配会命中该供应商的一切错误` +
+          `(引擎按「匹配一切」处理),至少填一个匹配条件(kind / status / code / message)`
+        );
+      }
+      const kind = m["kind"];
+      if (kind !== undefined && kind !== null && (typeof kind !== "string" || kind.trim() === "")) {
+        return `${rtag}:match.kind 必须是非空字符串(如 rate_limit),收到 ${JSON.stringify(kind)}`;
+      }
+      const status = m["status"];
+      if (
+        status !== undefined &&
+        status !== null &&
+        (typeof status !== "number" || !Number.isInteger(status))
+      ) {
+        return `${rtag}:match.status 必须是整数(如 429),收到 ${JSON.stringify(status)}`;
+      }
+      const code = m["code"];
+      if (code !== undefined && code !== null && (typeof code !== "string" || code.trim() === "")) {
+        return `${rtag}:match.code 必须是非空字符串(如 6004 / TM.00001050),收到 ${JSON.stringify(code)}`;
+      }
+      const message = m["message"];
+      if (message !== undefined && message !== null) {
+        if (typeof message !== "string" || message === "") {
+          return `${rtag}:match.message 必须是非空字符串(正则)`;
+        }
+        // 与引擎同一个防护判定:长度上限 + ReDoS 形态 + 可编译(见 import 注释)。
+        const check = compileMessageRegex(message);
+        if (!check.ok) return `${rtag}:match.message ${check.reason}`;
+      }
+      const action = r["action"];
+      if (action === undefined || action === null || typeof action !== "object" || Array.isArray(action)) {
+        return `${rtag}:action 必填且为对象 —— 缺了 action 的规则会被引擎整条丢弃(静默死规则)`;
+      }
+      const a = action as Record<string, unknown>;
+      for (const field of [
+        "retry",
+        "cooldownFromMessage",
+        "stripReasoningEffort",
+        "refreshCredential",
+        "banAccount",
+      ] as const) {
+        const v = a[field];
+        if (v !== undefined && v !== null && typeof v !== "boolean") {
+          return `${rtag}:action.${field} 必须是布尔值,收到 ${JSON.stringify(v)}`;
+        }
+      }
+      const cooldown = a["cooldown"];
+      if (cooldown !== undefined && cooldown !== null) {
+        const ok =
+          cooldown === "none" ||
+          cooldown === "short" ||
+          cooldown === "long" ||
+          (typeof cooldown === "number" && Number.isFinite(cooldown) && cooldown >= 0);
+        if (!ok) {
+          return `${rtag}:action.cooldown 必须是 "none" / "short" / "long" 或非负秒数,收到 ${JSON.stringify(cooldown)}`;
+        }
+      }
+    }
+  }
+  return null;
+}
+
 function validateRulesArray(parsed: unknown, priorityKey: string): string | null {
   const KEY = priorityKey;
   if (!Array.isArray(parsed)) {
@@ -783,6 +938,12 @@ function validateSettingWrites(
       }
       if (spec.key === "scheduler.window_profiles") {
         const bad = validateWindowProfiles(parsed);
+        if (bad !== null) return { error: bad };
+        writes.push({ key: spec.key, value: JSON.stringify(parsed, null, 2) });
+        continue;
+      }
+      if (spec.key === "retry.provider_policies") {
+        const bad = validateProviderRetryPolicies(parsed);
         if (bad !== null) return { error: bad };
         writes.push({ key: spec.key, value: JSON.stringify(parsed, null, 2) });
         continue;

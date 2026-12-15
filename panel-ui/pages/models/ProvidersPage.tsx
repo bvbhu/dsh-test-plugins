@@ -51,6 +51,7 @@
 import React from "react";
 import { rendererApi } from "../../api";
 import type { CatalogModel, ModelProvider } from "../../api";
+import { ProviderRetryCooldown } from "../../components/ProviderRetryCooldown";
 
 /**
  * 模型目录一行(`ProviderModelEntry` 同形;`id` 一律是**裸模型名**)。
@@ -993,6 +994,11 @@ export default function ProvidersPage(): React.JSX.Element {
                 <>
                   {providerFields(false, p)}
                   {catalogSection()}
+                  {/* 重试与冷却(2026-12-15 用户定案:逐供应商设置跟供应商走,不放设置页)。
+                      兼容供应商页是主力入口 —— 本页覆盖 provider 表全部行(qiniu/maas/
+                      workrally/…),不存在「配不了策略的孤儿供应商」。组件数据自取自存,
+                      不依赖本页草稿;上方「保存」按钮只管 API 密钥/地址/模型目录。 */}
+                  <ProviderRetryCooldown provider={p.id} />
                   <div className="pv-rowActions pv-cardFooter">
                     <button type="button" className="pv-secondaryButton" disabled={busy} onClick={closeCard}>
                       取消

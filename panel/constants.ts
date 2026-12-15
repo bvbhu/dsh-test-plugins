@@ -327,6 +327,21 @@ export const SETTING_FIELDS: SettingFieldSpec[] = [
     label: "可重试错误码",
   },
   {
+    // 每供应商重试与冷却策略(2026-12-15,docs/provider-retry-policy-task.md §3.1)。
+    // ⚠️ 键名必须与引擎(core/scheduler/retry-policy.ts 的
+    // SETTING_RETRY_PROVIDER_POLICIES)一字不差 —— 引擎只读这一个键。
+    // ⚠️ **编辑入口不在设置页**(用户 2026-12-15 定案:逐供应商设置跟供应商走):
+    // 渠道页(ChannelPage)与兼容供应商页(ProvidersPage)里的
+    // ProviderRetryCooldown 组件读写本键。这里登记是为了让 getSettings 能读到
+    // 该键(设置页的「重试策略」卡只渲染显式 pick 的字段,不会多出一个 JSON 框),
+    // 同时保留 API 读写通路。空串 = 未配置(零行为变化,任务卡 §五「默认 = 当前行为」)。
+    key: "retry.provider_policies",
+    def: "",
+    kind: "json",
+    // label 单行(140px 标签列折行会破坏整列节奏,同 retry.logical_max 的教训)。
+    label: "每供应商重试与冷却策略",
+  },
+  {
     key: "retry.logical_max",
     def: "1",
     kind: "int",
