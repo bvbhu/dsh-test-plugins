@@ -395,6 +395,21 @@ function tapStreamBytes(
  */
 const MAX_FAILOVER_ATTEMPTS = 10;
 
+/**
+ * 直连 429 的**同端点**退避重试上限(2026-12-15,docs/cooldown-persistence-task.md §2.7)。
+ *
+ * 换档预算(maxAttempts)按「链上没试过的端点数」封顶 —— 单凭据直连链长 1,
+ * 429 一次都轮不到重试就弹回 DSH,DSH 立刻再发 ⇒ 2~10s 连打 6 次全白撞。
+ * 而 429 是**限流不是故障**:端点没坏,等过恢复窗口(实测 p50 39.7s)后
+ * **同一台**再敲正是正确处置,所以给它一小笔独立预算。
+ *
+ * 2 次封顶的理由:每次等待都过 `failoverDecision` 的预算闸
+ * (remainingBudgetS),默认 60s 预算下最多容纳 1 次;这个上限只在
+ * `real.wait_budget_s=0`(不设总超时)时真正起作用 —— 没有它的话 429
+ * 会按 50s→100s→… 无限等下去。
+ */
+const RATE_LIMIT_MAX_SAME_ENDPOINT_RETRIES = 2;
+
 /** 退避等待(毫秒)。用 `setTimeout` 而不是忙等 —— 事件循环要继续跑别的请求。 */
 function sleepMs(ms: number): Promise<void> {
   if (!(ms > 0)) return Promise.resolve();
@@ -925,6 +940,9 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
         // 请求内前后一致 —— 理由同 retryPolicy:两次换档读到两份策略的行为
         // 无法解释。缺省 = 空表(零配置零行为变化)。
         const retryPolicies = runtime.providerRetryPolicies?.() ?? [];
+        // 🔁 直连 429 的同端点退避重试计数(上限 RATE_LIMIT_MAX_SAME_ENDPOINT_RETRIES,
+        // 见常量注释;与换档预算分开记,别让 429 的等待挤占换档次数)。
+        let rateLimitRetries = 0;
         for (let attempt = 1; ; attempt += 1) {
           if (attempt > 1 && sessionId) internalSwitch.noteInternalSwitch(String(sessionId));
           // ⚠️ **已试过的端点不再选**(2026-12-14 用户定案「逻辑模型遇到错误
@@ -1566,6 +1584,11 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             alternativeChannel: hasAlternativeChannel(routerChain, tried, item.endpoint.provider),
             // 🔌 引擎裁决进换挡判定(§6.1:规则显式 retry 终审;网关自造错误硬闸)。
             engineDecision: ed,
+            // ⏱️ 429 的退避等待受剩余总预算约束(§2.7):等不起一次「到 p50」
+            // 的退避就不重试,交回最后一次错误。0/负预算由上面那道总预算检查
+            // 兜底;`requestTimeoutMs()=0`(不设总超时)时传 undefined(不设闸)。
+            remainingBudgetS:
+              requestTimeoutMs() > 0 ? remainingBudgetS(t0) : undefined,
           });
           // ⏱️ 总预算检查(2026-11-18 用户定案)：预算用完就**不再换档**，
           // 把上一次的真实错误交回去 —— 「返回上一次的报错信息，没有才返回超时」。
@@ -1582,6 +1605,32 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                 `(等待 ${delayS.toFixed(2)}s 后换档)`,
             );
             await sleepMs(delayS * 1000);
+            continue;
+          }
+          // 🔁 直连 429 的**同端点退避重试**(2026-12-15,docs/cooldown-persistence-task.md
+          // §2.7):换档预算按「没试过的端点数」封顶,单凭据直连(链长 1)的 429
+          // 一次都轮不到重试就弹回 DSH。429 是限流不是故障 —— 端点没坏,等过
+          // 恢复窗口(实测 p50 39.7s)后同一台再敲正是正确处置。只对 direct +
+          // RateLimit 生效:逻辑模型照旧一律换成员,5xx/timeout 走上面的换档
+          // 分支,行为不变。
+          if (
+            directRequest &&
+            gerr.kind === UpstreamErrorKind.RateLimit &&
+            rateLimitRetries < RATE_LIMIT_MAX_SAME_ENDPOINT_RETRIES &&
+            decision.allowed
+          ) {
+            rateLimitRetries += 1;
+            // 429 ≠ 端点故障:把这台从「已试过」名单放出来,让下一轮 plan 还能
+            // 选中它。2026-12-14「已试过不再选」防的是**别的错误**在同一台上
+            // 反复白吃(换台能解);429 恰恰相反 —— 等够窗口后重敲同一台才是
+            // 正解,且会话亲和大概率还指着它(前缀缓存也在这台上)。
+            tried.delete(item.endpoint.endpointId);
+            console.warn(
+              `[as-one] rate-limit retry ${rateLimitRetries}/${RATE_LIMIT_MAX_SAME_ENDPOINT_RETRIES} ` +
+                `model=${model} endpoint=${item.endpoint.endpointId}: ${gerr.detail} ` +
+                `(等待 ${decision.delayS.toFixed(2)}s 后原端点重试)`,
+            );
+            await sleepMs(decision.delayS * 1000);
             continue;
           }
           throw gerr;
@@ -1611,6 +1660,8 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
         const policy = policyOf(!directRequest);
         // 🔌 每供应商策略表:请求开头读一次(理由同 stream() 的 retryPolicies)。
         const retryPolicies = runtime.providerRetryPolicies?.() ?? [];
+        // 🔁 直连 429 的同端点退避重试计数(同 stream() 口径,见常量注释)。
+        let rateLimitRetries = 0;
         // ⚠️ 逻辑模型下限 = 走完候选链(口径同 stream(),详见那里的说明):
         // 少了它,被直连抢占后就没有「切换模型」的预算了。
         const maxAttempts = directRequest
@@ -2104,6 +2155,9 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               ),
               // 🔌 引擎裁决进换挡判定(§6.1:规则显式 retry 终审;网关自造错误硬闸)。
               engineDecision: ed,
+              // ⏱️ 429 的退避等待受剩余总预算约束(§2.7,同 stream() 口径)。
+              remainingBudgetS:
+                requestTimeoutMs() > 0 ? remainingBudgetS(t0) : undefined,
             });
           // ⏱️ 总预算检查(2026-11-18 用户定案)：预算用完就**不再换档**，
           // 把上一次的真实错误交回去 —— 「返回上一次的报错信息，没有才返回超时」。
@@ -2120,6 +2174,28 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                   `(等待 ${delayS.toFixed(2)}s 后换档)`,
               );
               await sleepMs(delayS * 1000);
+              continue;
+            }
+            // 🔁 直连 429 的**同端点退避重试**(§2.7;同 stream() 口径):换档预算
+            // 按「没试过的端点数」封顶,单凭据直连的 429 一次都轮不到重试就弹回
+            // DSH。429 是限流不是故障,等过恢复窗口(实测 p50 39.7s)后同一台
+            // 再敲正是正确处置。只对 direct + RateLimit 生效。
+            if (
+              directRequest &&
+              gerr.kind === UpstreamErrorKind.RateLimit &&
+              rateLimitRetries < RATE_LIMIT_MAX_SAME_ENDPOINT_RETRIES &&
+              decision.allowed
+            ) {
+              rateLimitRetries += 1;
+              // 429 ≠ 端点故障:放回可选名单,让下一轮 plan 还能选中它
+              // (等够窗口后重敲同一台才是正解,见 stream() 同款注释)。
+              tried.delete(item.endpoint.endpointId);
+              console.warn(
+                `[as-one] rate-limit retry ${rateLimitRetries}/${RATE_LIMIT_MAX_SAME_ENDPOINT_RETRIES} ` +
+                  `model=${model} endpoint=${item.endpoint.endpointId}: ${gerr.detail} ` +
+                  `(等待 ${decision.delayS.toFixed(2)}s 后原端点重试)`,
+              );
+              await sleepMs(decision.delayS * 1000);
               continue;
             }
             throw gerr;

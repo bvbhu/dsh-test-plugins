@@ -73,7 +73,8 @@ describe("canFailoverMember(逻辑模型换成员)", () => {
   });
 });
 
-describe("failoverDecision", () => {  it("直连:仍按 RetryPolicy 白名单 + 指数退避(不受本次放宽影响)", () => {
+describe("failoverDecision", () => {
+  it("直连:仍按 RetryPolicy 白名单 + 指数退避(不受本次放宽影响)", () => {
     // 401 的 retryable 是 false → shouldRetry 否决;base=1s、attempt=1。
     const auth = failoverDecision({
       gerr: err(UpstreamErrorKind.Auth),
@@ -589,5 +590,180 @@ describe("引擎接线:engineCooldownOptsOf 三档", () => {
     );
     expect(opts.cooldown).toBeUndefined();
     expect(opts.cooldownUntil!).toBeGreaterThan(Date.now() / 1000 + 40);
+  });
+});
+
+// ===========================================================================
+// 直连 429:可重试 + 专用退避 + 预算闸(2026-12-15,docs/cooldown-persistence-task.md §2.7)
+//
+// 实测症状:直连真实模型收到 429 时网关一次都不重试(用户库 `retry.codes`
+// 缺 429),弹回 DSH 后 2~10s 连打 6 次全白撞。恢复窗口实测 p50 39.7s。
+// ===========================================================================
+
+/** 用户库现值(`retry.codes` 缺 429 —— 历史遗留被改掉的旧值)。 */
+function userLegacyPolicy(): RetryPolicy {
+  return new RetryPolicy({
+    maxAttempts: 10,
+    cooldownFloorS: 900,
+    baseS: 1.5,
+    factor: 2,
+    capS: 24,
+    jitterRatio: 0.2,
+    codes: new Set("timeout,connection,500,502,503,504".split(",")),
+  });
+}
+
+function rateLimitErr(detail = "The rolling token quota has been reached."): UpstreamError {
+  return new UpstreamError(UpstreamErrorKind.RateLimit, detail, { statusCode: 429 });
+}
+
+describe("直连 429:可重试 + 专用退避(§2.7)", () => {
+  it("直连 429 **会重试**(用户库 retry.codes 缺 429 也照重试)", () => {
+    // ⚠️ 回归点:旧口径下 shouldRetry 查 retry.codes(用户库没有 429)→
+    // allowed=false → 一次都不重试,直接把 429 弹回客户端。
+    const d = failoverDecision({
+      gerr: rateLimitErr(),
+      provider: "fortytwo",
+      direct: true,
+      policy: userLegacyPolicy(),
+      attempt: 1,
+      alternativeChannel: false,
+    });
+    expect(d.allowed).toBe(true);
+  });
+
+  it("直连 429 的退避 ≥ 实测 p50 39.7s(断言实际延迟值,不是「有重试」)", () => {
+    const d = failoverDecision({
+      gerr: rateLimitErr(),
+      provider: "fortytwo",
+      direct: true,
+      policy: userLegacyPolicy(),
+      attempt: 1,
+      alternativeChannel: false,
+    });
+    expect(d.delayS).toBeGreaterThanOrEqual(39.7);
+    // 首延迟落在 [40,50](50 × 2^0 ± 20% 向下 jitter)。
+    expect(d.delayS).toBeGreaterThanOrEqual(40);
+    expect(d.delayS).toBeLessThanOrEqual(50);
+  });
+
+  it("退避随 attempt 指数增长(不是恒定 40s)", () => {
+    const p = userLegacyPolicy();
+    const d2 = failoverDecision({
+      gerr: rateLimitErr(),
+      provider: "fortytwo",
+      direct: true,
+      policy: p,
+      attempt: 2,
+      alternativeChannel: false,
+    });
+    expect(d2.delayS).toBeGreaterThanOrEqual(80);
+    expect(d2.delayS).toBeLessThanOrEqual(100);
+  });
+
+  it("预算耗尽 → 交回最后一次错误(allowed=false, delayS=0),不无限等", () => {
+    // 剩余预算 10s < 本轮 429 退避(≥40s):等不起 → 不做半截等待,直接交回。
+    const tight = failoverDecision({
+      gerr: rateLimitErr(),
+      provider: "fortytwo",
+      direct: true,
+      policy: userLegacyPolicy(),
+      attempt: 1,
+      alternativeChannel: false,
+      remainingBudgetS: 10,
+    });
+    expect(tight.allowed).toBe(false);
+    expect(tight.delayS).toBe(0);
+
+    // 预算够(60s ≥ 本轮退避)→ 等。
+    const ok = failoverDecision({
+      gerr: rateLimitErr(),
+      provider: "fortytwo",
+      direct: true,
+      policy: userLegacyPolicy(),
+      attempt: 1,
+      alternativeChannel: false,
+      remainingBudgetS: 60,
+    });
+    expect(ok.allowed).toBe(true);
+    expect(ok.delayS).toBeGreaterThanOrEqual(40);
+
+    // 未设总预算(undefined)→ 不设闸,照常重试。
+    const unbounded = failoverDecision({
+      gerr: rateLimitErr(),
+      provider: "fortytwo",
+      direct: true,
+      policy: userLegacyPolicy(),
+      attempt: 1,
+      alternativeChannel: false,
+    });
+    expect(unbounded.allowed).toBe(true);
+  });
+
+  it("5xx / timeout 的退避行为不变(429 特例不扩散)", () => {
+    const p = userLegacyPolicy();
+    const fivexx = failoverDecision({
+      gerr: new UpstreamError("upstream" as never, "internal server error", { statusCode: 500 }),
+      provider: "fortytwo",
+      direct: true,
+      policy: p,
+      attempt: 1,
+      alternativeChannel: false,
+      remainingBudgetS: 1, // 预算再紧也不该影响 5xx(它不吃 429 预算闸)
+    });
+    expect(fivexx.allowed).toBe(true);
+    expect(fivexx.delayS).toBeLessThanOrEqual(1.5); // 仍是旧指数退避(1.5s 起步)
+
+    const timeout = failoverDecision({
+      gerr: new UpstreamError(UpstreamErrorKind.Timeout, "上游连接超时", { statusCode: 504 }),
+      provider: "fortytwo",
+      direct: true,
+      policy: p,
+      attempt: 2,
+      alternativeChannel: false,
+      remainingBudgetS: 1,
+    });
+    expect(timeout.allowed).toBe(true);
+    expect(timeout.delayS).toBeLessThanOrEqual(3); // 旧序列 attempt=2 → 3s
+  });
+
+  it("逻辑模型路径不受影响(一律换成员 + 短间隔)", () => {
+    const d = failoverDecision({
+      gerr: rateLimitErr(),
+      provider: "fortytwo",
+      direct: false,
+      policy: userLegacyPolicy(),
+      attempt: 1,
+      alternativeChannel: true,
+      remainingBudgetS: 5, // 即使预算紧,逻辑模型也不吃 429 预算闸
+    });
+    expect(d.allowed).toBe(true);
+    expect(d.delayS).toBeCloseTo(0.2); // LOGICAL_SWITCH_DELAY_S
+  });
+
+  it("规则 retry:false 终审直连 429(workbuddy 6004 那种:等重置,不重试)", () => {
+    const policies = policiesOf([
+      {
+        provider: "workbuddy",
+        rules: [
+          { match: { kind: "rate_limit", status: 429, message: "6004" }, action: { retry: false, cooldownFromMessage: true } },
+        ],
+      },
+    ]);
+    const gerr = new UpstreamError(
+      UpstreamErrorKind.RateLimit,
+      "code=6004 您的使用量已超出频率限制,将在 2026-12-15 02:40:55 UTC+8 重置",
+      { statusCode: 429 },
+    );
+    const d = failoverDecision({
+      gerr,
+      provider: "workbuddy",
+      direct: true,
+      policy: userLegacyPolicy(),
+      attempt: 1,
+      alternativeChannel: true,
+      engineDecision: providerDecisionOf(gerr, "workbuddy", { policies, globalCodes: CODES }),
+    });
+    expect(d.allowed).toBe(false);
   });
 });

@@ -69,6 +69,64 @@ export function backoffDelay(params: BackoffParams): number {
 }
 
 // ---------------------------------------------------------------------------
+// RateLimit(429) 专用退避(2026-12-15,docs/cooldown-persistence-task.md §2.7)
+// ---------------------------------------------------------------------------
+
+/**
+ * RateLimit(429) 退避的**地板**(秒)—— 实测 p50 39.7s(2026-12-15,qiniu 当日
+ * 745 个 429 样本:429 → 下一次成功的间隔 p50 39.7s / p90 64.8s / max 8355s;
+ * <5s 恢复仅 1%、<30s 占 34%;「429 后同模型 120s 内重试:成功 137 / 连续
+ * 失败 555」)。等不够这个地板就重试,大概率是白撞一轮上游 —— 所以无论
+ * jitter 怎么向下抖,都不许把 429 的等待抖穿它。
+ */
+export const RATE_LIMIT_BACKOFF_FLOOR_S = 40;
+
+/**
+ * RateLimit(429) 退避的底数(秒):50 × 2^(n-1),jitter(0.2 缺省,只向下)
+ * ⇒ 首延迟 ∈ [40,50],踩在 p50 39.7s 之后。刻意**不取** 30 一类的小底数:
+ * 首延迟若低于 p50,一半以上的重试仍然落在恢复窗口内,正是本次要修的白撞。
+ */
+export const RATE_LIMIT_BACKOFF_BASE_S = 50;
+
+/** RateLimit(429) 退避的指数因子(与全局序列一致)。 */
+export const RATE_LIMIT_BACKOFF_FACTOR = 2;
+
+/**
+ * RateLimit(429) 退避的上限(秒)。刻意**不复用** `retry.max_backoff_s`
+ * (用户库现值 24s < 地板 40s —— 拿它当上限等于宣布 429 永远等不到 p50)。
+ * 600s(10 分钟)是对实测 max 8355s 的截断:更长的等待没有请求预算背书,
+ * 把错误交回客户端更诚实。
+ */
+export const RATE_LIMIT_BACKOFF_CAP_S = 600;
+
+/**
+ * RateLimit(429) 的专用退避秒数 —— 公式与 {@link backoffDelay} 相同
+ * (含「抖动只向下」),但底数/上限是 429 专用,且**用地板兜底**:任何
+ * jitter_ratio 配置都不许把延迟抖进白撞区(< p50)。
+ *
+ * 序列(jitter_ratio=0.2 缺省):40~50 → 80~100 → 160~200 → … → 600 封顶。
+ * 与 5xx/timeout 的全局序列**不混用**:5xx 的恢复是秒级(上游自愈,1.5s
+ * 起步合理),429 的恢复窗口是分钟级(限流/额度窗口),同一组参数必然顾此失彼。
+ */
+export function rateLimitBackoffDelay(
+  attempt: number,
+  jitterRatio: number,
+  rng?: Rng,
+): number {
+  const raw = backoffDelay({
+    attempt,
+    baseS: RATE_LIMIT_BACKOFF_BASE_S,
+    factor: RATE_LIMIT_BACKOFF_FACTOR,
+    capS: RATE_LIMIT_BACKOFF_CAP_S,
+    jitterRatio,
+    ...(rng === undefined ? {} : { rng }),
+  });
+  // 地板兜底:抖动只许在 [floor, raw] 里取值,不许把 429 的等待抖回 1.5s
+  // 时代的白撞区(用户把 jitter_ratio 调大也不行)。
+  return Math.max(RATE_LIMIT_BACKOFF_FLOOR_S, raw);
+}
+
+// ---------------------------------------------------------------------------
 // 设置读取(带播种/纠错,行为对齐 retry_setting / retry_codes)
 // ---------------------------------------------------------------------------
 
@@ -148,6 +206,25 @@ export function seedRetrySettings(repo: SettingsRepo): void {
 // RetryPolicy
 // ---------------------------------------------------------------------------
 
+/**
+ * 错误是不是限流:kind 为 rate_limit,或状态码恰为 429(kind 缺失时的兜底)。
+ *
+ * ⚠️ 网关的 `UpstreamError` 只有 `httpStatus`(camel)属性,`shouldRetry` 读的是
+ * snake 口径(`http_status`/`status_code`)—— 所以对网关错误**只有 kind 判据**
+ * 真正生效;状态码兜底留给裸对象调用方(测试 / 未来接线),两边都保留。
+ */
+function isRateLimitFailure(exc: RetryableErrorLike): boolean {
+  let kind = "";
+  if (typeof exc.kind === "string") {
+    kind = exc.kind;
+  } else if (exc.kind && typeof exc.kind === "object") {
+    kind = exc.kind.value ?? exc.kind.name ?? "";
+  }
+  if (kind.toLowerCase() === "rate_limit") return true;
+  const status = exc.http_status ?? exc.status_code;
+  return Number(status) === 429;
+}
+
 /** 不可变重试策略(对齐 RetryPolicy frozen dataclass)。 */
 export class RetryPolicy {
   readonly maxAttempts: number;
@@ -188,6 +265,15 @@ export class RetryPolicy {
    * 1. reset_deadline > now + 60 → False(上游即将复位,不重试);
    * 2. retryable 显式 false → False;retryable 真值 → True;
    * 3. 否则 kind(http 名/枚举)与 http_status/status_code 与 codes 求交。
+   *
+   * 🔁 限流(429)**恒可重试**(2026-12-15,docs/cooldown-persistence-task.md §2.7):
+   * 429 的语义是「现在别来」(退避后重试),不是「这台坏了」(换/弃)。实测直连
+   * 429 弹回客户端后 DSH 立刻重发,2~10s 连打 6 次全白撞。这是**代码语义**,
+   * 不依赖 `retry.codes` 白名单 —— 那份白名单历史上被改掉过(用户库现值
+   * `timeout,connection,500,502,503,504`,恰好缺 429)。这里**不改库值、不播种**:
+   * `retry.codes` 仍照旧裁决其它错误族(5xx/timeout 等),429 只是不再把命运
+   * 交给一份可以被改坏的白名单 —— 不破坏 retryCodes「缺失才播种、绝不覆盖
+   * 用户值」的纪律。
    */
   shouldRetry(exc: RetryableErrorLike, now?: number): boolean {
     const t = now ?? Date.now() / 1000;
@@ -199,6 +285,9 @@ export class RetryPolicy {
     }
     if (exc.retryable !== undefined && exc.retryable !== null && !exc.retryable) {
       return false;
+    }
+    if (isRateLimitFailure(exc)) {
+      return true;
     }
     if (exc.retryable) {
       return true;
@@ -227,6 +316,16 @@ export class RetryPolicy {
       capS: this.capS,
       jitterRatio: this.jitterRatio,
     });
+  }
+
+  /**
+   * RateLimit(429) 的专用退避秒数(依据见 {@link rateLimitBackoffDelay})。
+   * 网关只对**直连路径的 429** 用它;5xx/timeout 仍走 {@link delayFor} ——
+   * 两族退避刻意不混:5xx 的恢复是秒级(上游自愈),429 的恢复窗口是分钟级
+   * (限流/额度窗口),同一组参数必然顾此失彼。
+   */
+  rateLimitDelayFor(attempt: number): number {
+    return rateLimitBackoffDelay(attempt, this.jitterRatio);
   }
 }
 

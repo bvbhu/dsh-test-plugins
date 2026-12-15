@@ -346,7 +346,8 @@ export function canFailoverByRule(gerr: UpstreamError, provider?: string): boole
 
  * 两套语义刻意分开:
  * - **直连真实模型**:`canFailover`(错误族)+ `RetryPolicy.shouldRetry`(白名单 /
- *   `retryable` 显式否决 / reset_deadline 远期否决)+ 指数退避;
+ *   `retryable` 显式否决 / reset_deadline 远期否决)+ 指数退避 —— **429 例外**:
+ *   走专用退避序列 + 预算闸(见 direct 分支,2026-12-15 §2.7 的 429 连打修复);
  * - **逻辑模型**:{@link canFailoverMember}(换成员)+ 短间隔,不走白名单。
  *
  * 🔌 **引擎接线(2026-12-15,任务卡 §6.1 三档合并口径)**:
@@ -385,6 +386,13 @@ export function failoverDecision(input: {
   alternativeChannel: boolean;
   /** 引擎裁决(`providerDecisionOf` 的产物);缺省 = 按纯现有行为走。 */
   engineDecision?: RetryDecision;
+  /**
+   * 剩余总预算(秒,`real.wait_budget_s` 口径;undefined = 未设总预算)。
+   * 2026-12-15 起**直连 429 的退避等待受它约束**:429 专用序列首延迟 ≥40s,
+   * 「等够才有意义」与「总预算默认 60s」是一对真冲突 —— 取舍见 direct 分支
+   * 的预算闸注释(等得起就等;等不起就立刻交回,不做半截等待)。
+   */
+  remainingBudgetS?: number;
 }): { allowed: boolean; delayS: number } {
   // 🔒 网关自造错误硬闸(§3.3-1):即使调用方没接引擎也要挡 —— 判据只看文案,
   // 不依赖任何配置。这些错误实践中在 commit 之前抛出、到不了这里,此闸是
@@ -406,6 +414,39 @@ export function failoverDecision(input: {
       ? ed.retry
       : null;
   if (input.direct) {
+    // 🔁 限流(429)专用退避 + 预算闸(2026-12-15,docs/cooldown-persistence-task.md
+    // §2.7):实测 429 的恢复窗口 p50 39.7s / p90 64.8s,而 5xx 用的
+    // `retry.base_backoff_s=1.5` 序列(1.5→3→6→12→24)前几档全落在窗口内 ——
+    // 拿它打 429 等于白撞(实测「429 后同模型 120s 内重试:成功 137 / 连续
+    // 失败 555」)。所以 429 走独立序列(≥40s 地板,见 backoff.ts 的
+    // rateLimitBackoffDelay);5xx/timeout 的 delayFor 口径原样,**别把 429 的
+    // 特殊处理扩散到别的错误族**。只认 kind=RateLimit —— quota_exhausted 虽然
+    // 对外也是 429,但它的处置是换号(额度不会自己回来),不吃限流退避。
+    if (input.gerr.kind === UpstreamErrorKind.RateLimit) {
+      const delayS = input.policy.rateLimitDelayFor(input.attempt);
+      // ⏱️ 预算闸:「等 ≥40s 才有意义」与「总预算默认 60s」的取舍:
+      // - 等得起(剩余预算 ≥ 本轮退避)→ 等。踩在 p50 之后的一次重试,胜过
+      //   六次全落在窗口内的白撞(§2.7 的实测形态);
+      // - 等不起 → **不半截等待**:等 10s 就去敲实测 80% 白撞,还把剩余预算
+      //   烧光,客户端只是更晚拿到同一个 429。立刻交回,客户端重发自带**全新
+      //   预算**(DSH 重发是新请求,会重新走一遍同样的 429 退避),不损失重试
+      //   机会,只损失白撞。delayS 一并清零,调用方不会拿到「等 0 秒」的假重试。
+      if (input.remainingBudgetS !== undefined && input.remainingBudgetS < delayS) {
+        return { allowed: false, delayS: 0 };
+      }
+      if (ruleRetry === null) {
+        return {
+          allowed:
+            canFailover(input.gerr, input.provider) && input.policy.shouldRetry(input.gerr),
+          delayS,
+        };
+      }
+      // §6.1 第 2 条:规则终审 —— 判定口径与 5xx 分支相同,只是退避换 429 序列。
+      return {
+        allowed: ruleRetry && canFailoverByRule(input.gerr, input.provider),
+        delayS,
+      };
+    }
     if (ruleRetry === null) {
       return {
         allowed:
