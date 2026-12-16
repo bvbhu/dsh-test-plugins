@@ -195,6 +195,17 @@ function printTable(rows, title) {
   for (const b of body) say(fmt(b));
 }
 
+/**
+ * 该行是否算「异常」（决定 exit code）。
+ *
+ * ⚠️ 2026-12-17 修：以前判据是「有备注就算 bad」。但**已签成功**的行也常带备注
+ * （CodeArts 领取成功后会回「今日已签到(已确认入账)」，trae 设备级 9095 会带说明），
+ * 于是「全部签到成功」的轮次也以 exit=1 收尾，把真正的失败淹没在噪声里。
+ * 正确口径：只有**仍未签成**（pending !== 0，含 null=未知）且带备注，才算异常；
+ * 已经签上（pending === 0）的备注是**结果说明**，不是错误。
+ */
+const isBadRow = (r) => r.supported && Boolean(r.note) && r.pending !== 0;
+
 /** 中英混排按「东亚宽字符=2」对齐（够用即可，不引第三方）。 */
 function pad(s, width) {
   let w = 0;
@@ -225,7 +236,7 @@ async function main() {
     } else {
       printTable(rows, `签到状态（只读，未领取）  ${new Date().toLocaleString("zh-CN")}`);
     }
-    const bad = rows.filter((r) => r.supported && r.note);
+    const bad = rows.filter(isBadRow);
     if (bad.length > 0) process.exitCode = 1;
     return;
   }
@@ -240,7 +251,7 @@ async function main() {
     printTable(rows, `签到结果  ${new Date().toLocaleString("zh-CN")}`);
     say(`\n${result?.ok ? "✓" : "✗"} ${result?.message ?? "(无摘要)"}`);
   }
-  const bad = rows.filter((r) => r.supported && r.note);
+  const bad = rows.filter(isBadRow);
   if (!result?.ok || bad.length > 0) process.exitCode = 1;
 }
 
