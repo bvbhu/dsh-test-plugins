@@ -215,9 +215,11 @@ describe("all_busy 与 lastError 的优先级（2026-12-16 事故 §4）", () =>
     }
     expect(caught).toBeDefined();
     const detail = String((caught as UpstreamError).detail ?? (caught as Error).message ?? "");
-    // ⚠️ 关键断言：不是 503「并发已满」—— 是 lastError（429 额度耗尽）。
+    // ⚠️ 关键断言：不是 503「并发已满」—— 也不是上游原文碎片（2026-12-16 定案
+    // 「限流类错误不送到 DSH」）：429 额度耗尽翻成结论式文案，原文留在 raw/日志。
     expect(detail).not.toContain(BUSY_DETAIL);
-    expect(detail).toContain("entitlement exhausted");
+    expect(detail).toContain("限流");
+    expect((caught as UpstreamError).statusCode).toBe(429);
     // P1 诊断：all_busy 时打印每端点的并发/在途/冷却。
     expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("plan all_busy"));
 
@@ -237,8 +239,9 @@ describe("all_busy 与 lastError 的优先级（2026-12-16 事故 §4）", () =>
     expect(JSON.stringify((err as { body?: unknown }).body ?? "")).toContain(BUSY_DETAIL);
   });
 
-  it("planErrorOf 纯函数:all_busy + lastError ⇒ 交出 lastError（不是 503）", () => {
-    const last = new UpstreamError(UpstreamErrorKind.Upstream, "token plan entitlement exhausted", {
+  it("planErrorOf 纯函数:all_busy + lastError ⇒ 交出结论(不是 503,限流族包成 ConclusionError)", () => {
+    // 事故现场形状:429 → kind=RateLimit(sensenova entitlement 走 429 状态进来)。
+    const last = new UpstreamError(UpstreamErrorKind.RateLimit, "token plan entitlement exhausted", {
       statusCode: 429,
     });
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -246,12 +249,17 @@ describe("all_busy 与 lastError 的优先级（2026-12-16 事故 §4）", () =>
       model: "deepseek-flash",
       describeBusy: () => "ep[conc=1,inflight=0,cool=30s]",
     });
-    expect(err).toBe(last);
+    // 2026-12-16 用户定案「限流类错误不送到 DSH」:lastError 属限流族 → 结论式
+    // 出口;但绝不能退化成 503「并发已满」(那会把额度事故伪装成容量事故)。
+    expect(err).not.toBe(last);
+    expect((err as { status?: number }).status).toBeUndefined();
+    expect((err as UpstreamError).statusCode).toBe(429);
+    expect((err as UpstreamError).detail).toContain("限流");
     expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("plan all_busy"));
     expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("ep[conc=1,inflight=0,cool=30s]"));
   });
 
-  it("planErrorOf 纯函数:all_cooldown / 其它 reason 仍交出 lastError", () => {
+  it("planErrorOf 纯函数:all_cooldown / 其它 reason 交出 lastError(限流族→结论)", () => {
     const last = new UpstreamError(UpstreamErrorKind.RateLimit, "rpm exhausted", {
       statusCode: 429,
     });
@@ -259,9 +267,19 @@ describe("all_busy 与 lastError 的优先级（2026-12-16 事故 §4）", () =>
       model: "m",
       describeBusy: () => "",
     });
-    expect(busy).toBe(last);
+    expect(busy).not.toBe(last);
+    expect((busy as UpstreamError).detail).toContain("限流");
     const noErr = planErrorOfError("all_blackout", null, { model: "m", describeBusy: () => "" });
     expect((noErr as UpstreamError).httpStatus).toBe(502);
     expect(String((noErr as UpstreamError).detail ?? "")).toContain("all_blackout");
+  });
+
+  it("planErrorOf 纯函数:非限流族的 lastError 原样交出(不改既有口径)", () => {
+    const last = new UpstreamError(UpstreamErrorKind.Auth, "认证失败", { statusCode: 401 });
+    const busy = planErrorOfError("all_cooldown", last, {
+      model: "m",
+      describeBusy: () => "",
+    });
+    expect(busy).toBe(last);
   });
 });

@@ -555,6 +555,97 @@ export function failoverDecision(input: {
   };
 }
 
+// ---------------------------------------------------------------------------
+// 结论式出口(2026-12-16 用户定案:「限流类错误不送到 DSH,直接在网关内部
+// 完成重试」)
+// ---------------------------------------------------------------------------
+
+/**
+ * 限流/额度类错误的**结论式出口** —— 网关内部重试/换号耗尽后,把「最后一次
+ * 上游原文碎片」换成「人能读懂的结论」。
+ *
+ * ## 为什么要单独一个子类而不是直接改 detail
+ *
+ * `UpstreamError` 有两类消费者,口径相反:
+ * - **对外网关**(`src/routes.ts` 的 `instanceof UpstreamError` 分支):走
+ *   `upstreamErrorToHttp` **逐字透传上游原文**(用户 m36329 定案)——
+ *   子类 `instanceof UpstreamError` 仍为真,这条路径零改动;
+ * - **DSH adapter**(`toLlmError`):该给用户**结论**,不该倒内部碎片。
+ *
+ * 所以结论只挂在子类上:kind/detail/raw 原样保留(对外网关不受影响、
+ * `raw.text` 仍在,日志/面板可追溯),adapter 认子类后翻译成人话 +
+ * 非重试自有码。
+ */
+export class ConclusionError extends UpstreamError {
+  /** 宿主出口码(as-one 自有码,不在宿主 `DEFAULT_RETRYABLE_CODES` 里)。 */
+  readonly conclusionCode: string;
+  /** 给用户看的结论文案(不含上游原文碎片)。 */
+  readonly conclusionMessage: string;
+
+  constructor(
+    gerr: UpstreamError,
+    conclusionCode: string,
+    conclusionMessage: string,
+  ) {
+    super(gerr.kind, conclusionMessage, {
+      statusCode: gerr.statusCode,
+      ...(gerr.retryAfter !== undefined ? { retryAfter: gerr.retryAfter } : {}),
+      ...(gerr.resetAt !== undefined ? { resetAt: gerr.resetAt } : {}),
+      ...(gerr.raw !== undefined ? { raw: gerr.raw } : {}),
+    });
+    this.name = "ConclusionError";
+    this.conclusionCode = conclusionCode;
+    this.conclusionMessage = conclusionMessage;
+  }
+}
+
+/** 结论文案:限流(网关已内部换号/重试,仍限流)。 */
+const RATE_LIMITED_MESSAGE =
+  "该模型当前限流(网关已自动换号/重试仍未恢复),请稍后再试";
+/** 结论文案:今日免费额度用完(冷却到每日 0 点,重试无意义)。 */
+const QUOTA_EXHAUSTED_MESSAGE =
+  "该模型今日免费额度已用完(每日 0 点重置),请稍后再试";
+
+/**
+ * 消息级判据:这条上游错误是不是「限流/额度」族(值得结论式出口)。
+ *
+ * 判据顺序:**kind 先**(结构化信号最可靠),消息正则兜底(有些家把限流
+ * 说成别的 kind,文案里却写着 quota/限流)。
+ *
+ * ⚠️ 只影响**最终出口**的翻译,不参与内部 retry/cooldown 裁决 ——
+ * 内部裁决仍走 `decideRetry` 的规则链(繁忙 retry:true+cooldown:8 与
+ * 额度用完 retry:false+cooldown:"00:00" 在库里本来就是两条规则,
+ * 这里不重复表达、也不会覆盖它)。
+ */
+const RATE_QUOTA_TEXT_RE =
+  /free[_ ]?campaign|too many requests|quota[_ ]?exhausted|rate[_ ]?limit|限流|额度(用完|耗尽)/i;
+
+/** 这条错误是否属于「限流/额度」族(见 {@link ConclusionError} 的判据说明)。 */
+export function isRateQuotaError(gerr: UpstreamError): boolean {
+  if (
+    gerr.kind === UpstreamErrorKind.RateLimit ||
+    gerr.kind === UpstreamErrorKind.QuotaExhausted
+  ) {
+    return true;
+  }
+  const text = `${gerr.detail}\n${gerr.raw?.text ?? ""}`;
+  return RATE_QUOTA_TEXT_RE.test(text);
+}
+
+/**
+ * 最终出口包装:限流/额度族 → {@link ConclusionError}(结论式文案 + 自有码),
+ * 其余 → 原样返回(auth/超窗/坏请求等保持既有出口口径)。
+ *
+ * 返回 `UpstreamError | null`:null = 不需要包装,调用点照常 `throw gerr`。
+ */
+export function conclusionErrorOf(gerr: UpstreamError): UpstreamError | null {
+  if (!isRateQuotaError(gerr)) return null;
+  if (gerr.kind === UpstreamErrorKind.QuotaExhausted) {
+    return new ConclusionError(gerr, "QUOTA_EXHAUSTED", QUOTA_EXHAUSTED_MESSAGE);
+  }
+  return new ConclusionError(gerr, "ALL_RATE_LIMITED", RATE_LIMITED_MESSAGE);
+}
+
 /**
  * 上游是否**因为 `reasoning_effort`** 拒了请求(用户 m09081:「只原样透传,
  * 上游报相关错误则丢弃」)。

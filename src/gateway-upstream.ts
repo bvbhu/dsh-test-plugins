@@ -458,9 +458,12 @@ export function planErrorOfError(
     // 打一行每端点的并发/在途/冷却,下次再出现能立刻分清「真容量满」
     // 还是「租约泄漏/冷却」还是「两台报错+一台在途」的混合形态。
     console.warn(`[as-one] plan all_busy model=${opts.model}: ${opts.describeBusy()}`);
-    return lastError ?? allBusyError();
+    // 🧭 结论式出口(2026-12-16):有失败史时交出的 lastError 若属限流族,
+    // 同样换成结论文案 —— 不能让「两台 429 + 一台在途」把上游碎片漏给 DSH。
+    const concluded = lastError !== null ? conclusionErrorOf(lastError) : null;
+    return concluded ?? lastError ?? allBusyError();
   }
-  if (lastError !== null) return lastError;
+  if (lastError !== null) return conclusionErrorOf(lastError) ?? lastError;
   return new UpstreamError(
     UpstreamErrorKind.Connection,
     `无可用上游:${reason || "no endpoint"}`,
@@ -625,6 +628,7 @@ import {
 import {
   LOGICAL_SWITCH_DELAY_S,
   MAX_HONORED_RETRY_AFTER_S,
+  conclusionErrorOf,
   engineCooldownOptsOf,
   failoverDecision,
   httpStatusOf,
@@ -1782,7 +1786,9 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
           // 把上一次的真实错误交回去 —— 「返回上一次的报错信息，没有才返回超时」。
           // 连接器内部的同号等待不受这里约束（它自己响应 abort），预算内继续同号同模型重试。
           if (requestTimeoutMs() > 0 && remainingBudgetS(t0) <= 0) {
-            throw lastError ?? gerr;
+            // 🧭 结论式出口(2026-12-16 用户定案「限流类错误不送到 DSH」):限流族
+            // 翻译成结论文案 + 非重试自有码,其余原样。
+            throw conclusionErrorOf(lastError ?? gerr) ?? (lastError ?? gerr);
           }
           if (decision.allowed && !alreadyTried && attempt < maxAttempts) {
             const delayS = decision.delayS;
@@ -1829,7 +1835,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             if (abort.signal.aborted) return;
             continue;
           }
-          throw gerr;
+          throw conclusionErrorOf(gerr) ?? gerr;
         } finally {
           try {
             scheduler.invalidate();
@@ -2381,7 +2387,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
           // 把上一次的真实错误交回去 —— 「返回上一次的报错信息，没有才返回超时」。
           // 连接器内部的同号等待不受这里约束（它自己响应 abort），预算内继续同号同模型重试。
           if (requestTimeoutMs() > 0 && remainingBudgetS(t0) <= 0) {
-            throw lastError ?? gerr;
+            throw conclusionErrorOf(lastError ?? gerr) ?? (lastError ?? gerr);
           }
             if (decision.allowed && !alreadyTried && attempt < maxAttempts) {
               const delayS = decision.delayS;
@@ -2424,7 +2430,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               }
               continue;
             }
-            throw gerr;
+            throw conclusionErrorOf(gerr) ?? gerr;
           } finally {
             try {
               scheduler.invalidate();

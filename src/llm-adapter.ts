@@ -35,6 +35,7 @@ import type {
 } from "@as-one/core/src/gateway/types.js";
 import { UpstreamError } from "@as-one/core/src/gateway/types.js";
 import { BUSY_DETAIL, GatewayHttpError } from "@as-one/core/src/gateway/server.js";
+import { ConclusionError } from "./gateway-upstream-errors.js";
 import type { BlockMessage, BlockRequest, WireBlock } from "@as-one/core/src/wire/anthropic.js";
 import type { AsOneRuntime } from "./setup.js";
 import { buildMergePrompt, cleanDigest, joinDigests, needsMerge, planCompactChunks } from "./compact-chunk.js";
@@ -168,6 +169,16 @@ function capacityFailureOf(err: GatewayHttpError): { message: string; status: nu
 /** 把 As One 侧的任意异常翻译成宿主认得的失败。 */
 export function toLlmError(err: unknown, fallbackMessage: string): AsOneLlmError {
   if (err instanceof AsOneLlmError) return err;
+  // ⚠️ 网关内部已消化完的限流/额度错误:给结论式文案 + 自有非重试码。
+  // 判据必须在 `UpstreamError` 分支之前 —— ConclusionError 是它的子类,
+  // 落在下面会被 KIND_TO_CODE 重新翻成 RATE_LIMIT(宿主默认可重试),
+  // 用户就会看到「已重试模型请求 (60/50)」与上游原文碎片(2026-12-16 定案)。
+  // 不改 CAPACITY_CODE 的既有语义,自有码与它同一设计口径(不在宿主默认名单)。
+  if (err instanceof ConclusionError) {
+    return new AsOneLlmError(err.conclusionMessage, err.conclusionCode, {
+      status: typeof err.statusCode === "number" ? err.statusCode : undefined,
+    });
+  }
   // ⚠️ 网关自造错误不是 UpstreamError:并发已满必须落到非重试的 `CAPACITY`,
   // 否则兜底成 `SERVER` 会让宿主自动重试(见 CAPACITY_CODE 的说明)。
   if (err instanceof GatewayHttpError) {
