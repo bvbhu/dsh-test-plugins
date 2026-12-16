@@ -83,6 +83,7 @@ function makeCtx(options: {
 
 function makeSync(ctx: PanelContext) {
   return createChannelsSyncDomain(ctx, {
+    stripMemberFromLogicalModels: () => 0,
     chQuotaCache: new QuotaHub(),
     chQuotaGate: new Map<string, number>(),
     chQuotaInflight: new Map(),
@@ -191,6 +192,7 @@ describe("① 插件渠道 chQuotaFetch → QuotaSnapshot", () => {
       }),
     });
     const sync = createChannelsSyncDomain(ctx, {
+      stripMemberFromLogicalModels: () => 0,
       chQuotaCache: cache,
       chQuotaGate: new Map<string, number>(),
       chQuotaInflight: new Map(),
@@ -215,6 +217,7 @@ describe("① 插件渠道 chQuotaFetch → QuotaSnapshot", () => {
       }),
     });
     const sync = createChannelsSyncDomain(ctx, {
+      stripMemberFromLogicalModels: () => 0,
       chQuotaCache: cache,
       chQuotaGate: new Map<string, number>(),
       chQuotaInflight: new Map(),
@@ -243,6 +246,7 @@ describe("① 插件渠道 chQuotaFetch → QuotaSnapshot", () => {
       }),
     });
     const sync = createChannelsSyncDomain(ctx, {
+      stripMemberFromLogicalModels: () => 0,
       chQuotaCache: cache,
       chQuotaGate: new Map<string, number>(),
       chQuotaInflight: new Map(),
@@ -275,6 +279,7 @@ describe("workrally 固定到期（2026-12-16 定案）", () => {
   const makeSyncWithCache = (ctx: PanelContext) => {
     const cache = new QuotaHub();
     const sync = createChannelsSyncDomain(ctx, {
+      stripMemberFromLogicalModels: () => 0,
       chQuotaCache: cache,
       chQuotaGate: new Map<string, number>(),
       chQuotaInflight: new Map(),
@@ -434,6 +439,49 @@ describe("② 插件渠道 chCatalogFetch → 目录（带逐模型方言）", (
     );
     const result = await sync.chCatalogFetch("minimax-code", "u");
     expect(result).toMatchObject({ source: "empty", entries: [] });
+  });
+
+  // ── 2026-12-16 用户定案：第三方插件渠道也走候选态（catalogRows）+ 消失删除 ──
+  // 真机上插件渠道的 provider id 可能是 `minimax-code` 这种不在原生目录能力清单
+  // 里的 id，原生 fetch_catalog 根本不认识它 —— 必须只认插件结果、不调原生。
+  it("第三方插件渠道（不在原生能力清单）只合并插件目录，不抛原生不支持", async () => {
+    const sync = makeSync(
+      makeCtx({
+        binding: { pluginProvider: "third-party", vendor: "third-party" },
+        pluginAuth: pluginAuthWith({
+          pluginModels: async () => ({
+            ok: true,
+            models: ["alpha", "beta"],
+            capabilities: {
+              alpha: { name: "Alpha", context: 128000, maxOutput: 8192, vision: true },
+            },
+          }),
+        }),
+      }),
+    );
+    const result = await sync.chCatalogFetch("third-party", "");
+    expect(result.entries.map((e) => e.id)).toEqual(["alpha", "beta"]);
+    expect(result.entries[0]).toMatchObject({
+      name: "Alpha",
+      vision: true,
+      context_window: 128000,
+      max_output: 8192,
+      origin: "config",
+    });
+  });
+
+  it("插件返回真正的空清单（非无能力签名）→ 仍返回空结果，绝不冒充有目录", async () => {
+    const sync = makeSync(
+      makeCtx({
+        binding: { pluginProvider: "third-party", vendor: "third-party" },
+        pluginAuth: pluginAuthWith({
+          pluginModels: async () => ({ ok: true, models: [] }),
+        }),
+      }),
+    );
+    const result = await sync.chCatalogFetch("third-party", "");
+    expect(result.source).toBe("empty");
+    expect(result.entries).toEqual([]);
   });
 
   it("插件目录调用失败 → 抛错（与原生 chCatalogFetch 同口径）", async () => {
@@ -665,6 +713,7 @@ describe("④ 原生渠道回归：quota 结果与改动前一致", () => {
     const ctx = makeCtx({});
     (ctx as unknown as { pluginChannelOf: unknown }).pluginChannelOf = () => undefined;
     const sync = createChannelsSyncDomain(ctx, {
+      stripMemberFromLogicalModels: () => 0,
       chQuotaCache: new QuotaHub(),
       chQuotaGate: new Map<string, number>(),
       chQuotaInflight: new Map(),

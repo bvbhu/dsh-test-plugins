@@ -63,6 +63,7 @@ export interface SensenovaDomainDeps {
   /** 拉上游模型目录(带冷却/单飞)。 */
   chAwaitCatalog: (pid: string, username: string, force?: boolean) => Promise<CatalogResult>;
   /** 目录落库(只更新不插入)。 */
+  /** 目录落库：不插入新模型；非空目录里消失的已登记行按用户定案删除。 */
   mergeCatalog: (pid: string, entries: CatalogEntry[], baseUrl: string | null, protocol: string) => number;
   /** 账号池重灌(模块级,进程级单例的唯一操作入口)。 */
   syncSensenovaPool: (vault: CredentialVault) => Promise<void>;

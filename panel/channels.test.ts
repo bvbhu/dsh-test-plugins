@@ -51,7 +51,7 @@ function setup(entries: CatalogEntry[], views: ModelView[], channelEnabled: () =
       setting: { get: () => null, set: () => undefined },
       provider: { get: () => undefined, update: () => undefined },
       credential: { list: () => [] },
-      realModel: { list: () => [], get: () => undefined, update: () => undefined },
+      realModel: { list: () => [], listByProvider: () => [], get: () => undefined, update: () => undefined },
     },
     registry: {
       getProvider: () => ({ provider: "trae", protocol: "trae", baseUrl: BASE_URL }),

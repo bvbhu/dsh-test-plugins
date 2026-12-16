@@ -315,7 +315,7 @@ export interface ChannelsMethodsDeps {
   refreshBeforeCheckin?: (pid?: string) => Promise<void>;
   /** 客户端路径探测实现(共用,含 L 盘约定)。 */
   getClientPathsImpl: () => Promise<ClientPathsResult>;
-  /** 目录落库(只更新不插入)。 */
+  /** 目录落库：不插入新模型；非空目录里消失的已登记行按用户定案删除。 */
   mergeCatalog: (pid: string, entries: CatalogEntry[], baseUrl: string | null, protocol: string) => number;
   /** 上游目录 ∪ 已登记(渠道页口径)。 */
   mergedChannelModels: (pid: string) => CatalogModel[];
@@ -490,7 +490,17 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
     errors: Record<string, string>;
     catalog: { status: string; reason: string; count: number; source: string | null };
   }> {
-    if (!CH_CATALOG_PROVIDERS.has(pid)) {
+    // ── 插件渠道（用户 2026-12-16 定案）────────────────────────────────────
+    // 插件渠道的目录来自插件 `provider.models`（`chCatalogFetch` 已优先插件分支），
+    // 与 SenseNova 一样走「候选态」：目录只进 catalogRows，不自动勾选。
+    // ⚠️ 判据用 `pluginBindingOf(pid)`（宿主注入的 `ctx.pluginChannelOf`），
+    // 与额度/签到两处的插件派发同源；未绑定/未注入 → undefined → 下面的原生门禁
+    // 行为逐字不变。
+    // ⚠️ 以前的 `CH_CATALOG_PROVIDERS` 门禁把插件渠道整个挡在外面，UI 只能走
+    // `pluginModels → setChannelModels` 整批 INSERT（新模型自动勾选、消失旧模型
+    // 只在提交清单里才删）—— 那正是本次要绕开的路径，不能简单沿用。
+    const pluginBound = pluginBindingOf(pid) !== undefined;
+    if (!pluginBound && !CH_CATALOG_PROVIDERS.has(pid)) {
       return {
         written: 0,
         count: 0,
@@ -500,7 +510,9 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
         catalog: { status: "missing", reason: "该渠道无上游目录协议", count: 0, source: null },
       };
     }
-    if (accounts.length === 0) {
+    // 插件渠道**没有 vault 凭据行**（登录态在插件里），账号检查必须跳过；
+    // 插件目录钩子 `pluginModels(providerId)` 本就不按账号走。
+    if (!pluginBound && accounts.length === 0) {
       return {
         written: 0,
         count: 0,
@@ -514,12 +526,15 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
     let count = 0;
     let written = 0;
     let warns: string[] = [];
-    const pulls = accounts.map((a) => a.cred.username);
+    // 插件渠道不遍历账号：目录与账号无关，用一个占位 username 走冷却/单飞即可
+    // （`pluginCatalogResultOf`/`catalogAccountOf` 对插件分支都不读 username）。
+    const pulls = pluginBound ? [accounts[0]?.cred.username ?? ""] : accounts.map((a) => a.cred.username);
     for (const username of pulls) {
       try {
         const res = await chAwaitCatalog(pid, username, forced);
-        // 落库:刷新必须真能刷新模型目录(getProviderPage 读的是 db.real_model)。
-        // 只更新不插入不删除:已登记行的声明不动,新模型只进目录缓存(见 mergeCatalog)。
+        // 落库：刷新必须真能刷新模型目录。只有成功拿到 res 才走到这里（失败被 catch
+        // 吞掉、根本不调 mergeCatalog），所以删除只发生在「真的拿到了目录」的轮次。
+        // 不插入新模型；非空目录里消失的已登记行由 mergeCatalog 删除（用户定案）。
         const pdef = ctx.registry.getProvider(pid);
         count = mergeCatalog(pid, res.entries, pdef?.baseUrl ?? null, pdef?.protocol ?? pid);
         warns = res.warnings;

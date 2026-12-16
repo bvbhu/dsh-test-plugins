@@ -74,6 +74,12 @@ export interface ChannelsSyncDeps {
   /** 额度单飞(账号 → 进行中的探测)。 */
   chQuotaInflight: Map<string, Promise<QuotaSnapshot | null>>;
   /**
+   * 删除已登记模型前摘除逻辑模型引用（对齐 `setChannelModels` 的整批删行口径）。
+   * 由装配层注入，避免同步域直接调用装配层的 `panel.ts` 闭包。
+   * 返回摘掉成员记录的条数（跨逻辑模型累加）。
+   */
+  stripMemberFromLogicalModels: (targetRealModelId: string) => number;
+  /**
    * sensenova 的额度探针(装配层注入,避免 `panel/sensenova.ts` 与本文件循环 import)。
    *
    * 为什么需要单独注入:sensenova 的额度走控制台 pool-usage(`SensenovaAuthFlow`),
@@ -119,7 +125,7 @@ export interface ChannelsSyncDomain {
   probeProviderModels: (url: string, bearerKey: string | null) => Promise<{ ok: true; entries: CatalogEntry[] } | { ok: false; message: string }>;
   /** 推理档位序列化(后端只存字符串/逗号连)。 */
   serializeReasoningEfforts: (efforts: readonly string[] | null | undefined) => string | null;
-  /** 目录落库(只更新不插入)。 */
+  /** 目录落库：只更新已登记行、不插入新模型；非空目录里消失的已登记行按用户定案删除。 */
   mergeCatalog: (pid: string, entries: CatalogEntry[], baseUrl: string | null, protocol: string) => number;
   /** 模型来源文案。 */
   modelsSourceOf: (pid: string, models: CatalogModel[]) => string;
@@ -199,7 +205,7 @@ export function createChannelsSyncDomain(
   ctx: PanelContext,
   deps: ChannelsSyncDeps,
 ): ChannelsSyncDomain {
-  const { chQuotaCache, chQuotaGate, chQuotaInflight } = deps;
+  const { chQuotaCache, chQuotaGate, chQuotaInflight, stripMemberFromLogicalModels } = deps;
     // ── 面板方法 ─────────────────────────────────────────────────────────────
   // ────────────────────────────────────────────────────────────────────────────
   // 渠道额度(trae/workbuddy):按需拉取 + 内存快照 + 冷却闸门。
@@ -626,19 +632,58 @@ export function createChannelsSyncDomain(
   const chCatalogGate = new Map<string, number>();
   const chCatalogInflight = new Map<string, Promise<CatalogResult>>();
   const chCatalogFetch = async (pid: string, username: string): Promise<CatalogResult> => {
+    // ⚠️ 插件无目录能力 ⇒ 原生结果必须能与本轮其它账号的插件结果**合并**后再 diff
+    // （用户 2026-12-16 定案）：刷新只跑一次 mergeCatalog，绝不能让两路各自删一遍
+    // —— 一路看见对方没有的模型就删，会把另一路刚拉到的目录清光。
+    // 因此本函数返回「本轮目录快照」：entries 只增不替换（同 id 后者覆盖），
+    // 由调用方在所有账号跑完后一次性 diff。失败仍抛，绝不返回空数组冒充成功。
+    const entries = new Map<string, CatalogEntry>();
+    let warnings: string[] = [];
+    let fetchedAt = 0;
+    let source: CatalogResult["source"] = "empty";
+    const mergeResult = (result: CatalogResult): void => {
+      for (const e of result.entries) entries.set(e.id, e);
+      // warnings 去重：同一账号重试/多条路径不该把同一句原因重复展示。
+      for (const w of result.warnings) if (!warnings.includes(w)) warnings.push(w);
+      fetchedAt = Math.max(fetchedAt, result.fetched_at);
+      if (result.entries.length > 0) source = "api";
+    };
+
     // 插件分支先行（2026-12-14）：命中则目录来自插件 provider.models。
     // 未绑定 → undefined → 下面原生逻辑一行不改。
     const pluginResult = await pluginCatalogResultOf(pid, username);
-    if (pluginResult !== undefined) return pluginResult;
-    const account = await catalogAccountOf(pid, username);
-    if (account === null) throw new Error(`${pid}/${username} 没有可用密钥`);
-    const pdef = ctx.registry.getProvider(pid);
-    const result = await fetch_catalog(pid, account, {
-      // openai 兼容端点(如 sensenova 的 token 站)可显式覆盖基址。
-      baseUrl: catalog_supported(pid) ? undefined : (pdef?.baseUrl ?? undefined),
-    });
-    chCatalogCache.set(`${pid}/${username}`, { fetchedAtMs: Date.now(), result });
-    return result;
+    if (pluginResult !== undefined) mergeResult(pluginResult);
+    // 原生结果要拿：① 插件没绑定/无目录能力时作为主源；② 两路都有时作为补充源
+    // （避免只删不补，把原生独有的模型当成「消失」）。没有可用凭据不再算失败 ——
+    // 插件已经拿到目录时，空 key 不该把整轮刷新判成失败并跳过删除。
+    // ⚠️ 第三方插件渠道（如 `minimax-code`）没有原生采集通路，若这时还调
+    // fetch_catalog 会直接抛「没有可拉取的上游模型目录」，把成功拿到的插件目录
+    // 害成刷新失败 —— 必须按 `catalog_supported` 门禁，跟 core 的分流保持一致。
+    if (catalog_supported(pid)) {
+      const account = await catalogAccountOf(pid, username);
+      if (account !== null) {
+        const pdef = ctx.registry.getProvider(pid);
+        const result = await fetch_catalog(pid, account, {
+          // openai 兼容端点(如 sensenova 的 token 站)可显式覆盖基址。
+          baseUrl: catalog_supported(pid) ? undefined : (pdef?.baseUrl ?? undefined),
+        });
+        mergeResult(result);
+      } else if (pluginResult === undefined) {
+        throw new Error(`${pid}/${username} 没有可用密钥`);
+      }
+    } else if (pluginResult === undefined) {
+      // 非原生渠道 + 插件没给目录 = 这条渠道根本没有目录能力，如实失败。
+      throw new Error(`${pid} 没有可拉取的上游模型目录`);
+    }
+    const merged: CatalogResult = {
+      provider: pid,
+      entries: [...entries.values()],
+      source,
+      fetched_at: fetchedAt === 0 ? Math.floor(Date.now() / 1000) : fetchedAt,
+      warnings,
+    };
+    chCatalogCache.set(`${pid}/${username}`, { fetchedAtMs: Date.now(), result: merged });
+    return merged;
   };
   /** 冷却闸门拉取(单飞);force=true 绕过冷却(force 语义)。 */
   const chAwaitCatalog = async (pid: string, username: string, force = false): Promise<CatalogResult> => {
@@ -690,7 +735,14 @@ export function createChannelsSyncDomain(
    *
    * 对**已登记**的行,这里只补上游的能力事实(名称 / 视觉 / 上下文 / 最大输出),
    * 且**只在用户没写过时**才补 —— 刷新不该把用户明确改过的声明覆盖回上游那一份。
-   * ⚠️ 只更新不插入、不删除:删行是另一条写路径(整批 `setChannelModels`)。
+   * ⚠️ 只更新不插入:新模型默认不勾选(不写库),这是用户 2026-12-16 定案第 2 条。
+   *
+   * ⚠️ 删除口径(用户 2026-12-16 定案第 1 条):非空目录里「已登记但没列出来」的行
+   * **一律删除**,包含 hidden 行、被逻辑模型引用的行 —— 后者先按 `setChannelModels`
+   * 同款做法摘除逻辑模型成员再删行,不留悬空档位。
+   * **空 entries 绝不删**(第 3 条):空结果 ≠ 清空,某轮目录为空就删光勾选是灾难;
+   * 拉目录失败由 `runCatalogSegment` 捕获,根本不会走到这里。
+   * 删除后同步注册表/调度缓存/内存目录缓存,避免「库里已删、页面还勾着」。
    */
   /**
    * 探测一个 OpenAI 兼容 `/models` 端点,返回解析好的模型条目。
@@ -828,7 +880,26 @@ export function createChannelsSyncDomain(
           entry.reasoning_allows_off === null
             ? existing.reasoning_allows_off
             : entry.reasoning_allows_off,
-      });
+        });
+    }
+    // ⚠️ 空 entries = 「这轮没拿到有效目录」，一个都不删（用户 2026-12-16 定案第 3 条）。
+    // 隐藏行、被逻辑模型引用的行同样删 —— 用户明确选了 setChannelModels 口径。
+    if (entries.length > 0) {
+      const listed = new Set(entries.map((e) => e.id));
+      const stale = ctx.db.realModel.listByProvider(pid).filter((r) => !listed.has(r.model));
+      for (const r of stale) stripMemberFromLogicalModels(`${pid}/${r.model}`);
+      for (const r of stale) {
+        ctx.db.realModel.delete(pid, r.model);
+        rows.delete(r.model);
+      }
+      if (stale.length > 0) {
+        ctx.syncRegistry();
+        try {
+          ctx.scheduler.invalidate();
+        } catch {
+          /* 缓存失效失败不影响目录落库 */
+        }
+      }
     }
     catalogFetchedAt.set(pid, Date.now());
     return entries.length;
@@ -991,8 +1062,8 @@ export function createChannelsSyncDomain(
     catalogFetchedAt,
     catalogRows,
     catalogRowsOf,
-    probeProviderModels,
-    serializeReasoningEfforts,
+  probeProviderModels,
+  serializeReasoningEfforts,
     mergeCatalog,
     modelsSourceOf,
     chCreditsOf,

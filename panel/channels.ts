@@ -317,6 +317,7 @@ export function createChannelsDomain(
   // `setSensenovaQuotaProbe()` 填进来 —— 每次调用现读,不是捕获当时的值。
   let sensenovaQuotaProbe: ((username: string) => Promise<QuotaSnapshot | null>) | null = null;
   const chSync = createChannelsSyncDomain(ctx, {
+    stripMemberFromLogicalModels: deps.stripMemberFromLogicalModels,
     chQuotaCache,
     chQuotaGate,
     chQuotaInflight,
@@ -1133,8 +1134,10 @@ export function createChannelsDomain(
       });
     }
 
-    // 已登记但上游这一轮没列出来的:照样显示。隐藏它们等于让用户以为模型被下架,
-    // 而真实原因可能只是远程目录那一路挂了。
+    // 已登记但上游这一轮没列出来的兜底显示(用户 2026-12-16 定案后：成功刷新的
+    // mergeCatalog 会把这一档删掉)。这里仍保留，是为了页面缓存/未走刷新的场景 ——
+    // 注册表是勾选态的唯一真源：库里删了就不会再投影进来，绝不会显示已删行的勾选态。
+    // 隐藏它们等于让用户以为模型被下架，而真实原因可能只是还没刷新过。
     for (const mv of [...registryMap.values()].sort((a, b) =>
       a.model < b.model ? -1 : a.model > b.model ? 1 : 0,
     )) {

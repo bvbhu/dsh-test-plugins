@@ -173,6 +173,69 @@ describe("syncChannelCatalog:展开卡片才拉目录", () => {
     expect(checkinAccountsOf).not.toHaveBeenCalled();
   });
 
+  // ── 2026-12-16 用户定案：插件渠道（如第三方 id `minimax-code`）也走目录段 ──
+  // 以前 `CH_CATALOG_PROVIDERS` 门禁直接挡住插件渠道，UI 只能走
+  // `pluginModels → setChannelModels` 整批 INSERT（新模型自动勾选）—— 必须去掉。
+  it("插件渠道无 vault 凭据也走 catalog 段，不因没有账号跳过", async () => {
+    const chAwaitCatalog = vi.fn(async () => catalogResult(3));
+    const mergeCatalog = vi.fn(() => 3);
+    const methods = createChannelsMethods(
+      {
+        registry: { getProvider: (pid: string) => ({ provider: pid, protocol: pid, baseUrl: null }) },
+        pluginChannelOf: (pid: string) =>
+          pid === "minimax-code" ? { pluginProvider: "minimax-code", vendor: "minimax" } : undefined,
+      } as unknown as PanelContext,
+      makeDeps({
+        chAwaitCatalog,
+        mergeCatalog,
+        refreshAccountsOf: vi.fn(async () => []), // 插件渠道没有 vault 行
+      }),
+    );
+
+    const r = await methods.syncChannelCatalog("minimax-code");
+
+    expect(CH_CATALOG_PROVIDERS.has("minimax-code")).toBe(false);
+    expect(chAwaitCatalog).toHaveBeenCalledWith("minimax-code", "", true);
+    expect(mergeCatalog).toHaveBeenCalledTimes(1);
+    expect(r.ok).toBe(true);
+    expect(r.count).toBe(3);
+  });
+
+  it("非插件渠道原门禁与账号检查逐字不变", async () => {
+    const chAwaitCatalog = vi.fn(async () => catalogResult());
+    const mergeCatalog = vi.fn(() => 1);
+    const methods = createChannelsMethods(
+      makeCtx(),
+      makeDeps({
+        chAwaitCatalog,
+        mergeCatalog,
+        refreshAccountsOf: vi.fn(async () => []), // 原生渠道没账号 → skip
+      }),
+    );
+
+    const r = await methods.syncChannelCatalog("openai");
+
+    expect(chAwaitCatalog).not.toHaveBeenCalled();
+    expect(mergeCatalog).not.toHaveBeenCalled();
+    expect(r.missing).toEqual(["catalog"]);
+  });
+
+  it("原生非插件渠道没账号 → 仍是 skipped（不被插件分支误放开）", async () => {
+    const chAwaitCatalog = vi.fn(async () => catalogResult());
+    const methods = createChannelsMethods(
+      makeCtx(),
+      makeDeps({
+        chAwaitCatalog,
+        refreshAccountsOf: vi.fn(async () => []),
+      }),
+    );
+
+    const r = await methods.syncChannelCatalog("trae");
+
+    expect(chAwaitCatalog).not.toHaveBeenCalled();
+    expect(r.catalog).toMatchObject({ status: "skipped" });
+  });
+
 });
 
 describe("syncAllQuota:打开渠道页则对每个额度渠道各刷一次", () => {

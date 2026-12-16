@@ -468,49 +468,13 @@ export default function ChannelPage({ provider }: ChannelPageProps): React.JSX.E
     setCatalogBusy(true);
     setError("");
     try {
-      if (isPlugin) {
-        // 插件渠道:目录来自插件的 `provider.models` 钩子(没有采集层通路),
-        // 拿到 id 清单后走**现有**的 setChannelModels 落库(整批替换 = 以插件为准)。
-        const r = await rendererApi.pluginModels(provider);
-        if (!r.ok) {
-          setError(r.error ?? "从插件拉模型列表失败");
-          return;
-        }
-        const models = r.models ?? [];
-        if (models.length === 0) {
-          setError("插件没有列出任何模型");
-          return;
-        }
-        // 2026-12-13：插件条目自带能力声明（magpie 的 AI SDK 形状
-        // `limit.context` / `limit.output` / `capabilities.input.image`），
-        // 早先只传 id 导致库里窗口恒 null、视觉恒 0、渠道页显示「—」。
-        // 这里把插件**真的声明了**的字段一起提交；没声明的留 undefined，
-        // 由后端 upsertRealModelRow 走「保留原值 / 补目录」语义。
-        const caps = r.capabilities ?? {};
-        const res = await rendererApi.setChannelModels(
-          provider,
-          models.map((m) => {
-            const cap = caps[m];
-            const spec: {
-              id: string;
-              name?: string | null;
-              context_window?: number | null;
-              max_output?: number | null;
-              vision?: boolean;
-            } = { id: `${provider}/${m}` };
-            // 只把**插件真的声明了**的字段带过去；没声明的留空让后端走
-            // 「保留原值 / 补目录」语义（nextDeclaredCapability）。
-            if (cap?.name !== undefined) spec.name = cap.name;
-            if (cap?.context !== undefined) spec.context_window = cap.context;
-            if (cap?.maxOutput !== undefined) spec.max_output = cap.maxOutput;
-            if (cap?.vision !== undefined && cap.vision !== null) spec.vision = cap.vision;
-            return spec;
-          }),
-        );
-        await load();
-        if (!res.ok) setError(res.message ?? "模型目录落库未成功");
-        return;
-      }
+      // 2026-12-16 用户定案：插件渠道与 SenseNova 走**同一条候选态路径**，
+      // 不再在 UI 里 `pluginModels → setChannelModels` 整批 INSERT（那会让新模型
+      // 一刷新就被自动勾选，消失的旧模型也只在提交清单里才删）。
+      // `syncChannelCatalog` 的 `runCatalogSegment` 已放开插件门禁：
+      // `chCatalogFetch → pluginCatalogResultOf` 读插件目录（能力字段也在这里
+      // 映射进 CatalogEntry）→ `mergeCatalog` 只写 catalogRows 候选 + 删除消失行。
+      // 因此这里插件/原生分支合一，页面不重复传 capabilities。
       const r = await rendererApi.syncChannelCatalog(provider, true);
       await load();
       if (!r.ok) setError(r.message ?? "模型目录刷新未成功");
