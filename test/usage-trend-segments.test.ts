@@ -4,6 +4,10 @@
  * 修的是两类事故:① null 桶被丢弃后连成跨空档的伪趋势;② Catmull-Rom 控制点
  * 不夹紧 ⇒ y 越出 0–100% 刻度、x 折返(同一 x 两个 y)。
  *
+ * 2026-12-17 用户定案更新:① 反转为「跨空档直连」—— 大量无数据日期把折线切成
+ * 碎片读不出趋势,改为跳过 null 桶、两侧非空点直接连线(空档桶仍无点、无值,
+ * 语义不变);② 夹紧保持不变,保证跨大空档段 x 单调、y 不越界。
+ *
  * 落点 test/(不是 panel-ui/ 旁):scripts/check-repo-hygiene.mjs 的 TEST_ROOTS 只允许
  * src/ core/ panel/ test/ 四个根;node 环境直接 import panel-ui TSX 模块有先例
  * (test/provider-retry-cooldown-draft.test.ts),bridge.ts / rendererApi 全惰性。
@@ -106,8 +110,8 @@ describe("smoothPath 控制点夹紧(issue #28 方案 3)", () => {
   });
 });
 
-describe("hitRateSegments 空档断线 + 孤点圆点(issue #28 方案 1/2)", () => {
-  it("[有,有,null,null,有] ⇒ 2 段,dots 落在实际桶位", () => {
+describe("hitRateSegments 空档直连 + 孤点圆点(2026-12-17 定案)", () => {
+  it("[有,有,null,null,有] ⇒ 1 条路径贯穿 3 点(跨空档直连),dots 落在实际桶位", () => {
     const { paths, dots } = hitRateSegments([
       { x: 0, y: 10 },
       { x: 10, y: 20 },
@@ -115,9 +119,11 @@ describe("hitRateSegments 空档断线 + 孤点圆点(issue #28 方案 1/2)", ()
       null,
       { x: 40, y: 30 },
     ]);
-    expect(paths).toHaveLength(2);
+    expect(paths).toHaveLength(1);
     expect(paths[0]).toMatch(/^M 0\.00 10\.00 C /);
-    expect(paths[1]).toMatch(/^M 40\.00 30\.00$/);
+    // 跨空档直连:最后一个非空点 (40,30) 接在同一条路径末尾。
+    const segs = segmentsOf(paths[0]);
+    expect(segs[segs.length - 1].p2).toEqual([40, 30]);
     expect(dots).toEqual([{ x: 0, y: 10 }, { x: 10, y: 20 }, { x: 40, y: 30 }]);
   });
 
@@ -131,10 +137,28 @@ describe("hitRateSegments 空档断线 + 孤点圆点(issue #28 方案 1/2)", ()
     expect(hitRateSegments([null, null])).toEqual({ paths: [], dots: [] });
     expect(hitRateSegments([{ x: 0, y: 1 }, { x: 5, y: 2 }]).paths).toHaveLength(1);
   });
+
+  it("中间夹 null 桶仍连线:[有,null,有,null,null,有] ⇒ 1 段贯穿 3 点", () => {
+    const { paths, dots } = hitRateSegments([
+      { x: 0, y: 10 },
+      null,
+      { x: 20, y: 20 },
+      null,
+      null,
+      { x: 50, y: 30 },
+    ]);
+    expect(paths).toHaveLength(1);
+    const segs = segmentsOf(paths[0]);
+    expect(segs).toHaveLength(2); // 3 个非空点 → 2 段连线
+    expect(segs[0].p1).toEqual([0, 10]);
+    expect(segs[0].p2).toEqual([20, 20]);
+    expect(segs[1].p2).toEqual([50, 30]); // 连跨 2 个空档直连
+    expect(dots).toEqual([{ x: 0, y: 10 }, { x: 20, y: 20 }, { x: 50, y: 30 }]);
+  });
 });
 
-describe("issue #28 真实数据回归(day 模式)", () => {
-  it("30 桶 8 点、空档 [10,2,3,3,5]:2 段、x 单调、y 全程在绘图区内", () => {
+describe("真实数据回归(day 模式,2026-12-17 直连口径)", () => {
+  it("30 桶 8 点、空档 [10,2,3,3,5]:1 条连续路径、x 单调、y 全程在绘图区内", () => {
     // 几何照抄页面:GEO w=720 padL=46 padR=65,h=220 padT=10 padB=26。
     const bottom = 194;
     const PLOT_H = 184;
@@ -150,11 +174,11 @@ describe("issue #28 真实数据回归(day 模式)", () => {
     expect(rates).toHaveLength(30);
     const pts = rates.map((r, i) => (r == null ? null : { x: xOf(i), y: bottom - r * PLOT_H }));
     const { paths, dots } = hitRateSegments(pts);
-    // 6 段:[11/21]、[12/01,12/02]、[12/04]、[12/07]、[12/10]、[12/15,12/16]。
-    // (0% 是有数据的点,各自成段;issue 里「2 段」是把 0% 日误当无数据。)
-    expect(paths).toHaveLength(6);
+    // 直连口径:8 个非空点连成 1 条路径(7 段 C);0% 是有数据的点,不是空档。
+    expect(paths).toHaveLength(1);
+    expect(segmentsOf(paths[0])).toHaveLength(7);
     expect(dots).toHaveLength(8);
-    for (const s of segmentsOf(paths.join(" "))) {
+    for (const s of segmentsOf(paths[0])) {
       expect(s.c1[0]).toBeLessThanOrEqual(s.c2[0]);
       for (let k = 0; k <= 40; k++) {
         const t = k / 40;
@@ -175,7 +199,8 @@ describe("页面接线(静态钉)", () => {
     expect(src).toContain("hitRateSegments");
     expect(src).toContain('clipPath="url(#usage-hitrate-clip)"');
     expect(src).toContain('id="usage-hitrate-clip"');
-    // 旧实现:filter 掉 null 桶、单个 smoothPath 跨空档 —— 定案后必须消失。
+    // 直连实现是「循环收非空点 + 单条 smoothPath」;这两条钉的是 2026-12-16 前
+    // 旧实现的字面量残留,新实现同样不含它们。
     expect(src).not.toContain(".filter((p): p is { x: number; y: number }");
     expect(src).not.toContain("path: smoothPath(pts)");
   });

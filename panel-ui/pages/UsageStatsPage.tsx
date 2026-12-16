@@ -167,33 +167,31 @@ export function smoothPath(pts: { x: number; y: number }[]): string {
 }
 
 /**
- * 缓存命中率序列 → 分段折线 + 数据点圆点(issue #28 方案 1/2)。
+ * 缓存命中率序列 → 折线路径 + 数据点圆点。
  *
- * null 桶 = 没有样本(不是 0%),**保留占位**以维持横距,但不连线 ——
- * 连续有数据的桶成一段、每段独立 `M`;孤点(前后皆 null)只产出一个 `M x y`
- * 子路径(画不出线,靠 dots 圆点标记,否则用户以为那几天没数据)。
+ * 2026-12-17 用户定案「平滑或直接链接没有数据导致断线的部分」→ **跨空档直连**,
+ * 取代 issue #28 的「空档断线」:issue 方案在大量无数据日期的截图里把折线切成
+ * 碎片,趋势读不出来。null 桶 = 没有样本(不是 0%),**跳过不产点**,两侧非空点
+ * 直接连线 —— 折线是一条连续路径穿过所有有数据的桶;空档桶依旧没有圆点、
+ * hover 也无值,语义不变、只补连线。
+ * 孤点(前后皆 null)仍是单点 `M x y`(画不出线,靠 dots 圆点标记)。
  * dots 是全部非空点,供常驻圆点绘制。
  */
 export function hitRateSegments(
   points: Array<{ x: number; y: number } | null>,
 ): { paths: string[]; dots: Array<{ x: number; y: number }> } {
-  const paths: string[] = [];
+  const seg: Array<{ x: number; y: number }> = [];
   const dots: Array<{ x: number; y: number }> = [];
-  let seg: Array<{ x: number; y: number }> = [];
-  const flush = () => {
-    if (seg.length) paths.push(smoothPath(seg));
-    seg = [];
-  };
   for (const p of points) {
     if (p == null) {
-      flush();
       continue;
     }
-    dots.push(p);
     seg.push(p);
+    dots.push(p);
   }
-  flush();
-  return { paths, dots };
+  // 单条路径贯穿全部非空点;smoothPath 的控制点夹紧保证跨大空档段 x 单调、
+  // y 不越出两端点(不含 0–100% 之外),直连不会引入伪锯齿或越界。
+  return { paths: seg.length > 0 ? [smoothPath(seg)] : [], dots };
 }
 
 /** 环形分段:percent 0..1 → 弧长,按累计 offset 排布(null = 无样本,按 0 处理)。 */
@@ -318,8 +316,8 @@ export default function UsageStatsPage(): React.JSX.Element {
       }
     });
 
-    //: null 桶保留占位(维持横距),由 hitRateSegments 分段断线 —— 不再 filter 掉
-    //: 成一条跨空档的伪趋势(issue #28 定案)。
+    //: null 桶保留占位(维持横距),由 hitRateSegments 跳过并跨空档直连
+    //: (2026-12-17 用户定案;issue #28 的「空档断线」在大量无数据日期下把线切碎)。
     const pts = bs.map((b, i) =>
       b.cache_hit_rate == null ? null : { x: xOf(i), y: bottom - b.cache_hit_rate * PLOT_H });
     const hit = hitRateSegments(pts);
@@ -614,7 +612,7 @@ export default function UsageStatsPage(): React.JSX.Element {
                   <rect key={b.key} x={b.x} y={b.y} width={b.w} height={Math.max(0, b.h)} fill={b.color} className="usage-bar" />
                 ))}
 
-                {/* 缓存命中率折线:按「连续有数据的桶」分段,空档处断开;
+                {/* 缓存命中率折线:一条连续路径跨空档直连(2026-12-17 定案);
                     每个数据点常驻一个小圆点(孤点全靠它)。clipPath 兜底
                     rate>1 的病态数据(数学上 y 夹紧已保证正常数据不越界)。 */}
                 <defs>
