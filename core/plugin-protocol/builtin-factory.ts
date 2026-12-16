@@ -22,6 +22,28 @@
 
 import type { PluginFamily } from "./normalize.js";
 
+/**
+ * 续期通道（2026-12-16）：按**显式账号名**向宿主请求「用 refresh_secret 换新 token
+ * 并写回凭据库」。返回 `{access}` = 已续期可重试一次；`null` = 无 refresh_secret /
+ * 不可续期；抛错 = 上游拒绝的真实原因。缺省 = 宿主没接续期通道。
+ */
+export type RenewCredentialFn = (username: string) => Promise<{ access: string } | null>;
+
+/**
+ * 插件钩子（usage/checkin/fetch）可拿到的**账号上下文**（2026-12-16）。
+ *
+ * 与 `fetchOf` 的 getContext 同款口径：账号快照里的 access/extra/username +
+ * 宿主注入的 `renewCredential`。usage/checkin 也要能续期 —— 早先只给
+ * `(getAuth, hostFetch)`，token 过期时额度/签到路径 401 只能如实报错。
+ */
+export interface BuiltinHookContext {
+  baseURL: string;
+  access: string;
+  extra: Record<string, unknown>;
+  username: string;
+  renewCredential?: RenewCredentialFn;
+}
+
 /** 通用渠道插件 spec —— 每渠道一份，工厂据此生成插件。 */
 export interface BuiltinChannelSpec {
   /** 插件里的 provider id = provider 行 id（如 "minimax"）。 */
@@ -45,11 +67,17 @@ export interface BuiltinChannelSpec {
   usageOf?(
     getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
     hostFetch: typeof fetch,
+    /**
+     * 账号上下文 + 续期通道（2026-12-16，可选）：不接第三参的旧插件照旧只拿两参。
+     * 接到 `renewCredential` 的插件可在 401/403 时续期并用新 token 重探一次。
+     */
+    ctx?: BuiltinHookContext,
   ): Promise<Record<string, unknown>>;
   /** 面板签到探针（同 usageOf 的第二参口径）。 */
   checkinOf?(
     getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
     hostFetch: typeof fetch,
+    ctx?: BuiltinHookContext,
   ): Promise<Record<string, unknown>>;
   /**
    * 出站 fetch 的可选包装点（2026-12-14 task-32）：个别渠道需要「连接器内部重试」——
@@ -72,13 +100,7 @@ export interface BuiltinChannelSpec {
      * 无 refresh_secret / 不可续期；抛错 = 上游拒绝的真实原因。缺省 = 宿主没接
      * 续期通道 → 插件照旧直接交回 401。
      */
-    getContext: () => {
-      baseURL: string;
-      access: string;
-      extra: Record<string, unknown>;
-      username: string;
-      renewCredential?: (username: string) => Promise<{ access: string } | null>;
-    },
+    getContext: () => BuiltinHookContext,
     /**
      * 宿主 fetch（测试替换位；与 `usageOf` 的第二参同款）。
      *
@@ -220,6 +242,24 @@ export function makeBuiltinPlugin(spec: BuiltinChannelSpec): {
         return { access, extra: extraOf(snapshot), username };
       };
 
+      /**
+       * usage/checkin 钩子的账号上下文（2026-12-16）：与 fetchOf 的 getContext
+       * 同款口径（access/extra/username + renewCredential）。旧 spec 只收两参，
+       * 不读第三参也完全不受影响 —— ctx 是**可选**的追加参数。
+       */
+      const hookContextOf = async (
+        getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
+      ): Promise<BuiltinHookContext> => {
+        const { access, extra, username } = await accountOf(getAuth);
+        return {
+          baseURL: spec.baseUrlOf(extra),
+          access,
+          extra,
+          username,
+          ...(renewCredential ? { renewCredential } : {}),
+        };
+      };
+
       return {
         /** 静态描述：npm 决定线族。 */
         config(cfg: Record<string, unknown>): void {
@@ -297,7 +337,7 @@ export function makeBuiltinPlugin(spec: BuiltinChannelSpec): {
                 async usage(
                   getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
                 ): Promise<Record<string, unknown>> {
-                  return spec.usageOf!(getAuth, hostFetch);
+                  return spec.usageOf!(getAuth, hostFetch, await hookContextOf(getAuth));
                 },
               }
             : {}),
@@ -308,7 +348,7 @@ export function makeBuiltinPlugin(spec: BuiltinChannelSpec): {
                 async checkin(
                   getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
                 ): Promise<Record<string, unknown>> {
-                  return spec.checkinOf!(getAuth, hostFetch);
+                  return spec.checkinOf!(getAuth, hostFetch, await hookContextOf(getAuth));
                 },
               }
             : {}),

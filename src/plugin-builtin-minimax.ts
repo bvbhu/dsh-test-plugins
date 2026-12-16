@@ -16,10 +16,11 @@
 
 import { makeBuiltinPlugin } from "@as-one/core/src/plugin-protocol/builtin-factory.js";
 import { resetsAtOf } from "@as-one/core/src/plugin-protocol/builtin-factory.js";
-import type { BuiltinChannelSpec } from "@as-one/core/src/plugin-protocol/builtin-factory.js";import { probe_minimax_quota } from "@as-one/core/src/collector/quota.js";
+import type { BuiltinChannelSpec, BuiltinHookContext } from "@as-one/core/src/plugin-protocol/builtin-factory.js";import { probe_minimax_quota } from "@as-one/core/src/collector/quota.js";
 import {
   minimaxSigninClaim,
   minimaxSigninStatus,
+  type MinimaxAccount,
 } from "@as-one/core/src/connectors/minimax-signin.js";
 import { minimaxAccountOf } from "@as-one/core/src/connectors/minimax-signin.js";
 import {
@@ -62,6 +63,37 @@ function minimaxAccountOfSnapshot(snapshot: Record<string, unknown>) {
 }
 
 /**
+ * 把宿主续期通道（`renewCredential`）转成 core 网络层的 `onAuthExpired` 回调。
+ *
+ * 为什么这样接：`probe_minimax_quota` 与 `minimaxSigninStatus` 都已经内建
+ * 「401/403 → 调 onAuthExpired → 用新 token 重试一次」的语义（`minimax-signin.ts:109-128`）：
+ * 续期回调只需返回带新 token 的账号。这里按显式 username 让宿主续期（复用
+ * `renewMinimaxAccount` 的单飞 + `vault.rotate`），把新 token 塞回账号副本。
+ *
+ * ⚠️ 只认 401/403 是 core 的判定，插件这层不猜「探测失败 = token 过期」——
+ * 网络抖动不会触发续期，避免浪费 refresh / 触发限流。
+ */
+function renewHookOf(
+  ctx:
+    | {
+        access: string;
+        extra: Record<string, unknown>;
+        username: string;
+        renewCredential?: (username: string) => Promise<{ access: string } | null>;
+      }
+    | undefined,
+): ((account: MinimaxAccount) => Promise<MinimaxAccount | null>) | undefined {
+  const renew = ctx?.renewCredential;
+  if (renew === undefined || !ctx || ctx.username === "") return undefined;
+  return async (account: MinimaxAccount): Promise<MinimaxAccount | null> => {
+    const out = await renew(ctx.username);
+    if (out === null) return null;
+    // bearer 跟随 kind=oauth 的 token 一起换（桌面凭据），否则下次请求仍用旧 token。
+    return { ...account, token: out.access, bearer: account.bearer ? out.access : null };
+  };
+}
+
+/**
  * 面板「额度」：minimax 计费接口 → 窗口。
  *
  * ⚠️ 凭据构造必须走 `probe_minimax_quota`（内部 `minimaxAccountOf`）：
@@ -71,13 +103,13 @@ function minimaxAccountOfSnapshot(snapshot: Record<string, unknown>) {
  * 凭据续期（2026-12-16，用户报「minimax 为什么老是账号登录失效」）：access token
  * 约 12 小时过期，refresh_secret 长期有效。**模型请求路径**已由本插件的 `fetchOf`
  * 接上「401/403 → 请求宿主 `options.renewCredential(username)` 续期 → 重试一次」；
- * 宿主闭包复用 `panel/minimax-renew.ts` 的 `renewMinimaxAccount`（单飞合并 +
- * `vault.rotate` 写回库里该 username 的凭据）。面板额度探测路径的原生续期
- * （`probe_minimax_quota` 的 `onAuthExpired`）行为不变。
+ * 这里给额度路径接同一个通道（通过 probe 的 `onAuthExpired`）。面板额度探测路径的
+ * 原生续期（`probe_minimax_quota` 在 panel/channels-sync.ts 的 onAuthExpired）行为不变。
  */
 async function usageOf(
   getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
   hostFetch: typeof fetch,
+  ctx?: BuiltinHookContext,
 ): Promise<Record<string, unknown>> {
   const snapshot = await getAuth();
   const { account, raw } = minimaxAccountOfSnapshot(snapshot);
@@ -92,7 +124,10 @@ async function usageOf(
       // uuid / device_id 都在 raw 里（probe 内部 minimaxAccountOf 要用它们签名）。
       extras: raw,
     },
-    { fetchFn: hostFetch },
+    {
+      fetchFn: hostFetch,
+      ...(renewHookOf(ctx) ? { onAuthExpired: renewHookOf(ctx)! } : {}),
+    },
   );
   return {
     windows: [
@@ -123,14 +158,23 @@ async function usageOf(
  *
  * ⚠️ 签到接口要**签名 + 设备查询串**（`x-signature`/`yy`/`device_platform`），
  * 与 LLM 端点不同 —— 凭据必须走 `minimaxAccountOf` 构造。
+ *
+ * 凭据续期（2026-12-16）：token 过期时 `minimaxSigninStatus` 回 401 ⇒
+ * 「签到查询失败」。接宿主 `renewCredential`，401/403 时由 core 内建的
+ * `onAuthExpired` 续期并重试一次（网络抖动不触发续期）。
  */
 async function checkinOf(
   getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
   hostFetch: typeof fetch,
+  ctx?: BuiltinHookContext,
 ): Promise<Record<string, unknown>> {
   const snapshot = await getAuth();
   const { account } = minimaxAccountOfSnapshot(snapshot);
-  const opts = { fetchFn: hostFetch };
+  const renew = renewHookOf(ctx);
+  const opts = {
+    fetchFn: hostFetch,
+    ...(renew ? { onAuthExpired: renew } : {}),
+  };
   const panel = await minimaxSigninStatus(account, opts);
   if (panelClaimedToday(panel)) {
     return {
