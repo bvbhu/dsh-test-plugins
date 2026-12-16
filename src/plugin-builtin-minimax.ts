@@ -14,10 +14,14 @@
  * 只属于 `/minimax-cloud/api/v1/*`）。access token 是不透明令牌（`mmoat_…`），约 12 小时过期。
  */
 
+import { createHash, randomUUID } from "node:crypto";
+
 import { makeBuiltinPlugin } from "@as-one/core/src/plugin-protocol/builtin-factory.js";
 import { resetsAtOf } from "@as-one/core/src/plugin-protocol/builtin-factory.js";
 import type { BuiltinChannelSpec, BuiltinHookContext } from "@as-one/core/src/plugin-protocol/builtin-factory.js";import { probe_minimax_quota } from "@as-one/core/src/collector/quota.js";
 import {
+  minimaxDeviceChallenge,
+  minimaxDeviceToken,
   minimaxSigninClaim,
   minimaxSigninStatus,
   type MinimaxAccount,
@@ -211,6 +215,76 @@ const spec: BuiltinChannelSpec = {
   },
   /** minimax 的 LLM 端点路径不是标准 `/v1/messages`，而是 `/mavis/api/v1/llm/v1/messages`。 */
   endpointPath: "/mavis/api/v1/llm/v1/messages",
+  /**
+   * 设备码登录 / 重新授权（2026-12-16，用户报「minimax 没有手动触发的登录功能」）。
+   *
+   * 背景：access token 约 12 小时过期，refresh_token 被上游轮换作废后（实测
+   * `this refresh token can no longer be used`）只能重新授权；原先唯一入口是
+   * 命令行 `scripts/minimax-device-login.mjs`。这里把同一流程（RFC 8628 +
+   * PKCE S256）搬进插件 —— 面板「接入账号」区自动出现登录入口，点开即发起。
+   *
+   * 流程：authorize 申请设备码（一次 POST）→ 面板打开 verification_uri_complete
+   * 让用户授权 → 宿主后台跑 callback 轮询 token（`method:"auto"`，与 workbuddy
+   * 扫码同一模式）→ 成功后由宿主 persistSuccess 写 vault（插件不碰库）。
+   *
+   * ⚠️ 设备指纹：每次授权生成**新** uuid / device_id（官方客户端每账号一套，
+   * 签名请求要用；旧指纹绑定的旧会话本来就已失效，不复用 —— 脚本同款定案）。
+   * ⚠️ 身份：access token 是不透明令牌（`mmoat_…`），uid 按 id_token/access_token
+   * 的 claims 取 phone/email/user_id，全没有就用令牌哈希（保证一定落库）。
+   * ⚠️ 区域：当前用户两个号都是国内版（account.minimax.cn）；国际版如需再扩。
+   */
+  authMethods: [
+    {
+      type: "oauth" as const,
+      label: "设备码登录 / 重新授权",
+      keyless: true,
+      async authorize(hostFetch: typeof fetch): Promise<Record<string, unknown>> {
+        const device = await minimaxDeviceChallenge("cn", { fetchFn: hostFetch });
+        return {
+          url: device.verifyUrl,
+          instructions:
+            `在打开的页面里登录并授权（国内版，用户码 ${device.userCode}）。` +
+            "完成后这里会自动继续，无需手动刷新。",
+          method: "auto" as const,
+          // 浏览器由面板打开（opened:false），不抢用户的窗口管理权。
+          opened: false,
+          callback: async (
+            _code?: string,
+            opts?: { signal?: AbortSignal },
+          ): Promise<Record<string, unknown>> => {
+            const tok = await minimaxDeviceToken(device, "cn", {
+              fetchFn: hostFetch,
+              signal: opts?.signal,
+            });
+            // 身份优先级与脚本一致：phone > email > user_id > 令牌哈希兜底。
+            const fallback = `mm-${createHash("sha256").update(tok.accessToken).digest("hex").slice(0, 8)}`;
+            const uid = tok.phone || tok.email || tok.userId || fallback;
+            return {
+              type: "success" as const,
+              access: tok.accessToken,
+              refresh: tok.refreshToken,
+              // 宿主按秒落库（normalizeExpiresSeconds）。
+              ...(tok.expiresInS !== null && tok.expiresInS > 0
+                ? { expires: Math.floor(Date.now() / 1000) + tok.expiresInS }
+                : {}),
+              uid,
+              // metadata → raw_json（persistSuccess）：形状与脚本/既有行逐字对齐。
+              metadata: {
+                kind: "oauth",
+                region: "cn",
+                uuid: randomUUID(),
+                device_id: String(Math.floor(10000000 + Math.random() * 89999999)),
+                user_id: tok.userId,
+                email: tok.email,
+                phone: tok.phone,
+                source: "device",
+              },
+            };
+          },
+        };
+      },
+    },
+  ],
   /** 面板额度：复用 core 的 minimax 计费探针（签名凭据由 probe 内部构造）。 */
   usageOf,
   /** 面板签到：复用 core 的 minimax 签到面板（已签 → done；未签 → 领一次）。 */

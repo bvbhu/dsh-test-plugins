@@ -7,11 +7,20 @@
  * 用户看不出真正要做的是**重新授权**。这里锁住三种分支的错误文案,
  * 防止以后又把原因吞回去。
  *
- * 零真实网络:全部注入假 fetch。
+ * 2026-12-16 追加:设备码登录(RFC 8628 + PKCE S256)—— 用户报「minimax 没有
+ * 手动触发的登录功能」,流程由 scripts/minimax-device-login.mjs 面板化而来。
+ * 零真实网络:全部注入假 fetch / 假时钟 / 即时 sleep。
  */
 import { describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
 
-import { minimaxSigninStatus, type MinimaxAccount } from "./minimax-signin.js";
+import {
+  minimaxDeviceChallenge,
+  minimaxDeviceToken,
+  minimaxSigninStatus,
+  type MinimaxAccount,
+  type MinimaxDeviceChallenge,
+} from "./minimax-signin.js";
 
 const ACCOUNT: MinimaxAccount = {
   region: "cn",
@@ -77,5 +86,157 @@ describe("minimaxSigninStatus 401 自动续期", () => {
     await expect(minimaxSigninStatus(ACCOUNT, optsWith(fetchFn))).rejects.toThrow(
       /^minimax signin status 鉴权失败\(HTTP 401\):凭据可能已过期$/,
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 设备码登录(2026-12-16,scripts/minimax-device-login.mjs 的面板化)
+// ---------------------------------------------------------------------------
+
+/** 造一个带 phone claim 的假 id_token(JWT 形态:header.payload.sig,只解 payload)。 */
+function fakeJwt(claims: Record<string, unknown>): string {
+  const b64 = (obj: unknown) =>
+    Buffer.from(JSON.stringify(obj)).toString("base64url");
+  return `${b64({ alg: "none" })}.${b64(claims)}.sig`;
+}
+
+describe("minimaxDeviceChallenge(申请设备码)", () => {
+  it("请求形状:client_id + S256 challenge + scope/audience;应答字段全带出", async () => {
+    const fetchFn = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
+      new Response(
+        JSON.stringify({
+          device_code: "dc-1",
+          user_code: "ABCD-1234",
+          verification_uri_complete: "https://account.minimax.cn/oauth-authorize?user_code=ABCD-1234",
+          expires_in: 300,
+          interval: 5,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    const device = await minimaxDeviceChallenge("cn", { fetchFn: fetchFn as unknown as typeof fetch });
+    expect(device.deviceCode).toBe("dc-1");
+    expect(device.userCode).toBe("ABCD-1234");
+    expect(device.verifyUrl).toContain("user_code=ABCD-1234");
+    expect(device.expiresInS).toBe(300);
+    expect(device.intervalS).toBe(5);
+    // PKCE:challenge 必须是 sha256(verifier) 的 base64url(协议要求,上游会校验)。
+    expect(device.verifier.length).toBeGreaterThan(40);
+    const expectChallenge = createHash("sha256").update(device.verifier, "ascii").digest("base64url");
+    const body = JSON.parse(String(fetchFn.mock.calls[0]![1]?.body)) as Record<string, unknown>;
+    expect(body["code_challenge"]).toBe(expectChallenge);
+    expect(body["code_challenge_method"]).toBe("S256");
+    expect(body["client_id"]).toBe("mcode-public");
+    expect(body["scope"]).toBe("agent.default");
+    expect(body["audience"]).toBe("agent-backend");
+    expect(String(fetchFn.mock.calls[0]![0])).toBe("https://account.minimax.cn/oauth2/device/code");
+  });
+
+  it("上游没给 verification_uri_complete:用 user_code 拼 oauth-authorize", async () => {
+    const fetchFn = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
+      new Response(JSON.stringify({ device_code: "dc-2", user_code: "XY-99", expires_in: 300 }), {
+        status: 200,
+      }),
+    );
+    const device = await minimaxDeviceChallenge("global", { fetchFn: fetchFn as unknown as typeof fetch });
+    expect(String(fetchFn.mock.calls[0]![0])).toBe("https://account.minimax.io/oauth2/device/code");
+    expect(device.verifyUrl).toBe("https://account.minimax.io/oauth-authorize?user_code=XY-99");
+  });
+
+  it("被拒(HTTP 400)/ 缺 device_code / 非 JSON:如实报错", async () => {
+    const reject = vi.fn(async () => new Response('{"error":"bad"}', { status: 400 }));
+    await expect(
+      minimaxDeviceChallenge("cn", { fetchFn: reject as unknown as typeof fetch }),
+    ).rejects.toThrow(/申请设备码被拒\(HTTP 400\)/);
+    const noCode = vi.fn(async () => new Response("{}", { status: 200 }));
+    await expect(
+      minimaxDeviceChallenge("cn", { fetchFn: noCode as unknown as typeof fetch }),
+    ).rejects.toThrow(/缺少 device_code\/user_code/);
+    const notJson = vi.fn(async () => new Response("<html>", { status: 200 }));
+    await expect(
+      minimaxDeviceChallenge("cn", { fetchFn: notJson as unknown as typeof fetch }),
+    ).rejects.toThrow(/设备码响应形状不对/);
+  });
+});
+
+describe("minimaxDeviceToken(轮询换 token)", () => {
+  const CHALLENGE: MinimaxDeviceChallenge = {
+    deviceCode: "dc-1",
+    userCode: "AB-12",
+    verifyUrl: "https://account.minimax.cn/oauth-authorize?user_code=AB-12",
+    verifier: "verifier-1",
+    expiresInS: 300,
+    intervalS: 3,
+  };
+
+  /** 假时钟(每次 +1ms) + 即时 sleep —— 单测零真实等待。 */
+  const fastClock = () => ({ now: () => performance.now(), sleep: async () => {} });
+
+  it("pending → slow_down → 成功:换到令牌,身份从 id_token claims 解出", async () => {
+    const calls: string[] = [];
+    const fetchFn = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      calls.push(String(init?.body));
+      if (calls.length === 1) return new Response('{"error":"authorization_pending"}', { status: 400 });
+      if (calls.length === 2) return new Response('{"error":"slow_down"}', { status: 400 });
+      return new Response(
+        JSON.stringify({
+          access_token: "mmoat_new",
+          refresh_token: "mmort_new",
+          expires_in: 43200,
+          id_token: fakeJwt({ phone: "13800001111", user_id: "u-9" }),
+        }),
+        { status: 200 },
+      );
+    }) as unknown as typeof fetch;
+    const tok = await minimaxDeviceToken(CHALLENGE, "cn", {
+      fetchFn,
+      ...fastClock(),
+    });
+    expect(tok.accessToken).toBe("mmoat_new");
+    expect(tok.refreshToken).toBe("mmort_new");
+    expect(tok.expiresInS).toBe(43200);
+    expect(tok.phone).toBe("13800001111");
+    expect(tok.userId).toBe("u-9");
+    // 每次轮询都带 device_code + code_verifier(RFC 8628 要求)。
+    for (const body of calls) {
+      expect(body).toContain("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code");
+      expect(body).toContain("device_code=dc-1");
+      expect(body).toContain("code_verifier=verifier-1");
+    }
+  });
+
+  it("expired_token:如实终结并带上游描述,不再轮询", async () => {
+    const fetchFn = vi.fn(async () =>
+      new Response('{"error":"expired_token","error_description":"code expired"}', { status: 400 }),
+    ) as unknown as typeof fetch;
+    await expect(
+      minimaxDeviceToken(CHALLENGE, "cn", { fetchFn, ...fastClock() }),
+    ).rejects.toThrow(/设备授权失败\(expired_token\): code expired/);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  });
+
+  it("有效期到仍未授权:报「未被授权」让用户重新发起", async () => {
+    const fetchFn = vi.fn(async () =>
+      new Response('{"error":"authorization_pending"}', { status: 400 }),
+    ) as unknown as typeof fetch;
+    // 假时钟:第一次读是 0,之后全部超过 deadline ⇒ 只轮询一轮就被生死线拦下。
+    let tick = 0;
+    await expect(
+      minimaxDeviceToken(CHALLENGE, "cn", {
+        fetchFn,
+        now: () => (tick++ === 0 ? 0 : CHALLENGE.expiresInS * 1000 + 1),
+        sleep: async () => {},
+      }),
+    ).rejects.toThrow(/设备码在有效期内未被授权/);
+  });
+
+  it("signal 取消:立即退出,不再轮询", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const fetchFn = vi.fn(async () => new Response("{}", { status: 200 })) as unknown as typeof fetch;
+    await expect(
+      minimaxDeviceToken(CHALLENGE, "cn", { fetchFn, signal: controller.signal, ...fastClock() }),
+    ).rejects.toThrow(/已取消/);
+    expect(fetchFn).not.toHaveBeenCalled();
   });
 });

@@ -6,7 +6,11 @@
  *
  * 错误分类沿用签到模块的 {@link CheckinError}:面板要将它原样展示给用户,
  * 网络失败 / 超时 / 非 JSON / 401 都要能区分出来。
+ * 2026-12-16 追加**设备码登录**(RFC 8628 + PKCE S256):scripts/minimax-device-login.mjs
+ * 的面板化,纯逻辑零 DB(落库由插件登录宿主链路负责)。
  */
+
+import { createHash, randomBytes } from "node:crypto";
 
 import { CheckinError } from "./checkin.js";
 import {
@@ -344,6 +348,263 @@ export async function minimaxRefreshToken(
           ? Number(expiresIn)
           : null,
   };
+}
+
+// ---------------------------------------------------------------------------
+// 设备码登录(RFC 8628 + PKCE S256; 2026-12-16 由 scripts/minimax-device-login.mjs
+// 面板化 —— 用户报「minimax 没有手动触发的登录功能」,refresh_token 被上游作废后
+// 只能命令行重登,这里把同一流程交给插件的 auth.methods,面板即可发起)。
+// ---------------------------------------------------------------------------
+
+/** OAuth scope/audience 与桌面客户端一致(实测定案,见脚本报头注释)。 */
+const DEVICE_OAUTH_SCOPE = "agent.default";
+const DEVICE_OAUTH_AUDIENCE = "agent-backend";
+const DEVICE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code";
+
+/** 一次设备码挑战(申请到的 device_code + 用户要打开的授权页 + PKCE verifier)。 */
+export interface MinimaxDeviceChallenge {
+  deviceCode: string;
+  userCode: string;
+  /** 用户在浏览器打开的授权页(verification_uri_complete;上游没给就按 user_code 拼)。 */
+  verifyUrl: string;
+  /** PKCE code_verifier —— 换 token 时必须原样带回。 */
+  verifier: string;
+  /** 设备码有效期(秒)。 */
+  expiresInS: number;
+  /** 轮询间隔(秒)。 */
+  intervalS: number;
+}
+
+/** base64url(无 padding) —— PKCE 与挑战串都要求这个编码。 */
+function b64url(buf: Buffer): string {
+  return buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+/** PKCE:verifier 32 字节随机,challenge = base64url(sha256(verifier))。 */
+function pkcePair(): { verifier: string; challenge: string } {
+  const verifier = b64url(randomBytes(32));
+  const challenge = b64url(createHash("sha256").update(verifier, "ascii").digest());
+  return { verifier, challenge };
+}
+
+/**
+ * 申请一次设备码挑战:POST `{origin}/oauth2/device/code`。
+ *
+ * 不透明令牌(mmoat_…)解不出身份,授权页是用户唯一要做的事 —— 面板拿到 verifyUrl
+ * 自动打开(宿主登录链路的 opened:false 语义),后续轮询交给 minimaxDeviceToken。
+ */
+export async function minimaxDeviceChallenge(
+  region: "cn" | "global",
+  deps: { fetchFn?: typeof fetch; timeoutMs?: number } = {},
+): Promise<MinimaxDeviceChallenge> {
+  const origin = MINIMAX_ACCOUNT_ORIGINS[region];
+  const { verifier, challenge } = pkcePair();
+  const fetchFn = deps.fetchFn ?? globalThis.fetch;
+  const timeoutMs = deps.timeoutMs ?? 30_000;
+  let resp: Response;
+  try {
+    resp = await fetchFn(`${origin}/oauth2/device/code`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        client_id: MINIMAX_OAUTH_CLIENT_ID,
+        code_challenge: challenge,
+        code_challenge_method: "S256",
+        scope: DEVICE_OAUTH_SCOPE,
+        audience: DEVICE_OAUTH_AUDIENCE,
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    if (err instanceof Error && err.name === "TimeoutError") {
+      throw new CheckinError(`minimax 申请设备码超时(${timeoutMs}ms)`);
+    }
+    throw new CheckinError(
+      `minimax 申请设备码失败: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  const text = await resp.text();
+  if (resp.status >= 400) {
+    throw new CheckinError(`minimax 申请设备码被拒(HTTP ${resp.status}): ${text.slice(0, 300)}`);
+  }
+  let json: Record<string, unknown>;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new Error("not object");
+    }
+    json = parsed as Record<string, unknown>;
+  } catch {
+    throw new CheckinError(`minimax 设备码响应形状不对: ${text.slice(0, 300)}`);
+  }
+  const deviceCode = typeof json["device_code"] === "string" ? json["device_code"] : "";
+  const userCode = typeof json["user_code"] === "string" ? json["user_code"] : "";
+  if (deviceCode === "" || userCode === "") {
+    throw new CheckinError(`minimax 设备码响应缺少 device_code/user_code: ${text.slice(0, 300)}`);
+  }
+  const verifyUrl =
+    typeof json["verification_uri_complete"] === "string" && json["verification_uri_complete"] !== ""
+      ? json["verification_uri_complete"]
+      : `${origin}/oauth-authorize?user_code=${encodeURIComponent(userCode)}`;
+  const expiresInRaw = json["expires_in"];
+  const intervalRaw = json["interval"];
+  return {
+    deviceCode,
+    userCode,
+    verifyUrl,
+    verifier,
+    expiresInS:
+      typeof expiresInRaw === "number" && Number.isFinite(expiresInRaw) && expiresInRaw > 0
+        ? expiresInRaw
+        : 300,
+    intervalS:
+      typeof intervalRaw === "number" && Number.isFinite(intervalRaw) && intervalRaw > 0
+        ? intervalRaw
+        : 3,
+  };
+}
+
+/** 设备码换到的令牌 + 从 id_token/access_token 解出的身份(展示名与判重用)。 */
+export interface MinimaxDeviceToken {
+  accessToken: string;
+  refreshToken: string;
+  expiresInS: number | null;
+  userId: string;
+  email: string;
+  phone: string;
+}
+
+/** 解 JWT payload(不解签)—— 只取 user_id/邮箱/手机号当展示名,不当权限。 */
+function jwtClaimsOf(token: string): Record<string, unknown> {
+  const parts = String(token ?? "").split(".");
+  if (parts.length < 2) return {};
+  try {
+    // ⚠️ 不补 padding:Node 的 base64url 解码器本就接受无 padding 输入;而
+    // `"".repeat(-len % 4)` 在 len%4∈{2,3} 时是**负数**会抛 RangeError(从
+    // scripts/minimax-device-login.mjs 抄来的隐藏 bug,被外层 catch 吞成
+    // 「claims 全空」⇒ 身份静默丢失)。这里直接按原文解。
+    const parsed: unknown = JSON.parse(Buffer.from(parts[1] ?? "", "base64url").toString("utf8"));
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function claimStringOf(source: Record<string, unknown>, keys: string[]): string {
+  for (const key of keys) {
+    const value = source[key];
+    if (typeof value === "string" && value.trim() !== "") return value.trim();
+  }
+  return "";
+}
+
+/**
+ * 轮询设备码换 token(与官方客户端/脚本同一语义):
+ * - `authorization_pending` → 继续等;
+ * - `slow_down` → 间隔 +5s(上限 30s);
+ * - `expired_token` / `access_denied` 等 → 终结并如实带原因;
+ * - 设备码有效期到 → 报「未被授权,请重新发起」。
+ *
+ * `sleep`/`now` 可注入(单测零真实等待);signal 被取消时立即退出。
+ */
+export async function minimaxDeviceToken(
+  challenge: MinimaxDeviceChallenge,
+  region: "cn" | "global",
+  opts: {
+    fetchFn?: typeof fetch;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    now?: () => number;
+    sleep?: (ms: number) => Promise<void>;
+  } = {},
+): Promise<MinimaxDeviceToken> {
+  const origin = MINIMAX_ACCOUNT_ORIGINS[region];
+  const fetchFn = opts.fetchFn ?? globalThis.fetch;
+  const now = opts.now ?? Date.now;
+  const sleep =
+    opts.sleep ??
+    ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  let intervalS = Math.max(1, challenge.intervalS || 3);
+  const deadline = now() + challenge.expiresInS * 1000;
+  let lastError = "";
+  while (now() < deadline) {
+    if (opts.signal?.aborted) throw new CheckinError("minimax 设备码授权已取消");
+    await sleep(intervalS * 1000);
+    if (opts.signal?.aborted) throw new CheckinError("minimax 设备码授权已取消");
+    let resp: Response;
+    try {
+      resp = await fetchFn(`${origin}/oauth2/token`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          client_id: MINIMAX_OAUTH_CLIENT_ID,
+          grant_type: DEVICE_GRANT_TYPE,
+          device_code: challenge.deviceCode,
+          code_verifier: challenge.verifier,
+        }).toString(),
+        signal: AbortSignal.timeout(opts.timeoutMs ?? 30_000),
+      });
+    } catch (err) {
+      if (err instanceof Error && err.name === "TimeoutError") {
+        lastError = `轮询超时`;
+        continue;
+      }
+      // 传输抖动不是「用户拒绝授权」:记下原因继续等,交给设备码生死线兜底。
+      lastError = err instanceof Error ? err.message : String(err);
+      continue;
+    }
+    const text = await resp.text();
+    let json: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(text);
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        throw new Error("not object");
+      }
+      json = parsed as Record<string, unknown>;
+    } catch {
+      lastError = `非 JSON 响应(HTTP ${resp.status}): ${text.slice(0, 200)}`;
+      continue;
+    }
+    const accessToken = typeof json["access_token"] === "string" ? json["access_token"] : "";
+    if (accessToken !== "") {
+      // 身份优先级与脚本一致:id_token 的 claims > access_token 的 claims > 应答顶层。
+      const idClaims = jwtClaimsOf(typeof json["id_token"] === "string" ? json["id_token"] : "");
+      const accessClaims = jwtClaimsOf(accessToken);
+      const pick = (keys: string[]): string =>
+        claimStringOf(idClaims, keys) || claimStringOf(accessClaims, keys) || claimStringOf(json, keys);
+      const expiresIn = json["expires_in"];
+      return {
+        accessToken,
+        refreshToken: typeof json["refresh_token"] === "string" ? json["refresh_token"] : "",
+        expiresInS:
+          typeof expiresIn === "number" && Number.isFinite(expiresIn) && expiresIn > 0
+            ? expiresIn
+            : null,
+        userId: pick(["user_id", "sub", "userId", "uid", "id"]),
+        email: pick(["email"]),
+        phone: pick(["phone", "phone_number", "mobile", "phoneNumber"]),
+      };
+    }
+    const err = typeof json["error"] === "string" ? json["error"] : "";
+    if (err === "authorization_pending" || err === "") {
+      lastError = "";
+      continue;
+    }
+    if (err === "slow_down") {
+      intervalS = Math.min(intervalS + 5, 30);
+      lastError = "";
+      continue;
+    }
+    const desc = typeof json["error_description"] === "string" ? json["error_description"] : "";
+    throw new CheckinError(
+      `minimax 设备授权失败(${err || "unknown"}): ${desc.slice(0, 200)}`,
+    );
+  }
+  throw new CheckinError(
+    `minimax 设备码在有效期内未被授权${lastError ? `(${lastError})` : ""} —— 请重新发起`,
+  );
 }
 
 /**

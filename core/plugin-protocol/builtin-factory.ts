@@ -63,6 +63,24 @@ export interface BuiltinChannelSpec {
    * 不给则用 `pathOfFamily(family)` 的标准后缀。
    */
   endpointPath?: string;
+  /**
+   * 登录方式（2026-12-16，用户报「minimax 没有手动触发的登录功能」）：声明后工厂
+   * 把它编进 `auth.methods`，面板「接入账号」区（`pluginMethods` 驱动的通用渲染）
+   * **自动出现登录入口**，无需改 panel-ui。
+   *
+   * `authorize(hostFetch)` 只拿宿主 fetch（设备码申请等出站请求走它，用户代理生效）；
+   * 落库由宿主登录链路负责（`plugin-login-host.ts` 的 persistSuccess 写 vault），
+   * 插件不碰库。返回重定向形状（`{url, method:"auto", opened:false, callback}`）
+   * 时 callback 由宿主在后台轮询 —— 与 workbuddy 扫码登录同一模式。
+   */
+  authMethods?: Array<{
+    type: "oauth" | "api";
+    label: string;
+    keyless?: boolean;
+    authorize(
+      hostFetch: typeof fetch,
+    ): Promise<Record<string, unknown>> | Record<string, unknown>;
+  }>;
   /** 面板额度探针（复用现有 core/collector 实现）。第二参 = 宿主 fetch（测试注入位）。 */
   usageOf?(
     getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
@@ -277,6 +295,25 @@ export function makeBuiltinPlugin(spec: BuiltinChannelSpec): {
         },
 
         auth: {
+          /**
+           * 登录方式（2026-12-16）：spec 声明的 `authMethods` 原样编进 `auth.methods`
+           * —— 面板「接入账号」区按 `pluginMethods` 通用渲染，声明即出现。
+           * authorize 包装成 `(inputs, opts) => m.authorize(hostFetch)`：宿主登录链
+           * （plugin-login-host）调它拿重定向/成功形状，hostFetch 在这里注入。
+           */
+          ...(spec.authMethods && spec.authMethods.length > 0
+            ? {
+                methods: spec.authMethods.map((m) => ({
+                  type: m.type,
+                  label: m.label,
+                  ...(m.keyless ? { keyless: true } : {}),
+                  authorize: (
+                    _inputs: Record<string, unknown>,
+                    _opts?: { signal?: AbortSignal },
+                  ) => m.authorize(hostFetch),
+                })),
+              }
+            : {}),
           /** 网关取凭据快照 → 造 fetch（改写 URL + 头，body/响应由桥处理）。 */
           async loader(
             getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
