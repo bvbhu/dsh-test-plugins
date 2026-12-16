@@ -745,8 +745,13 @@ export interface CheckinChannelStatus {
   /**
    * `checkedIn` / `pending` 是否为**精确的逐账号计数**。
    *
-   * trae/workbuddy 的签到状态是「代表账号」一次性查出来的,不知道其余账号,
-   * 所以 false —— 界面不得把 1 说成「已签 1/N」;逐账号查活动的渠道才给 true。
+   * 逐账号查活动的渠道(trae / minimax / codearts / 插件渠道)给 true —— 界面
+   * 才能显示 `2/2 已签`;只查「代表账号」一次、不知道其余账号的渠道
+   * (workbuddy 兜底通道)给 false,界面不得把 1 说成「已签 1/N」。
+   *
+   * ⚠️ 2026-12-16:trae 由 false 改回 true —— 原因是当天上线的
+   * `trae.checkin.derived_device_id`(每账号派生独立设备号)开了「同机多账号
+   * 各签各的」的可能,旧决策「分母永远签不上所以不给比例」的前提消失。
    */
   countExact: boolean;
   /** 今日已签到账号数;null = 无法判定。 */
@@ -760,7 +765,10 @@ export interface CheckinChannelStatus {
    * 各账号今日积分**完全相同**时才给这个统一值(供前端显示「值×账号数」,
    * 如 MiniMax 两个号各 400 → `400×2`);任一账号缺值或数值不一致时为
    * null/undefined,前端退回显示 `dailyCredit` 合计,绝不把不一致的值谎报成
-   * 统一的单账号值。trae/workbuddy 只查代表账号(countExact=false),本字段为 null。
+   * 统一的单账号值。只查代表账号的渠道(workbuddy 兜底通道)本字段为 null。
+   *
+   * ⚠️ 2026-12-16:trae 也逐账号查了,所以 trae 也会给这个字段(各已签账号
+   * 今日额度相同才给,否则 null)。
    */
   perAccountCredit?: number | null;
   /** 连续签到天数。 */

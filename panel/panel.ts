@@ -19,6 +19,11 @@ import { minimaxSigninStatus } from "@as-one/core/src/connectors/minimax-signin.
 import { minimaxAccountFor } from "./minimax-renew.js";
 import { panelClaimedToday, panelTodayPoints } from "@as-one/core/src/connectors/minimax-wire.js";
 import { generalPoolSummary } from "./sensenova-pool.js";
+// ⚠️ trae 逐账号签到聚合（2026-12-16）：抽成纯函数让测试直接测**生产实现**。
+import {
+  aggregateTraeCheckin,
+  type TraeCheckinReading,
+} from "./trae-checkin-aggregate.js";
 
 import type { PanelContext } from "./context.js";
 import { realModelMapOf } from "./modelview.js";
@@ -666,18 +671,15 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
         const accounts = await chd.methods.getChannelAccounts("trae").catch(() => []);
         // 0 账号 → 不占一行(用户定案:accounts === 0 直接隐藏)。
         if (accounts.length === 0) return null;
-          let checkedIn = 0;
-          let pending = 0;
-          let dailyCredit = 0;
           let error: string | null = null;
           /**
-           * 被「本设备今日已签」挡住的账号数(2026-11-11)。
+           * 逐账号读数 → 聚合交给纯函数(`trae-checkin-aggregate.ts`)。
            *
-           * 只用于把 `reason` 写清 —— **不参与 checkedIn/pending 的计数**。
-           * 那些账号在计数上就是「未签」(它们确实没签到),但原因是设备限制,
-           * 不是账号有问题。
+           * 为什么抽出去:聚合口径直接决定顶部 chip 是「已签」还是
+           * 「2/2 已签 · 今日 100×2」,过去测试重温一遍同款逻辑(副本)而
+           * 生产代码改错了它也查不出。现在测试调真实现。
            */
-          let deviceBlocked = 0;
+          const readings: TraeCheckinReading[] = [];
           for (const acc of accounts) {
             // 逐账号查:checkinClaim 的 `_index` 参数走同一套账号索引。
             const st = await chd.methods.checkinStatus("trae", acc.index).catch((e: unknown) => {
@@ -705,42 +707,44 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
             // - `checked_in`    = **这个账号**今天领到了;
             // - `did_checked_in` = **这台设备**今天签过(可能是别的账号签的)。
             //
-            // 设备已签的账号应算「未签」,并在文案里说清原因(见下方 reason)。
+            // 设备已签的账号算「未签」(读数里就是 checkedIn:false)。
             const claimed =
               st.checked_in === true ? true : st.checked_in === false ? false : null;
-            if (claimed === true) {
-              checkedIn += 1;
-              // 只有真签上的账号才把它的当日额度计进来(见上方 points 的说明)。
-              if (points > 0) dailyCredit += points;
-            } else if (claimed === false) {
-              pending += 1;
-            }
-            // 记下「本设备已签」的账号数:用于把 reason 写清(不改变计数口径)。
-            if (st.checked_in !== true && st.did_checked_in === true) deviceBlocked += 1;
+            readings.push({
+              checkedIn: claimed,
+              points: claimed === true && points > 0 ? points : null,
+            });
           }
+          const agg = aggregateTraeCheckin(readings);
           return {
             provider: "trae",
             label: checkinLabelOf("trae"),
             supported: true,
             accounts: accounts.length,
-            // ⚠️ **不显示账号数**(2026-11-11 用户定案)。
+            // ⚠️ 2026-12-16 改回 **countExact:true**(用户需求「trae 支持多账号后
+            // 更新显示签到账号数」)。
             //
-            // trae 按**设备**放行每日签到:同一台机器上的多个账号,一天只有第一个
-            // 能签上,其余全是 9095「本设备今日已签」。这是上游硬限制,绕不过去。
+            // 旧决策(2026-11-11 用户定案)写死 countExact:false / perAccountCredit:null,
+            // 理由是「trae 按**设备**放行每日签到,同机多账号一天只能签上一个,
+            // 显示 1/2 只会让人以为再点点就好了」。
             //
-            // 所以「已签 1/2」这种比例**没有意义** —— 那个「未签的 1」永远签不上,
-            // 显示成 2 分之 1 只会让人以为「再点点就好了」。改成只报**结果**:
-            // 签上了就是「已签 +100」,没签上就是「未签」,不说分母。
-            countExact: false,
-            checkedIn,
-            pending,
-            dailyCredit: dailyCredit > 0 ? dailyCredit : null,
-            // 不显示「×N」:同上,账号数不是这行的有效信息。
-            perAccountCredit: null,
+            // 这个理由的前提已不成立:同日上线的 `trae.checkin.derived_device_id`
+            // 开关(默认关)开启后,签到接口按「本机号+账号」派生互异设备号 ——
+            // 同机多个账号**可以各自签上**。于是「1/2」变成一个可修的提示而不是
+            // 永远补不上的洞;与 workbuddy / minimax 同口径(精确计数 + 单账号
+            // 积分相同才给 ×N)。开关关闭时多账号多半只签上 1 个,比例照实显示
+            // 「1/2 已签」—— 这也是默认关闭下的诚实读数,而不是谎报「已签」。
+            countExact: true,
+            checkedIn: agg.checkedIn,
+            pending: agg.pending,
+            dailyCredit: agg.dailyCredit,
+            // 各已签账号今日额度完全相同才给单号值(前端显示 `今日 100×2`),
+            // 与 minimax / codearts / 插件渠道同一口径。
+            perAccountCredit: agg.perAccountCredit,
             streak: null,
-            // 设备限制：**不在界面上解释**（2026-11-18 用户定案：签到行只显示
-            // 「是否签到 + 积分」，解释性文案一律不写）。签没签上已经由
-            // checkedIn 表达，deviceBlocked 只影响计数，不再作为 reason 展示。
+            // 设备限制:不在界面上解释(2026-11-18 用户定案:签到行只显示
+            // 「是否签到 + 积分」,解释性文案一律不写)。签没签上已经由
+            // checkedIn 表达,不再作为 reason 展示。
             reason: null,
             error,
           };
