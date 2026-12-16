@@ -1071,4 +1071,19 @@ describe("设置页长标签卡片布局类", () => {
     expect(overviewPageTs).toContain("async function copyText(");
     expect(css).toContain(".ov-logTbl .ov-copyBtn {");
   });
+
+  it("签到设备号卡（2026-12-16，trae-checkin-device 的 checkin 段）：不是死开关", () => {
+    // 背景：trae.checkin.derived_device_id 由 trae-checkin-device 登记进
+    // SETTING_FIELDS（section 单列 "checkin"），但 sectionCard 白名单原本只有
+    // gateway/external_refresh/retry/ui ⇒ 能改库却页面上看不见的死开关。
+    // 修法：SECTION_TITLES + sectionCard 白名单 + 「其他」tab 各加一处。
+    expect(panelTs).toContain("checkin:");
+    expect(panelTs).toContain('title: "签到"');
+    expect(panelTs).toContain('sectionCard("checkin")');
+    // 键已登记（登记处在 constants.ts，由 trae-checkin-device 维护）。
+    expect(constantsTs).toContain('key: "trae.checkin.derived_device_id"');
+    expect(constantsTs).toContain('section: "checkin"');
+    // 不暴露派生算法细节（用户不需要知道怎么派生的）。
+    expect(constantsTs).not.toContain("SHA-256");
+  });
 });

@@ -133,6 +133,37 @@ describe("saveSettings 校验(两种提交形状)", () => {
   });
 });
 
+describe("签到设备号开关(trae.checkin.derived_device_id,2026-12-16)", () => {
+  it("bool 往返:保存 true 落库 \"1\",再读回显 true;保存 false 落库 \"0\"", async () => {
+    const setting = makeRepo();
+    const dom = createOverviewDomain(ctxWith(setting, makeRepo()), deps);
+
+    // 开(扁平形状,client 半 savePanelSettings 的实际形态)。
+    const on = await dom.methods.saveSettings({ "trae.checkin.derived_device_id": true });
+    expect(on.ok).toBe(true);
+    expect(setting.rows.get("trae.checkin.derived_device_id")).toBe("1");
+
+    // 回显:true(getSettings 把 "1" 规范化成 true,与面板勾选框同口径)。
+    const read1 = await dom.methods.getSettings();
+    expect(read1.values["trae.checkin.derived_device_id"]).toBe("1");
+    expect(read1.sections["checkin"]?.["trae.checkin.derived_device_id"]).toBe("1");
+
+    // 关。
+    const off = await dom.methods.saveSettings({ checkin: { "trae.checkin.derived_device_id": false } });
+    expect(off.ok).toBe(true);
+    expect(setting.rows.get("trae.checkin.derived_device_id")).toBe("0");
+  });
+
+  it("缺省播种 \"0\"(默认关),sections 有 checkin 段", async () => {
+    const dom = createOverviewDomain(ctxWith(makeRepo(), makeRepo()), deps);
+    const read = await dom.methods.getSettings();
+    // 默认关:不开这个开关,行为与改造前逐字一致。
+    expect(read.values["trae.checkin.derived_device_id"]).toBe("0");
+    // 段存在 —— 设置页 sectionCard("checkin") 靠它拿到 specs/draft。
+    expect(read.sections["checkin"]).toBeDefined();
+  });
+});
+
 describe("bot_setting 读写", () => {
   it("getBotSettings 独立播种 bot_setting,不碰 setting 表", async () => {
     const setting = makeRepo();

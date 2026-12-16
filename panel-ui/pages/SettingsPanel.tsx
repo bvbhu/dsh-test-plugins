@@ -87,6 +87,12 @@ const SECTION_TITLES: Record<string, { title: string }> = {
   retry: {
     title: "重试策略",
   },
+  // 签到(2026-12-16,trae-checkin-device 落地的 trae.checkin.* 段):
+  // 目前只有「签到多账号独立设备号」一个开关 —— 改的是签到出站行为,
+  // 语义不归「界面」,也不归「重试」,所以单列。
+  checkin: {
+    title: "签到",
+  },
   // (首字优先 fast-due-first 的「fast」设置卡已随策略于 2026-12-12 整体移除。)
   ui: {
     title: "界面",
@@ -2286,9 +2292,9 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
    */
   const ROUTE_KEYS = ["route.compact", "route.vision", "route.session_title"] as const;
 
-  /** 单张设置卡(外部数据刷新 / 重试策略 / 界面)。 */
+  /** 单张设置卡(外部数据刷新 / 重试策略 / 签到 / 界面)。 */
   function sectionCard(
-    section: "gateway" | "external_refresh" | "retry" | "ui",
+    section: "gateway" | "external_refresh" | "retry" | "checkin" | "ui",
   ): React.JSX.Element | null {
     const specs = specsOf(section);
     if (specs.length === 0) return null;
@@ -2510,6 +2516,8 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
               <>
                 {sectionCard("gateway")}
                 {sectionCard("external_refresh")}
+                {/* 签到卡(2026-12-16):目前只有 trae 的签到设备号开关。 */}
+                {sectionCard("checkin")}
                 {sectionCard("ui")}
                 {/* 请求日志(独立端点,立即生效) */}
                 {reqLog ? (
