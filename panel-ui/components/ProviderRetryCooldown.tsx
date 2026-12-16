@@ -23,11 +23,27 @@
  * - 429 的等待间隔 = 规则 `action.cooldown` 秒数(没配走通用退避);全局
  *   `retry.rate_limit_*` 四项设置已删。
  *
+ * ## ⚠️ 2026-12-16 用户定案:三个下拉的语义
+ * - **冷却下拉 7 项**(替换原来的「不限/不冷却/短/长/自定义秒数」):
+ *   默认(全局 N 分钟，N 取 `retry.logical_cooldown`，读不到按 15)/
+ *   指定时长（秒）→ `action.cooldown: <秒数>` /
+ *   指定时长（分钟）→ `×60` 转秒存 /
+ *   指定时间（UTC）→ `"utc HH:MM"`（冷到下一个该 UTC 时刻）/
+ *   指定时间（北京）→ `"HH:MM"`（裸写即北京）/
+ *   不冷却（不熔断）→ `"none"` /
+ *   从消息中读取 → `cooldownFromMessage: true`（独立字段，引擎里优先级最高）。
+ *   旧档 `short`/`long` 仅在库里真是它时才出现在下拉里（手写规则不丢）。
+ * - **重试下拉只剩两项**(重试/不重试):库里没写 `retry` 的显示为「重试」选中,
+ *   不动它保存时**不写键**（不改规则语义）。
+ * - **续期下拉移除**(用户:「续期直接移除，固定让插件处理」):草稿字段
+ *   `refreshCredential` 保留为不可见透传 —— 手写的 `false` 被编辑抹掉会
+ *   让风控码误触发续期(内置规则 trae-risk-control-4015 就锁了它)。
+ *
  * ## 为什么规则要支持「消息匹配」(实测 requests-20261215.jsonl,984 种失败形态)
  * 同一 kind/status 下语义完全不同,只看错误码无法分流:
  * - sensenova 429 / `resource pool tpm exhausted`(33×)→ 短退避重试;
  * - workbuddy 429 / `code=6004 … 将在 2026-12-15 02:40:55 UTC+8 重置`(5×)
- *   → 勾「按消息时刻冷却」+ 不重试;
+ *   → 冷却选「从消息中读取」+ 不重试;
  * - workrally 402 / `积分不足`(7×)、codearts 400 / `TM.00001050 积分已耗尽`(3×)
  *   → 长冷却(额度耗尽,等它恢复前反复撞墙没有意义);
  * - trae 400 / `expr_path=usage`(2×)→ 不重试不冷却(我们自己的报文 bug)。
@@ -107,15 +123,32 @@ interface RuleDraft {
   code: string;
   /** 消息正则;空 = 不限(匹配 detail + 上游原文,换行拼接)。 */
   message: string;
-  /** 是否重试的三态:空 = 不裁决(回落可重试错误码白名单)。 */
+  /** 是否重试的三态:空 = 规则不写 retry(读回显示为「重试」;不动它保存就不写键)。 */
   retry: "" | "yes" | "no";
-  /** 冷却档位;custom = 显式秒数。 */
-  cooldown: "" | "none" | "short" | "long" | "custom";
-  /** cooldown === "custom" 时的秒数文本。 */
+  /**
+   * 冷却处置(2026-12-16 用户定案五项 + 「不冷却」):
+   * - `""` = 默认(不写键,交下一层:全局 retry.logical_cooldown);
+   * - `"seconds"` / `"minutes"` = 指定时长(分钟 ×60 转秒存);
+   * - `"time-utc"` / `"time-beijing"` = 冷到**下一个**该时刻;
+   * - `"none"` = 不冷却(只记账不熔断);
+   * - `"short"` / `"long"` = 旧档,仅读回时保留(库里手写的),UI 不主动提供。
+   */
+  cooldown: "" | "none" | "seconds" | "minutes" | "time-utc" | "time-beijing" | "short" | "long";
+  /** cooldown === "seconds" 时的秒数文本。 */
   cooldownSeconds: string;
-  /** 从消息解析重置时刻(workbuddy 6004 那种「将在 X 重置」)。 */
+  /** cooldown === "minutes" 时的分钟文本。 */
+  cooldownMinutes: string;
+  /** time-utc / time-beijing 时的时刻文本(HH:MM,24 小时制)。 */
+  cooldownTime: string;
+  /** 从消息解析重置时刻(workbuddy 6004 那种「将在 X 重置」)。冷却下拉「从消息中读取」的落库形态。 */
   cooldownFromMessage: boolean;
-  /** 后台续期凭据;三态:空 = 不裁决。 */
+  /**
+   * 后台续期凭据。⚠️ 2026-12-16 用户定案「续期直接移除,固定让插件处理」:
+   * UI 不再暴露(续期由各渠道插件 + 内置规则 trae-risk-control-4015 决定),
+   * 但**草稿字段保留为不可见透传** —— 手写规则里的 refreshCredential:false
+   * 若被编辑抹掉,风控码就会误触发续期;引擎判据(gateway-upstream.ts 的
+   * `!== false`)与内置规则都继续读这个字段。
+   */
   refreshCredential: "" | "yes" | "no";
 }
 
@@ -128,15 +161,57 @@ function blankRule(): RuleDraft {
     retry: "",
     cooldown: "",
     cooldownSeconds: "",
+    cooldownMinutes: "",
+    cooldownTime: "",
     cooldownFromMessage: false,
     refreshCredential: "",
   };
 }
 
+/* ── 时间点形态的冷却(与引擎 core/scheduler/cooldown-target.ts 的
+ * parseCooldownOverride 同口径;panel-ui 不 import core —— client bundle
+ * 不因此膨胀。改引擎那份时这里要同步)。── */
+
+/** HH:MM(允许单位数小时 "8:00")→ 当日分钟数 0..1439;不合法 → null。 */
+export function parseHHMM(text: string): number | null {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(text.trim());
+  if (m === null) return null;
+  const hour = Number(m[1]);
+  const minute = Number(m[2]);
+  if (!Number.isInteger(hour) || !Number.isInteger(minute)) return null;
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
+  return hour * 60 + minute;
+}
+
+/** 补零归一(8:0 → 08:00;与引擎 padHHMM 输出同形,同一时刻不同书写落库同形)。 */
+function padHHMM(minuteOfDay: number): string {
+  const hh = String(Math.floor(minuteOfDay / 60)).padStart(2, "0");
+  const mm = String(minuteOfDay % 60).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+/**
+ * 存储值 → 时间点草稿。认 `"HH:MM"`(裸写 = 北京)/ `"utc HH:MM"` /
+ * `"beijing HH:MM"`(与引擎 parseCooldownOverride 一致);其余(含裸数字串、
+ * 非法时刻)→ null —— 引擎对不认识的字符串整条丢弃,这里读回时不冒充。
+ */
+export function parseTimepointCooldown(
+  value: string,
+): { tz: "beijing" | "utc"; at: string } | null {
+  const text = value.trim();
+  if (text === "") return null;
+  const prefixed = /^(beijing|utc)\s+(.+)$/i.exec(text);
+  const tz: "beijing" | "utc" =
+    prefixed !== null && prefixed[1]!.toLowerCase() === "utc" ? "utc" : "beijing";
+  const at = (prefixed === null ? text : prefixed[2]!.trim());
+  if (parseHHMM(at) === null) return null;
+  return { tz, at };
+}
+
 /* ── 草稿 ↔ JSON ── */
 
-/** 存储里的规则 → 草稿(读入)。 */
-function ruleFromJson(rule: unknown): RuleDraft {
+/** 存储里的规则 → 草稿(读入)。导出供单测(序列化往返锁死)。 */
+export function ruleFromJson(rule: unknown): RuleDraft {
   const d = blankRule();
   if (rule === null || typeof rule !== "object" || Array.isArray(rule)) return d;
   const match = (rule as Record<string, unknown>)["match"];
@@ -154,10 +229,26 @@ function ruleFromJson(rule: unknown): RuleDraft {
     else if (a["retry"] === false) d.retry = "no";
     const cd = a["cooldown"];
     if (typeof cd === "number") {
-      d.cooldown = "custom";
-      d.cooldownSeconds = String(cd);
+      // 秒 → 显示形态:整除 60 且 >0 用「分钟」(900 → 15 分钟);其余用「秒」
+      // (90 → 90 秒;0 特判为秒 —— 0 分钟无意义)。存储值不歧义,只选展示形态。
+      if (cd > 0 && Number.isInteger(cd) && cd % 60 === 0) {
+        d.cooldown = "minutes";
+        d.cooldownMinutes = String(cd / 60);
+      } else {
+        d.cooldown = "seconds";
+        d.cooldownSeconds = String(cd);
+      }
     } else if (cd === "none" || cd === "short" || cd === "long") {
       d.cooldown = cd;
+    } else if (typeof cd === "string") {
+      // 时间点形态("00:00" 北京 / "utc 00:00"):读回还原成草稿,别显示成乱值。
+      const tp = parseTimepointCooldown(cd);
+      if (tp !== null) {
+        d.cooldown = tp.tz === "utc" ? "time-utc" : "time-beijing";
+        d.cooldownTime = tp.at;
+      }
+      // 认不出的字符串(引擎会整条丢弃)不还原 —— 规则表按空白行处理,
+      // 保存时收敛成用户明确表达的形态(与「未知字段收敛」同一既有纪律)。
     }
     d.cooldownFromMessage = a["cooldownFromMessage"] === true;
     if (a["refreshCredential"] === true) d.refreshCredential = "yes";
@@ -166,8 +257,8 @@ function ruleFromJson(rule: unknown): RuleDraft {
   return d;
 }
 
-/** 草稿 → 存储规则。只写「用户明确表达了的」字段,空串一律不落键。 */
-function ruleToJson(d: RuleDraft): RetryRuleJson {
+/** 草稿 → 存储规则。只写「用户明确表达了的」字段,空串一律不落键。导出供单测。 */
+export function ruleToJson(d: RuleDraft): RetryRuleJson {
   const match: Record<string, unknown> = {};
   if (d.kind !== "") match.kind = d.kind;
   if (d.status.trim() !== "") match.status = Number(d.status.trim());
@@ -176,7 +267,17 @@ function ruleToJson(d: RuleDraft): RetryRuleJson {
   const action: Record<string, unknown> = {};
   if (d.retry === "yes") action.retry = true;
   else if (d.retry === "no") action.retry = false;
-  if (d.cooldown === "custom") action.cooldown = Number(d.cooldownSeconds.trim());
+  if (d.cooldown === "seconds") action.cooldown = Number(d.cooldownSeconds.trim());
+  else if (d.cooldown === "minutes") {
+    // 用户填分钟 ⇒ ×60 转秒存(引擎 action.cooldown 的数字语义是秒)。
+    action.cooldown = Number(d.cooldownMinutes.trim()) * 60;
+  } else if (d.cooldown === "time-utc" || d.cooldown === "time-beijing") {
+    // 归一成补零写法("8:0" → "08:00");UTC 带前缀,北京裸写 ——
+    // 与引擎 parseCooldownOverride 的存储形态一致。
+    const minuteOfDay = parseHHMM(d.cooldownTime)!;
+    action.cooldown =
+      d.cooldown === "time-utc" ? `utc ${padHHMM(minuteOfDay)}` : padHHMM(minuteOfDay);
+  }
   else if (d.cooldown !== "") action.cooldown = d.cooldown;
   if (d.cooldownFromMessage) action.cooldownFromMessage = true;
   if (d.refreshCredential === "yes") action.refreshCredential = true;
@@ -184,8 +285,8 @@ function ruleToJson(d: RuleDraft): RetryRuleJson {
   return { match, action };
 }
 
-/** 行级校验(保存前的前端闸;后端深校验兜底同一套口径)。返回 null = 通过。 */
-function ruleProblem(r: RuleDraft): string | null {
+/** 行级校验(保存前的前端闸;后端深校验兜底同一套口径)。返回 null = 通过。导出供单测。 */
+export function ruleProblem(r: RuleDraft): string | null {
   if (r.kind === "" && r.status.trim() === "" && r.code.trim() === "" && r.message.trim() === "") {
     return "至少填一个匹配条件(要匹配该供应商的一切错误,手写 match:{} 的 JSON)";
   }
@@ -202,11 +303,27 @@ function ruleProblem(r: RuleDraft): string | null {
       return `消息正则无法编译:${e instanceof Error ? e.message : String(e)}`;
     }
   }
-  if (r.cooldown === "custom") {
+  if (cooldownProblem(r) !== null) return cooldownProblem(r);
+  return null;
+}
+
+/** 冷却字段的单独校验(切「从消息中读取」时用来判断隐藏字段是否可保留)。导出供单测。 */
+export function cooldownProblem(r: RuleDraft): string | null {
+  if (r.cooldown === "seconds") {
     const n = Number(r.cooldownSeconds.trim());
     if (r.cooldownSeconds.trim() === "" || !Number.isInteger(n) || n < 0) {
-      return "自定义冷却必须是非负整数秒";
+      return "指定时长（秒）必须是非负整数";
     }
+  }
+  if (r.cooldown === "minutes") {
+    const n = Number(r.cooldownMinutes.trim());
+    if (r.cooldownMinutes.trim() === "" || !Number.isInteger(n) || n < 1) {
+      return "指定时长（分钟）必须是 ≥1 的整数(要 0 就用秒)";
+    }
+  }
+  if ((r.cooldown === "time-utc" || r.cooldown === "time-beijing") &&
+      parseHHMM(r.cooldownTime) === null) {
+    return "时刻必须是 HH:MM(00:00–23:59,如 00:00 / 08:30)";
   }
   return null;
 }
@@ -236,6 +353,12 @@ export function ProviderRetryCooldown(props: { provider: string }): React.JSX.El
   const [saving, setSaving] = React.useState(false);
   /** 该 provider 的规则草稿。 */
   const [rules, setRules] = React.useState<RuleDraft[]>([]);
+  /**
+   * 全局泛用冷却(`retry.logical_cooldown`,分钟)—— 只用于「默认」选项的
+   * label 显示(用户 2026-12-16:「默认」要显示当前设置值,别让用户猜);
+   * 读不到按引擎缺省 15。设置页已不露出该项(hidden),这里读值不提供编辑。
+   */
+  const [globalCooldownMin, setGlobalCooldownMin] = React.useState("15");
 
   /**
    * 本地基底 =「最后一次已知一致」的完整数据(乐观更新,保存失败由 load() 重置)。
@@ -263,6 +386,7 @@ export function ProviderRetryCooldown(props: { provider: string }): React.JSX.El
     try {
       const read = await rendererApi.getSettings();
       const policies = parsePolicies(read.values["retry.provider_policies"]);
+      setGlobalCooldownMin((read.values["retry.logical_cooldown"] ?? "").trim() || "15");
       const entryIndex = policies.findIndex((e) => e["provider"] === provider);
       baseRef.current = { policies, entryIndex: entryIndex >= 0 ? entryIndex : null };
       const entryRules: unknown =
@@ -458,40 +582,66 @@ export function ProviderRetryCooldown(props: { provider: string }): React.JSX.El
                         onKeyDown={onRuleKeyDown}
                       />
                     </div>
-                    {/* 处置一行:retry / cooldown / 按消息时刻冷却 / 丢参 / 续期 / 封号。 */}
+                    {/* 处置一行:重试 / 冷却(五项 + 不冷却 + 从消息中读取) / 删除。
+                        续期下拉已按 2026-12-16 用户定案移除(固定由插件/内置规则处理);
+                        草稿字段保留为不可见透传,手写的 refreshCredential 不被编辑抹掉。 */}
                     <div className="ruleRowLine">
+                      {(() => {
+                        // 下拉的显示值:重试三态里 ""(库里没写 retry)显示为「重试」
+                        // 选中 —— 不动它保存就不写键,不改规则语义。
+                        const retryShown = r.retry === "" ? "yes" : r.retry;
+                        // 冷却下拉的显示值:从消息中读取(优先级最高)压过档位;
+                        // 旧档(short/long)仅当真在该值上时才出现在下拉里。
+                        const cdShown = r.cooldownFromMessage ? "from-message" : r.cooldown;
+                        return (
+                          <>
                       <select
                         className="input selectInput ruleField"
-                        title="是否重试/换档;不限 = 回落可重试错误码白名单"
-                        value={r.retry}
+                        title="是否重试/换档。旧规则没写 retry 的按可重试错误码白名单判定 —— 此处显示为「重试」;不动它保存时不会改写该字段"
+                        value={retryShown}
                         onChange={(ev) =>
-                          commitPatch(i, { retry: ev.target.value as RuleDraft["retry"] })
+                          commitPatch(i, { retry: ev.target.value as "yes" | "no" })
                         }
                       >
-                        <option value="">重试:不限</option>
                         <option value="yes">重试</option>
                         <option value="no">不重试</option>
                       </select>
                       <select
                         className="input selectInput ruleField"
-                        title="冷却处置:none 只记账不熔断 / short 常规冷却 / long 到下一个日界 / 自定义秒数(429 的重试等待也用它);不限 = 不裁决。日界冷却(如冷到北京 0 点)把 action.cooldown 手写成 00:00 或 utc 00:00"
-                        value={r.cooldown}
-                        onChange={(ev) =>
-                          commitPatch(i, { cooldown: ev.target.value as RuleDraft["cooldown"] })
-                        }
+                        title="默认 = 交全局冷却;指定时长(分钟按 ×60 转秒存);指定时间 = 冷到下一个该时刻(今天已过就是明天);不冷却 = 只记账不熔断;从消息中读取 = 解析错误文案里的重置时刻(引擎里优先级最高)"
+                        value={cdShown}
+                        onChange={(ev) => {
+                          const v = ev.target.value as RuleDraft["cooldown"] | "from-message";
+                          if (v === "from-message") {
+                            // 保留原档位草稿不写丢:引擎里消息解析失败会回落到
+                            // action.cooldown(级联,非互斥)。
+                            commitPatch(i, { cooldownFromMessage: true });
+                          } else {
+                            // 切走时清标记;档位/数值字段原样留着(切回来还在)。
+                            commitPatch(i, { cooldown: v, cooldownFromMessage: false });
+                          }
+                        }}
                       >
-                        <option value="">冷却:不限</option>
-                        <option value="none">不冷却</option>
-                        <option value="short">短冷却</option>
-                        <option value="long">长冷却(24h)</option>
-                        <option value="custom">自定义秒数…</option>
+                        <option value="">默认（全局{globalCooldownMin}分钟）</option>
+                        <option value="seconds">指定时长（秒）</option>
+                        <option value="minutes">指定时长（分钟）</option>
+                        <option value="time-utc">指定时间（UTC）</option>
+                        <option value="time-beijing">指定时间（北京）</option>
+                        <option value="none">不冷却（不熔断）</option>
+                        <option value="from-message">从消息中读取</option>
+                        {r.cooldown === "short" ? (
+                          <option value="short">短冷却（旧档）</option>
+                        ) : null}
+                        {r.cooldown === "long" ? (
+                          <option value="long">长冷却（旧档,到日界）</option>
+                        ) : null}
                       </select>
-                      {r.cooldown === "custom" ? (
+                      {!r.cooldownFromMessage && r.cooldown === "seconds" ? (
                         <input
                           type="number"
                           min={0}
                           className="input ruleField ruleNum"
-                          title="自定义冷却秒数"
+                          title="冷却秒数(429 的重试等待也用它)"
                           placeholder="秒"
                           value={r.cooldownSeconds}
                           onChange={(ev) => patchRule(i, { cooldownSeconds: ev.target.value })}
@@ -499,31 +649,36 @@ export function ProviderRetryCooldown(props: { provider: string }): React.JSX.El
                           onKeyDown={onRuleKeyDown}
                         />
                       ) : null}
-                      <label
-                        className="setting-check"
-                        title="从错误消息里解析「将在 X 重置」的时刻,冷到那一刻为止(workbuddy 6004 那种)"
-                      >
+                      {!r.cooldownFromMessage && r.cooldown === "minutes" ? (
                         <input
-                          type="checkbox"
-                          checked={r.cooldownFromMessage}
-                          onChange={(ev) => commitPatch(i, { cooldownFromMessage: ev.target.checked })}
+                          type="number"
+                          min={1}
+                          className="input ruleField ruleNum"
+                          title="冷却分钟数;保存时 ×60 转秒存(引擎的数字语义是秒)"
+                          placeholder="分钟"
+                          value={r.cooldownMinutes}
+                          onChange={(ev) => patchRule(i, { cooldownMinutes: ev.target.value })}
+                          onBlur={() => commitRuleText(i)}
+                          onKeyDown={onRuleKeyDown}
                         />
-                        按消息时刻冷却
-                      </label>
-                      <select
-                        className="input selectInput ruleField"
-                        title="后台续期凭据;风控类错误要选「不续期」(刷新凭据只会把风控触发得更勤)"
-                        value={r.refreshCredential}
-                        onChange={(ev) =>
-                          commitPatch(i, {
-                            refreshCredential: ev.target.value as RuleDraft["refreshCredential"],
-                          })
-                        }
-                      >
-                        <option value="">续期:不限</option>
-                        <option value="yes">后台续期</option>
-                        <option value="no">不续期</option>
-                      </select>
+                      ) : null}
+                      {!r.cooldownFromMessage && (r.cooldown === "time-utc" || r.cooldown === "time-beijing") ? (
+                          <input
+                            type="text"
+                            className="input ruleField ruleNum"
+                            title={r.cooldown === "time-utc"
+                              ? "UTC 时刻(HH:MM,24 小时制)。语义是「冷到下一个该 UTC 时刻」:今天已过就是明天 —— UTC 重置的日界额度(如 openrouter)用它;落库成 utc HH:MM"
+                              : "北京时刻(HH:MM,24 小时制)。语义是「冷到下一个该北京时刻」:今天已过就是明天 —— 北京重置的日界额度用它;落库成裸 HH:MM"}
+                            placeholder="00:00"
+                            value={r.cooldownTime}
+                            onChange={(ev) => patchRule(i, { cooldownTime: ev.target.value })}
+                            onBlur={() => commitRuleText(i)}
+                            onKeyDown={onRuleKeyDown}
+                          />
+                      ) : null}
+                          </>
+                        );
+                      })()}
                       <button
                         type="button"
                         className="rowBtn danger ruleDel"
