@@ -153,6 +153,15 @@ export interface ChannelsDomain {
   chAwaitCatalog: (pid: string, username: string, force?: boolean) => Promise<CatalogResult>;
   /** 目录落库(只更新不插入)。 */
   mergeCatalog: (pid: string, entries: CatalogEntry[], baseUrl: string | null, protocol: string) => number;
+  /**
+   * 某 provider 的全部凭据行（**含 `enabled`**）—— 签到输入的同源字段。
+   *
+   * ⚠️ 2026-12-16 对外暴露：总览页签到卡（`panel/panel.ts` 的
+   * `pluginCheckinRowOf`）要逐账号查插件签到状态（用户报「wb 为什么没有
+   * 多账号签到」），它必须与渠道页明细用**同一份账号列表**（含启用状态，
+   * 停用死号不进分母）—— 各读一份必然口径漂移。
+   */
+  checkinAccountsOf: (pid: string) => Promise<CheckinInputAccount[]>;
   methods: {
     fetchModels(
       id: string,
@@ -1393,6 +1402,15 @@ export function createChannelsDomain(
     chCatalogGate,
     chAwaitCatalog,
     mergeCatalog,
+    /**
+     * 某 provider 的全部凭据行（含 `enabled`）—— 签到输入的同源字段。
+     *
+     * ⚠️ 2026-12-16 对外暴露：`panel/panel.ts` 的**总览页签到卡**要逐账号查
+     * 插件签到状态（用户报「wb 为什么没有多账号签到」），它需要与渠道页明细
+     * **同一份账号列表**（含启用状态）—— 各读一份会口径漂移。
+     * 内部 `checkinAccountsOf` 本来就是这一份，这里只是把它公开。
+     */
+    checkinAccountsOf,
     methods: createChannelsMethods(ctx, {
       realModelMap: deps.realModelMap,
       modelViewOf: deps.modelViewOf,

@@ -566,6 +566,56 @@ describe("⑤ 插件渠道签到（auth.checkin）", () => {
     expect(st).toMatchObject({ supported: true, checked_in: true, did_checked_in: false });
   });
 
+  // ── 2026-12-16 用户报「wb 为什么没有多账号签到」──────────────────────────
+  // 旧实现只调一次 `pluginCheckin(provider, false)`（**不传 account**）⇒
+  // 宿主取 rows[0] ⇒ 概览只反映第一个号。现在逐账号查 + 聚合计数 + 明细。
+  // ─────────────────────────────────────────────────────────────────────────
+
+  it("status（多账号）：两个号都签 ⇒ 2/2 + 两条明细都在（带 username）", async () => {
+    const seen: Array<string | undefined> = [];
+    const domain = multiAccountCtx(async (_pid, _claim, account) => {
+      seen.push(account);
+      return { ok: true, supported: true, outcome: "claimed", credit: 400, streak: 2 };
+    }, ["1118", "7565"]);
+    const st = await domain.methods.checkinStatus("minimax");
+    // ⚠️ 逐账号：钩子带 username 调了两次（不传 = rows[0] 只查第一个号）。
+    expect(seen).toEqual(["1118", "7565"]);
+    expect(st.checked_in_count).toBe(2);
+    expect(st.account_count).toBe(2);
+    expect(st.accounts?.map((a) => a.username)).toEqual(["1118", "7565"]);
+    expect(st.accounts?.every((a) => a.checked_in === true && a.credit === 400)).toBe(true);
+    // 老字段仍是代表账号（rows[0]）的值 —— 向后兼容。
+    expect(st.checked_in).toBe(true);
+    expect(st.daily_credit).toBe(400);
+  });
+
+  it("status（多账号）：一个号失败 ⇒ 明细带 error，计数仍 1/2", async () => {
+    const domain = multiAccountCtx(async (_pid, _claim, account) =>
+      account === "1118"
+        ? { ok: true, supported: true, outcome: "claimed", credit: 400 }
+        : { ok: true, supported: true, outcome: "failed", message: "上游 500" },
+    ["1118", "7565"]);
+    const st = await domain.methods.checkinStatus("minimax");
+    expect(st.checked_in_count).toBe(1);
+    expect(st.account_count).toBe(2);
+    // 失败号在明细里带 error，但**不影响整行**（代表账号是好的）。
+    expect(st.accounts?.find((a) => a.username === "7565")?.error).toBe("上游 500");
+    expect(st.error).toBeNull();
+  });
+
+  it("status（单账号）：仍显示 1/1（不因逐账号而变小）", async () => {
+    const domain = checkinCtx(async () => ({
+      ok: true,
+      supported: true,
+      outcome: "claimed",
+      credit: 50,
+    }));
+    const st = await domain.methods.checkinStatus("minimax-code");
+    expect(st.checked_in_count).toBe(1);
+    expect(st.account_count).toBe(1);
+    expect(st.accounts).toHaveLength(1);
+  });
+
   it("status：插件无 checkin 钩子 → supported:false + 明确原因（不冒充能力）", async () => {
     const domain = checkinCtx(async () => ({ ok: true, supported: false }));
     const st = await domain.methods.checkinStatus("minimax-code");

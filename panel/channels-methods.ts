@@ -87,12 +87,150 @@ token: string | null;
  * 令牌)仍留在 vault 里,`checkinAccountsOf` 按 vault 顺序列出。若选择逻辑不看启用
  * 状态,「代表账号」会一直落在失效令牌上 → 面板长期 401,批量签到也天天打上游。
  */
-enabled: boolean;
-region: string | null;
-domain: string | null;
-uid: string | null;
-enterprise_id: string | null;
-extra: Record<string, unknown>;
+  enabled: boolean;
+  region: string | null;
+  domain: string | null;
+  uid: string | null;
+  enterprise_id: string | null;
+  extra: Record<string, unknown>;
+}
+
+/**
+ * 插件渠道**逐账号签到状态**的聚合结果（2026-12-16 用户报「wb 为什么没有多账号
+ * 签到」）。渠道页明细（`pluginCheckinStatusOf`）与总览页签到卡
+ * （`panel/panel.ts` 的 `pluginCheckinRowOf`）**共用本函数** —— 两处各写一份
+ * 必然口径漂移（旧实现就是两处都不传 account ⇒ 都只反映 rows[0]）。
+ */
+export interface PluginCheckinAggregate {
+  /** 每个**启用**账号一行（停用的死号不进明细，也不算失败）。 */
+  accounts: Array<{
+    username: string;
+    checked_in: boolean | null;
+    credit: number | null;
+    streak: number | null;
+    error: string | null;
+  }>;
+  /** 今日已签到的账号数（只数 `checked_in === true`）。 */
+  checkedIn: number;
+  /** 待签（明确 `checked_in === false`）的账号数。 */
+  pending: number;
+  /** 参与统计的启用账号总数。 */
+  total: number;
+  /** 各已签账号的今日积分（全部相同且 > 0 时可用于「值×N」展示）。 */
+  credits: number[];
+  /** 有查询错误的账号数（用于总览 error 汇总；不影响 checkedIn/pending）。 */
+  errors: number;
+  /** 代表账号（rows[0] 的启用账号）的单号状态 —— 兼容老字段。 */
+  representative: {
+    checked_in: boolean | null;
+    did_checked_in: boolean | null;
+    daily_credit: number | null;
+    streak_days: number | null;
+    reason: string | null;
+    error: string | null;
+    outcome: string | undefined;
+    message: string | null;
+  } | null;
+  /** 插件整体 `supported:false`（无 auth.checkin 钩子）⇒ 调用方隐藏整行。 */
+  unsupported: boolean;
+}
+
+/**
+ * 逐账号查询插件签到状态并聚合（**纯逻辑**：不读全局，只依赖注入）。
+ *
+ * @param accounts 全部凭据行（含 `enabled`）—— 调用方传 `checkinAccountsOf(pid)` 的结果；
+ *   **停用的账号直接跳过**（死号查出来的失败不该算进「1/2 失败」）。
+ * @param query 查单账号状态（调用方包 `auth.pluginCheckin(provider, false, username)`）；
+ *   必须**带 username** —— 不传时宿主取 rows[0]（这正是 bug 根因）。
+ *   返回形状与 `pluginCheckin` 的结果一致（`supported`/`ok`/`outcome`/`credit`/…）。
+ */
+export async function aggregatePluginCheckinOf(
+  accounts: readonly CheckinInputAccount[],
+  query: (username: string) => Promise<{
+    ok: boolean;
+    supported?: boolean;
+    outcome?: string;
+    credit?: number | null;
+    streak?: number | null;
+    message?: string | null;
+    error?: string;
+  }>,
+): Promise<PluginCheckinAggregate> {
+  const out: PluginCheckinAggregate = {
+    accounts: [],
+    checkedIn: 0,
+    pending: 0,
+    total: 0,
+    credits: [],
+    errors: 0,
+    representative: null,
+    unsupported: false,
+  };
+  let unsupportedSeen = false;
+  for (const acc of accounts) {
+    // ⚠️ 停用账号跳过（lead 2026-12-16 明确边界）：它们是死号，既不进明细、
+    // 也不算失败 —— 否则停用一个号就永远显示「1/2 失败」。
+    if (!acc.enabled) continue;
+    out.total += 1;
+    let r: Awaited<ReturnType<typeof query>>;
+    try {
+      r = await query(acc.username);
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      out.accounts.push({ username: acc.username, checked_in: null, credit: null, streak: null, error });
+      out.errors += 1;
+      if (out.representative === null) {
+        out.representative = {
+          checked_in: null, did_checked_in: null, daily_credit: null, streak_days: null,
+          reason: null, error, outcome: undefined, message: null,
+        };
+      }
+      continue;
+    }
+    // 钩子不存在 ⇒ 整行隐藏（口径与单账号路径一致，别因为多账号就伪造一个）。
+    if (r.supported === false) {
+      unsupportedSeen = true;
+      continue;
+    }
+    const claimed = r.outcome === "claimed" || r.outcome === "done";
+    const checkedIn = claimed ? true : r.outcome === undefined || !r.ok ? null : false;
+    const credit = claimed && typeof r.credit === "number" && r.credit > 0 ? r.credit : null;
+    const streak = typeof r.streak === "number" ? r.streak : null;
+    const error = !r.ok
+      ? (r.error ?? "插件签到查询失败")
+      : r.outcome === "failed"
+        ? (r.message ?? "插件签到失败")
+        : null;
+    out.accounts.push({ username: acc.username, checked_in: checkedIn, credit, streak, error });
+    if (checkedIn === true) {
+      out.checkedIn += 1;
+      if (credit !== null) out.credits.push(credit);
+    } else if (checkedIn === false) {
+      out.pending += 1;
+    }
+    if (error !== null) out.errors += 1;
+    // ⚠️ 代表账号 = 第一个**启用**且有可解析结果的账号（≈ rows[0]，但跳过死号）。
+    // 老字段读它 ⇒ 单账号渠道与改前逐字一致，多账号渠道也不会因新字段而变。
+    if (out.representative === null) {
+      out.representative = {
+        checked_in: checkedIn,
+        // `did_checked_in` 是「设备今日签过」的语义 —— 插件钩子没有这个区分，
+        // 按账号签到结果如实填（= checkedIn），不冒充设备级状态。
+        did_checked_in: checkedIn,
+        daily_credit: credit,
+        streak_days: streak,
+        reason: r.outcome === "ineligible" || r.outcome === "inactive" || r.outcome === "captcha"
+          ? (r.message ?? null)
+          : null,
+        error,
+        outcome: r.outcome,
+        message: r.message ?? null,
+      };
+    }
+  }
+  // 全部启用账号都说「不支持」⇒ 整行隐藏（单账号分支也是这个口径）。
+  out.unsupported = unsupportedSeen && out.total > 0 && out.accounts.length === 0;
+  return out;
 }
 
 
@@ -613,30 +751,46 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
       reason: null,
       error: null,
     };
-    let result;
-    try {
-      result = await auth.pluginCheckin(binding.pluginProvider, false);
-    } catch (err) {
-      return { ...base, error: err instanceof Error ? err.message : String(err) };
-    }
-    if (result.supported === false) {
+    // ⚠️ **逐账号查**（2026-12-16 用户报「wb 为什么没有多账号签到」）：
+    // 旧实现只调一次 `pluginCheckin(provider, false)`（**不传 account**）⇒
+    // 宿主 `accountSnapshotOf(pid, undefined)` 取 rows[0] ⇒ 明细只反映第一个号。
+    //
+    // 现在与总览页（`panel/panel.ts` 的 `pluginCheckinRowOf`）**共用**
+    // `aggregatePluginCheckinOf` —— 两处各写一份必然口径漂移。
+    const accounts = await checkinAccountsOf(pid).catch(() => []);
+    const agg = await aggregatePluginCheckinOf(accounts, (username) =>
+      auth.pluginCheckin(binding.pluginProvider, false, username),
+    );
+    if (agg.unsupported) {
       return {
         ...base,
         supported: false,
         reason: `插件 ${binding.pluginProvider} 不支持签到（无 auth.checkin 钩子）`,
       };
     }
-    if (!result.ok) return { ...base, error: result.error ?? "插件签到查询失败" };
-    switch (result.outcome) {
+    const rep = agg.representative;
+    // 没有任何启用账号（或全查不到）⇒ 老字段留空，但把计数给出来。
+    if (rep === null) {
+      return {
+        ...base,
+        checked_in_count: agg.checkedIn,
+        account_count: agg.total,
+        ...(agg.total > 0 ? { accounts: agg.accounts } : {}),
+      };
+    }
+    switch (rep.outcome) {
       case "claimed":
         return {
           ...base,
           active: true,
           checked_in: true,
           did_checked_in: true,
-          daily_credit: result.credit ?? null,
-          streak_days: result.streak ?? null,
-          ...(result.message ? { message: result.message } : {}),
+          daily_credit: rep.daily_credit,
+          streak_days: rep.streak_days,
+          ...(rep.message ? { message: rep.message } : {}),
+          accounts: agg.accounts,
+          checked_in_count: agg.checkedIn,
+          account_count: agg.total,
         };
       case "done":
         return {
@@ -644,20 +798,23 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
           active: true,
           checked_in: true,
           did_checked_in: false,
-          streak_days: result.streak ?? null,
-          ...(result.message ? { message: result.message } : {}),
+          streak_days: rep.streak_days,
+          ...(rep.message ? { message: rep.message } : {}),
+          accounts: agg.accounts,
+          checked_in_count: agg.checkedIn,
+          account_count: agg.total,
         };
       case "ineligible":
-        return { ...base, reason: result.message ?? "该插件账号不参与签到" };
+        return { ...base, reason: rep.message ?? "该插件账号不参与签到", accounts: agg.accounts, checked_in_count: agg.checkedIn, account_count: agg.total };
       case "inactive":
-        return { ...base, active: false, reason: result.message ?? "该插件当前没有签到活动" };
+        return { ...base, active: false, reason: rep.message ?? "该插件当前没有签到活动", accounts: agg.accounts, checked_in_count: agg.checkedIn, account_count: agg.total };
       case "captcha":
-        return { ...base, active: true, checked_in: false, reason: result.message ?? "签到需要人机验证" };
+        return { ...base, active: true, checked_in: false, reason: rep.message ?? "签到需要人机验证", accounts: agg.accounts, checked_in_count: agg.checkedIn, account_count: agg.total };
       case "failed":
-        return { ...base, error: result.message ?? "插件签到失败" };
+        return { ...base, error: rep.message ?? "插件签到失败", accounts: agg.accounts, checked_in_count: agg.checkedIn, account_count: agg.total };
       default:
         // 插件没给 outcome（只给 message）：如实放 reason，不猜「已签/未签」。
-        return { ...base, reason: result.message ?? "插件未返回签到状态" };
+        return { ...base, reason: rep.message ?? "插件未返回签到状态", accounts: agg.accounts, checked_in_count: agg.checkedIn, account_count: agg.total };
     }
   };
 

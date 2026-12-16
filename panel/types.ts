@@ -689,6 +689,33 @@ export interface ChannelCheckin {
   streak_days: number | null;
   reason: string | null;
   error: string | null;
+  // ── 2026-12-16 新增:逐账号签到明细 + 聚合计数（插件渠道多账号）──
+  // ⚠️ 这两个字段是**增量**：上面的老字段仍填「代表账号」(rows[0]) 的值，
+  // 现有面板渲染读老字段，不因新字段出现而改变 —— 向后兼容。
+  // 为什么要加：插件钩子 `pluginCheckin(provider, claim, account)` 已支持按
+  // account 精确匹配（task-24），而旧实现不传 account ⇒ 宿主取 rows[0] ⇒
+  // 概览/明细都只反映第一个号（用户报「wb 为什么没有多账号签到」）。
+  /**
+   * 逐账号签到明细（每个**启用**账号一行）。
+   *
+   * 只有多账号插件渠道才给；单账号/原生渠道不给（老字段已够）。
+   * 停用的凭据不进这个数组（它们是死号，不该算进「失败」）。
+   */
+  accounts?: Array<{
+    username: string;
+    /** 该账号今日是否已签到；null = 查不出（如实留空，不猜）。 */
+    checked_in: boolean | null;
+    /** 该账号今日积分（只有真签到才算；没读到给 null）。 */
+    credit: number | null;
+    /** 连续签到天数。 */
+    streak: number | null;
+    /** 该账号查询失败的原因（不影响其它账号）。 */
+    error: string | null;
+  }>;
+  /** 今日**已签到**的账号数（只统计 `checked_in === true` 的启用账号）。 */
+  checked_in_count?: number;
+  /** 参与统计的**启用**账号总数（= `accounts?.length`）。 */
+  account_count?: number;
   // ── 可选字段:渠道上游签名透传(面板同样展示;As One 尽力而为)──
   /** trae 上游业务码(0=成功;9004=缺 device_id;9095=本设备今日已签)。 */
   code?: number | null;

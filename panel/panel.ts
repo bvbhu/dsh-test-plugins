@@ -25,6 +25,8 @@ import { realModelMapOf } from "./modelview.js";
 import type { ModelView } from "./modelview.js";
 import { parseDbMembers, splitRef } from "./utils.js";
 import { createChannelsDomain } from "./channels.js";
+// ⚠️ 逐账号签到聚合：渠道页明细与总览卡**共用**这一个（见函数注释）。
+import { aggregatePluginCheckinOf } from "./channels-methods.js";
 import { createSensenovaDomain } from "./sensenova.js";
 import { createModelsDomain } from "./models.js";
 import { createOverviewDomain } from "./overview.js";
@@ -367,67 +369,51 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
     if (auth === undefined) return null;
     const accounts = await chd.methods.getChannelAccounts(pid).catch(() => []);
     if (accounts.length === 0) return null;
-    let result;
-    try {
-      result = await auth.pluginCheckin(binding.pluginProvider, false);
-    } catch (e) {
-      return {
-        provider: pid,
-        label: checkinLabelOf(pid),
-        supported: true,
-        accounts: accounts.length,
-        countExact: false,
-        checkedIn: null,
-        pending: null,
-        dailyCredit: null,
-        perAccountCredit: null,
-        streak: null,
-        reason: null,
-        error: errTextOf(e),
-      };
-    }
-    if (result.supported === false) return null; // 插件没有签到钩子 → 落回原生
-    if (!result.ok) {
-      return {
-        provider: pid,
-        label: checkinLabelOf(pid),
-        supported: true,
-        accounts: accounts.length,
-        countExact: false,
-        checkedIn: null,
-        pending: null,
-        dailyCredit: null,
-        perAccountCredit: null,
-        streak: null,
-        reason: null,
-        error: result.error ?? "插件签到查询失败",
-      };
-    }
-    const claimed = result.outcome === "claimed" || result.outcome === "done";
+    // ⚠️ **逐账号查**（2026-12-16 用户报「wb 为什么没有多账号签到」）。
+    //
+    // 旧实现在这里只调一次 `pluginCheckin(provider, false)`（**不传 account**）
+    // ⇒ 宿主取 rows[0] ⇒ 总览只反映第一个号；并且写死 `countExact:false`，
+    // 理由是「插件协议拿不到逐账号结果」—— **那句是错的**：magpie 的
+    // `auth.checkin` 早支持按 `account` 精确匹配（task-24），
+    // `pluginCheckinClaimAllOf` 也已逐账号跑（2026-12-15 修 minimax 1/2 时做的）。
+    //
+    // 现在与渠道页明（`channels-methods.ts` 的 `pluginCheckinStatusOf`）
+    // **共用** `aggregatePluginCheckinOf` —— 两处各写一份必然口径漂移。
+    const checkinAccounts = await chd.checkinAccountsOf(pid).catch(() => []);
+    const agg = await aggregatePluginCheckinOf(checkinAccounts, (username) =>
+      auth.pluginCheckin(binding.pluginProvider, false, username),
+    );
+    if (agg.unsupported) return null; // 插件没有签到钩子 → 落回原生
+    // ⚠️ 代表账号这一格出错时，逐账号明细仍要展示（别的号可能是好的）。
+    const rep = agg.representative;
+    const allFailed = agg.total > 0 && rep !== null && rep.error !== null && agg.errors === agg.total;
     return {
       provider: pid,
       label: checkinLabelOf(pid),
       supported: true,
-      accounts: accounts.length,
-      // ⚠️ 插件协议把「查状态/领取」压成同一个钩子（宿主不下传 claim 标志），
-      // 所以这里**拿不到逐账号结果** ⇒ countExact=false（前端不显示比例），
-      // 与原生「代表账号」通道同口径。
-      countExact: false,
-      checkedIn: claimed ? 1 : result.outcome === undefined ? null : 0,
-      pending: claimed ? 0 : result.outcome === undefined ? null : 1,
+      // ⚠️ 只数**启用**账号（停用的死号不进分母）—— 与明细同源。
+      accounts: agg.total > 0 ? agg.total : accounts.length,
+      // ⚠️ 现在**是**逐账号精确计数了 ⇒ true，前端能显示「2/2 已签」。
+      countExact: true,
+      checkedIn: agg.checkedIn,
+      pending: agg.pending,
       // ⚠️ `credit <= 0` 一律记 null（2026-12-15 用户定案「读不到直接不显示，
       // 而不是显示 0」）：AStudio 今天没弹窗时插件回 `credit: 0`，那是「没领到、
       // 也没读到今天该发多少」，不是「今天发了 0 分」。同文件其它几条签到分支
       // 已经用 `dailyCredit > 0 ? dailyCredit : null` 的写法，这里对齐。
-      dailyCredit:
-        typeof result.credit === "number" && result.credit > 0 ? result.credit : null,
-      perAccountCredit: null,
-      streak: result.streak ?? null,
+      // ⚠️ 多账号时 = 各**已签**账号积分之和（与 trae 分支同口径：未签的号不计）。
+      dailyCredit: agg.credits.length > 0 ? agg.credits.reduce((a, b) => a + b, 0) : null,
+      // 各账号今日积分**完全相同**才给单号值（前端显示「值×账号数」）。
+      perAccountCredit:
+        agg.credits.length > 1 && new Set(agg.credits).size === 1 ? agg.credits[0]! : null,
+      streak: rep?.streak_days ?? null,
       reason:
-        result.outcome === "ineligible" || result.outcome === "inactive"
-          ? result.message ?? null
+        rep?.outcome === "ineligible" || rep?.outcome === "inactive"
+          ? rep.message ?? null
           : null,
-      error: result.outcome === "failed" ? result.message ?? "插件签到失败" : null,
+      // ⚠️ 只有**全部**账号都失败才把错误挂到整行；个别号失败留在明细里
+      // （否则一个死号会让整行看起来「渠道坏了」）。
+      error: allFailed ? (rep?.error ?? "插件签到查询失败") : null,
     };
   };
 
