@@ -46,7 +46,8 @@ import {
 import { number_of } from "./quota.js";
 // re-export 不会把名字带进本模块作用域,所以本地还要再 import 一份。
 import { reasoning_allows_off_of, reasoning_efforts_of, reasoning_field_of } from "../gateway/model-catalog.js";
-import { MINIMAX_MODELS } from "../connectors/minimax-models.js";
+import { MINIMAX_MODELS, type MinimaxModelSpec } from "../connectors/minimax-models.js";
+import { minimaxAccountOf, minimaxModelAccess } from "../connectors/minimax-signin.js";
 import {
   CODEARTS_BASE_CN,
   CODEARTS_MODELS_PATH,
@@ -918,12 +919,9 @@ export async function fetch_sensenova_catalog(
  * 接入聊天转发前它们只是**可登记的声明**,不代表已可调度。
  */
 
-/** minimax 目录:纯本地合成,永不失败,也永不打上游。模型表见 connectors/minimax-models.ts(与转发共用)。 */
-export function fetch_minimax_catalog(
-  _account: CatalogAccountInput,
-  _opts: { baseUrl?: string; fetchFn?: typeof fetch; timeoutMs?: number } = {},
-): CatalogResult {
-  const entries: CatalogEntry[] = MINIMAX_MODELS.map((m) => ({
+/** 静态表项 → 目录行(与上游权限无关的部分,挑不挑由调用方决定)。 */
+function minimax_entry_of(m: MinimaxModelSpec): CatalogEntry {
+  return {
     // ⚠️ 登记键用**本地 id**(minimax-agent 等),不是上游串:
     // minimax-agent / m3.1-flash / m3.1-flash-thinking 三行的 upstream 相同
     // (MiniMax-M3.1-Flash,thinking 靠 thinking_config 区分),拿上游串当 id
@@ -946,13 +944,73 @@ export function fetch_minimax_catalog(
     // 400 `requires adaptive thinking`。所以即使是 switchable 也不能声明
     // allows_off —— 声明了只会让用户在界面上选到一个必定失败的「关闭」。
     reasoning_allows_off: m.reasoning === "none" ? null : false,
-  }));
+  };
+}
+
+/**
+ * minimax 目录 = 内置静态表 ∩ 账号权限(`model_display` 里 `access_state ==
+ * "available"` 的模型)。
+ *
+ * 用户 2026-12-16 定案:复用现有凭据打 membership 接口拿 `model_display`,
+ * 只保留 available 的模型。按 **upstreamModel 归组**过滤 —— 一个上游串对应
+ * 多个本地 id(M3.1-Flash ↔ agent / m3.1-flash / m3.1-flash-thinking):
+ * available 则这几个都留,upgrade 则都删;image 行 upstreamModel 为空串,
+ * 不在权限面里,原样保留。
+ *
+ * 兜底(同日定案):拉不到 model_display(网络失败 / 非 2xx / 字段缺失 /
+ * 无凭据)→ **不过滤**,返回全部静态清单,绝不把页面清空(失败原因写进
+ * warnings 供面板展示)。
+ */
+export async function fetch_minimax_catalog(
+  account: CatalogAccountInput,
+  opts: { baseUrl?: string; fetchFn?: typeof fetch; timeoutMs?: number } = {},
+): Promise<CatalogResult> {
+  const warnings: string[] = [];
+  const raw = account.extras ?? {};
+  // ⚠️ 凭据构造必须走 minimaxAccountOf(与 probe_minimax_quota 同一真源):
+  // kind=oauth 的 bearer=token 派生只有它知道,hand-roll 会 401。
+  const cred = minimaxAccountOf({
+    token: account.token,
+    region: (account.region ?? "").toString().trim().toLowerCase() || "cn",
+    extra: raw,
+  });
+  if (opts.baseUrl) cred.baseUrl = opts.baseUrl;
+
+  let available: Set<string> | null = null;
+  if (!cred.uuid || !cred.deviceId) {
+    // 缺设备指纹签不出请求:直接兜底不过滤(不抛错,目录永远可读)。
+    warnings.push("minimax 目录未按账号权限过滤:账号缺少 uuid / device_id,无法调 membership 接口");
+  } else {
+    try {
+      available = await minimaxModelAccess(cred, {
+        fetchFn: opts.fetchFn,
+        timeoutMs: opts.timeoutMs ?? CATALOG_TIMEOUT_MS,
+      });
+      if (available === null) {
+        warnings.push("minimax 目录未按账号权限过滤:membership 未返回 model_display");
+      }
+    } catch (err) {
+      warnings.push(
+        `minimax 目录未按账号权限过滤:${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  // 上游串比对不区分大小写(上游是 MiniMax-M3 这类驼峰,静态表同)。
+  const normalized = available === null
+    ? null
+    : new Set(Array.from(available, (s) => s.toLowerCase()));
+  const kept = MINIMAX_MODELS.filter((m) => {
+    if (normalized === null || m.upstreamModel === "") return true;
+    return normalized.has(m.upstreamModel.toLowerCase());
+  });
+  const entries: CatalogEntry[] = kept.map(minimax_entry_of);
   return {
     provider: "minimax",
     entries,
     source: "api",
     fetched_at: Math.floor(Date.now() / 1000),
-    warnings: [],
+    warnings,
   };
 }
 
@@ -1226,7 +1284,8 @@ export async function fetch_catalog(
   if (provider === "codearts") return fetch_codearts_catalog(account, opts);
   // astudio 模型网关目录：Bearer modelBearerToken + 风控头。
   if (provider === "astudio") return fetch_astudio_catalog(account, opts);
-  // minimax 没有上游目录 API:内置固定名单(origin=router),不打上游。
-  if (provider === "minimax") return Promise.resolve(fetch_minimax_catalog(account, opts));
+  // minimax:内置固定名单(origin=router)∩ membership 的 model_display 权限
+  // (用户 2026-12-16 定案;membership 失败时兜底不过滤)。
+  if (provider === "minimax") return fetch_minimax_catalog(account, opts);
   throw new CatalogError(`${provider} 没有可拉取的上游模型目录`);
 }

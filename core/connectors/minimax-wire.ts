@@ -451,6 +451,32 @@ export function parseCredit(core: Record<string, unknown>): MinimaxCredit {
   };
 }
 
+/**
+ * 解析 membership 响应的 `model_display` → 可用**上游模型串**集合。
+ *
+ * 用户 2026-12-16 定案:minimax 模型列表只显示 `access_state == "available"`
+ * 的模型。上游 key 带 `minimax/` 前缀(`minimax/MiniMax-M3`),而本地静态表
+ * `MINIMAX_MODELS[].upstreamModel` 是不带前缀的裸串(`MiniMax-M3`),这里剥掉
+ * 前缀再返回,调用方可直接与 upstreamModel 比对(不能拿本地 id 比)。
+ *
+ * 返回 `null` = **拿不到 model_display**(字段缺失 / 非对象)→ 调用方不过滤
+ * (同日定案的兜底:宁可多显示,绝不把页面清空)。
+ * 返回空集合 = 字段在、但一条 available 都没有(全 upgrade)→ 调用方照常过滤,
+ * 这是上游给出的**确定答案**,不能当成失败。
+ */
+export function parseModelDisplay(core: Record<string, unknown>): Set<string> | null {
+  const raw = core["model_display"];
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const available = new Set<string>();
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) continue;
+    if ((value as Record<string, unknown>)["access_state"] !== "available") continue;
+    const upstream = String(key ?? "").trim().replace(/^minimax\//i, "");
+    if (upstream !== "") available.add(upstream);
+  }
+  return available;
+}
+
 /** 单笔发放(签到/活动给的那一份)。 */
 export interface MinimaxCreditGrant {
   /** epoch 秒。 */

@@ -8,6 +8,8 @@
  * 网络失败 / 超时 / 非 JSON / 401 都要能区分出来。
  * 2026-12-16 追加**设备码登录**(RFC 8628 + PKCE S256):scripts/minimax-device-login.mjs
  * 的面板化,纯逻辑零 DB(落库由插件登录宿主链路负责)。
+ * 2026-12-16 再追加 membership 的 `model_display` 解析:复用 credit 的签名/
+ * 鉴权链路,给目录层判定哪些模型可用的权限集 —— 失败由调用方兜底不过滤。
  */
 
 import { createHash, randomBytes } from "node:crypto";
@@ -23,6 +25,7 @@ import {
   minimaxHeaders,
   parseCredit,
   parseCreditGrants,
+  parseModelDisplay,
   parseSigninClaim,
   parseSigninPanel,
   signinTarget,
@@ -224,6 +227,30 @@ export async function minimaxCredit(
     body: "{}",
   });
   return parseCredit(coreOf(payload));
+}
+
+/**
+ * 读 membership 的模型权限集 → 可用**上游模型串**的集合。
+ *
+ * 用户 2026-12-16 定案:minimax 模型列表只显示 `access_state == "available"`
+ * 的模型;复用现有凭据打同一个 membership 接口(同路径同 headers,跟
+ * `minimaxCredit` 逐字同源),只多解析 `model_display` 字段。
+ *
+ * 返回 `null` = 拿不到 model_display(字段缺失 / 全 upgrade)→ 调用方**不过滤**,
+ * 返回全部静态清单(不能把页面清空)。网络/HTTP 错误照常抛 CheckinError,
+ * 由调用方按同样口径兜底。
+ */
+export async function minimaxModelAccess(
+  account: MinimaxAccount,
+  opts: MinimaxHttpOptions = {},
+): Promise<Set<string> | null> {
+  requireDevice(account);
+  const payload = await callJson(account, MINIMAX_CREDIT_PATH, "model access", {
+    ...opts,
+    method: "POST",
+    body: "{}",
+  });
+  return parseModelDisplay(coreOf(payload));
 }
 
 /**

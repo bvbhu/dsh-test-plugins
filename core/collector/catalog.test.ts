@@ -86,12 +86,28 @@ describe("catalog_supported", () => {
   });
 });
 
-describe("fetch_minimax_catalog(内置固定名单)", () => {
-  it("六行内置模型:origin=router,不打上游(fetch 被调用就炸)", async () => {
-    const boomFetch = (() => {
-      throw new Error("minimax 目录不该发任何请求");
-    }) as unknown as typeof fetch;
-    const res = await fetch_catalog("minimax", { ...ACCOUNT, provider: "minimax" }, { fetchFn: boomFetch });
+describe("fetch_minimax_catalog(内置固定名单 ∩ model_display 权限)", () => {
+  /** 带设备指纹的 minimax 账号(凭据能构造签名 membership 请求)。 */
+  const MINIMAX_ACCOUNT = {
+    ...ACCOUNT,
+    provider: "minimax",
+    region: "cn",
+    extras: { uuid: "u-001", device_id: "dev-abc", user_id: "123456", kind: "oauth" },
+  };
+
+  /** membership 返回指定 model_display 的假 fetch(零真实网络)。 */
+  function membershipFetch(modelDisplay: unknown): typeof fetch {
+    return vi.fn(async () =>
+      new Response(JSON.stringify({ data: { model_display: modelDisplay } }), { status: 200 }),
+    ) as unknown as typeof fetch;
+  }
+
+  it("六行内置模型:origin=router,可调用时只打 membership 接口", async () => {
+    const fetchFn = membershipFetch({
+      "minimax/MiniMax-M3.1-Flash": { access_state: "available" },
+      "minimax/MiniMax-M3": { access_state: "available" },
+    });
+    const res = await fetch_catalog("minimax", MINIMAX_ACCOUNT, { fetchFn });
     expect(res.provider).toBe("minimax");
     expect(res.source).toBe("api");
     expect(res.entries).toHaveLength(6);
@@ -102,9 +118,19 @@ describe("fetch_minimax_catalog(内置固定名单)", () => {
     // thinking 变体与主行同上游模型(靠 thinking_config 区分),本地 id 必须互不相同
     const ids = res.entries.map((e) => e.id);
     expect(new Set(ids).size).toBe(ids.length);
+    // 只打一个接口,且就是现有的 credit 路径(带 /commerce/)
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(String((fetchFn as ReturnType<typeof vi.fn>).mock.calls[0]![0])).toContain(
+      "/matrix/api/v1/commerce/get_membership_info",
+    );
   });
   it("思考档位三态:chat 模型一律不可关(上游 400 requires adaptive)、image 明说不支持", async () => {
-    const res = fetch_minimax_catalog({ ...ACCOUNT, provider: "minimax" });
+    const res = await fetch_minimax_catalog(MINIMAX_ACCOUNT, {
+      fetchFn: membershipFetch({
+        "minimax/MiniMax-M3.1-Flash": { access_state: "available" },
+        "minimax/MiniMax-M3": { access_state: "available" },
+      }),
+    });
     const byId = new Map(res.entries.map((e) => [e.id, e]));
     const flash = byId.get("minimax-m3.1-flash");
     expect(flash?.reasoning_efforts).toEqual(["low", "medium", "high", "max"]);
@@ -116,6 +142,66 @@ describe("fetch_minimax_catalog(内置固定名单)", () => {
     const image = byId.get("minimax-image");
     expect(image?.reasoning_efforts).toEqual([]);
     expect(image?.callable).toBe(false);
+  });
+
+  describe("model_display 过滤(用户 2026-12-16 定案)", () => {
+    it("available 放行、upgrade 剔除,按 upstreamModel 归组(一个上游串对应多个本地 id)", async () => {
+      const res = await fetch_minimax_catalog(MINIMAX_ACCOUNT, {
+        fetchFn: membershipFetch({
+          "minimax/MiniMax-M3": { access_state: "available" },
+          "minimax/MiniMax-M3.1-Flash": { access_state: "upgrade" },
+          "minimax/DeepSeek-Flash": { access_state: "available" },
+          "minimax/MiniMax-M4": { access_state: "upgrade" },
+        }),
+      });
+      const ids = res.entries.map((e) => e.id);
+      // M3 主行 + thinking 变体留;M3.1-Flash 的 agent/flash/flash-thinking 三行全删;
+      // image 行(upstreamModel 为空串)不在权限面里,原样保留。
+      expect(ids).toEqual(["minimax-m3", "minimax-m3-thinking", "minimax-image"]);
+      expect(res.warnings).toEqual([]);
+    });
+
+    it("接口失败(非 2xx)兜底:不过滤,返回全部静态清单", async () => {
+      const fetchFn = vi.fn(async () => new Response("boom", { status: 500 })) as unknown as typeof fetch;
+      const res = await fetch_minimax_catalog(MINIMAX_ACCOUNT, { fetchFn });
+      expect(res.entries).toHaveLength(6);
+      expect(res.warnings).toHaveLength(1);
+      expect(res.warnings[0]).toContain("HTTP 500");
+    });
+
+    it("字段缺失(model_display 不存在)兜底:不过滤", async () => {
+      const fetchFn = vi.fn(async () =>
+        new Response(JSON.stringify({ data: { plan_name: "Max" } }), { status: 200 }),
+      ) as unknown as typeof fetch;
+      const res = await fetch_minimax_catalog(MINIMAX_ACCOUNT, { fetchFn });
+      expect(res.entries).toHaveLength(6);
+      expect(res.warnings[0]).toContain("未返回 model_display");
+    });
+
+    it("字段在但全 upgrade:照常过滤(上游确定答案,不是失败),image 行保留", async () => {
+      const res = await fetch_minimax_catalog(MINIMAX_ACCOUNT, {
+        fetchFn: membershipFetch({
+          "minimax/MiniMax-M3": { access_state: "upgrade" },
+          "minimax/MiniMax-M3.1-Flash": { access_state: "upgrade" },
+        }),
+      });
+      // 五个 chat 行全删;image 行 upstreamModel 为空串,不在权限面里,保留。
+      expect(res.entries.map((e) => e.id)).toEqual(["minimax-image"]);
+      expect(res.warnings).toEqual([]);
+    });
+
+    it("无凭据(uuid/device_id 缺失)兜底:不发请求、不过滤", async () => {
+      const fetchFn = vi.fn(async () => {
+        throw new Error("不该发请求");
+      }) as unknown as typeof fetch;
+      const res = await fetch_minimax_catalog(
+        { ...MINIMAX_ACCOUNT, extras: {} },
+        { fetchFn },
+      );
+      expect(res.entries).toHaveLength(6);
+      expect(fetchFn).not.toHaveBeenCalled();
+      expect(res.warnings[0]).toContain("缺少 uuid / device_id");
+    });
   });
 });
 
