@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import type { Context } from "./context-types.js";
 import { applyChatAssembly, CHAT_API_PATH } from "./bot-dsh-chat.js";
+import { clearActiveNotice, clearActiveNotices, rememberActiveNotice } from "./bot-notice-store.js";
 
 interface Sent {
   t: unknown;
@@ -136,6 +137,7 @@ const temps: string[] = [];
 
 afterEach(() => {
   for (const dir of temps.splice(0)) rmSync(dir, { recursive: true, force: true });
+  clearActiveNotices();
   delete process.env.DSH_HOME;
   delete process.env.AS_ONE_BOT_BINDINGS;
   delete process.env.AS_ONE_HOME;
@@ -179,10 +181,24 @@ function run(settings: Record<string, string> = {}) {
     agents,
   );
   // 行用 ctx.inject 抓 sessionController/workspaceRegistry。
+  // selectModel 调用时记录「此刻已投递条数」—— B 的顺序断言要用它证明
+  // selectModel 在 deliver 之前完成（旧 void 实现里 deliver 可能先发生）。
+  const selectModelCalls: Array<{ sessionId: string; deliveredBefore: number }> = [];
+  const sessionControllerWithSelect = {
+    ...sessionController,
+    selectModel: async (req: { sessionId: string; provider: string; model: string }) => {
+      const deliveredBefore = [...live.values()].reduce(
+        (n, a) => n + ((a as { steers?: unknown[] }).steers?.length ?? 0),
+        0,
+      );
+      selectModelCalls.push({ sessionId: req.sessionId, deliveredBefore });
+      return { ok: true as const };
+    },
+  };
   (ctx as unknown as { inject: (names: string[], cb: (child: { get(n: string): unknown }) => void) => void }).inject = (
     _names,
     cb,
-  ) => cb({ get: (n: string) => (n === "sessionController" ? sessionController : n === "workspaceRegistry" ? workspaceRegistry : undefined) } as never);
+  ) => cb({ get: (n: string) => (n === "sessionController" ? sessionControllerWithSelect : n === "workspaceRegistry" ? workspaceRegistry : undefined) } as never);
   // 四行合一后：测试只装配 chat 部分，服务仍由 ctx.get 的桩提供（行为与原行一致）。
   (ctx as unknown as { effect: (fn: () => () => void) => void }).effect(() =>
     applyChatAssembly(
@@ -193,7 +209,7 @@ function run(settings: Record<string, string> = {}) {
     ),
   );
   const route = routes.find((r) => r.path === CHAT_API_PATH);
-  return { ctx, route, live, sent, botSetting, created };
+  return { ctx, route, live, sent, botSetting, created, selectModelCalls };
 }
 
 /** 调一次接口，返回 { status, json }；用 Promise.race 兜住「还没响应」的早期返回。 */
@@ -308,5 +324,82 @@ describe("自动会话来源（2026-12-06 用户定案）", () => {
     void callApi(route, { bot: "yunzai", target: { kind: "private", id: "10001" }, text: "d" });
     await FLUSH(10);
     expect(created).toHaveLength(1);
+  });
+});
+
+/**
+ * 2026-12-16 用户报障的两个修复：
+ * A. bot 消息被投递到两处 —— 通知窗口期内 chat 让出入站帧（由 notify 独占）。
+ * B. 聊天会话默认模型未生效 —— applyDefaultChatModel 改成 await（在 deliver 前完成）。
+ */
+describe("2026-12-16 修复A：活跃通知窗口内 chat 不投递", () => {
+  it("窗口打开时 asOne:bot-message 不投递到绑定会话；窗口过期/清空后恢复", async () => {
+    fixture([{ route: "private:10001", session: "session-aaaa1111" }]);
+    // resolveSessionRef 依赖会话目录存在（与「正常路径」用例同口径）。
+    mkdirSync(join(process.env.DSH_HOME!, "sessions", "slug", "session-aaaa1111"), { recursive: true });
+    const { ctx, live } = run();
+    // 绑定存在：正常帧会投递（resume 出 agent 并 steer）。
+    ctx.emit("asOne:bot-message", { messageType: "private", targetId: "10001", text: "普通消息" });
+    await FLUSH(10);
+    const agent = live.get("session-aaaa1111");
+    expect(agent).toBeTruthy();
+    expect((agent as { steers?: unknown[] }).steers?.length).toBe(1);
+
+    // 打开活跃通知窗口（notify 行会这么做）→ 同样的帧不再投递。
+    rememberActiveNotice("private:10001", Date.now() + 60_000);
+    ctx.emit("asOne:bot-message", { messageType: "private", targetId: "10001", text: "窗口内消息" });
+    await FLUSH(10);
+    expect((agent as { steers?: unknown[] }).steers?.length).toBe(1); // 仍是 1，没有第二条
+
+    // 单 route 清（notify 消费后）→ 恢复投递。
+    clearActiveNotice("private:10001");
+    ctx.emit("asOne:bot-message", { messageType: "private", targetId: "10001", text: "清窗口后消息" });
+    await FLUSH(10);
+    expect((agent as { steers?: unknown[] }).steers?.length).toBe(2);
+
+    // 窗口过期自动失效（until 已过去）→ 恢复投递，不永久屏蔽。
+    rememberActiveNotice("private:10001", Date.now() - 1);
+    ctx.emit("asOne:bot-message", { messageType: "private", targetId: "10001", text: "过期窗口消息" });
+    await FLUSH(10);
+    expect((agent as { steers?: unknown[] }).steers?.length).toBe(3);
+  });
+
+  it("窗口只按 route 隔离：别的 route 不受影响", async () => {
+    clearActiveNotices();
+    fixture([
+      { route: "private:10001", session: "session-aaaa1111" },
+      { route: "private:10002", session: "session-bbbb2222" },
+    ]);
+    mkdirSync(join(process.env.DSH_HOME!, "sessions", "slug", "session-aaaa1111"), { recursive: true });
+    mkdirSync(join(process.env.DSH_HOME!, "sessions", "slug", "session-bbbb2222"), { recursive: true });
+    const { ctx, live } = run();
+    rememberActiveNotice("private:10001", Date.now() + 60_000);
+    ctx.emit("asOne:bot-message", { messageType: "private", targetId: "10001", text: "a" });
+    ctx.emit("asOne:bot-message", { messageType: "private", targetId: "10002", text: "b" });
+    await FLUSH(10);
+    expect((live.get("session-aaaa1111") as { steers?: unknown[] })?.steers?.length ?? 0).toBe(0);
+    expect((live.get("session-bbbb2222") as { steers?: unknown[] })?.steers?.length ?? 0).toBe(1);
+  });
+});
+
+describe("2026-12-16 修复B：默认模型在 deliver 之前完成（void → await）", () => {
+  it("selectModel 在首条消息投递**之前**完成（deliveredBefore === 0）", async () => {
+    fixture([{ route: "private:10001", session: "" }]);
+    // workspace 触发自动建会话；default_model 非空触发 selectModel。
+    const { ctx, route, selectModelCalls } = run({
+      "bot.mhy.workspace": "D:\\ws",
+      "bot.chat.default_model": "codearts/deepseek-v4.1-flash-1017",
+    });
+    // chat API 的 reply 要等 assistant/message 事件（本用例只验顺序，不验回复）：
+    // fire-and-forget + FLUSH 足够让 autoBind → selectModel → deliver 跑完。
+    void callApi(route, { bot: "dsh", target: { kind: "private", id: "10001" }, text: "第一条" });
+    await FLUSH(20);
+    expect(selectModelCalls).toHaveLength(1);
+    // 关键断言：selectModel 完成时还没有任何消息被投递（旧 void 实现可能反序）。
+    expect(selectModelCalls[0]!.deliveredBefore).toBe(0);
+    expect(selectModelCalls[0]!.sessionId).toBe("auto-1");
+    // 收尾：补 assistant/message 让 pendingReply 落地，避免悬挂 waiter。
+    ctx.emit("session/event", { header: { id: "auto-1" } }, { type: "assistant/message", data: { message: { content: [{ type: "text", text: "ok" }] } } });
+    await FLUSH(5);
   });
 });

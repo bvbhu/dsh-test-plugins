@@ -10,7 +10,12 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { invalidateBindingsCache } from "./bot-bindings.js";
-import { clearNoticeSessions, noticeSessionOf } from "./bot-notice-store.js";
+import {
+  activeNoticeUntilOf,
+  clearActiveNotices,
+  clearNoticeSessions,
+  noticeSessionOf,
+} from "./bot-notice-store.js";
 import { hasLiveSubagentChild, shouldSkipCompletionForSubagents } from "./bot-dsh-notify.js";
 
 /** 通知目标夹具（用户 m11906：官方 bot 只认 openid；纯数字 QQ号无映射会被跳过）。 */
@@ -24,6 +29,7 @@ const OPENID_OTHER = "stranger-openid-zzz";
 const notifyTemps: string[] = [];
 afterEach(() => {
 	for (const dir of notifyTemps.splice(0)) rmSync(dir, { recursive: true, force: true });
+	clearActiveNotices();
 	delete process.env.AS_ONE_BOT_BINDINGS;
 	invalidateBindingsCache();
 });
@@ -1187,6 +1193,7 @@ describe("bot-notify 会话失败通知（turn/end 非成功 kind）", () => {
 describe("task-117 补充单（lead m06651）：完成通知记「最近完成通知的会话」", () => {
 	beforeEach(() => {
 		clearNoticeSessions();
+		clearActiveNotices();
 	});
 
 	it("完成通知发出后 → 该 route 能读到这条通知对应的会话 id", async () => {
@@ -1196,6 +1203,35 @@ describe("task-117 补充单（lead m06651）：完成通知记「最近完成�
 		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
 		await vi.waitFor(() => expect(f.sent).toHaveLength(1));
 		expect(noticeSessionOf(`private:${OWNER_OPENID}`)).toBe("session-a");
+	});
+
+	// 2026-12-16 用户报障（bot 消息被投递到两处）：完成通知发出后，notify 行
+	// 必须把「这条 route 有活跃窗口」记进共享记录，chat 入口据此让出。
+	it("完成通知发出后 → 该 route 的活跃通知窗口已打开（chat 让出的依据）", async () => {
+		const f = fixture();
+		const { applyNotifyAssembly } = await import("./bot-dsh-notify.js");
+		applyNotifyAssembly(f.ctx as never, undefined, undefined);
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		await vi.waitFor(() => expect(f.sent).toHaveLength(1));
+		expect(activeNoticeUntilOf(`private:${OWNER_OPENID}`)).toBeGreaterThan(0);
+	});
+
+	// 2026-12-16：窗口被消费（带字回复）后，该 route 的窗口关闭，别的 route 的
+	// 窗口各自独立（多通知目标场景）。
+	it("消费窗口后该 route 关闭；未消费的其他 route 窗口保留", async () => {
+		const other = "owner-openid-bbb";
+		const f = fixture(new Set(), undefined, undefined, [], [other]);
+		const { applyNotifyAssembly } = await import("./bot-dsh-notify.js");
+		applyNotifyAssembly(f.ctx as never, undefined, undefined);
+		f.emitSession({ header: { id: "session-a" } }, { type: "turn/end", data: {} });
+		await vi.waitFor(() => expect(f.sent).toHaveLength(2));
+		// 两个 route 的窗口都开了。
+		expect(activeNoticeUntilOf(`private:${OWNER_OPENID}`)).toBeGreaterThan(0);
+		expect(activeNoticeUntilOf(`private:${other}`)).toBeGreaterThan(0);
+		// 从 OWNER 侧回复（带字）→ 消费 OWNER 的窗口，OTHER 的保留。
+		f.emitFrame("private", OWNER_OPENID, "继续");
+		expect(activeNoticeUntilOf(`private:${OWNER_OPENID}`)).toBe(0);
+		expect(activeNoticeUntilOf(`private:${other}`)).toBeGreaterThan(0);
 	});
 
 	it("按 route 记：两个通知目标各记各的，A 的会话不串到 B", async () => {

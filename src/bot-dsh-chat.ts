@@ -33,6 +33,9 @@ import type { ChatSessionBot } from "./bot-chat-workspace.js";
 import { createBotSessionViaHost } from "./bot-session-host.js";
 import type { HostSessionDeps } from "./bot-session-host.js";
 import { applyDefaultChatModel, parseDefaultChatModel } from "./bot-chat-default-model.js";
+// 「回复通知」等待窗口（2026-12-16）：通知行打开的窗口期内，本行让出入站帧，
+// 由 notify 行独占 —— 见监听入口的检查。
+import { activeNoticeUntilOf } from "./bot-notice-store.js";
 import {
 	chatPersonaKeyOf,
 	createPersonaInjector,
@@ -432,7 +435,11 @@ export function applyChatAssembly(
 			// 配置为空完全不动，失败只 warn、绝不阻塞绑定与投递（fail-open）。
 			const defaultChatModel = parseDefaultChatModel(settings("bot.chat.default_model"));
 			if (defaultChatModel !== null) {
-				void applyDefaultChatModel(
+				// 2026-12-16 用户报障（默认模型未生效）：这里原来是 `void` —— 首条消息
+				// 投递时 selectModel 可能还没跑完，这条消息在**旧模型**上跑。改成 await：
+				// 建会话后多一次本地宿主往返，换「首条消息就用上新模型」。fail-open 不变
+				//（applyDefaultChatModel 内部已吞错只 warn，await 不会抛）。
+				await applyDefaultChatModel(
 					{ selectModel: (req) => hostSessionDeps.selectModel!(req), logger: ctx.logger },
 					sessionId,
 					defaultChatModel,
@@ -465,6 +472,12 @@ export function applyChatAssembly(
 			if (typeof f.text !== "string" || f.text.trim() === "") return;
 
 			const route = chatKeyOf(f.messageType, f.targetId);
+			// 2026-12-16 用户报障（bot 消息被投递到两处）：通知行打开「回复通知」
+			// 等待窗口（✅ 完成通知后 REPLY_WINDOW_MS 内）时，这条入站帧由 notify
+			// 行独占 —— 用户是在回那条通知，chat 让出。窗口过期自动失效，窗口外
+			// 行为逐字不变。查在 route 算出之后、绑定查找之前：chat 先注册先执行，
+			// 查的时候窗口还在（notify 尚未消费）⇒ 正确跳过。
+			if (activeNoticeUntilOf(route) > 0) return;
 			const bot: BotSource = f.bot === "yunzai" ? "yunzai" : "dsh";
 			const { bindings } = loadBindings();
 			const binding = bindingFor(bindings, route);
@@ -621,14 +634,29 @@ export function applyChatAssembly(
 			const binding = bindingFor(bindings, route);
 			// 行为由绑定会话的预设区分（用户 2026-12-04 m25000 定案：档位概念删除）。未绑定 → 404，其余照常处理。
 			// 用户 2026-12-06 定案：绑定路由优先，自动会话只服务未绑定路由。
-			const botKey = `${request.bot}:${route}`;
-			let sessionId = binding ? sessionOf(binding) : "";
-			if (sessionId === "" && autoSessions.enabled()) sessionId = await autoSessions.sessionFor(botKey, request.bot);
-			if (sessionId === "") {
-				reply(404, { ok: false, error: `路由 ${route} 未绑定会话且未配置聊天工作区（bot.chat.workspace）` });
-				return;
-			}
-			const prefix = binding ? promptPrefixOf(binding, sessionId, request.bot) : "";
+		const botKey = `${request.bot}:${route}`;
+		let sessionId = binding ? sessionOf(binding) : "";
+		// 本次会话是不是自动建的（决定要不要套默认模型：绑定会话的模型由用户
+		// 在会话里自己选，自动会话才用 bot.chat.default_model）。
+		let autoCreated = false;
+		if (sessionId === "" && autoSessions.enabled()) sessionId = await autoSessions.sessionFor(botKey, request.bot);
+		if (sessionId !== "" && (binding === undefined || sessionOf(binding) === "")) autoCreated = true;
+		if (sessionId === "") {
+			reply(404, { ok: false, error: `路由 ${route} 未绑定会话且未配置聊天工作区（bot.chat.workspace）` });
+			return;
+		}
+		// 2026-12-16 用户报障（默认模型未生效）的 chat API 侧：自动建会话后同样要
+		// 先 selectModel 再投递（与 bot-message 路径的 autoBindAndDeliver 对称）。
+		// await：首条消息必须用上新模型；fail-open 不变（内部已吞错只 warn）。
+		const defaultChatModel = parseDefaultChatModel(settings("bot.chat.default_model"));
+		if (defaultChatModel !== null && autoCreated) {
+			await applyDefaultChatModel(
+				{ selectModel: (req) => hostSessionDeps.selectModel!(req), logger: ctx.logger },
+				sessionId,
+				defaultChatModel,
+			);
+		}
+		const prefix = binding ? promptPrefixOf(binding, sessionId, request.bot) : "";
 			const frame = chatFrameOf(request);
 			const pendingReply = waitReply(sessionId);
 			const delivered = await relay.deliver(sessionId, { kind: request.target.kind, id: request.target.id }, prefix + incomingText(frame));

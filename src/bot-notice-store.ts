@@ -47,3 +47,56 @@ export function noticeSessionOf(routeKey: NoticeRouteKey): string {
 export function clearNoticeSessions(): void {
 	lastNotice.clear();
 }
+
+// ---------------------------------------------------------------------------
+// 活跃通知窗口（2026-12-16 用户报障：bot 消息被投递到两处）
+// ---------------------------------------------------------------------------
+
+/**
+ * 「回复通知」等待窗口 —— 通知行打开 `pendingNotice`（`✅ 会话完成` 之后等主人
+ * 回「总结」或带字回复）的那段时间里，**bot-chat 行必须让出**这条入站帧：
+ * 用户是在「回复那条通知」，投给绑定会话等于同一条消息进两处。
+ *
+ * 为什么需要这份记录：`asOne:bot-message` 上两个行都挂了监听（bot-dsh-row 里
+ * chat 先注册、notify 后注册），chat 投递到绑定会话后 notify 再投递到通知
+ * 会话 —— chat 完全不知道 notify 已经消费了这条帧。窗口期由 notify 独占，
+ * 窗口外 chat 照常 —— 语义上「回复通知」就是「回那条通知」，不该再进聊天会话。
+ *
+ * 与「最近完成通知的会话」共用本模块的理由同前：通知行写、通道行读，行间零互 import。
+ */
+
+/** route → 活跃通知窗口的过期时刻（epoch ms；0/不存在 = 无窗口）。 */
+const activeNotices = new Map<NoticeRouteKey, number>();
+
+/**
+ * 打开一个活跃通知窗口（通知行置 `pendingNotice` 时调用）。
+ *
+ * `untilMs` = 通知过期时刻（`REPLY_WINDOW_MS` 之后）；空 route 忽略。
+ */
+export function rememberActiveNotice(routeKey: NoticeRouteKey, untilMs: number): void {
+	const key = String(routeKey ?? "").trim();
+	if (key === "") return;
+	if (!Number.isFinite(untilMs) || untilMs <= 0) return;
+	activeNotices.set(key, untilMs);
+}
+
+/**
+ * 该 route 是否有**未过期**的活跃通知窗口：返回过期时刻（epoch ms）；
+ * 无记录或已过期返回 0（过期自动失效 —— 不能因为 until 过去就永久屏蔽 chat）。
+ */
+export function activeNoticeUntilOf(routeKey: NoticeRouteKey): number {
+	const key = String(routeKey ?? "").trim();
+	if (key === "") return 0;
+	const until = activeNotices.get(key) ?? 0;
+	return Number.isFinite(until) && until > Date.now() ? until : 0;
+}
+
+/** 关闭该 route 的活跃通知窗口（通知行消费 `pendingNotice` 后调用）。 */
+export function clearActiveNotice(routeKey: NoticeRouteKey): void {
+	activeNotices.delete(String(routeKey ?? "").trim());
+}
+
+/** 清空全部活跃窗口（测试重置用）。 */
+export function clearActiveNotices(): void {
+	activeNotices.clear();
+}

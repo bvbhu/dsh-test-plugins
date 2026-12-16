@@ -43,7 +43,11 @@ import {
 // 「最近一条完成通知 → 会话」的跨行记录（task-117 补充单，lead m06651）：
 // 完成通知由本行发出，`/总结` 第 3 级回落（不带 id、不引用通知）由通道行读，
 // 两行不能互相 import（arch.test R1）→ 落在共享纯模块里。
-import { rememberNoticeSession } from "./bot-notice-store.js";
+import {
+	clearActiveNotice,
+	rememberActiveNotice,
+	rememberNoticeSession,
+} from "./bot-notice-store.js";
 // buildUserMessage 是纯函数（bot-relay.ts），构造带 id/role 的宿主用户消息；
 // 通知行与 bot-chat/bot-assistant 的投递形状保持一致（见 deliverToSession 注释）。
 import { buildUserMessage } from "./bot-relay.js";
@@ -985,6 +989,12 @@ export function applyNotifyAssembly(
 						until: Date.now() + REPLY_WINDOW_MS,
 						text: finished,
 					};
+					// 2026-12-16 用户报障：窗口期内这条入站帧会被 chat（先注册）与
+					// notify（后注册）**两处各投递一次**。开窗口的同时把「这条 route 有
+					// 活跃窗口」记进共享记录，chat 入口据此让出 —— 窗口内由 notify 独占。
+					for (const route of routes) {
+						rememberActiveNotice(chatKeyOf(route.kind, route.id), pendingNotice.until);
+					}
 					rememberLabel(session, sessionId);
 					// 记「这条完成通知属于哪个会话」（task-117 补充单，lead m06651）：
 					// 通道行的 `/总结` 第 3 级回落（既没带 session id、也没引用通知）要读它 ——
@@ -1036,6 +1046,10 @@ export function applyNotifyAssembly(
 				if (targetSessionId === null) return;
 				const text = String(f.text ?? "").trim();
 				pendingNotice = null; // 一次交互即消费，避免窗口内多条消息串会话。
+				// 同步关掉这条 route 的活跃窗口（2026-12-16）：别的 route 的窗口各自
+				// 独立，不能全清 —— 清 matched 这一条即可，其余 route 的「回复通知」
+				// 窗口照旧生效。
+				clearActiveNotice(chatKeyOf(matched.kind, matched.id));
 				if (text.length <= 1) {
 					// 用完成通知那一轮的正文快照答复（用户 2026-12-04 定案）：
 					// 不能再去读「会话当前正文」——那会拿到新一轮的、或已被冲掉的旧文本。
