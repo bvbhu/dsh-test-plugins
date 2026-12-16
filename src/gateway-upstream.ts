@@ -426,6 +426,49 @@ function resetStreamIdleTimeout(
 }
 
 /**
+ * 选路失败 → 该抛给客户端的错误 —— 对齐 `_busy_or_upstream`。
+ *
+ * ⚠️ 以前两种情况都抛 `UpstreamError(upstream, …)`,而 kind=upstream 的
+ * `httpStatus` 是 **502**。于是:
+ * - 「并发打满了」在客户端眼里等于「上游挂了」—— 用户看到 502 只会去查上游,
+ *   而真相是他自己把并发打满了;
+ * - 「全在冷却」也被压成 502,丢掉了上游原始状态码(429/503 全变成 502)。
+ *
+ * 口径:
+ * - `all_busy`     → **已有失败史时交出上一次真实错误**(与 all_cooldown 同口径,
+ *   2026-12-16 修:实测事故里「两台 429 额度耗尽 + 一台被并发长请求占着」被
+ *   误报成「并发已满」,用户按容量排查,真相是额度窗口没恢复);只有首档就满
+ *   (`lastError == null`)才是真容量,给 503「并发已满」(**不带 Retry-After**
+ *   —— 不排队就没有「到点一定腾位置」的承诺);
+ * - `all_cooldown` / 其它 → 把**最后一次上游错误的原始状态码**交出去
+ *   (换号失败不该伪装成容量问题);没有 lastError(第一轮就没选出来)→
+ *   502 connection。
+ *
+ * ⚠️ 返回错误对象而不是自己 throw:调用点写 `throw planErrorOf(...)`,
+ * 这样 `if (!planItem) throw …` 的 never 语义由 `throw` 保证,TS 能正常窄化
+ * `planItem`(写成 `if (!x) helper()` 时 TS 不认 const 箭头函数的 never 返回)。
+ */
+export function planErrorOfError(
+  reason: string,
+  lastError: UpstreamError | null,
+  opts: { model: string; describeBusy: () => string },
+): UpstreamError | GatewayHttpError {
+  if (reason === "all_busy") {
+    // 🧾 P1 诊断:「并发已满」是唯一把「为什么」整个盖住的失败形态 ——
+    // 打一行每端点的并发/在途/冷却,下次再出现能立刻分清「真容量满」
+    // 还是「租约泄漏/冷却」还是「两台报错+一台在途」的混合形态。
+    console.warn(`[as-one] plan all_busy model=${opts.model}: ${opts.describeBusy()}`);
+    return lastError ?? allBusyError();
+  }
+  if (lastError !== null) return lastError;
+  return new UpstreamError(
+    UpstreamErrorKind.Connection,
+    `无可用上游:${reason || "no endpoint"}`,
+    { statusCode: 502 },
+  );
+}
+
+/**
  * 给上游响应体包一层「读到字节就回调」的探针 —— 空闲计时器靠它续期。
  *
  * ⚠️ 为什么按**字节**而不是按**解析出来的 chunk**续期：心跳/注释帧
@@ -458,10 +501,29 @@ function tapStreamBytes(
 }
 
 /**
-/** 退避等待(毫秒)。用 `setTimeout` 而不是忙等 —— 事件循环要继续跑别的请求。 */
-function sleepMs(ms: number): Promise<void> {
+ * 退避等待(毫秒)。用 `setTimeout` 而不是忙等 —— 事件循环要继续跑别的请求。
+ *
+ * ⚠️ signal 可中断(2026-12-16,P0-1):客户端断开后,重试等待若还睡满,
+ * 已离开的客户端会拖着这条请求多转几轮 —— 每轮还要再 commit 一次租约、
+ * 为它再打一次注定失败的 fetch。abort 时**立即 resolve**(不是 reject ——
+ * 调用方按既有 `clientGone` / `aborted` 分支收尾,不引入新的异常路径);
+ * 睡醒后由调用方复查 signal 再决定是否继续。
+ */
+export function sleepMs(ms: number, signal?: AbortSignal): Promise<void> {
   if (!(ms > 0)) return Promise.resolve();
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  return new Promise((resolve) => {
+    const timer = setTimeout(done, ms);
+    function done(): void {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    }
+    if (signal?.aborted) {
+      done();
+      return;
+    }
+    signal?.addEventListener("abort", done, { once: true });
+  });
 }
 
 
@@ -787,25 +849,6 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
       routerChain.length > 0 && routerChain.every((i) => i.direct === true);
 
     /**
-     * 选路失败 → 该抛给客户端的错误 —— 对齐 `_busy_or_upstream`。
-     *
-     * ⚠️ 以前两种情况都抛 `UpstreamError(upstream, …)`,而 kind=upstream 的
-     * `httpStatus` 是 **502**。于是:
-     * - 「并发打满了」在客户端眼里等于「上游挂了」—— 用户看到 502 只会去查上游,
-     *   而真相是他自己把并发打满了;
-     * - 「全在冷却」也被压成 502,丢掉了上游原始状态码(429/503 全变成 502)。
-     *
-     * 原口径:
-     * - `all_busy`     → **503** + `{"detail":{"error":{"type":"capacity",…}}}`
-     *   (**不带 Retry-After** —— 不排队就没有「到点一定腾位置」的承诺);
-     * - `all_cooldown` → 把**最后一次上游错误的原始状态码**交出去(换号失败不该
-     *   伪装成容量问题);没有 lastError(第一轮就没选出来)→ 502 connection。
-     *
-     * ⚠️ 返回错误对象而不是自己 throw:调用点写 `throw planErrorOf(...)`,
-     * 这样 `if (!planItem) throw …` 的 never 语义由 `throw` 保证,TS 能正常窄化
-     * `planItem`(写成 `if (!x) helper()` 时 TS 不认 const 箭头函数的 never 返回)。
-     */
-    /**
      * 解析单张图 —— 发一次「单图解析」请求,成功返回转写文字,失败返回 `null`。
      *
      * ⚠️ **一次定胜负**:不会换提示词 / 换切图方式重试 —— 用户定案是「不做多轮
@@ -944,18 +987,43 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
       return reqWithImages;
     };
 
-    const planErrorOf = (
-      reason: string,
-      lastError: UpstreamError | null,
-    ): UpstreamError | GatewayHttpError => {
-      if (reason === "all_busy") return allBusyError();
-      if (lastError !== null) return lastError;
-      return new UpstreamError(
-        UpstreamErrorKind.Connection,
-        `无可用上游:${reason || "no endpoint"}`,
-        { statusCode: 502 },
-      );
+    /**
+     * P1 诊断:链上每台端点的「并发/在途/冷却剩余」一行摘要。
+     * 为什么在网关层而不是 `Router.plan` 里:plan 是纯选路,测试与压缩分块
+     * 高频调用,在那里打日志会刷屏;这里只在「请求真的因选路失败而终止」
+     * 时打一次(每个失败请求一行,不是每个 attempt 一行)。
+     */
+    const describeChainForBusy = (): string => {
+      let items: Record<string, { cooldownUntil?: number }> = {};
+      try {
+        items = (router.snapshot().health.items ?? {}) as Record<
+          string,
+          { cooldownUntil?: number }
+        >;
+      } catch {
+        /* 诊断读数失败不能拖垮错误路径 */
+      }
+      const nowS = Date.now() / 1000;
+      return routerChain
+        .map((it) => {
+          let inflight = -1;
+          try {
+            inflight = router.ledger.inFlight(it.endpoint.endpointId);
+          } catch {
+            /* 同上 */
+          }
+          const until = items[it.endpoint.endpointId]?.cooldownUntil ?? 0;
+          const coolLeft = Math.max(0, Math.round(until - nowS));
+          return `${it.endpoint.endpointId}[conc=${it.endpoint.concurrency},inflight=${inflight},cool=${coolLeft}s]`;
+        })
+        .join(" ");
     };
+
+    const planErrorOf = (reason: string, lastError: UpstreamError | null) =>
+      planErrorOfError(reason, lastError, {
+        model,
+        describeBusy: describeChainForBusy,
+      });
 
     return {
       async *stream(req: UpstreamRequest): AsyncIterable<ChatCompletionChunk> {
@@ -1126,6 +1194,12 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
           // A1(2026-11-08):WorkBuddy 账号级最小请求间隔 —— 在 commit **之前**
           // 排队,不占并发租约(理由见 `reserveWorkbuddySlot` 的注释)。
           await reserveWorkbuddySlot(item, abort.signal);
+          // ⚠️ 2026-12-16 §6:客户端在**选路/排队期间**离开时,信号已经 fired
+          // (或排队那次 await 被打断) —— 此时**不能再 commit**:commit 会占上
+          // 一条没人用的租约,而随后的 fetch 只会立刻失败、甚至信号没接到
+          // fetch 时对端还在等;更糟的是这条租约要等 600s TTL 才被 purge ⇒
+          // 同模型的新请求一路 503「并发已满」。已经走了就当场按断开收尾。
+          if (abort.signal.aborted) return;
           const leaseId = router.commit(item, {
             logicalName: model,
             sessionId: affinityKey,
@@ -1136,8 +1210,10 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             },
           });
           // 直连抢占失败:**该真实模型上全是直连在途**,没有可让的逻辑租约 ——
-          // 这是货真价实的「容量已满」,与上游故障无关。
-          if (!leaseId) throw planErrorOf("all_busy", null);
+          // 首档就这样(lastError=null)是货真价实的「容量已满」;但若前面档位
+          // 已真实报过错,交出那次错误(2026-12-16 §4:与 all_cooldown 同口径,
+          // 不再用「并发已满」盖住真实原因)。
+          if (!leaseId) throw planErrorOf("all_busy", lastError);
 
           let firstChunkEmitted = false;
           let ttftMs: number | null = null;
@@ -1716,7 +1792,13 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                 `(${directRequest ? "直连" : "逻辑模型换成员"}): ${gerr.detail} ` +
                 `(等待 ${delayS.toFixed(2)}s 后换档)`,
             );
-            await sleepMs(delayS * 1000);
+            await sleepMs(delayS * 1000, abort.signal);
+            // ⚠️ 睡醒复查(2026-12-16 P0-1):客户端在等待期间离开 ⇒ 不再为它
+            // 发下一档上游请求(那只是白占上游槽位、白记一次失败)。本档在
+            // catch 里已 finish 过,这里不重复 finish;直接按「客户端断开」
+            // 收尾 —— 与 server 侧 signal.aborted 的口径一致(首块已发时
+            // 流已断在客户端,首块未发时没有任何字节要补)。
+            if (abort.signal.aborted) return;
             continue;
           }
           // 🔁 直连 429 的**同端点退避重试**(2026-12-15,docs/cooldown-persistence-task.md
@@ -1742,7 +1824,9 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                 `model=${model} endpoint=${item.endpoint.endpointId}: ${gerr.detail} ` +
                 `(等待 ${decision.delayS.toFixed(2)}s 后原端点重试)`,
             );
-            await sleepMs(decision.delayS * 1000);
+            await sleepMs(decision.delayS * 1000, abort.signal);
+            // 同上一处:客户端在等待期间离开 ⇒ 不再为已离开的客户端重试。
+            if (abort.signal.aborted) return;
             continue;
           }
           throw gerr;
@@ -1869,6 +1953,11 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
           }
           // A1:同 stream() 口径 —— 节流在 commit 之前,不占并发租约。
           await reserveWorkbuddySlot(item, abort.signal);
+          // ⚠️ 同 stream() 口径(2026-12-16 §6):选路/排队期间客户端已离开
+          // ⇒ 不再 commit(否则先占一条没人用的租约,再等 600s TTL 才清)。
+          if (abort.signal.aborted) {
+            throw new UpstreamError(UpstreamErrorKind.Connection, "客户端断开");
+          }
           const leaseId = router.commit(item, {
             logicalName: model,
             sessionId: affinityKey,
@@ -1878,7 +1967,8 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               abort.abort();
             },
           });
-          if (!leaseId) throw planErrorOf("all_busy", null);
+          // 同 stream() 口径(2026-12-16 §4):已有失败史时交出上一次真实错误。
+          if (!leaseId) throw planErrorOf("all_busy", lastError);
           // 本轮实际发出去的思考强度(m09081 + m09328 + m10437,两条闸):
           // ① 被上游拒过一次 → 不带(stripReasoningEffort);
           // ② 按当轮真实模型的**档位表**走统一钳制 —— 表里存的就是上游自己的
@@ -2301,7 +2391,11 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                   `(${directRequest ? "直连" : "逻辑模型换成员"}): ${gerr.detail} ` +
                   `(等待 ${delayS.toFixed(2)}s 后换档)`,
               );
-              await sleepMs(delayS * 1000);
+              await sleepMs(delayS * 1000, abort.signal);
+              // 同 stream() 口径:客户端在等待期间离开 ⇒ 不再为它发下一档。
+              if (abort.signal.aborted) {
+                throw new UpstreamError(UpstreamErrorKind.Connection, "客户端断开");
+              }
               continue;
             }
             // 🔁 直连 429 的**同端点退避重试**(§2.7;同 stream() 口径):换档预算
@@ -2323,7 +2417,11 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                   `model=${model} endpoint=${item.endpoint.endpointId}: ${gerr.detail} ` +
                   `(等待 ${decision.delayS.toFixed(2)}s 后原端点重试)`,
               );
-              await sleepMs(decision.delayS * 1000);
+              await sleepMs(decision.delayS * 1000, abort.signal);
+              // 同上一处:客户端已离开 ⇒ 不再重试。
+              if (abort.signal.aborted) {
+                throw new UpstreamError(UpstreamErrorKind.Connection, "客户端断开");
+              }
               continue;
             }
             throw gerr;

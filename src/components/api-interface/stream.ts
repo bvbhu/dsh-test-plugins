@@ -109,6 +109,17 @@ export async function forwardSseStream(
     // 首块之后抛错 = 已开流,只能让流断在那里(lazy head)。
     for (;;) {
       if (signal.aborted) {
+        // ⚠️ 客户端断开也必须**关掉上游生成器**(2026-12-16):
+        // 不 return 的话，async generator 悬在 `yield`(消费者不再 next)——
+        // 它的 finally 不跑 ⇒ 网关 `stream()` 里包着空闲计时器的 finally 也
+        // 不跑 ⇒ `router.finish` 不执行 ⇒ 并发租约卡到 600s TTL 才被 purge。
+        // 实测用户丢下会话后换新请求，50 分钟空转仍报 503「并发已满」。
+        // 收尾异常吞掉:客户端已走，别让清理路径再抛给对端。
+        try {
+          await iterator.return?.();
+        } catch {
+          /* 收尾失败不掩盖断连语义 */
+        }
         onStreamResult?.("client_disconnected", usage, firstChunkMs, Date.now() - t0, streamTiming);
         return;
       }
@@ -133,6 +144,12 @@ export async function forwardSseStream(
     onStreamResult?.("ok", usage, firstChunkMs, Date.now() - t0, streamTiming);
   } catch (exc) {
     if (signal.aborted) {
+      // 同上一处:断开路径也要关上游生成器(理由见循环头部的说明)。
+      try {
+        await iterator.return?.();
+      } catch {
+        /* 收尾失败不掩盖断连语义 */
+      }
       onStreamResult?.("client_disconnected", usage, firstChunkMs, Date.now() - t0, streamTiming);
       return;
     }
