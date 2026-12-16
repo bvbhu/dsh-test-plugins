@@ -58,7 +58,7 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "as-one-sync-merge-"));
   db = openDatabase(join(dir, "as-one.db"));
   // real_model.provider 有外键指向 provider 表，先建 provider 行再塞真实模型。
-  for (const id of ["third-party", "codearts", "trae", "other"]) {
+  for (const id of ["third-party", "codearts", "trae", "other", "workrally"]) {
     db.provider.insert({ id, protocol: id === "third-party" ? "plugin" : id, base_url: BASE_URL, env_prefix: null });
   }
 });
@@ -110,7 +110,9 @@ function makeCtx(options: { pluginProvider?: string; pluginModels?: (p: string) 
     ...(options.pluginProvider
       ? {
           pluginChannelOf: (pid: string) =>
-            pid === "third-party" ? { pluginProvider: options.pluginProvider, vendor: "third-party" } : undefined,
+            options.pluginProvider !== undefined
+              ? { pluginProvider: options.pluginProvider, vendor: options.pluginProvider }
+              : undefined,
         }
       : {}),
     ...(options.pluginModels
@@ -225,5 +227,66 @@ describe("插件回落原生：两路合并后再 diff", () => {
     expect(db.realModel.get("trae", "from-plugin")).toBeDefined();
     expect(db.realModel.get("trae", "gone")).toBeUndefined();
     expect(stripped).toEqual(["trae/gone"]);
+  });
+});
+
+describe("pluginCatalogResultOf：workrally 随机串 id 过滤（用户规则 2）", () => {
+  function workrallySync(models: string[]) {
+    const { ctx } = makeCtx({
+      pluginProvider: "workrally",
+      pluginModels: async () => ({ ok: true, models }),
+    });
+    return makeSync(ctx, []);
+  }
+
+  it("示例中的 10 位字母数字噪音 id 被过滤", async () => {
+    const sync = workrallySync([
+      "rag68r2kle",
+      "gg2ngp6g6e",
+      "hq3qxm7a96",
+      "hur68xij1s",
+      "glm-4.7",
+    ]);
+
+    const result = await sync.chCatalogFetch("workrally", "");
+    expect(result.entries.map((e) => e.id)).toEqual(["glm-4.7"]);
+  });
+
+  it("带 provider/ 前缀的噪音按裸名过滤；正常 id 保留", async () => {
+    const sync = workrallySync(["workrally/rag68r2kle", "workrally/qwen3-next", "QWEN3ABC12"]);
+
+    const result = await sync.chCatalogFetch("workrally", "");
+    // QWEN3ABC12 是 10 位纯字母数字（大小写不敏感）⇒ 同样按随机串过滤。
+    expect(result.entries.map((e) => e.id)).toEqual(["workrally/qwen3-next"]);
+  });
+
+  it("非 workrally 渠道的纯字母数字 id 不过滤（防误伤）", async () => {
+    const { ctx } = makeCtx({
+      pluginProvider: "third-party",
+      pluginModels: async () => ({ ok: true, models: ["rag68r2kle", "qwen3"] }),
+    });
+
+    const result = await makeSync(ctx, []).chCatalogFetch("third-party", "");
+    expect(result.entries.map((e) => e.id)).toEqual(["rag68r2kle", "qwen3"]);
+  });
+
+  it("过滤后 entries 为空 ⇒ source=empty，mergeCatalog 不会删已登记模型", async () => {
+    const { ctx, stripped } = makeCtx({
+      pluginProvider: "workrally",
+      pluginModels: async () => ({
+        ok: true,
+        models: ["rag68r2kle", "gg2ngp6g6e"],
+      }),
+    });
+    seedRealModel(db, "workrally", "already-registered");
+    const sync = makeSync(ctx, stripped);
+
+    const result = await sync.chCatalogFetch("workrally", "");
+    expect(result.source).toBe("empty");
+    expect(result.entries).toEqual([]);
+
+    sync.mergeCatalog("workrally", result.entries, BASE_URL, "plugin");
+    expect(db.realModel.get("workrally", "already-registered")).toBeDefined();
+    expect(stripped).toEqual([]);
   });
 });

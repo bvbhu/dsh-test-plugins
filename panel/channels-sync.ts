@@ -404,7 +404,17 @@ export function createChannelsSyncDomain(
     }
     const capabilities = result.capabilities ?? {};
     const families = result.families ?? {};
-    const entries: CatalogEntry[] = (result.models ?? []).map((id) => {
+    // workrally 随机串过滤（用户 2026-12-16 规则 2）：插件 models 里混着
+    // `rag68r2kle` / `gg2ngp6g6e` / `hq3qxm7a96` / `hur68xij1s` 这类固定 10 位、
+    // 仅字母数字的噪音 id。只对 workrally 生效，其它渠道的正常短 id
+    // （如 `qwen3`）不能被误伤；按裸名判断（去掉 `provider/` 前缀）。
+    const WORKRALLY_RANDOM_ID = /^[a-z0-9]{10}$/i;
+    const modelIds = (result.models ?? []).filter((id) => {
+      if (pid !== "workrally") return true;
+      const bare = id.includes("/") ? id.slice(id.indexOf("/") + 1) : id;
+      return !WORKRALLY_RANDOM_ID.test(bare);
+    });
+    const entries: CatalogEntry[] = modelIds.map((id) => {
       const cap = capabilities[id] ?? {};
       const name = typeof cap.name === "string" && cap.name !== "" ? cap.name : id;
       // 逐模型方言是**附加信息**（CatalogEntry 没有这个字段，mergeCatalog 也不读它）；
