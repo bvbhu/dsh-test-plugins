@@ -1823,6 +1823,14 @@ body {
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
+.usage-lat {
+  width: 52px;
+  flex: 0 0 52px;
+  text-align: right;
+  color: var(--text-soft);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
 .usage-fold {
   display: flex;
   flex-direction: column;

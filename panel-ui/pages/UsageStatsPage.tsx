@@ -89,6 +89,15 @@ function rateText(r: number | null | undefined): string {
   return r == null ? "—" : fmtPct(r);
 }
 
+/**
+ * 每请求平均耗时:<1s 显示毫秒、≥1s 显示秒(1 位小数);null(无网关耗时样本)
+ * 给「—」。外部调用没有耗时列,后端对纯外部序列给 null,这里如实显示。
+ */
+function fmtAvgLatency(ms: number | null | undefined): string {
+  if (ms == null) return "—";
+  return ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`;
+}
+
 /** 图例 / 提示里的序列名:按模型时是 `provider/model`(照参考面板)。 */
 function seriesLabel(s: UsageSeries, group: UsageGroup): string {
   return group === "logical" || !s.provider ? s.name : `${s.provider}/${s.name}`;
@@ -753,6 +762,7 @@ export default function UsageStatsPage(): React.JSX.Element {
                       </span>
                       <span className="usage-val">{full(s.tokens)}</span>
                       <span className="usage-pct">{fmtPct(s.percent)}</span>
+                      <span className="usage-lat" title="每请求平均耗时">{fmtAvgLatency(s.avg_latency_ms)}</span>
                     </div>
                     {expanded[`m:${s.key}`] ? (
                       <div className="usage-fold">
@@ -765,6 +775,7 @@ export default function UsageStatsPage(): React.JSX.Element {
                             </span>
                             <span className="usage-val">{full(m.tokens)}</span>
                             <span className="usage-pct">{fmtPct(m.percent)}</span>
+                            <span className="usage-lat" title="每请求平均耗时">{fmtAvgLatency(m.avg_latency_ms)}</span>
                           </div>
                         ))}
                       </div>
@@ -831,6 +842,7 @@ export default function UsageStatsPage(): React.JSX.Element {
                       </span>
                       <span className="usage-val">{full(p.tokens)}</span>
                       <span className="usage-pct">{fmtPct(p.percent)}</span>
+                      <span className="usage-lat" title="每请求平均耗时">{fmtAvgLatency(p.avg_latency_ms)}</span>
                     </div>
                     {expanded[`p:${p.provider}`] ? (
                       p.is_other ? (
@@ -851,6 +863,7 @@ export default function UsageStatsPage(): React.JSX.Element {
                                 </span>
                                 <span className="usage-val">{full(f.tokens)}</span>
                                 <span className="usage-pct">{fmtPct(f.percent)}</span>
+                                <span className="usage-lat" title="每请求平均耗时">{fmtAvgLatency(f.avg_latency_ms)}</span>
                               </div>
                               {expanded[`pf:${f.key}`] ? (
                                 <div className="usage-fold deep">
@@ -878,6 +891,7 @@ export default function UsageStatsPage(): React.JSX.Element {
                               </span>
                               <span className="usage-val">{full(m.tokens)}</span>
                               <span className="usage-pct">{fmtPct(m.percent)}</span>
+                              <span className="usage-lat" title="每请求平均耗时">{fmtAvgLatency(m.avg_latency_ms)}</span>
                             </div>
                           ))}
                         </div>
@@ -890,7 +904,7 @@ export default function UsageStatsPage(): React.JSX.Element {
           </section>
 
           <p className="hint usage-foot">
-            统计截至 {data.last_day ?? "—"} · 区间 {rangeText} · 数据源 {data.source}
+            统计截至 {data.last_day ?? "—"} · 区间 {rangeText}
           </p>
         </>
       ) : null}

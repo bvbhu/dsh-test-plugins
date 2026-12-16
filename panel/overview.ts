@@ -304,6 +304,10 @@ export function createOverviewDomain(ctx: PanelContext, deps: OverviewDomainDeps
     prompt: number;
     completion: number;
     cached: number;
+    /** 端到端耗时累加(ms);只有网关行有(外部表没有耗时列,不进分母)。 */
+    latencySum: number;
+    /** 参与耗时平均的请求数:只累加网关行的 requests。 */
+    latencyReq: number;
   }
 
   /**
@@ -326,6 +330,8 @@ export function createOverviewDomain(ctx: PanelContext, deps: OverviewDomainDeps
     cached: number;
     /** 是否来自 `stats_daily`(逻辑模型视图的跳过规则只对网关行生效)。 */
     gateway: boolean;
+    /** 端到端耗时累加(ms);外部行恒 0(表里没有耗时列)。 */
+    latency_sum_ms: number;
   }
 
   const gatewayReady = (): boolean => ctx.gatewayState.error === null && ctx.gatewayState.gateway !== null;
@@ -1187,6 +1193,8 @@ function validateSettingWrites(
           prompt_tokens: number;
           cached_tokens: number;
           completion_tokens: number;
+          /** 仅网关行有(StatsDailyRow.latency_sum_ms);外部行缺省 0。 */
+          latency_sum_ms?: number;
         },
         count: number,
         fails: number,
@@ -1201,6 +1209,7 @@ function validateSettingWrites(
         prompt: row.prompt_tokens,
         completion: row.completion_tokens,
         cached: row.cached_tokens,
+        latency_sum_ms: gateway ? (row.latency_sum_ms ?? 0) : 0,
         gateway,
       });
 
@@ -1264,7 +1273,20 @@ function validateSettingWrites(
       // ⚠️ active_days 只数**真有用量**的日子(tokens>0 或 requests>0),
       // 不是「有行就算」—— 全零行会把活跃天数灌水(同一口径)。
       const activeDays = new Set<string>();
-      const totals: RowAgg = { tokens: 0, requests: 0, fails: 0, prompt: 0, completion: 0, cached: 0 };
+      const zeroAgg = (): RowAgg => ({
+        tokens: 0,
+        requests: 0,
+        fails: 0,
+        prompt: 0,
+        completion: 0,
+        cached: 0,
+        latencySum: 0,
+        latencyReq: 0,
+      });
+      /** 每请求平均耗时(ms,round 1 位);latencyReq=0(仅有外部行)→ null,不写 0。 */
+      const avgLatencyOf = (agg: { latencySum: number; latencyReq: number }): number | null =>
+        agg.latencyReq > 0 ? Math.round((agg.latencySum / agg.latencyReq) * 10) / 10 : null;
+      const totals: RowAgg = zeroAgg();
 
       const addTo = (agg: RowAgg, row: UsageStatRow, tokens: number): void => {
         agg.tokens += tokens;
@@ -1273,6 +1295,12 @@ function validateSettingWrites(
         agg.prompt += row.prompt;
         agg.completion += row.completion;
         agg.cached += row.cached;
+        // 耗时只有网关行有(stats_daily.latency_sum_ms);外部表没有耗时列,
+        // 不进分母 —— 否则同键混入的外部调用会把平均耗时压低。
+        if (row.gateway) {
+          agg.latencySum += row.latency_sum_ms;
+          agg.latencyReq += row.count;
+        }
       };
 
       for (const row of rows) {
@@ -1284,22 +1312,22 @@ function validateSettingWrites(
 
         const skey = seriesKeyOf(row);
         let s = seriesAgg.get(skey);
-        if (!s) { s = { tokens: 0, requests: 0, fails: 0, prompt: 0, completion: 0, cached: 0, buckets: new Map() }; seriesAgg.set(skey, s); }
+        if (!s) { s = { ...zeroAgg(), buckets: new Map() }; seriesAgg.set(skey, s); }
         addTo(s, row, tokens);
         let sb = s.buckets.get(bucketKey);
-        if (!sb) { sb = { tokens: 0, requests: 0, fails: 0, prompt: 0, completion: 0, cached: 0 }; s.buckets.set(bucketKey, sb); }
+        if (!sb) { sb = zeroAgg(); s.buckets.set(bucketKey, sb); }
         addTo(sb, row, tokens);
 
         let p = provAgg.get(row.provider);
-        if (!p) { p = { tokens: 0, requests: 0, fails: 0, prompt: 0, completion: 0, cached: 0, models: new Map() }; provAgg.set(row.provider, p); }
+        if (!p) { p = { ...zeroAgg(), models: new Map() }; provAgg.set(row.provider, p); }
         addTo(p, row, tokens);
         const mkey = `${row.provider}/${row.model}`;
         let pm = p.models.get(mkey);
-        if (!pm) { pm = { tokens: 0, requests: 0, fails: 0, prompt: 0, completion: 0, cached: 0 }; p.models.set(mkey, pm); }
+        if (!pm) { pm = zeroAgg(); p.models.set(mkey, pm); }
         addTo(pm, row, tokens);
 
         let bt = bucketTotals.get(bucketKey);
-        if (!bt) { bt = { tokens: 0, requests: 0, fails: 0, prompt: 0, completion: 0, cached: 0 }; bucketTotals.set(bucketKey, bt); }
+        if (!bt) { bt = zeroAgg(); bucketTotals.set(bucketKey, bt); }
         addTo(bt, row, tokens);
       }
 
@@ -1330,13 +1358,17 @@ function validateSettingWrites(
       const subModels = (seriesKey: string, aggTokens: number): UsageSeriesModel[] => {
         const agg = seriesAgg.get(seriesKey);
         if (!agg) return [];
-        const byModel = new Map<string, { tokens: number; provider: string }>();
+        const byModel = new Map<string, { tokens: number; provider: string; latencySum: number; latencyReq: number }>();
         for (const row of rows) {
           if (skipRow(row)) continue;
           if (seriesKeyOf(row) !== seriesKey) continue;
           const mk = `${row.provider}/${row.model}`;
-          const cur = byModel.get(mk) ?? { tokens: 0, provider: row.provider };
+          const cur = byModel.get(mk) ?? { tokens: 0, provider: row.provider, latencySum: 0, latencyReq: 0 };
           cur.tokens += tokensOf(row);
+          if (row.gateway) {
+            cur.latencySum += row.latency_sum_ms;
+            cur.latencyReq += row.count;
+          }
           byModel.set(mk, cur);
         }
         return [...byModel.entries()]
@@ -1345,6 +1377,7 @@ function validateSettingWrites(
             provider: v.provider,
             tokens: v.tokens,
             percent: pct(v.tokens, aggTokens),
+            avg_latency_ms: avgLatencyOf(v),
           }))
           .sort((a, b) => b.tokens - a.tokens);
       };
@@ -1362,6 +1395,7 @@ function validateSettingWrites(
           cache_miss: Math.max(0, agg.prompt - agg.cached),
           percent: pct(agg.tokens, totals.tokens),
           is_other: false,
+          avg_latency_ms: avgLatencyOf(agg),
           models: subModels(key, agg.tokens),
         };
       });
@@ -1372,6 +1406,11 @@ function validateSettingWrites(
       if (foldedSeries.length > 0) {
         const foldedTokens = foldedSeries.reduce((sum, [, agg]) => sum + agg.tokens, 0);
         const foldedRequests = foldedSeries.reduce((sum, [, agg]) => sum + agg.requests, 0);
+        // 「其他」行的耗时同样只累计网关行(与 addTo 同口径)。
+        const foldedLatency = foldedSeries.reduce(
+          (acc, [, agg]) => ({ latencySum: acc.latencySum + agg.latencySum, latencyReq: acc.latencyReq + agg.latencyReq }),
+          { latencySum: 0, latencyReq: 0 },
+        );
         series.push({
           key: OTHER_MODEL_KEY,
           name: "其他",
@@ -1383,6 +1422,7 @@ function validateSettingWrites(
           cache_miss: foldedSeries.reduce((sum, [, agg]) => sum + Math.max(0, agg.prompt - agg.cached), 0),
           percent: pct(foldedTokens, totals.tokens),
           is_other: true,
+          avg_latency_ms: avgLatencyOf(foldedLatency),
           models: [],
           folded: foldedSeries.map(([key, agg]) => {
             const meta = seriesMeta(key);
@@ -1393,6 +1433,7 @@ function validateSettingWrites(
               tokens: agg.tokens,
               requests: agg.requests,
               percent: pct(agg.tokens, totals.tokens),
+              avg_latency_ms: avgLatencyOf(agg),
               models: subModels(key, agg.tokens),
             };
           }),
@@ -1455,6 +1496,7 @@ function validateSettingWrites(
             provider: pid,
             tokens: m.tokens,
             percent: pct(m.tokens, agg.tokens),
+            avg_latency_ms: avgLatencyOf(m),
           }))
           .sort((a, b) => b.tokens - a.tokens);
 
@@ -1464,6 +1506,7 @@ function validateSettingWrites(
         requests: agg.requests,
         percent: pct(agg.tokens, totals.tokens),
         is_other: false,
+        avg_latency_ms: avgLatencyOf(agg),
         models: providerModels(pid, agg),
       }));
 
@@ -1471,12 +1514,17 @@ function validateSettingWrites(
       if (foldedProviders.length > 0) {
         const foldedTokens = foldedProviders.reduce((sum, [, agg]) => sum + agg.tokens, 0);
         const foldedRequests = foldedProviders.reduce((sum, [, agg]) => sum + agg.requests, 0);
+        const foldedLatency = foldedProviders.reduce(
+          (acc, [, agg]) => ({ latencySum: acc.latencySum + agg.latencySum, latencyReq: acc.latencyReq + agg.latencyReq }),
+          { latencySum: 0, latencyReq: 0 },
+        );
         providers.push({
           provider: "\u0000pother",
           tokens: foldedTokens,
           requests: foldedRequests,
           percent: pct(foldedTokens, totals.tokens),
           is_other: true,
+          avg_latency_ms: avgLatencyOf(foldedLatency),
           models: [],
           folded: foldedProviders.map(([pid, agg]) => ({
             provider: pid,
@@ -1485,6 +1533,7 @@ function validateSettingWrites(
             tokens: agg.tokens,
             requests: agg.requests,
             percent: pct(agg.tokens, totals.tokens),
+            avg_latency_ms: avgLatencyOf(agg),
             models: providerModels(pid, agg),
           })),
         });

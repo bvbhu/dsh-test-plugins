@@ -242,6 +242,12 @@ export interface UsageSeriesModel {
   percent: number | null;
   /** 被折叠序列的机器键(`_folded` 行;仅「其他」行的 folded 有条目)。 */
   key?: string;
+  /**
+   * 每请求平均耗时(ms,1 位小数;2026-12-17 用户要求「用量统计中添加模型的每请求耗时」)。
+   * 只有网关行(`stats_daily.latency_sum_ms`)参与平均,外部调用无耗时列、不进分母;
+   * 无网关耗时样本时是 null(不写 0)。
+   */
+  avg_latency_ms: number | null;
 }
 
 export interface UsageSeries {
@@ -256,6 +262,8 @@ export interface UsageSeries {
   /** **0..1**(不是 0..100;前端 `fmtPct` 会再 ×100)。 */
   percent: number | null;
   is_other: boolean;
+  /** 每请求平均耗时(ms,1 位小数);无网关耗时样本 → null。 */
+  avg_latency_ms: number | null;
   /** 展开行的子行(按模型细分);group=logical 时为成员真实模型。
    *  ⚠️ head 序列(前 10)这里给明细;「其他」行的明细在 {@link folded}。 */
   models: UsageSeriesModel[];
@@ -281,6 +289,8 @@ export interface UsageProvider {
   requests: number;
   percent: number | null;
   is_other: boolean;
+  /** 每请求平均耗时(ms,1 位小数);无网关耗时样本 → null。 */
+  avg_latency_ms: number | null;
   models: UsageSeriesModel[];
   /**
    * folded 为对齐 is_other 行而新增,2026-10-20。
@@ -297,6 +307,7 @@ export interface UsageProvider {
     tokens: number;
     requests: number;
     percent: number | null;
+    avg_latency_ms: number | null;
     models: UsageSeriesModel[];
   }>;
 }
