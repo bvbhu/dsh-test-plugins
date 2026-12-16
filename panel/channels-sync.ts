@@ -250,7 +250,17 @@ export function createChannelsSyncDomain(
       const result = await auth.pluginUsage(binding.pluginProvider, username);
       if (!result.ok) {
         // 钩子缺失 / 超时 / 插件抛错：如实记 error，不伪造数字，也不假装成功。
-        return failedSnapshotOf(key, result.error ?? "插件额度读取失败");
+        const failed = failedSnapshotOf(key, result.error ?? "插件额度读取失败");
+        // ⚠️ **失败快照也要写缓存**（2026-12-16 用户报「MiniMax 7565 未采集」）：
+        // 以前这里只 return 不 set ⇒ 总览页（`channelOverview` 的
+        // `accountsOfProvider`）只能读 `chQuotaCache`，读不到 ⇒ `left: null`
+        // ⇒ 显示「**未采集**」——“未采集”是“从没探过”，可实际是“**探了、失败了**”，
+        // 失败原因（例如 401「refresh_token 已被上游作废，需重新授权」）完全看不见。
+        //
+        // 原生分支（下面的 chQuotaFetch 尾部）**无论成败都写缓存**，插件分支必须
+        // 同口径 —— 否则插件化的渠道永远无法在面板上显示失败原因。
+        chQuotaCache.set(key, { fetchedAtMs: Date.now(), snapshot: failed });
+        return failed;
       }
       const mapped = quotaSnapshotOf(result.windows ?? [], {
         credentialKey: key,
@@ -298,7 +308,10 @@ export function createChannelsSyncDomain(
       }
       return snapshot;
     } catch (err) {
-      return failedSnapshotOf(key, err);
+      const failed = failedSnapshotOf(key, err);
+      // 同上：异常也要写缓存（否则总览又是「未采集」，看不到真实原因）。
+      chQuotaCache.set(key, { fetchedAtMs: Date.now(), snapshot: failed });
+      return failed;
     }
   };
 

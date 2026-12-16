@@ -788,6 +788,15 @@ export interface ChannelOverviewAccount {
   label: string;
   /** 剩余额度;null = 未采集(不是 0)。 */
   left: number | null;
+  /**
+   * 该账号**最近一次探测的错误**（2026-12-16 加）；null/省略 = 没出错。
+   *
+   * ⚠️ 为什么要有它：探测失败时 `remaining` 也是 null，卡头只能按
+   * 「未采集」渲染 ⇒ 用户看不出「没探过」和「探了但登录失效」的区别。
+   * 实测 7565 的 refresh_token 被上游作废（HTTP 400 invalid），探测 401
+   * 失败 ⇒ 面板显示「未采集」，用户以为没探过，实际是**需要重新授权**。
+   */
+  error?: string | null;
   /** 最近到期(epoch 毫秒);null = 未知。 */
   expiresAtMs: number | null;
   /** 到期值是否为估算(minimax 发放明细推算等给 false,签到档推算给 true)。 */

@@ -170,6 +170,93 @@ describe("① 插件渠道 chQuotaFetch → QuotaSnapshot", () => {
     const snap = await sync.chQuotaFetch("workbuddy", "u");
     expect(snap?.error).toBe("额度接口超时");
   });
+
+  // ── 2026-12-16 用户报「MiniMax 7565 未采集」───────────────────────────────
+  // 实测：7565 的 refresh_token 已被上游作废（HTTP 400 invalid），探测 401 失败。
+  // 但插件分支的**失败快照没写进 chQuotaCache**（原生分支无论成败都写）⇒ 总览页
+  // 读不到该账号 ⇒ `left: null` ⇒ 显示「未采集」。用户看到像「没探过」，
+  // 实际是「探了、失败了」，失败原因（需重新授权）完全看不见。
+  // ─────────────────────────────────────────────────────────────────────────
+
+  it("插件 usage 失败也要写缓存（否则总览显示「未采集」而不是失败原因）", async () => {
+    const cache = new QuotaHub();
+    const ctx = makeCtx({
+      binding: { pluginProvider: "minimax", vendor: "minimax" },
+      pluginAuth: pluginAuthWith({
+        pluginUsage: async () => ({
+          ok: false,
+          error: "minimax credit 鉴权失败(HTTP 401):凭据可能已过期",
+        }),
+      }),
+    });
+    const sync = createChannelsSyncDomain(ctx, {
+      chQuotaCache: cache,
+      chQuotaGate: new Map<string, number>(),
+      chQuotaInflight: new Map(),
+    });
+    const snap = await sync.chQuotaFetch("minimax", "7565");
+    expect(snap).toMatchObject({ remaining: null, error: "minimax credit 鉴权失败(HTTP 401):凭据可能已过期" });
+    // ⚠️ 关键：失败快照进了缓存 ⇒ 总览页能读到 error（而不是「未采集」）。
+    const cached = cache.get("minimax/7565");
+    expect(cached).toBeDefined();
+    expect(cached?.snapshot.error).toContain("401");
+    expect(cached?.snapshot.remaining).toBeNull();
+  });
+
+  it("插件 usage 抛异常也要写缓存（同口径）", async () => {
+    const cache = new QuotaHub();
+    const ctx = makeCtx({
+      binding: { pluginProvider: "minimax", vendor: "minimax" },
+      pluginAuth: pluginAuthWith({
+        pluginUsage: async () => {
+          throw new Error("插件钩子炸了");
+        },
+      }),
+    });
+    const sync = createChannelsSyncDomain(ctx, {
+      chQuotaCache: cache,
+      chQuotaGate: new Map<string, number>(),
+      chQuotaInflight: new Map(),
+    });
+    const snap = await sync.chQuotaFetch("minimax", "7565");
+    expect(snap?.error).toContain("插件钩子炸了");
+    expect(cache.get("minimax/7565")?.snapshot.error).toContain("插件钩子炸了");
+  });
+
+  it("两个号各探一次：一个成功一个失败，缓存里两个号都在（互不拖累）", async () => {
+    const cache = new QuotaHub();
+    const calls: string[] = [];
+    const ctx = makeCtx({
+      binding: { pluginProvider: "minimax", vendor: "minimax" },
+      pluginAuth: pluginAuthWith({
+        pluginUsage: async (_providerId, account) => {
+          calls.push(account ?? "");
+          if (account === "1118") {
+            return {
+              ok: true,
+              windows: [{ name: "额度", used: null, amount: 4635.19, resetsAt: 1_799_251_200_000 }],
+            };
+          }
+          return { ok: false, error: "minimax credit 鉴权失败(HTTP 401):凭据可能已过期" };
+        },
+      }),
+    });
+    const sync = createChannelsSyncDomain(ctx, {
+      chQuotaCache: cache,
+      chQuotaGate: new Map<string, number>(),
+      chQuotaInflight: new Map(),
+    });
+    const a = await sync.chQuotaFetch("minimax", "1118");
+    const b = await sync.chQuotaFetch("minimax", "7565");
+    expect(calls).toEqual(["1118", "7565"]);
+    expect(a?.remaining).toBeCloseTo(4635.19, 2);
+    expect(a?.error).toBeNull();
+    expect(b?.remaining).toBeNull();
+    expect(b?.error).toContain("401");
+    // ⚠️ 两个号都在缓存里：失败的号不能被成功的号「覆盖掉」成缺席。
+    expect(cache.get("minimax/1118")?.snapshot.remaining).toBeCloseTo(4635.19, 2);
+    expect(cache.get("minimax/7565")?.snapshot.error).toContain("401");
+  });
 });
 
 describe("② 插件渠道 chCatalogFetch → 目录（带逐模型方言）", () => {

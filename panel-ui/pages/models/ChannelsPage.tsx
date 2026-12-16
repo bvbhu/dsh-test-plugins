@@ -30,6 +30,7 @@
  *   风控仍由网关侧的执行逻辑处理(11140 → 删凭据 + 熔断),只是不在界面上常驻告知。
  */
 import React from "react";
+import { shortChannelErrorLabel } from "./channel-card-error-label.js";
 import { rendererApi } from "../../api";
 import type { ChannelOverview, ChannelOverviewCard, CheckinChannelStatus, CheckinOverview } from "../../api";
 import {
@@ -161,28 +162,39 @@ function checkinChip(
   return { text: checkinChipText(c), tone: "ok" };
 }
 
+
 /** 卡头右侧的余额摘要(常显;缓存里没有就是「未采集」)。 */
 function BalanceSummary({ card }: { card: ChannelOverviewCard | undefined }): React.JSX.Element {
   if (!card || card.accounts.length === 0) {
     return <span className="chx-balance none">未接入账号</span>;
   }
-  const collected = card.accounts.some((a) => a.left !== null);
+  // 有数或有错都算「采过」：只有全都没数也没错才提示「展开刷新后显示」。
+  const collected = card.accounts.some((a) => a.left !== null || (a.error ?? null) !== null);
   return (
     <span className="chx-balance">
-      {card.accounts.map((a) => (
+      {card.accounts.map((a) => {
+        const err = a.error ?? null;
+        return (
         <span
           key={a.label}
           className="chx-acct"
           // 完整时刻(含日期/秒)与「是否估算」只在 title 里说 —— 卡头不放「约」字
           // (2026-11-07 用户定案:紧凑列里那个字只会挤占宽度)。
           title={
-            a.expiresAtMs
+            err
+              ? err
+              : a.expiresAtMs
               ? `${card.provider === "sensenova" ? "5h 窗口重置" : "到期"} ${new Date(a.expiresAtMs).toLocaleString()}${a.expiresEstimated ? "(估算)" : ""}`
               : undefined
           }
         >
           <b>{a.label}</b>{" "}
-          {a.left === null ? (
+          {err !== null && a.left === null ? (
+            // ⚠️ **错误优先于「未采集」**（2026-12-16）:探测失败时 remaining 也是
+            // null ⇒ 旧渲染一律说「未采集」,用户会去点刷新;实际是「登录失效」,
+            // 该去重新授权。完整原文在 title（hover 可见）。
+            <span className="chx-error">{shortChannelErrorLabel(err)}</span>
+          ) : a.left === null ? (
             <span className="chx-none">未采集</span>
           ) : (
             <>
@@ -193,7 +205,8 @@ function BalanceSummary({ card }: { card: ChannelOverviewCard | undefined }): Re
             </>
           )}
         </span>
-      ))}
+        );
+      })}
       {!collected ? <span className="chx-hint">展开刷新后显示</span> : null}
     </span>
   );

@@ -872,6 +872,9 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
         out.push({
           label: username,
           left: snap?.remaining ?? null,
+          // ⚠️ 探测失败时 remaining 也是 null —— 带上 error 让卡头能显示「为什么
+          // 没数」（未采集 ≠ 登录失效，用户分不清这两个）。
+          error: snap?.error ?? null,
           expiresAtMs: snap?.expires_at ? snap.expires_at * 1000 : null,
           // trae/workbuddy 的到期来自上游包里真实到期(minimax 走自己的分支)
           expiresEstimated: false,
@@ -984,6 +987,8 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
           return {
             label: username,
             left: pluginCached.snapshot.remaining,
+            // 同一口径：插件路径的探测失败（耐插串）也带上 error。
+            error: pluginCached.snapshot.error ?? null,
             expiresAtMs: pluginCached.snapshot.expires_at ? pluginCached.snapshot.expires_at * 1000 : null,
             expiresEstimated: false,
             fetchedAtMs: pluginCached.fetchedAtMs,
@@ -1003,6 +1008,10 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
         return {
           label: username,
           left: pool?.remaining ?? null,
+          // ⚠️ 原生回落路径的 `SensenovaQuota` **没有 error 字段**（失败就是 quota
+          // 为 null）⇒ 这里给 null（不是「有错」，是「读不到」）。插件分支那边
+          // 有真实的 `snapshot.error`（见上方）。
+          error: null,
           expiresAtMs: resetAt ? resetAt * 1000 : null,
           expiresEstimated: false,
           fetchedAtMs: hit?.fetchedAtMs ?? 0,
