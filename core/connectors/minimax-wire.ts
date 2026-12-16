@@ -78,7 +78,18 @@ export interface MinimaxCredential {
   uuid: string;
   /** 设备指纹 device_id。 */
   deviceId: string;
-  /** 账号 user_id;查询串里缺省为 "0"。 */
+  /**
+   * 账号 user_id;查询串里缺省为 "0"。
+   *
+   * ⚠️ **必须纯数字**(2026-12-16 用户报「minimax 明细接口失败」,实测定位):
+   * 上游对 `user_id` 只认**数字**,给非数字一律 400
+   * `{"code":"UNEXPECTED_ERROR","errorCode":50001,"base_resp":{"status_code":1406011050}}`。
+   * 实测(同一 token / 同一签名 / 只换 user_id):
+   * `user_id="0"` / `""` / `"98597098"`(device_id) / `"123456789"` ⇒ **200**;
+   * `user_id="ce76940e"`(uuid 前 8 位,含字母) / `"mm-033ecfc6"`(显示名哈希兜底)
+   * ⇒ **400**。
+   * ⇒ 非数字一律按「没给」处理(发 "0"),**绝不把显示名塞进这个字段**。
+   */
   userId?: string | null;
   /** 自定义 base(缺省按 region 取)。 */
   baseUrl?: string | null;
@@ -166,6 +177,26 @@ export function userAgentOf(cred: MinimaxCredential): string {
 }
 
 /**
+ * 查询串里的 `user_id`:**只接受纯数字**,其余一律当「没给」(发 "0")。
+ *
+ * ⚠️ 为什么要这道闸(2026-12-16 实测定位「minimax 明细接口 400」):
+ * 上游只认数字 user_id。历史上 `raw.uid` 里存的是**显示名**(设备码登录时
+ * phone>email>userId 都没有时的哈希兜底,形如 `mm-033ecfc6`),它被
+ * `minimaxAccountOf` 当成 userId 读出来塞进查询串 ⇒ 含字母 ⇒ 上游 400
+ * `{"code":"UNEXPECTED_ERROR","errorCode":50001,"base_resp":{"status_code":1406011050}}`。
+ *
+ * 实测(同一 token / 同一签名 / 只换 user_id):
+ * `"0"` / `""` / `"98597098"` / `"123456789"` ⇒ **200**;
+ * `"ce76940e"` / `"mm-033ecfc6"` ⇒ **400**。
+ *
+ * ⇒ 显示名与 user_id 是两回事,这里把「显示名误当 user_id」挡住。
+ */
+export function numericUserIdOf(userId: string | null | undefined): string {
+  const value = String(userId ?? "").trim();
+  return /^\d+$/.test(value) ? value : "0";
+}
+
+/**
  * 签到查询串,**顺序即契约**(Web 包按此顺序拼,重排会让 yy 失效)。
  *
  * `forSignature=true` 时保留 op_ticket(字面量 "undefined");为 false 时丢弃它
@@ -196,7 +227,7 @@ export function buildSigninQuery(
     ["cpu_core_num", String(profile.cpuCoreNum)],
     ["browser_language", profile.browserLanguage],
     ["browser_platform", profile.browserPlatform],
-    ["user_id", (cred.userId ?? "").trim() || "0"],
+    ["user_id", numericUserIdOf(cred.userId)],
     ["op_ticket", OP_TICKET_LITERAL],
     ["screen_width", String(width)],
     ["screen_height", String(height)],

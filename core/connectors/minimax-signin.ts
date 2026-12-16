@@ -645,7 +645,12 @@ export function minimaxAccountOf(input: MinimaxAccountInput): MinimaxAccount {
     bearer: bearer || null,
     uuid: str("uuid"),
     deviceId: str("device_id"),
-    userId: str("user_id") || str("uid") || null,
+    // ⚠️ **只认 `user_id`,不认 `uid`**(2026-12-16 用户报「minimax 明细接口 400」):
+    // `raw.uid` 存的是**显示名**(设备码登录时 phone>email>userId 全都没有时的
+    // 哈希兜底,形如 `mm-033ecfc6`),不是账号 user_id。上游只认**纯数字** user_id,
+    // 把显示名塞进去 ⇒ 明细接口恒 400 `{"errorCode":50001}`。
+    // (wire 层还有一道 `numericUserIdOf` 兜底,这里从源头就不混。)
+    userId: str("user_id") || null,
     baseUrl: str("base_url") || null,
     screenWidth: numOf("screen_width"),
     screenHeight: numOf("screen_height"),

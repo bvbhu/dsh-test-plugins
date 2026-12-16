@@ -16,6 +16,7 @@ import {
   formEncode,
   md5Hex,
   minimaxHeaders,
+  numericUserIdOf,
   parseCredit,
   parseCreditGrants,
   parseSigninClaim,
@@ -111,6 +112,35 @@ describe("minimax 查询串(顺序即契约)", () => {
     expect(headers["token"]).toBeUndefined();
     expect(target.url).toContain("https://agent.minimaxi.com/minimax-cloud/api/v1/signin/status?");
     expect(target.signUrl).not.toContain("https://");
+  });
+
+  /**
+   * 2026-12-16 用户报「minimax 明细接口失败」实测定位：
+   * 上游只认**纯数字** user_id,给非数字恒 400 `{"errorCode":50001}`。
+   * 历史上 `raw.uid`（显示名哈希兜底 `mm-xxxxxxx`）被当 user_id 塞进查询串 ⇒ 明细全挂。
+   */
+  it("user_id 只认纯数字:非数字一律当「没给」(发 0)", () => {
+    expect(numericUserIdOf("123456")).toBe("123456");
+    expect(numericUserIdOf("98597098")).toBe("98597098");
+    expect(numericUserIdOf("0")).toBe("0");
+    // 显示名哈希兜底(含字母)⇒ 必须被挡掉
+    expect(numericUserIdOf("mm-033ecfc6")).toBe("0");
+    expect(numericUserIdOf("ce76940e")).toBe("0");
+    expect(numericUserIdOf("")).toBe("0");
+    expect(numericUserIdOf(null)).toBe("0");
+    expect(numericUserIdOf(undefined)).toBe("0");
+    expect(numericUserIdOf("  123456  ")).toBe("123456");
+    // 带符号/小数/前导零以外的非数字形式都不认
+    expect(numericUserIdOf("-1")).toBe("0");
+    expect(numericUserIdOf("1.5")).toBe("0");
+    expect(numericUserIdOf("12 34")).toBe("0");
+  });
+
+  it("user_id 含字母时,查询串发 0 而不是那个字母值", () => {
+    const withBadUserId = { ...credCn, userId: "mm-033ecfc6" };
+    expect(buildSigninQuery(withBadUserId, UNIX_MS, true)).toContain("&user_id=0&");
+    // 纯数字照旧原样带
+    expect(buildSigninQuery(credCn, UNIX_MS, true)).toContain("&user_id=123456&");
   });
 });
 

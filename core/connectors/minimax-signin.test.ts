@@ -15,6 +15,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 
 import {
+  minimaxAccountOf,
   minimaxDeviceChallenge,
   minimaxDeviceToken,
   minimaxSigninStatus,
@@ -238,5 +239,31 @@ describe("minimaxDeviceToken(轮询换 token)", () => {
       minimaxDeviceToken(CHALLENGE, "cn", { fetchFn, signal: controller.signal, ...fastClock() }),
     ).rejects.toThrow(/已取消/);
     expect(fetchFn).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * 2026-12-16 用户报「minimax 明细接口失败」实测定位:
+ * `raw.uid` 存的是**显示名**(设备码登录时 phone>email>userId 全无时的哈希兜底,
+ * 形如 `mm-033ecfc6`),它被当 user_id 塞进查询串 ⇒ 上游只认纯数字 ⇒ 恒 400
+ * `{"errorCode":50001}`。这里锁住「显示名不进 userId」。
+ */
+describe("minimaxAccountOf 的 userId 口径", () => {
+  it("只认 raw.user_id,不认 raw.uid(显示名)", () => {
+    const acct = minimaxAccountOf({
+      token: "TOKEN-XYZ",
+      region: "cn",
+      extra: { uuid: "u-1", device_id: "d-1", uid: "mm-033ecfc6" },
+    });
+    expect(acct.userId).toBeNull();
+  });
+
+  it("raw.user_id 是纯数字时照旧带出", () => {
+    const acct = minimaxAccountOf({
+      token: "TOKEN-XYZ",
+      region: "cn",
+      extra: { uuid: "u-1", device_id: "d-1", user_id: "570298438491041801" },
+    });
+    expect(acct.userId).toBe("570298438491041801");
   });
 });
