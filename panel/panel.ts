@@ -74,16 +74,22 @@ export interface PanelDeps {
    *
    * 经 deps 注入而不是跨行 import `setup.ts`(R1 行隔离)。
    * 未提供 → 连接器回落 5h 保守值(能工作,只是可能多禁一会儿)。
+   *
+   * 2026-12-16 加 `model`:Flash-Lite 系列花的是专属积分池,恢复时刻要读专属池
+   * 的窗口(见该渠道的 `poolResetHintOf`)。
    */
-  onSensenovaResetHint?: (fn: (username: string) => number | null) => void;
+  onSensenovaResetHint?: (fn: (username: string, model: string) => number | null) => void;
   /**
    * 回填「账号还有没有额度」查询给连接器(2026-12-12)。
    *
    * 连接器选号阶段用它跳过快照已见底的号 —— 只靠「收到 entitlement 错误后才禁」
    * 太晚:实测 `buhhuv` 5h 余 0,请求仍被送过去。
    * 未提供 → 连接器不看额度(fail-open)。
+   *
+   * 2026-12-16 加 `model`(用户定案「Flash Lite 不受通用积分额度影响」):
+   * Flash-Lite 系列看专属池,其它模型看通用池。
    */
-  onSensenovaQuotaAvailable?: (fn: (username: string) => boolean | null) => void;
+  onSensenovaQuotaAvailable?: (fn: (username: string, model: string) => boolean | null) => void;
 }
 
 /** `createPanel` 的产物:方法表 + sensenova key 自愈入口(网关 401 时用)。 */

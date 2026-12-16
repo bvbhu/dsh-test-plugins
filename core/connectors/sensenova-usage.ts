@@ -106,6 +106,96 @@ export function sensenova_username(name: string): string {
   return name.replace(/^sensenova-/, "");
 }
 // ---------------------------------------------------------------------------
+// 模型 → 生效额度池(Flash-Lite 专属池)
+// ---------------------------------------------------------------------------
+
+/**
+ * Flash-Lite 系列模型 id 的判据 —— **大小写不敏感 + 容忍分隔符变体**。
+ *
+ * 用户 2026-12-16 定案:「调整 sensenova 渠道,Flash Lite(正则匹配模型 id 中的
+ * flash lite)系列模型不受显示的通用积分额度影响(通用积分额度为 0 时不拦截
+ * Flash Lite 模型调用)」。上游把额度拆成两个池:
+ * - 「通用积分池」(`pool_type === "default"`):所有 Free 模型共用;
+ * - 「Flash-Lite专属积分池」(`pool_type === "dedicated"`):只有 Flash-Lite 能花。
+ * 所以通用池见底 **≠** Flash-Lite 跑不了 —— 拿通用池的余量去拦 Flash-Lite 调用
+ * 会误拦(实测专属池满额 120,000 却一个请求都发不出去)。
+ *
+ * 匹配的是 **id 里的这一段**(`test`,不是等值),所以 `6.8-flash-lite`、
+ * `sensenova-6.8-flash-lite`、`nov-6.8-flash_lite` 都命中;`flashlite` 也命中
+ * (`*` 允许零分隔符)。刻意不会误伤 `flashlight`:`flash` 后必须紧跟 `lite`。
+ */
+export const FLASH_LITE_MODEL_RE = /flash[\s_-]*lite/i;
+
+/** 模型 id 是否属于 Flash-Lite 系列(空/未知 → false,按普通模型处理)。 */
+export function isFlashLiteModel(model: string | null | undefined): boolean {
+  return typeof model === "string" && FLASH_LITE_MODEL_RE.test(model);
+}
+
+/** 挑生效额度池所需的最小池形状(`parse_pool_usage` 与面板快照都能映射到)。 */
+export interface SensenovaModelPoolLike {
+  /** 机器池类型:`default`(通用)/ `dedicated`(专属)。 */
+  pool_type: string | null | undefined;
+  /** 人话池名(如「Flash-Lite专属积分池」)—— 用来认出专属池归属哪个模型系列。 */
+  pool_name: string | null | undefined;
+}
+
+/**
+ * 这个模型该看**哪一个池**的余量(纯函数)。
+ *
+ * - Flash-Lite 系列 → `dedicated` 专属池。一个账号可能挂多个专属池,所以先找
+ *   池名里也带 flash lite 的那个,找不到再退回第一个 dedicated。
+ *   **一个 dedicated 都没有 → `null`(未知,由调用方 fail-open 放行)**:上游没给
+ *   专属池数据时不能拿通用池的数字冒充,否则正好复现用户要解掉的误拦。
+ * - 其它模型 → `pool_type === "default"` 的通用池。这里**严格**只认 `default`
+ *   (不写成「非 dedicated」),与本次改动前的判定口径逐字一致:parsed 会把缺失的
+ *   `pool_type` 回落成池名,那种行以前不算通用池,现在也不变。
+ */
+export function modelPoolOf<T extends SensenovaModelPoolLike>(
+  pools: readonly T[] | null | undefined,
+  model: string | null | undefined,
+): T | null {
+  if (!pools || pools.length === 0) return null;
+  if (!isFlashLiteModel(model)) {
+    for (const p of pools) {
+      if (p && p.pool_type === "default") return p;
+    }
+    return null;
+  }
+  const dedicated = pools.filter((p) => p && p.pool_type === "dedicated");
+  if (dedicated.length === 0) return null;
+  for (const p of dedicated) {
+    if (isFlashLiteModel(p.pool_name ?? "")) return p;
+  }
+  return dedicated[0]!;
+}
+
+/** 判「还有余量」所需的最小窗口形状(面板快照与 `parse_pool_usage` 的窗口都能映射)。 */
+export interface SensenovaPoolWindowsLike {
+  w5_remaining: number | null;
+  w7_remaining: number | null;
+}
+
+/**
+ * 池的两个窗口余量 → 三态可用性:`true` 有余量 / `false` 明确没了 / `null` 未知。
+ *
+ * 判据与调度侧 `schedule_expiry_of` 一致:两个窗口是「与」关系,**任一窗口见底**
+ * 就跑不动,所以取 `min(5h余, 周余) > 0`。
+ *
+ * ⚠️ `null` 绝不能当成 `false`:上游没给该窗口 / 探针没采到都是「未知」。
+ * 脏值(NaN/Infinity)同样当「没数据」—— `NaN > 0` 是 false,直接靠它判定会把
+ * 「读不到」误判成「没额度」。
+ */
+export function poolWindowsAvailable(pool: SensenovaPoolWindowsLike | null | undefined): boolean | null {
+  if (!pool) return null;
+  const num = (v: unknown): number | null =>
+    typeof v === "number" && Number.isFinite(v) ? v : null;
+  const w5 = num(pool.w5_remaining);
+  const w7 = num(pool.w7_remaining);
+  if (w5 === null && w7 === null) return null;
+  const minRem = w5 !== null && w7 !== null ? Math.min(w5, w7) : (w5 ?? w7)!;
+  return minRem > 0;
+}
+// ---------------------------------------------------------------------------
 // 控制台积分池(pool-usage)解析
 // ---------------------------------------------------------------------------
 

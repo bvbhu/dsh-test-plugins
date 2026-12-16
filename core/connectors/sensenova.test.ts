@@ -30,6 +30,10 @@ import {
   JWKS_KID,
   jwt_expiry_epoch_s,
   parse_pool_usage,
+  FLASH_LITE_MODEL_RE,
+  isFlashLiteModel,
+  modelPoolOf,
+  poolWindowsAvailable,
   POOL_USAGE_URL,
   APIKEYS_URL,
 } from "./sensenova.js";
@@ -851,6 +855,108 @@ describe("parse_pool_usage", () => {
 });
 
 // ---------------------------------------------------------------------------
+// 模型 → 生效额度池(用户 2026-12-16 定案:Flash Lite 不受通用积分额度影响)
+// ---------------------------------------------------------------------------
+
+/**
+ * 平台把额度拆成两个池:通用池(default,所有 Free 模型共用)与 Flash-Lite 专属池
+ * (dedicated,只有 Flash-Lite 系列能花)。通用池见底时**不能**拦 Flash-Lite。
+ */
+describe("FLASH_LITE_MODEL_RE / isFlashLiteModel", () => {
+  it("命中上游真实模型 id(裸名与带供应商前缀都要兼容)", () => {
+    expect(isFlashLiteModel("sensenova-6.8-flash-lite")).toBe(true);
+    expect(isFlashLiteModel("6.8-flash-lite")).toBe(true);
+    // 全 id(带路由前缀)也命中 —— 判定只做 test,不做等值比较。
+    expect(isFlashLiteModel("sensenova/6.8-flash-lite")).toBe(true);
+  });
+
+  it("分隔符变体与大小写都容忍", () => {
+    for (const id of [
+      "6.8-Flash-Lite",
+      "6.8-flash_lite",
+      "6.8-flash lite",
+      "6.8-FlashLite",
+      "flashlite",
+      "6.8-flash--lite",
+    ]) {
+      expect(isFlashLiteModel(id), id).toBe(true);
+    }
+  });
+
+  it("非 Flash-Lite 模型不命中(不会误伤 flashlight 这类词)", () => {
+    for (const id of ["deepseek-v3", "glm-4.5", "nov-6.8-flash", "flashlight-1", "", "  "]) {
+      expect(isFlashLiteModel(id), id).toBe(false);
+    }
+  });
+
+  it("空/未定义 → false(按普通模型处理,不抛)", () => {
+    expect(isFlashLiteModel(null)).toBe(false);
+    expect(isFlashLiteModel(undefined)).toBe(false);
+  });
+
+  it("正则本身是大小写不敏感的,且带 flash+lite 才命中", () => {
+    expect(FLASH_LITE_MODEL_RE.flags).toContain("i");
+    expect(FLASH_LITE_MODEL_RE.test("FLASH_LITE")).toBe(true);
+  });
+});
+
+describe("modelPoolOf", () => {
+  const general = { pool_type: "default", pool_name: "通用积分池" };
+  const dedicated = { pool_type: "dedicated", pool_name: "Flash-Lite专属积分池" };
+  const dedicatedOther = { pool_type: "dedicated", pool_name: "某模型专属池" };
+
+  it("普通模型看通用池(哪怕专属池排在前面)", () => {
+    expect(modelPoolOf([dedicated, general], "deepseek-v3")).toBe(general);
+  });
+
+  it("Flash-Lite 模型看专属池(通用池见底也不管)", () => {
+    expect(modelPoolOf([general, dedicated], "sensenova-6.8-flash-lite")).toBe(dedicated);
+  });
+
+  it("多个专属池时优先「池名也带 flash lite」的那个", () => {
+    expect(modelPoolOf([general, dedicatedOther, dedicated], "6.8-flash-lite")).toBe(dedicated);
+    // 池名都不带 flash lite → 退回第一个 dedicated
+    expect(modelPoolOf([general, dedicatedOther], "6.8-flash-lite")).toBe(dedicatedOther);
+  });
+
+  it("Flash-Lite 但上游没给专属池 → null(不拿通用池冒充)", () => {
+    expect(modelPoolOf([general], "6.8-flash-lite")).toBeNull();
+  });
+
+  it("普通模型但只有专属池 → null(专属额度不能当通用余额)", () => {
+    expect(modelPoolOf([dedicated], "deepseek-v3")).toBeNull();
+  });
+
+  it("空数组 / undefined → null", () => {
+    expect(modelPoolOf([], "6.8-flash-lite")).toBeNull();
+    expect(modelPoolOf(undefined, "deepseek-v3")).toBeNull();
+  });
+});
+
+describe("poolWindowsAvailable", () => {
+  it("两窗口都有余量 → true;任一为 0 → false(窗口是「与」关系)", () => {
+    expect(poolWindowsAvailable({ w5_remaining: 120000, w7_remaining: 1200000 })).toBe(true);
+    expect(poolWindowsAvailable({ w5_remaining: 0, w7_remaining: 1200000 })).toBe(false);
+    expect(poolWindowsAvailable({ w5_remaining: 120000, w7_remaining: 0 })).toBe(false);
+  });
+
+  it("单侧有数就用那一侧,不把另一侧当 0", () => {
+    expect(poolWindowsAvailable({ w5_remaining: 500, w7_remaining: null })).toBe(true);
+    expect(poolWindowsAvailable({ w5_remaining: null, w7_remaining: 0 })).toBe(false);
+  });
+
+  it("两侧都没数 / 没有池 → null(未知 ≠ 没额度)", () => {
+    expect(poolWindowsAvailable({ w5_remaining: null, w7_remaining: null })).toBeNull();
+    expect(poolWindowsAvailable(null)).toBeNull();
+  });
+
+  it("脏值(NaN/Infinity)当没数据 → null,不是 false", () => {
+    expect(poolWindowsAvailable({ w5_remaining: Number.NaN, w7_remaining: null })).toBeNull();
+    expect(poolWindowsAvailable({ w5_remaining: Number.POSITIVE_INFINITY, w7_remaining: null })).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
 // fetch_pool_usage(注入 mock fetchFn,禁真实网络)
 // ---------------------------------------------------------------------------
 
@@ -1472,5 +1578,144 @@ describe("accountFor:钉死 key 的额度检查", () => {
   it("整池都没额度 → 抛可重试的池空(不是硬打一个注定失败的)", () => {
     const ad = makeAdapter({ a: false, b: false, c: false });
     expect(() => ad.runtimeFor({ apiKey: "key-a" } as never)).toThrow(/没有空闲账号/);
+  });
+});
+
+/**
+ * 「Flash Lite 不受通用积分额度影响」的**选号级**验证(用户 2026-12-16 定案)。
+ *
+ * 这里刻意走**生产同一条链**:`runWithAccount`/`runtimeFor` → `acquireFor` →
+ * `accountFor`/`pickIdle` → `isQuotaEmpty(name, model)` → 装配层注入的钩子,
+ * 钩子内部用 core 的 `modelPoolOf` + `poolWindowsAvailable`(与
+ * `panel/sensenova.ts` 的 `poolAvailableOf` 同款)判池。
+ *
+ * 截图实况:通用积分池余量 0,Flash-Lite 专属积分池满额 120,000 ——
+ * 旧实现只看通用池,于是专属池有钱的 Flash-Lite 请求照样被跳过。
+ */
+describe("额度判定带模型上下文:Flash-Lite 走专属池", () => {
+  /** 池形状(既满足 `modelPoolOf` 的 pool_type/pool_name,也满足窗口判定)。 */
+  interface PoolView {
+    pool_type: string | null;
+    pool_name: string | null;
+    w5_remaining: number | null;
+    w7_remaining: number | null;
+  }
+
+  /** 造一份快照:通用池与专属池各自的 5h/周余量都设成同一个数。 */
+  const poolsOf = (generalRemaining: number | null, dedicatedRemaining: number | null): PoolView[] => {
+    const win = (v: number | null) =>
+      v === null ? {} : { remaining: String(v), limit: "120000" };
+    const parsed = parse_pool_usage({
+      pools: [
+        {
+          name: "通用积分池",
+          pool_type: "default",
+          window_5h: win(generalRemaining),
+          window_7d: win(generalRemaining),
+        },
+        {
+          name: "Flash-Lite专属积分池",
+          pool_type: "dedicated",
+          window_5h: win(dedicatedRemaining),
+          window_7d: win(dedicatedRemaining),
+        },
+      ],
+    });
+    return parsed.pools.map((p) => ({
+      pool_type: p.pool_type,
+      pool_name: p.pool_name,
+      w5_remaining: p.w5?.remaining ?? null,
+      w7_remaining: p.w7?.remaining ?? null,
+    }));
+  };
+
+  /** 单账号 + 面板同款钩子;`seen` 用来证明模型真的传到了钩子里。 */
+  const makeAdapter = (pools: PoolView[], seen: string[], fetchFn?: typeof fetch) => {
+    const ad = new SensenovaAdapter([{ username: "a", api_key: "key-a" }], fetchFn);
+    ad.setQuotaAvailable((_username, model) => {
+      seen.push(model);
+      return poolWindowsAvailable(modelPoolOf(pools, model));
+    });
+    return ad;
+  };
+
+  it("Flash Lite + 通用池 0 + 专属池有量 → 可用(钉死 key 与选号两条路都不跳)", () => {
+    const seen: string[] = [];
+    // 钉死 key 的分支(`accountFor` 的 `isQuotaEmpty` 检查)
+    const pinned = makeAdapter(poolsOf(0, 120000), seen);
+    const rt = pinned.runtimeFor({ apiKey: "key-a" }, "sensenova-6.8-flash-lite");
+    expect(rt.name).toBe("a");
+    // 空白 creds 走 `pickIdle`
+    const picked = makeAdapter(poolsOf(0, 120000), seen).runtimeFor({}, "sensenova/6.8-flash-lite");
+    expect(picked.name).toBe("a");
+    // 模型确实是**原样**传进钩子的(不是空串/不是账号名)
+    expect(seen).toContain("sensenova-6.8-flash-lite");
+    expect(seen).toContain("sensenova/6.8-flash-lite");
+  });
+
+  it("普通模型 + 通用池 0 → 仍被拦截(回归:不能顺手放行所有模型)", () => {
+    const ad = makeAdapter(poolsOf(0, 120000), []);
+    expect(() => ad.runtimeFor({ apiKey: "key-a" }, "deepseek-v3")).toThrow(/没有空闲账号/);
+    expect(() => makeAdapter(poolsOf(0, 120000), []).runtimeFor({}, "glm-4.5")).toThrow(/没有空闲账号/);
+  });
+
+  it("专属池也没量 → Flash Lite 一样被拦截(专属池不是免死金牌)", () => {
+    const ad = makeAdapter(poolsOf(0, 0), []);
+    expect(() => ad.runtimeFor({ apiKey: "key-a" }, "sensenova-6.8-flash-lite")).toThrow(/没有空闲账号/);
+  });
+
+  it("未知(快照没有专属池 / 都没窗口数据)→ fail-open 语义不变", () => {
+    // 只有通用池:Flash-Lite 找不到专属池 → null → 放行(不能拿通用池的数字冒充)
+    const generalOnly = parse_pool_usage({
+      pools: [{ name: "通用积分池", pool_type: "default", window_5h: { remaining: "0" } }],
+    }).pools.map((p) => ({
+      pool_type: p.pool_type,
+      pool_name: p.pool_name,
+      w5_remaining: p.w5?.remaining ?? null,
+      w7_remaining: p.w7?.remaining ?? null,
+    }));
+    expect(makeAdapter(generalOnly, []).runtimeFor({ apiKey: "key-a" }, "6.8-flash-lite").name).toBe("a");
+    // 两个池都没有窗口数据 → 未知 → 放行
+    expect(makeAdapter(poolsOf(null, null), []).runtimeFor({ apiKey: "key-a" }, "6.8-flash-lite").name).toBe("a");
+    expect(makeAdapter(poolsOf(null, null), []).runtimeFor({ apiKey: "key-a" }, "deepseek-v3").name).toBe("a");
+  });
+
+  it("runWithAccount 也把模型带到选号:专属池有量 → 真的发出请求", async () => {
+    let calls = 0;
+    const fetchFn = (async () => {
+      calls += 1;
+      return new Response("{}", { status: 200 });
+    }) as unknown as typeof fetch;
+    const ad = makeAdapter(poolsOf(0, 120000), [], fetchFn);
+    const out = await ad.runWithAccount(
+      "https://x/v1/chat/completions",
+      {},
+      "sensenova-6.8-flash-lite",
+      { apiKey: "key-a" },
+      undefined,
+      0.01,
+    );
+    expect(out.res.status).toBe(200);
+    expect(calls).toBe(1);
+  });
+
+  it("runWithAccount:普通模型通用池 0 → 选号阶段就抛池空,一次请求都不发", async () => {
+    let calls = 0;
+    const fetchFn = (async () => {
+      calls += 1;
+      return new Response("{}", { status: 200 });
+    }) as unknown as typeof fetch;
+    const ad = makeAdapter(poolsOf(0, 120000), [], fetchFn);
+    await expect(
+      ad.runWithAccount(
+        "https://x/v1/chat/completions",
+        {},
+        "deepseek-v3",
+        { apiKey: "key-a" },
+        undefined,
+        0.01,
+      ),
+    ).rejects.toMatchObject({ kind: POOL_EXHAUSTED });
+    expect(calls).toBe(0);
   });
 });

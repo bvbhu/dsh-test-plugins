@@ -307,23 +307,30 @@ export interface AsOneRuntime {
  *
  * 放模块级是因为连接器在这里就构造完了,而面板 host 要到首个请求才惰性创建
  * (`core-row.ts`)。每次调用现读,不捕获当时的 null。
+ *
+ * 带 `model`(2026-12-16):Flash-Lite 系列该等**专属池**的重置点,不是通用池的。
  */
-let snPoolResetHint: (username: string) => number | null = () => null;
+let snPoolResetHint: (username: string, model: string) => number | null = () => null;
 
 /**
  * 「该账号还有没有额度」查询的可变槽(面板 host 回填)。
  *
  * `true`=有余量 / `false`=明确没余量(选号跳过)/ `null`=未知(fail-open 放行)。
+ *
+ * 带 `model`(2026-12-16,用户定案「Flash Lite 不受通用积分额度影响」):
+ * sensenova 有两个积分池 —— 通用池(`default`,所有 Free 模型共用)与
+ * Flash-Lite 专属池(`dedicated`)。哪个池说了算取决于**本次请求的模型**,
+ * 所以模型必须传进来;只按通用池判会把专属池满额的 Flash-Lite 调用拦掉。
  */
-let snPoolAvailable: (username: string) => boolean | null = () => null;
+let snPoolAvailable: (username: string, model: string) => boolean | null = () => null;
 
 /** 面板 host 建好后回填(见 `panel/sensenova.ts` 的 `poolAvailableOf`)。 */
-export function setSnPoolAvailable(fn: (username: string) => boolean | null): void {
+export function setSnPoolAvailable(fn: (username: string, model: string) => boolean | null): void {
   snPoolAvailable = fn;
 }
 
 /** 面板 host 建好后回填(见 `panel/sensenova.ts` 的 `poolResetHintOf`)。 */
-export function setSnPoolResetHint(fn: (username: string) => number | null): void {
+export function setSnPoolResetHint(fn: (username: string, model: string) => number | null): void {
   snPoolResetHint = fn;
 }
 
@@ -332,11 +339,13 @@ const sensenovaPoolConnector = new SensenovaAdapter();
 // 后要把该号标成「额度耗尽」并跳过,而「何时恢复」只有面板的额度快照知道
 // (`w5_reset_at` / `w7_reset_at`)。连接器是纯逻辑层,不依赖面板 —— 所以从这里
 // 惰性间接注入:面板 host 在首次请求时由 `core-row.ts` 建好并写进 `snPoolResetHint`。
-sensenovaPoolConnector.setQuotaResetHint((username) => snPoolResetHint(username));
+sensenovaPoolConnector.setQuotaResetHint((username, model) => snPoolResetHint(username, model));
 // 🚫 账户**还有没有额度**的查询(2026-12-12):选号阶段就跳过快照说没额度的号,
 // 不必等吃一次 429 才学会 —— 实测 `buhhuv` 5h 余 0、两个健康号闲置,请求仍被
 // 送过去。未知(fail-open)按「有」处理:探针失败不该让整池缩水。
-sensenovaPoolConnector.setQuotaAvailable((username) => snPoolAvailable(username));
+// ⚠️ 必须把 `model` 一起转进去(2026-12-16):Flash-Lite 系列花的是专属积分池,
+// 通用池见底不该拦它。
+sensenovaPoolConnector.setQuotaAvailable((username, model) => snPoolAvailable(username, model));
 registerConnector(sensenovaPoolConnector);
 
 /**

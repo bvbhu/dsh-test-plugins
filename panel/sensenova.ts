@@ -26,6 +26,8 @@ import {
   schedule_expiry_of,
   display_window_of,
   jwt_expiry_epoch_s,
+  modelPoolOf,
+  poolWindowsAvailable,
   type SensenovaPoolUsageParsed,
 } from "@as-one/core/src/connectors/sensenova.js";
 import { UpstreamError } from "@as-one/core/src/connectors/types.js";
@@ -98,16 +100,21 @@ export interface SensenovaDomain {
    * 用户 2026-12-12 定案:「sensenova 会把请求送到没额度的账号」不允许。
    * 连接器捕获 `token plan entitlement exhausted` 后要禁掉该号,禁到何时由
    * 这个口子回答(5h/周重置里较近的那个)。只读缓存,不打上游。
+   *
+   * 2026-12-16 加 `model`:Flash-Lite 系列花的是专属积分池,该等它自己的重置点。
    */
-  poolResetHintOf: (username: string) => number | null;
+  poolResetHintOf: (username: string, model: string) => number | null;
   /**
    * `username → 还有没有额度`;`true` 有 / `false` 没有 / `null` 未知。
    *
    * 用户 2026-12-12 定案:「sensenova 会把请求送到没额度的账号」不允许。
    * 连接器选号阶段就用它跳过已见底的号,不必等吃一次 429 才学会。
    * 未知一律 fail-open(探针失败不该让整池缩水)。
+   *
+   * 2026-12-16 加 `model`(用户定案「Flash Lite 不受通用积分额度影响」):
+   * Flash-Lite 系列看专属池,其它模型看通用池,由 {@link modelPoolOf} 挑。
    */
-  poolAvailableOf: (username: string) => boolean | null;
+  poolAvailableOf: (username: string, model: string) => boolean | null;
   methods: {
     getSensenovaAccounts(): Promise<{ accounts: SensenovaAccountRow[]; count: number }>;
     getSensenovaStatus(): Promise<SensenovaStatus>;
@@ -178,6 +185,82 @@ function snScheduleExpiryOf(parsed: SensenovaPoolUsageParsed): number | null {
     w5: general.w5 ? { remaining: general.w5.remaining, reset_at: general.w5.reset_at } : null,
     w7: general.w7 ? { remaining: general.w7.remaining, reset_at: general.w7.reset_at } : null,
   });
+}
+
+/**
+ * 面板额度快照 → 选池判定用的最小视图。
+ *
+ * 面板快照把池名放在 `name`(`SensenovaPool`),而 core 的 `modelPoolOf` 认
+ * `pool_name`(与 `parse_pool_usage` 的解析结果一致)—— 在这里映射一次,
+ * 「哪个池说了算」的判定就只留 core 一份,两处不会各挑各的池。
+ *
+ * 导出只为单测锁住这个映射(见 `panel/sensenova.test.ts`)。
+ */
+export function snQuotaPoolViewsOf(quota: SensenovaQuota) {
+  return quota.pools.map((p) => ({ ...p, pool_name: p.name }));
+}
+
+/**
+ * 快照 + 模型 → 「该账号对**这个模型**还有没有额度」(供连接器选号跳过)。
+ *
+ * 2026-12-12 首版只看通用池;2026-12-16 用户定案「通用积分额度为 0 时不拦截
+ * Flash Lite 模型调用」后改成**按模型选池**:Flash-Lite 系列看专属池
+ * (`dedicated`),其它模型看通用池(`default`)。选池口径见 core 的 `modelPoolOf`。
+ *
+ * 判据与调度侧 `schedule_expiry_of` 一致:`min(5h余, 周余) > 0`。
+ *
+ * 三态:`true` 有余量 / `false` 明确没余量(选号跳过) / `null` 未知(fail-open)。
+ *
+ * ⚠️ 「未知」绝不能当成「没额度」:一次探针失败会让整池缩水,比偶尔吃一次 429 更糟。
+ * Flash-Lite 但上游没给专属池数据 → 也是 `null`:不能拿通用池的数字冒充专属池。
+ */
+export function snQuotaAvailableOf(
+  quota: SensenovaQuota | null | undefined,
+  model: string,
+): boolean | null {
+  if (!quota) return null;
+  return poolWindowsAvailable(modelPoolOf(snQuotaPoolViewsOf(quota), model));
+}
+
+/**
+ * 快照 + 模型 → 下一个窗口重置点(epoch ms)—— 供连接器标记「额度耗尽」用。
+ *
+ * 用户 2026-12-12 定案:「sensenova 会把请求送到没额度的账号」不允许。连接器捕获
+ * `token plan entitlement exhausted` 后要把该号禁到**恢复时刻**,而恢复时刻就是
+ * 5h/周窗口重置点里较近的那个(与调度侧 `schedule_expiry_of` 同一口径)。
+ *
+ * 池的选择与 {@link snQuotaAvailableOf} 同一口径(2026-12-16):Flash-Lite 系列等
+ * **专属池**的重置点,其它模型等通用池的 —— 同一个号两个池的窗口未必同时到点。
+ *
+ * 没有快照 / 找不到生效池 → `null`,由连接器回落到 5h 保守值。
+ * ⚠️ 只读缓存,**不打上游** —— 这个函数会在错误处理路径上被调用。
+ */
+export function snQuotaResetHintOf(
+  quota: SensenovaQuota | null | undefined,
+  model: string,
+): number | null {
+  if (!quota) return null;
+  // `pool` = 对这个模型**生效**的那个池(通用池 / Flash-Lite 专属池),不一定叫「通用池」。
+  const pool = modelPoolOf(snQuotaPoolViewsOf(quota), model);
+  if (!pool) return null;
+  // 有额度的那一侧才有意义:5h 用光时恢复点是 5h 重置,周用光时是周重置。
+  // 两侧余量都未知 → 无法判断,交给连接器兜底。
+  const cands: number[] = [];
+  const rem5 = pool.w5_remaining;
+  const rem7 = pool.w7_remaining;
+  if (typeof pool.w5_reset_at === "number" && pool.w5_reset_at > 0 && (rem5 === null || rem5 <= 0)) {
+    cands.push(pool.w5_reset_at * 1000);
+  }
+  if (typeof pool.w7_reset_at === "number" && pool.w7_reset_at > 0 && (rem7 === null || rem7 <= 0)) {
+    cands.push(pool.w7_reset_at * 1000);
+  }
+  // 只有一侧用光 → 用那一侧的重置点;两侧都用光 → 取较近的(先恢复的那个)。
+  if (cands.length > 0) return Math.min(...cands);
+  // 余量读不到但知道重置点:保守用较近的那个。
+  const fallback: number[] = [];
+  if (typeof pool.w5_reset_at === "number" && pool.w5_reset_at > 0) fallback.push(pool.w5_reset_at * 1000);
+  if (typeof pool.w7_reset_at === "number" && pool.w7_reset_at > 0) fallback.push(pool.w7_reset_at * 1000);
+  return fallback.length > 0 ? Math.min(...fallback) : null;
 }
 
 /**
@@ -1417,65 +1500,13 @@ const snLogin = async (
     };
   };
 
-/**
- * `username → 下一个窗口重置点(epoch ms)` —— 供连接器标记「额度耗尽」用。
- *
- * 用户 2026-12-12 定案:「sensenova 会把请求送到没额度的账号」不允许。连接器捕获
- * `token plan entitlement exhausted` 后要把该号禁到**恢复时刻**,而恢复时刻就是
- * 5h/周窗口重置点里较近的那个(与调度侧 `schedule_expiry_of` 同一口径)。
- *
- * 数据源:`snQuotaCache`(面板刷新额度时写入的同一份)。没有快照 → `null`,
- * 由连接器回落到 5h 保守值。
- *
- * ⚠️ 只读缓存,**不打上游** —— 这个函数会在错误处理路径上被调用。
- */
-/**
- * 账号**是否还有额度**(供连接器选号跳过,2026-12-12)。
- *
- * 判据与调度侧 `schedule_expiry_of` 完全一致:`min(5h余, 周余) > 0`。
- * 两个窗口都得有余量才真能继续跑 —— 任一窗口见底就卡住。
- *
- * 三态:`true` 有余量 / `false` 明确没余量(选号跳过) / `null` 未知(fail-open)。
- *
- * ⚠️ 「未知」绝不能当成「没额度」:一次探针失败会让整池缩水,比偶尔吃一次 429 更糟。
- */
-const poolAvailableOf = (username: string): boolean | null => {
-  const quota = snQuotaCache.get(username)?.quota;
-  if (!quota) return null;
-  const general = quota.pools.find((p) => p.pool_type === "default");
-  if (!general) return null;
-  const rem5 = general.w5_remaining;
-  const rem7 = general.w7_remaining;
-  if (rem5 === null && rem7 === null) return null;
-  const minRem = rem5 !== null && rem7 !== null ? Math.min(rem5, rem7) : (rem5 ?? rem7)!;
-  return minRem > 0;
-};
+/** 连接器要的额度查询(读缓存快照,不打上游)。 */
+const poolAvailableOf = (username: string, model: string): boolean | null =>
+  snQuotaAvailableOf(snQuotaCache.get(username)?.quota, model);
 
-const poolResetHintOf = (username: string): number | null => {
-  const cached = snQuotaCache.get(username);
-  const quota = cached?.quota;
-  if (!quota) return null;
-  const general = quota.pools.find((p) => p.pool_type === "default");
-  if (!general) return null;
-  // 有额度的那一侧才有意义:5h 用光时恢复点是 5h 重置,周用光时是周重置。
-  // 两侧余量都未知 → 无法判断,交给连接器兜底。
-  const cands: number[] = [];
-  const rem5 = general.w5_remaining;
-  const rem7 = general.w7_remaining;
-  if (typeof general.w5_reset_at === "number" && general.w5_reset_at > 0 && (rem5 === null || rem5 <= 0)) {
-    cands.push(general.w5_reset_at * 1000);
-  }
-  if (typeof general.w7_reset_at === "number" && general.w7_reset_at > 0 && (rem7 === null || rem7 <= 0)) {
-    cands.push(general.w7_reset_at * 1000);
-  }
-  // 只有一侧用光 → 用那一侧的重置点;两侧都用光 → 取较近的(先恢复的那个)。
-  if (cands.length > 0) return Math.min(...cands);
-  // 余量读不到但知道重置点:保守用较近的那个。
-  const fallback: number[] = [];
-  if (typeof general.w5_reset_at === "number" && general.w5_reset_at > 0) fallback.push(general.w5_reset_at * 1000);
-  if (typeof general.w7_reset_at === "number" && general.w7_reset_at > 0) fallback.push(general.w7_reset_at * 1000);
-  return fallback.length > 0 ? Math.min(...fallback) : null;
-};
+/** 连接器要的「恢复到何时」查询(读缓存快照,不打上游)。 */
+const poolResetHintOf = (username: string, model: string): number | null =>
+  snQuotaResetHintOf(snQuotaCache.get(username)?.quota, model);
 
   return { snRepairKey, probeQuota, poolResetHintOf, poolAvailableOf, methods };
 }

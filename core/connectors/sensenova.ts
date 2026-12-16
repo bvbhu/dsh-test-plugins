@@ -70,6 +70,7 @@ export {
   CODE_RPM_RE,
   CODE_SHARED_RE,
   DEFAULT_BASE_URL,
+  FLASH_LITE_MODEL_RE,
   PLATFORM_BASE,
   POOL_EXHAUSTED,
   POOL_SATURATED,
@@ -78,17 +79,22 @@ export {
   classify_rate_limit,
   display_window_of,
   intRound,
+  isFlashLiteModel,
   jwt_expiry_epoch_s,
+  modelPoolOf,
   numOrNull,
   parse_pool_usage,
+  poolWindowsAvailable,
   schedule_expiry_of,
   sensenova_username,
   toEpochSeconds,
   windowOf,
 } from "./sensenova-usage.js";
 export type {
+  SensenovaModelPoolLike,
   SensenovaPoolUsageParsed,
   SensenovaPoolWindow,
+  SensenovaPoolWindowsLike,
   SensenovaQuotaPoolParsed,
   SensenovaScheduleInput,
   SensenovaScheduleWindow,
@@ -224,48 +230,58 @@ export class SensenovaAdapter implements AuthConnector {
   private poolVersion = 0;
 
   /**
-   * 窗口重置点查询钩子(装配层注入,`username → resetAtMs | null`)。
+   * 窗口重置点查询钩子(装配层注入,`(username, model) → resetAtMs | null`)。
    *
    * 为什么由装配层注入:重置点来自面板的额度快照(`quotaHub` 的
    * `w5_reset_at`/`w7_reset_at`),而连接器层是纯逻辑、不依赖面板。
    * 拿不到(没注入 / 没有快照)时回落 {@link DEFAULT_QUOTA_EXHAUST_MS}。
+   *
+   * 为什么要 `model`(2026-12-16):Flash-Lite 系列花的是**专属积分池**,
+   * 它见底后该等的是专属池的重置点,不是通用池的 —— 同一个号两个池的窗口
+   * 未必同时到点。
    */
-  private quotaResetHint: ((username: string) => number | null) | null = null;
+  private quotaResetHint: ((username: string, model: string) => number | null) | null = null;
 
   /**
-   * 账号**是否还有额度**的查询钩子(装配层注入,`username → boolean`)。
+   * 账号**是否还有额度**的查询钩子(装配层注入,`(username, model) → boolean`)。
    *
    * 为什么需要它(2026-12-12 补):只靠「收到 entitlement 错误后才禁」是不够的 ——
    * 额度快照**本来就知道**那个号 5h 余量是 0,选号时却照样选它,非要先吃一次
    * 429 才学会。实测 `buhhuv` 5h 余 0、两个健康号闲着,请求仍被送到它上面。
+   *
+   * 为什么带 `model`(2026-12-16,用户定案「Flash Lite 不受通用积分额度影响」):
+   * 平台有两个积分池,通用池(default)供所有 Free 模型用,专属池(dedicated)
+   * 只有 Flash-Lite 系列能花。只看通用池余量会把「专属池满额」的 Flash-Lite
+   * 请求也拦掉。选哪个池由装配层决定(见 `modelPoolOf`),连接器只负责把
+   * **当前请求的模型**如实传过去。
    *
    * 返回值语义:
    * - `true`  = 明确有余量 → 可选;
    * - `false` = 明确没余量 → **跳过**;
    * - `null`  = 未知(没快照/没注入)→ 放行(fail-open,别因探针没采到就锁死)。
    */
-  private quotaAvailable: ((username: string) => boolean | null) | null = null;
+  private quotaAvailable: ((username: string, model: string) => boolean | null) | null = null;
 
-  /** 装配层注入「账号还有没有额度」查询(2026-12-12)。 */
-  setQuotaAvailable(fn: ((username: string) => boolean | null) | null): void {
+  /** 装配层注入「账号还有没有额度」查询(2026-12-12;2026-12-16 加模型上下文)。 */
+  setQuotaAvailable(fn: ((username: string, model: string) => boolean | null) | null): void {
     this.quotaAvailable = fn;
   }
 
   /**
-   * 该账号是否**明确没额度**(快照说 5h 或周窗口见底)。
+   * 该账号对**这个模型**是否**明确没额度**(快照说生效池的 5h 或周窗口见底)。
    *
    * 未知一律按「有」处理(fail-open):探针失败不该让整池缩水。
    */
-  private isQuotaEmpty(name: string): boolean {
+  private isQuotaEmpty(name: string, model: string): boolean {
     try {
-      return this.quotaAvailable?.(name) === false;
+      return this.quotaAvailable?.(name, model) === false;
     } catch {
       return false;
     }
   }
 
   /** 装配层注入窗口重置点查询(2026-12-12)。 */
-  setQuotaResetHint(fn: ((username: string) => number | null) | null): void {
+  setQuotaResetHint(fn: ((username: string, model: string) => number | null) | null): void {
     this.quotaResetHint = fn;
   }
 
@@ -276,10 +292,10 @@ export class SensenovaAdapter implements AuthConnector {
    * {@link DEFAULT_QUOTA_EXHAUST_MS}(5h)—— 宁可多跳过一个窗口,
    * 也不要因为「不知道什么时候恢复」而把这个号永久误禁。
    */
-  private quotaResetHintOf(name: string, _model: string): number {
+  private quotaResetHintOf(name: string, model: string): number {
     const now = Date.now();
     try {
-      const hint = this.quotaResetHint?.(name) ?? null;
+      const hint = this.quotaResetHint?.(name, model) ?? null;
       if (typeof hint === "number" && hint > now) return hint;
     } catch {
       /* 钩子抛错不影响主流程:回落到保守值 */
@@ -342,8 +358,11 @@ export class SensenovaAdapter implements AuthConnector {
    * ⚠️ 分支 3 只决定**起点**。429 时 {@link runWithAccount} 会换到池内其它空闲
    * 账号(用户 2026-11-01 定案:缓存跨账号共享,粘性绑真实模型级)。
    * 分支 4 的池外 key **不参与换号** —— 池里没有它,也就没有第二个身份可选。
+   *
+   * @param model 本轮请求的模型 id —— 只用于「该账号对这个模型还有没有额度」
+   *   的判定(见 {@link isQuotaEmpty}:Flash-Lite 看专属池,其它看通用池)。
    */
-  private accountFor(creds: ConnectorCredentials): SensenovaAccountRuntime {
+  private accountFor(creds: ConnectorCredentials, model: string): SensenovaAccountRuntime {
     const pinned =
       typeof creds["sensenova_account"] === "string" ? String(creds["sensenova_account"]) : "";
     if (pinned) {
@@ -377,12 +396,12 @@ export class SensenovaAdapter implements AuthConnector {
       // 语义边界:这只改变**起点**,不改变身份 —— 池内换号本来就是既有行为
       // (用户 2026-11-01 定案:缓存跨账号共享,粘性绑真实模型级)。
       // 若整池都没额度/都忙,pickIdle 会抛 POOL_EXHAUSTED(可重试),那是对的。
-      if (this.isQuotaEmpty(rt.name) || rt.isQuotaExhausted(Date.now())) {
-        return this.pickIdle();
+      if (this.isQuotaEmpty(rt.name, model) || rt.isQuotaExhausted(Date.now())) {
+        return this.pickIdle(model);
       }
       return rt;
     }
-    return this.pickIdle();
+    return this.pickIdle(model);
   }
 
   /**
@@ -397,8 +416,12 @@ export class SensenovaAdapter implements AuthConnector {
    *
    * 一个都没有 → 池空(`POOL_EXHAUSTED`,可重试 429):等占用释放 / 冷却过期,
    * **不换身份**(这里本来就是在挑号,没有「换」的概念)。
+   *
+   * ⚠️ 「不看模型」指的是**冷却/占用**不分模型;额度判定必须分模型
+   * (2026-12-16:Flash-Lite 花专属池,通用池见底不代表它跑不了),所以
+   * `model` 照实传给 {@link isQuotaEmpty}。
    */
-  private pickIdle(): SensenovaAccountRuntime {
+  private pickIdle(model: string): SensenovaAccountRuntime {
     const now = Date.now();
     const idle = this.pool
       .names()
@@ -413,7 +436,7 @@ export class SensenovaAdapter implements AuthConnector {
           !rt.isQuotaExhausted(now) &&
           // 🚫 **快照说没额度就直接跳过**(2026-12-12):不必等吃一次 429 才学会。
           // 未知(fail-open)按「有」处理。
-          !this.isQuotaEmpty(rt.name),
+          !this.isQuotaEmpty(rt.name, model),
       );
     if (idle.length === 0) {
       throw new UpstreamError(
@@ -443,6 +466,7 @@ export class SensenovaAdapter implements AuthConnector {
   private pickOtherAccount(
     tried: ReadonlySet<string>,
     now: number,
+    model: string,
   ): SensenovaAccountRuntime | null {
     const idle = this.pool
       .names()
@@ -456,7 +480,7 @@ export class SensenovaAdapter implements AuthConnector {
           !rt.isQuotaExhausted(now) &&
           // 🚫 **快照说没额度就直接跳过**(2026-12-12):不必等吃一次 429 才学会。
           // 未知(fail-open)按「有」处理。
-          !this.isQuotaEmpty(rt.name),
+          !this.isQuotaEmpty(rt.name, model),
       );
     if (idle.length === 0) return null;
     return idle[Math.floor(Math.random() * idle.length)]!;
@@ -472,8 +496,8 @@ export class SensenovaAdapter implements AuthConnector {
    * 只有 {@link pickIdle} 这条「挑一个新号」的路才会在选号阶段就跳过
    * 占用中 / 账号级冷却的号。
    */
-  private acquireFor(creds: ConnectorCredentials): SensenovaAccountRuntime {
-    const rt = this.accountFor(creds);
+  private acquireFor(creds: ConnectorCredentials, model: string): SensenovaAccountRuntime {
+    const rt = this.accountFor(creds, model);
     rt.inflight += 1;
     return rt;
   }
@@ -486,9 +510,11 @@ export class SensenovaAdapter implements AuthConnector {
    * 取一次上游调用要用的账号(运行时),**不发起请求**。
    *
    * 供装配层/测试直接验证调度判据;请求路径走 {@link runWithAccount}。
+   *
+   * @param model 额度判定用的模型 id(可省略 —— 省略即按普通模型看通用池)。
    */
-  runtimeFor(creds: ConnectorCredentials): SensenovaAccountRuntime {
-    return this.acquireFor(creds);
+  runtimeFor(creds: ConnectorCredentials, model = ""): SensenovaAccountRuntime {
+    return this.acquireFor(creds, model);
   }
 
   /**
@@ -553,7 +579,9 @@ export class SensenovaAdapter implements AuthConnector {
     /** 单轮等待预算(秒):默认一个完整计费窗口;测试传 0 跳过真实等待。总时长以 signal 为准。 */
     waitBudgetSeconds: number = BILLABLE_WINDOW_S,
   ): Promise<{ res: Response; runtime: SensenovaAccountRuntime }> {
-    const rt = this.acquireFor(creds);
+    // ⚠️ `model` 一路传到选号(`acquireFor` → `accountFor`/`pickIdle`):
+    // 额度判定必须知道这次请求的模型(2026-12-16,Flash-Lite 走专属池)。
+    const rt = this.acquireFor(creds, model);
     let waitLeft = Math.max(0, waitBudgetSeconds);
     let waitedS = 0;
     /** 窗口型 429 已发生的同号等待次数(取退避表下标,末位停在 10s)。 */
