@@ -10,10 +10,12 @@ import {
   TraeAdapter,
   build_headers,
   decrypt_storage_value,
+  deriveTraeCheckinDeviceId,
   resolve_api_base,
   resolve_identity,
   normalize_region,
   classify_solo_error,
+  TRAE_CHECKIN_DERIVED_DEVICE_SETTING_KEY,
   TRAE_CODE_ACCOUNT_RESTRICTED,
   parse_expiry,
   trae_refresh_contract,
@@ -417,5 +419,85 @@ describe("TraeAdapter", () => {
     const adapter = new TraeAdapter();
     const err = adapter.classifyError(401, {});
     expect(err.kind).toBe("auth");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 签到多账号独立设备号（2026-12-16 用户需求：按「本机号+账号」派生稳定互异的
+// 16 位纯数字设备号，与桌面客户端真实设备号同形；默认关闭由调用方控制）。
+// ---------------------------------------------------------------------------
+
+describe("deriveTraeCheckinDeviceId", () => {
+  it("恒为恰好 16 位纯数字（与桌面客户端真实设备号同形）", () => {
+    // 覆盖:空/短/长输入、极值字符、批量大样本 —— 全部要命中 ^\d{16}$。
+    const samples: Array<[string, string]> = [
+      ["", ""],
+      ["", "bvbhu1118"],
+      ["1580244703019", "bvbhu1118"],
+      ["1580244703019", ""],
+      ["0".repeat(64), "9".repeat(64)],
+      ["机器@#￥%", "账号✅emoji"],
+      ["machine-id", "bvbhu7565"],
+    ];
+    for (let i = 0; i < 500; i++) {
+      samples.push([randomBytes(16).toString("hex"), `user-${i}`]);
+    }
+    for (const [machine, account] of samples) {
+      expect(deriveTraeCheckinDeviceId(machine, account)).toMatch(/^\d{16}$/);
+    }
+  });
+
+  it("稳定:同输入必同输出(纯哈希,无随机/时间成分)", () => {
+    const first = deriveTraeCheckinDeviceId("1580244703019", "bvbhu1118");
+    for (let i = 0; i < 200; i++) {
+      expect(deriveTraeCheckinDeviceId("1580244703019", "bvbhu1118")).toBe(first);
+    }
+  });
+
+  it("互异:不同账号派生出不同设备号(上游按设备放行,撞号=还是只能领一个)", () => {
+    const machine = "1580244703019";
+    const accounts = [
+      "bvbhu1118",
+      "bvbhu7565",
+      "用户2767",
+      "trae-user-1",
+      "trae-user-2",
+      "",
+      "x",
+    ];
+    const seen = new Set<string>();
+    for (const acc of accounts) {
+      seen.add(deriveTraeCheckinDeviceId(machine, acc));
+    }
+    expect(seen.size).toBe(accounts.length);
+    // 大样本下也不允许任何撞形（生日界远未到,1000 个样本理论上不撞）。
+    const many = new Set<string>();
+    for (let i = 0; i < 1000; i++) many.add(deriveTraeCheckinDeviceId(machine, `acc-${i}`));
+    expect(many.size).toBe(1000);
+  });
+
+  it("本机号参与派生:同账号在不同机器上得到不同设备号", () => {
+    // 多账号**跨机**场景:用户换机器后新设备号 ≠ 旧设备号(符合「设备」语义)。
+    const account = "bvbhu1118";
+    const a = deriveTraeCheckinDeviceId("machine-a", account);
+    const b = deriveTraeCheckinDeviceId("machine-b", account);
+    expect(a).not.toBe(b);
+  });
+
+  it("与 resolve_identity 的 device_id 派生域隔离(前缀不同,不互相撞形)", () => {
+    // resolve_identity 出的是 32 位 hex;派生是 16 位数字 —— 形态上已不可能相等。
+    // 这条用例锁住「两个派生域不共享输出空间」的意图:将来若有人把派生改成
+    // hex,该断言会逼他重新审视同形约束。
+    const token = "TOKEN-abc";
+    const identity = resolve_identity(token, {});
+    const derived = deriveTraeCheckinDeviceId("1580244703019", "bvbhu1118");
+    expect(derived).toMatch(/^\d{16}$/);
+    expect(identity.device_id).toMatch(/^[0-9a-f]{32}$/);
+    expect(derived).not.toBe(identity.device_id);
+  });
+
+  it("设置键名 = trae.checkin.derived_device_id(面板 SETTING_FIELDS 用同一字面量)", () => {
+    // 插件(bundle)与面板(constants.ts)各自持有字面量,两边靠这条断言对齐。
+    expect(TRAE_CHECKIN_DERIVED_DEVICE_SETTING_KEY).toBe("trae.checkin.derived_device_id");
   });
 });

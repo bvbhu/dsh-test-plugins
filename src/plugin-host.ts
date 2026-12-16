@@ -446,6 +446,16 @@ async function withProxyFetchOptions(
   options: Record<string, unknown> | undefined,
   provider: string,
   renewCredentialOf?: PluginCredentialRenewer,
+  /**
+   * 宿主设置只读通道（2026-12-16，trae 多账号独立设备号开关用）：
+   * `(key) => setting 表当前值 | null`。
+   *
+   * 为什么也走 options：自带插件（trae 等）是自包含 bundle，读 as-one 的
+   * setting 表没有第二个通道 —— 与 `options.renewCredential` 同一模式
+   * （工厂第二参是宿主送函数进插件的唯一路径）。只读、无写入；用户配置里
+   * 同名字段以宿主为准（设置表是宿主真源，与 renewCredential 的覆盖位一致）。
+   */
+  settingOf?: (key: string) => string | null,
 ): Promise<Record<string, unknown>> {
   const base = options ?? {};
   // 用户已显式给了 options.fetch 时不覆盖（插件作者/用户的自定义优先），
@@ -453,10 +463,12 @@ async function withProxyFetchOptions(
   const renew = renewCredentialOf
     ? { renewCredential: (username: string) => renewCredentialOf(provider, username) }
     : {};
-  if (typeof base.fetch === "function") return { ...base, ...renew };
+  // 设置只读通道：宿主真源，注入了就覆盖配置表同名字段（只读函数无风险）。
+  const setting = settingOf ? { settingOf } : {};
+  if (typeof base.fetch === "function") return { ...base, ...renew, ...setting };
   const proxyFetch = await pluginProxyFetch();
-  if (proxyFetch === undefined) return { ...base, ...renew };
-  return { ...base, fetch: proxyFetch, ...renew };
+  if (proxyFetch === undefined) return { ...base, ...renew, ...setting };
+  return { ...base, fetch: proxyFetch, ...renew, ...setting };
 }
 async function loadOne(
   config: PluginProviderConfig,
@@ -472,6 +484,12 @@ async function loadOne(
   /** 续期通道（2026-12-16）：永远由宿主提供，不受 config.options 影响。 */
   providerId?: string,
   renewCredentialOf?: PluginCredentialRenewer,
+  /**
+   * 宿主设置只读通道（2026-12-16）：`(key) => 当前值 | null`。
+   * 由 createPluginHost 从 db.setting 闭包构造 —— 插件拿它读设置键
+   * （当前唯一消费方：trae 插件的多账号独立设备号开关）。
+   */
+  settingOf?: (key: string) => string | null,
 ): Promise<{ hooks: PluginBridgeHooks; bunHost?: BunPluginHost }> {
   const entry = resolveEntry(config.spec, baseDir);
   const runtime = config.runtime ?? "auto";
@@ -490,7 +508,12 @@ async function loadOne(
       // `options.fetch ?? fetch` 取自己的 fetchImpl，然后 `loader()` 返回一个自建
       // fetch —— 那条路径完全绕过桥的 deps.fetch，代理就白配了。
       // 工厂第二参是函数能传进去的唯一通道（setting 表存不了函数）。
-      const withProxy = await withProxyFetchOptions(config.options, providerId ?? "", renewCredentialOf);
+      const withProxy = await withProxyFetchOptions(
+        config.options,
+        providerId ?? "",
+        renewCredentialOf,
+        settingOf,
+      );
       return { hooks: await resolveHooks(mod, withProxy) };
     } catch (err) {
       nodeError = err;
@@ -552,6 +575,12 @@ export async function createPluginHost(
   const baseDir = opts.baseDir ?? process.cwd();
   const credentialsOf = opts.credentialsOf;
   const renewCredentialOf = opts.renewCredentialOf;
+  /**
+   * 宿主设置只读通道（2026-12-16）：`(key) => setting 表当前值 | null`。
+   * 由 db 闭包构造，随 withProxyFetchOptions 并进插件工厂 options —— 自带
+   * 插件（trae）用它读设置键。只读，value 原样返回（"1"/"0"/缺省），不解读。
+   */
+  const settingOf = (key: string): string | null => db.setting.get(key)?.v ?? null;
   const loaded = new Map<string, LoadedPlugin>();
   const configs = new Map<string, PluginProviderConfig>();
 
@@ -571,7 +600,7 @@ export async function createPluginHost(
     for (const [provider, config] of Object.entries(raw)) {
       configs.set(provider, config);
       try {
-        const one = await loadOne(config, baseDir, bust, provider, renewCredentialOf);
+        const one = await loadOne(config, baseDir, bust, provider, renewCredentialOf, settingOf);
         loaded.set(provider, {
           config,
           hooks: one.hooks,
@@ -605,7 +634,7 @@ export async function createPluginHost(
     for (const [provider, config] of Object.entries(raw)) {
       configs.set(provider, config);
       try {
-        const one = await loadOne(config, baseDir, bust, provider, renewCredentialOf);
+        const one = await loadOne(config, baseDir, bust, provider, renewCredentialOf, settingOf);
         loaded.set(provider, {
           config,
           hooks: one.hooks,

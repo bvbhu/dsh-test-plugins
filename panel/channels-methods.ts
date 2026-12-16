@@ -36,6 +36,7 @@ import {
 import type { ChannelPluginBinding } from "@as-one/core/src/plugin-protocol/channel-binding.js";
 import { invalidateCheckinCache } from "./checkin-cache.js";
 import { claimTargetsOf, pickRepresentativeAccount } from "./checkin-select.js";
+import { traeDerivedCheckinDeviceOf, traeDerivedCheckinOn } from "./trae-checkin-device.js";
 import { codeartsIdeCheckin } from "@as-one/core/src/connectors/codearts-ide.js";
 import { astudioCheckin } from "@as-one/core/src/connectors/astudio-usage.js";
 import { readAstudioCheckin } from "@as-one/core/src/connectors/astudio-checkin-store.js";
@@ -1502,17 +1503,27 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
       }
       try {
         if (protocol === "trae") {
+          // 多账号独立设备号（trae.checkin.derived_device_id，默认关）：开启时
+          // 仅为签到接口按「本机号+账号」派生稳定互异的 16 位数字设备号 ——
+          // status/claim 都要换（口径必须一致：status 用 A 号、claim 用 B 号
+          // 会互相污染判断）；关闭时与原实现逐字一致。
+          const derivedDevice = traeDerivedCheckinDeviceOf(
+            (key) => ctx.db.setting.get(key)?.v ?? null,
+            acc.extra,
+            acc.username,
+          );
           const st = await traeCheckinStatus(
             {
               index: acc.index,
               username: acc.username,
               token: acc.token!,
               region: acc.region,
-              // ⚠️ 不传 device_id(resolveTraeDevice 一律按 token 派生):
-              // raw 里的真机指纹同机共享,会让多账号被上游判定成同一设备。
-              // 只读 status 也会被设备维度影响 —— 用独立指纹才能如实反映
-              // 每个账号「本设备视角」的可签状态(2026-11-09 用户实测定案)。
-              extra: acc.extra,
+              ...(derivedDevice
+                ? {
+                    device_id: derivedDevice,
+                    extra: { ...acc.extra, device_id: derivedDevice },
+                  }
+                : { extra: acc.extra }),
             },
             { baseUrl: checkinBaseOf(pdef) ?? undefined },
           );
@@ -1757,7 +1768,14 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
        * 还会多消耗几次风控采样。
        *
        * 用 `skipped` 而不是 `failed`:这不是「账号有问题」,是设备额度用完了。
+       *
+       * ⚠️ 多账号独立设备号(2026-12-16)开启时**必须禁用**这条短路:它建立在
+       * 「同机多账号共用一个设备」的前提上;派生后每个账号一个设备,A 号的
+       * `device_checked_in`(A 的派生设备签过)对 B 号毫无信息量 —— 不关掉会把
+       * B/C/D 全部错杀成「本设备已签」。
        */
+      const traeDerivedDeviceOn =
+        pid === "trae" && traeDerivedCheckinOn((key) => ctx.db.setting.get(key)?.v ?? null);
       let traeDeviceSpent = false;
       for (const acc of targets) {
         if (traeDeviceSpent) {
@@ -1774,7 +1792,10 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
         const row = await checkinClaimOne(pid, protocol, acc, checkinBaseOf(pdef) ?? undefined, confirm);
         rows.push(row);
         // 只有「设备已签」才短路;账号级已签(already)说明是本账号自己签过,不影响别的账号。
-        if (pid === "trae" && row.device_checked_in === true) traeDeviceSpent = true;
+        // 派生设备号开启时不短路(见上方注释:前提「共用一个设备」已不成立)。
+        if (pid === "trae" && !traeDerivedDeviceOn && row.device_checked_in === true) {
+          traeDeviceSpent = true;
+        }
       }
 
       const claimedN = rows.filter((r) => r.status === "claimed").length;

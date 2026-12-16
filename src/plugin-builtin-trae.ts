@@ -37,7 +37,9 @@ import { randomUUID } from "node:crypto";
 import {
   DEFAULT_API_BASE_CN,
   REGION_BASES,
+  TRAE_CHECKIN_DERIVED_DEVICE_SETTING_KEY,
   build_headers,
+  deriveTraeCheckinDeviceId,
   normalize_region,
   resolve_identity,
 } from "@as-one/core/src/connectors/trae.js";
@@ -499,15 +501,42 @@ async function usageOf(view: TraeAccountView, hostFetch: typeof fetch): Promise<
  *
  * ⚠️ 宿主把「查状态 / 领取」两个意图压成同一个钩子（`pluginCheckin` 的 claim
  * 标志没往下传），所以这里自己判：已签 → done；没签 → 领一次。
+ *
+ * ## 多账号独立设备号（2026-12-16 用户需求，默认关闭）
+ *
+ * trae 签到奖励**按设备号每天发一次**：本机多账号共用同一真机指纹时，每天
+ * 只有第一个账号能领（上游 9095「本设备今日已签」）。开关
+ * （`trae.checkin.derived_device_id`，面板「界面」卡的 checkbox）开启后，
+ * **仅为签到接口**按「本机设备号 + 账号」派生稳定互异的 16 位纯数字设备号，
+ * 上游视为不同设备 → 各账号都能领；**模型/额度/目录请求的设备号一律不动**
+ * （上游对 chat 按真机指纹建有会话画像，换号只会添风控面）。
+ *
+ * `settingOf` 是宿主注入的 setting 表只读通道（plugin-host.ts 的
+ * `options.settingOf`，与 `options.renewCredential` 同一模式）：插件是自包含
+ * bundle，这是它读设置的唯一通道。宿主未接/键非 "1" 时 `derivedDevice` 为
+ * null，下面的 account 与原实现**逐字一致**（默认关闭语义）。
  */
-async function checkinOf(view: TraeAccountView, hostFetch: typeof fetch): Promise<Record<string, unknown>> {
+async function checkinOf(
+  view: TraeAccountView,
+  hostFetch: typeof fetch,
+  settingOf: ((key: string) => string | null | undefined) | null,
+): Promise<Record<string, unknown>> {
+  const derivedDevice =
+    settingOf?.(TRAE_CHECKIN_DERIVED_DEVICE_SETTING_KEY) === "1"
+      ? deriveTraeCheckinDeviceId(view.deviceId || view.machineId || "", view.username)
+      : null;
   const account = {
     index: 0,
     username: view.username,
     token: view.access,
     region: view.region,
-    device_id: view.deviceId || null,
-    extra: identityExtraOf(view),
+    // 派生开启时**两处都要覆盖**（resolveTraeDevice 的优先序是
+    // extra.device_id > account.device_id > 按 token 派生），只改一处会被
+    // 另一处盖回去；machine_id/user_id/region 等其余 extra 原样保留。
+    device_id: derivedDevice ?? (view.deviceId || null),
+    extra: derivedDevice
+      ? { ...identityExtraOf(view), device_id: derivedDevice }
+      : identityExtraOf(view),
   };
   const status = await traeCheckinStatus(account, { fetchFn: hostFetch });
   if (status.checked_in || status.did_checked_in) {
@@ -529,6 +558,15 @@ async function checkinOf(view: TraeAccountView, hostFetch: typeof fetch): Promis
  */
 function server(_input: unknown, options: Record<string, unknown> = {}): Record<string, unknown> {
   const hostFetch = fetchOf(options);
+  /**
+   * 宿主设置只读通道（2026-12-16，多账号独立设备号开关用）：
+   * `(key) => setting 表当前值 | null`。宿主未注入（旧安装态/测试默认）时为
+   * null，所有开关按关闭处理 —— 行为与原实现逐字一致。
+   */
+  const settingOf =
+    typeof options["settingOf"] === "function"
+      ? (options["settingOf"] as (key: string) => string | null | undefined)
+      : null;
   /** DSH 会话号（chat.headers 钩子带进来）→ 上游稳定会话键。 */
   const state: { sessionId: string } = { sessionId: "" };
 
@@ -573,7 +611,7 @@ function server(_input: unknown, options: Record<string, unknown> = {}): Record<
       /** 面板签到。 */
       async checkin(getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>) {
         const view = await accountOf(getAuth);
-        return checkinOf(view, hostFetch);
+        return checkinOf(view, hostFetch, settingOf);
       },
     },
 

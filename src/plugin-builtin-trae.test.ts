@@ -528,4 +528,185 @@ describe("自带 trae 插件", () => {
     const capabilities = one["capabilities"] as Record<string, Record<string, Record<string, unknown>>>;
     expect(capabilities["input"]!["image"]).toBe(true);
   });
+
+  // ── 签到多账号独立设备号（2026-12-16 用户需求，trae.checkin.derived_device_id）──
+  //
+  // trae 签到奖励按设备号每天发一次：本机多账号共用真机指纹时每天只有第一个能领
+  // （上游 9095）。开启后插件**仅为签到接口**按「本机号+账号」派生稳定互异的
+  // 16 位纯数字设备号；关闭（含宿主未注入 settingOf 的旧装配态）时行为与原实现
+  // 逐字一致。判据全部走假 fetch，零网络。
+  describe("签到多账号独立设备号", () => {
+    /** 第二个账号的快照（同机：device_id/machine_id 相同，账号不同）。 */
+    const ACCOUNT2 = { ...ACCOUNT, username: "bvbhu7565", user_id: "933907710869818" };
+
+    /**
+     * 签到假上游：status 恒「未签可领」、claim 恒成功 —— 无状态，保证每次
+     * checkin() 都完整走 status→status→claim→status 四请求（领取成功后
+     * traeCheckinClaim 还会重查一次 status）。
+     */
+    function checkinRecorder(): { calls: RecordedCall[]; fetch: typeof fetch } {
+      const calls: RecordedCall[] = [];
+      const fake = (async (input: unknown, init?: RequestInit) => {
+        const headers: Record<string, string> = {};
+        new Headers(init?.headers).forEach((value, key) => {
+          headers[key] = value;
+        });
+        const url = String(input);
+        calls.push({ url, headers, body: String(init?.body ?? "") });
+        const headersOut = { "content-type": "application/json" };
+        if (url.endsWith("/trae/api/v2/ug/checkin_credits/status")) {
+          return new Response(
+            JSON.stringify({
+              checked_in: false,
+              credits: 0,
+              enable: true,
+              did_checked_in: false,
+              extra_credits: null,
+              code: 0,
+              message: "",
+            }),
+            { status: 200, headers: headersOut },
+          );
+        }
+        if (url.endsWith("/trae/api/v2/ug/checkin_credits/claim")) {
+          return new Response(
+            JSON.stringify({ code: 0, message: "领取成功" }),
+            { status: 200, headers: headersOut },
+          );
+        }
+        throw new Error(`签到假上游收到意外 URL: ${url}`);
+      }) as unknown as typeof fetch;
+      return { calls, fetch: fake };
+    }
+
+    /** 签到请求里实际发出的 x-device-id 集合。 */
+    function deviceIdsOf(calls: RecordedCall[]): string[] {
+      return calls.map((c) => c.headers["x-device-id"] ?? "");
+    }
+
+    it("宿主未注入 settingOf（旧装配态）→ 签到仍用真机指纹，行为与原来一致", async () => {
+      const { calls, fetch: fake } = checkinRecorder();
+      // 只给 fetch，不给 settingOf —— 复现 plugin-host 尚未接设置通道的旧宿主。
+      const hooks = await resolveHooks(traePluginModule, { fetch: fake });
+      const checkin = hooks.auth?.checkin as (
+        getAuth: () => Promise<Record<string, unknown>>,
+      ) => Promise<Record<string, unknown>>;
+      const result = await checkin(async () => ACCOUNT);
+      // 走完整领取链（status→status→claim→status），不能崩、不能静默失败。
+      expect(result["outcome"]).toBe("claimed");
+      expect(calls.length).toBe(4);
+      // 四个请求的 x-device-id 都是快照里的真机指纹（13 位原值，逐字不变）。
+      for (const id of deviceIdsOf(calls)) {
+        expect(id).toBe("1580244703019");
+      }
+    });
+
+    it("开关关闭（值 \"0\"）→ 同样用真机指纹（默认关闭语义）", async () => {
+      const { calls, fetch: fake } = checkinRecorder();
+      const hooks = await resolveHooks(traePluginModule, {
+        fetch: fake,
+        settingOf: () => "0",
+      });
+      const checkin = hooks.auth?.checkin as (
+        getAuth: () => Promise<Record<string, unknown>>,
+      ) => Promise<Record<string, unknown>>;
+      const result = await checkin(async () => ACCOUNT);
+      expect(result["outcome"]).toBe("claimed");
+      for (const id of deviceIdsOf(calls)) {
+        expect(id).toBe("1580244703019");
+      }
+    });
+
+    it("开关开启 → status 与 claim 全部带派生 16 位数字设备号（≠真机指纹）", async () => {
+      const { calls, fetch: fake } = checkinRecorder();
+      const hooks = await resolveHooks(traePluginModule, {
+        fetch: fake,
+        settingOf: (key: string) => (key === "trae.checkin.derived_device_id" ? "1" : null),
+      });
+      const checkin = hooks.auth?.checkin as (
+        getAuth: () => Promise<Record<string, unknown>>,
+      ) => Promise<Record<string, unknown>>;
+      const result = await checkin(async () => ACCOUNT);
+      expect(result["outcome"]).toBe("claimed");
+      expect(calls.length).toBe(4);
+      for (const id of deviceIdsOf(calls)) {
+        expect(id).toMatch(/^\d{16}$/);
+        expect(id).not.toBe("1580244703019");
+      }
+      // 同账号本轮内所有请求同一个派生值（status/claim 口径必须一致）。
+      expect(new Set(deviceIdsOf(calls)).size).toBe(1);
+    });
+
+    it("开关开启且值非 \"1\"（null/空串）→ 视为关闭", async () => {
+      // 开关判定必须严格认 \"1\"：其它任何值（含未播种的空）都按关闭。
+      for (const value of [null, ""]) {
+        const { calls, fetch: fake } = checkinRecorder();
+        const hooks = await resolveHooks(traePluginModule, {
+          fetch: fake,
+          settingOf: () => value,
+        });
+        const checkin = hooks.auth?.checkin as (
+          getAuth: () => Promise<Record<string, unknown>>,
+        ) => Promise<Record<string, unknown>>;
+        await checkin(async () => ACCOUNT);
+        for (const id of deviceIdsOf(calls)) {
+          expect(id).toBe("1580244703019");
+        }
+      }
+    });
+
+    it("稳定：同账号两次签到派生出同一个设备号（不随机漂移）", async () => {
+      const { calls, fetch: fake } = checkinRecorder();
+      const hooks = await resolveHooks(traePluginModule, { fetch: fake, settingOf: () => "1" });
+      const checkin = hooks.auth?.checkin as (
+        getAuth: () => Promise<Record<string, unknown>>,
+      ) => Promise<Record<string, unknown>>;
+      await checkin(async () => ACCOUNT);
+      await checkin(async () => ACCOUNT);
+      const ids = new Set(deviceIdsOf(calls));
+      expect(ids.size).toBe(1);
+      expect([...ids][0]).toMatch(/^\d{16}$/);
+    });
+
+    it("互异：同机两个账号派生出不同设备号（各自都能领）", async () => {
+      const { calls, fetch: fake } = checkinRecorder();
+      const hooks = await resolveHooks(traePluginModule, { fetch: fake, settingOf: () => "1" });
+      const checkin = hooks.auth?.checkin as (
+        getAuth: () => Promise<Record<string, unknown>>,
+      ) => Promise<Record<string, unknown>>;
+      await checkin(async () => ACCOUNT);
+      await checkin(async () => ACCOUNT2);
+      const ids = deviceIdsOf(calls);
+      expect(ids.length).toBe(8);
+      // 前四个 = 账号 1，后四个 = 账号 2：账号内一致、账号间互异。
+      expect(new Set(ids.slice(0, 4)).size).toBe(1);
+      expect(new Set(ids.slice(4)).size).toBe(1);
+      expect(ids[0]).not.toBe(ids[4]);
+    });
+
+    it("开启时模型请求（loader）仍用真机指纹 —— 只有签到接口换号", async () => {
+      // 派生只允许影响签到：上游对 chat 按真机指纹建有会话画像，换号只会
+      // 平添风控面。这条锁死「loader 不受开关影响」。
+      const { calls, fetch: fake } = recorder();
+      const hooks = await resolveHooks(traePluginModule, { fetch: fake, settingOf: () => "1" });
+      const pluginFetch = createPluginFetch({
+        hooks,
+        account: ACCOUNT,
+        provider: { id: "trae" },
+        providerId: "trae",
+        sessionId: "sess-1",
+      });
+      await pluginFetch("http://127.0.0.1:9/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "deepseek-v4.1-flash",
+          messages: [{ role: "user", content: "hi" }],
+          stream: true,
+        }),
+      });
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.headers["x-device-id"]).toBe("1580244703019");
+    });
+  });
 });

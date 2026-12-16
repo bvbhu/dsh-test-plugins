@@ -17,6 +17,7 @@
  */
 
 import { parsePriorityList, prioritizeCheckinAccounts, TRAE_PRIORITY_SETTING_KEY } from "./checkin-order.js";
+import { traeDerivedCheckinDeviceOf } from "./trae-checkin-device.js";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 
@@ -906,16 +907,31 @@ export function createChannelsDomain(
         return { ...baseRow, status: "failed", message: "该账号没有可用令牌" };
       }
       try {
+        // 多账号独立设备号（trae.checkin.derived_device_id，默认关）：
+        // 上游按设备每天放行一次签到，本机多账号共用真机指纹时只有第一个能领
+        // （9095）。开关开启时仅为签到接口按「本机号+账号」派生稳定互异的
+        // 16 位数字设备号 —— 各账号都能领；关闭时 device_id/extra 与原实现
+        // 逐字一致。模型/额度/目录请求不受影响。
+        // ⚠️ device_id 与 extra.device_id **两处都覆盖**（resolveTraeDevice
+        // 的优先序是 extra.device_id > device_id > 按 token 派生），只改一处
+        // 会被另一处盖回去。
+        const derivedDevice = traeDerivedCheckinDeviceOf(
+          (key) => ctx.db.setting.get(key)?.v ?? null,
+          acc.extra,
+          acc.username,
+        );
         const res = await traeCheckinClaim(
           {
             index: acc.index,
             username: acc.username,
             token: acc.token,
             region: acc.region,
-            // ⚠️ 不传 device_id(resolveTraeDevice 一律按 token 派生):
-            // raw 里的真机指纹同机共享,会让多账号被上游判定成同一设备,
-            // 每日签到只有第一个能领(2026-11-09 用户实测定案)。
-            extra: acc.extra,
+            ...(derivedDevice
+              ? {
+                  device_id: derivedDevice,
+                  extra: { ...acc.extra, device_id: derivedDevice },
+                }
+              : { extra: acc.extra }),
           },
           { baseUrl: base ?? undefined, confirm },
         );
