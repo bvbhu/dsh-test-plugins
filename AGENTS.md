@@ -79,7 +79,11 @@
 ## Git 工作流
 
 - 提交信息用 Conventional Commits 风格，带作用域，例如：`fix(as-one): ...`、`feat(scheduler): ...`、`build: ...`、`refactor(bot-channel): ...`。
-- 改源码后**必须重新 `pnpm build` 并把 `lib/` 产物一并提交**——安装端加载的是 `lib/`，只提交源码不提交产物会让安装态与源码不一致。
+- 改源码后**必须重新 `pnpm build` 并提交 `lib/` 产物**——安装端加载的是 `lib/`，只提交源码不提交产物会让安装态与源码不一致。
+- **`lib/` 产物单独提交（用户 2026-12-16 定案）**：源码提交与 `lib/` 构建产物提交必须拆成两个 commit，不要把源码改动和 `lib/` 产物混在同一个提交里。
+  - 顺序：先提交源码（ Conventional commit，如 `fix(trae): ...`），再 `pnpm build`，然后单独提交产物（如 `build: 重建 lib 产物`）。
+  - 理由：`lib/` chunk 是全局 content hash，多线并行时容易混入他人半成品；分离后源码提交保持纯净、可精确归因，产物提交独立可核对。
+  - 多线并行时尤其重要：源码各线分别提交，全部定稿后由 `build-verify` 角色统一 `pnpm build`，再**单独一个 `build:` 提交**涵盖全部 `lib/` 产物（分多次提交 lib 会制造孤儿 chunk）。
 - `lib/` 构建会自清孤儿产物（`scripts/bundle-host.mjs`），不要手工删改 `lib/` 内容。
 
 ### 构建失败护栏（用户 m26000 定案）
