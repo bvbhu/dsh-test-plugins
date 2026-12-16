@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
 	AS_ONE_HOME_ENV,
 	BINDINGS_ENV,
+	DEFAULT_MODE_PROMPT,
 	DEFAULT_WAKE_WORDS,
 	asOneHome,
 	bindingFor,
@@ -309,7 +310,7 @@ describe("会话引用解析", () => {
 });
 
 describe("提示词前缀：模式说明按绑定 / 聊天人设按来源 bot（用户 2026-12-04 m25000 删档位）", () => {
-	it("端到端：modePromptPath 文件替换内置说明；人设由调用方以 personaSegmentOverride 传入", () => {
+	it("端到端：缺省不注入模式说明；modePromptPath 文件仍注入；人设由调用方以 personaSegmentOverride 传入", () => {
 		const home = mkTmp();
 		const personas = join(home, "personas");
 		mkdirSync(personas, { recursive: true });
@@ -326,9 +327,11 @@ describe("提示词前缀：模式说明按绑定 / 聊天人设按来源 bot（
 			const injected = "【人设】\n聊天人设\n\n";
 			const opts = { settings, personasDir: personas, bot: "dsh" as const, personaSegmentOverride: injected };
 
+			// 2026-12-16 用户定案：缺省（modePromptPath undefined）不注入模式段 ——
+			// 既无「【模式说明】」header，也无旧内置文案；只剩人设段。
 			const text = bindingPromptPrefixOf(binding, opts);
-			expect(text.startsWith("【模式说明】\n")).toBe(true);
-			expect(text).toContain("你正在通过 QQ 与真人对话");
+			expect(text).not.toContain("【模式说明】");
+			expect(text).not.toContain("你正在通过 QQ 与真人对话");
 			expect(text.endsWith(injected)).toBe(true);
 
 			// 绑定 modePromptPath 文件替换内置说明（人设仍在后）
@@ -336,8 +339,8 @@ describe("提示词前缀：模式说明按绑定 / 聊天人设按来源 bot（
 			expect(custom.startsWith("【模式说明】\n自定义说明\n\n")).toBe(true);
 			expect(custom.endsWith(injected)).toBe(true);
 
-			// 未提供 override 时回落全局默认（这里没给 → 仅模式段）
-			expect(bindingPromptPrefixOf(binding, { settings, personasDir: personas, bot: "dsh" })).not.toContain("【人设】");
+			// 未提供 override 时回落全局默认（这里没给 → 两段都不注入 → 空串）
+			expect(bindingPromptPrefixOf(binding, { settings, personasDir: personas, bot: "dsh" })).toBe("");
 
 			// 绑定级 personaPath 非空：本绑定自己的文件
 			const own = bindingPromptPrefixOf({ ...binding, personaPath: "说明.md" }, { settings, personasDir: personas, bot: "dsh" });
@@ -345,6 +348,40 @@ describe("提示词前缀：模式说明按绑定 / 聊天人设按来源 bot（
 
 			// 绑定级 personaPath="" 显式不注入；modePromptPath="" 不注入模式段 → 空串
 			expect(bindingPromptPrefixOf({ ...binding, personaPath: "", modePromptPath: "" }, opts)).toBe("");
+		} finally {
+			if (prevHome === undefined) delete process.env.AS_ONE_HOME;
+			else process.env.AS_ONE_HOME = prevHome;
+		}
+	});
+});
+
+describe("内置模式说明已归零（2026-12-16 用户定案：行为与自带预设完全一致）", () => {
+	it("DEFAULT_MODE_PROMPT 为空串；缺省不注入；显式文件仍注入；\"\" 不注入；人设段不受影响", () => {
+		// ① 常量本身为空（保留名字只为兼容引用 + 历史定案链，别再填文案）。
+		expect(DEFAULT_MODE_PROMPT).toBe("");
+		// ② modePromptPath undefined ⇒ 不含「【模式说明】」也不含旧内置文案。
+		const binding = { route: "private:2", session: "s2", wakeWords: [], schedule: null } as BotBinding;
+		const bare = bindingPromptPrefixOf(binding);
+		expect(bare).not.toContain("【模式说明】");
+		expect(bare).not.toContain("你正在通过 QQ 与真人对话");
+		expect(bare).toBe("");
+		// ③ modePromptPath="" ⇒ 不注入（与 undefined 现在同义，逐字空串）。
+		expect(bindingPromptPrefixOf({ ...binding, modePromptPath: "" })).toBe("");
+		// ④ 显式文件 ⇒ 仍注入该文件内容 + 【模式说明】 header（唯一会注入的形态）。
+		const home = mkTmp();
+		const prevHome = process.env.AS_ONE_HOME;
+		process.env.AS_ONE_HOME = home;
+		try {
+			writeFileSync(join(home, "mode.md"), "显式模式说明", "utf8");
+			const custom = bindingPromptPrefixOf({ ...binding, modePromptPath: "mode.md" });
+			expect(custom.startsWith("【模式说明】\n显式模式说明\n\n")).toBe(true);
+			// ⑤ 人设段逐字不变：personaPath 文件照旧带【人设】header；显式模式段仍在其前。
+			writeFileSync(join(home, "p.md"), "我的角色", "utf8");
+			const both = bindingPromptPrefixOf({ ...binding, modePromptPath: "mode.md", personaPath: "p.md" });
+			expect(both.startsWith("【模式说明】\n显式模式说明\n\n")).toBe(true);
+			expect(both.endsWith("【人设】\n我的角色\n\n")).toBe(true);
+			// personaPath="" 仍显式不注入人设（逐字不变）。
+			expect(bindingPromptPrefixOf({ ...binding, personaPath: "" })).toBe("");
 		} finally {
 			if (prevHome === undefined) delete process.env.AS_ONE_HOME;
 			else process.env.AS_ONE_HOME = prevHome;

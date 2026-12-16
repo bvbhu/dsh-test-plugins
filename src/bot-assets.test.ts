@@ -40,7 +40,7 @@ function binding(overrides: Partial<BotBinding> = {}): BotBinding {
 }
 
 describe("bindingPromptPrefixOf", () => {
-	it("两段契约：内置模式说明在前、人设在后；modePromptPath=\\\"\\\" 仅人设；文件覆盖内置", () => {
+	it("2026-12-16 定案：缺省不注入模式说明；modePromptPath=\\\"\\\" 仅人设；文件覆盖内置", () => {
 		const home = mkTmp();
 		const prev = process.env.AS_ONE_HOME;
 		process.env.AS_ONE_HOME = home;
@@ -50,23 +50,24 @@ describe("bindingPromptPrefixOf", () => {
 			const globalPersona = "【人设】\n全局人设\n\n";
 			const opts = { globalPersonaPrefix: () => globalPersona };
 
-			// 缺省：内置 chat 模式说明 + 继承全局人设（两段拼接，模式在前）。
+			// 缺省（modePromptPath undefined）：不注入模式段，也不注入内置文案
+			// （2026-12-16 用户定案：行为与 DSH 自带预设完全一致，重复注入只占 token）。
+			// 断言「不含 header」与「不含旧内置文案」两条。
 			const both = bindingPromptPrefixOf(binding(), opts);
-			expect(both.startsWith("【模式说明】\n")).toBe(true);
-			expect(both).toContain("你正在通过 QQ 与真人对话");
+			expect(both).not.toContain("【模式说明】");
+			expect(both).not.toContain("你正在通过 QQ 与真人对话");
 			expect(both.endsWith(globalPersona)).toBe(true);
 
 			// modePromptPath=""：不注入模式段，仅人设。
 			expect(bindingPromptPrefixOf(binding({ modePromptPath: "" }), opts)).toBe(globalPersona);
 
-			// modePromptPath 非空文件：替换内置模式说明，人设仍在后。
+			// modePromptPath 非空文件：仍注入该文件内容 + 【模式说明】 header，人设在后。
 			const customMode = bindingPromptPrefixOf(binding({ modePromptPath: "mode.md" }), opts);
 			expect(customMode.startsWith("【模式说明】\n自定义模式说明\n\n")).toBe(true);
 			expect(customMode.endsWith(globalPersona)).toBe(true);
 
-			// personaPath=""：显式不注入人设，仅模式段。
-			expect(bindingPromptPrefixOf(binding({ personaPath: "" }), opts)).toContain("【模式说明】");
-			expect(bindingPromptPrefixOf(binding({ personaPath: "" }), opts)).not.toContain("【人设】");
+			// personaPath=""：显式不注入人设（模式段同样不注入 → 空串）。
+			expect(bindingPromptPrefixOf(binding({ personaPath: "" }), opts)).toBe("");
 
 			// personaPath 非空文件：本绑定人设，不继承全局。
 			const ownPersona = bindingPromptPrefixOf(binding({ personaPath: "custom.md" }), opts);

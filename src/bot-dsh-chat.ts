@@ -328,7 +328,8 @@ export function applyChatAssembly(
 
 		/**
 		 * 绑定级两段提示词（用户 2026-11-30 定案，2026-12-01 修订）：模式说明 =
-		 * 绑定 modePromptPath 或内置文案；
+		 * 绑定 modePromptPath 文件（2026-12-16 定案：未配置 = 不注入内置文案，
+		 * 行为与 DSH 自带预设一致）；
 		 * 人设按来源 bot 选键（bot.mhy.persona / bot.channel.qqbot.persona）→
 		 * 未配置回落全局默认；绑定级 personaPath / modePromptPath 仍最高优先。
 		 * 人设段由 personaInjector 决定「注入一次」。

@@ -25,8 +25,9 @@
  *            （bot.persona.path）；"" = 显式不注入；非空 = 该绑定
  *            自己的文件（下一条消息热切换）。库内文件存相对名，
  *            绝对路径原样；重命名由文件库同步更新本字段。
- *   modePromptPath 可选，模式说明：缺省 = 内置默认模式说明；"" = 显式不注入；
- *            文件名 = 文件内容替换内置文案。与人设卡两段独立。
+ *   modePromptPath 可选，模式说明：缺省 = **不注入**（2026-12-16 用户定案，
+ *            见函数注释）；"" = 显式不注入；
+ *            文件名 = 文件内容注入。与人设卡两段独立。
  *            （用户 2026-12-04 m25000 定案：档位概念移除后不再支持 "mode:<m>" 选内置文案。）
  *
  * 读取按 mtime 缓存：改文件后下一条消息即生效，无需重启。
@@ -52,13 +53,18 @@ export const DEFAULT_SCHEDULE_PROMPT = "（定时唤醒）现在主动说一句�
  * 用户 2026-12-04 m25000 定案「移除档位概念，只按绑定会话的预设」：三档
  * （chat / group-assistant / personal-assistant）合并为一套，这里只剩一份文案；
  * 档位键 `bot.mode.*.desc` 一并删除，设置页不再有这段配置入口。
+ *
+ * ⚠️ **2026-12-16 用户定案：值与注入都归零** —— 用户原话「移除 bot 额外注入的
+ * （一个或两个）模式说明，因为行为和自带预设完全一致」。DSH 自带预设本身已包含
+ * 「这是 QQ 转发来的消息 + 口语化 + 不复述模式说明」这些行为约定，bot 再注入一遍
+ * 是**重复**：每条消息多占 token、还可能在上下文里干扰模型。⇒ `bindingPromptPrefixOf`
+ * 对 `modePromptPath === undefined` 不再拼这段文案，也不产生 `【模式说明】` header。
+ *
+ * **保留这个常量（值为空串）只是兼容引用**：它的名字与上面这段历史定案链是
+ * 「日记」，`customMode === undefined` 分支引用它即可（值已空，语义即「不注入」）。
+ * 别再往这里填文案 —— 想注入就显式配 `modePromptPath` 文件。
  */
-export const DEFAULT_MODE_PROMPT = [
-	"你正在通过 QQ 与真人对话：消息由 bot 转发而来，可能带引用上下文与群聊来源标记。",
-	"回复要口语化、简短自然，像聊天；不必复述模式说明本身。",
-	"工具调用结果照常汇报，不要向用户解释内部机制。",
-	"",
-].join("\n");
+export const DEFAULT_MODE_PROMPT = "";
 
 /** 人设段落头（与 bot-persona 行同款：让会话明确这是设定而非用户发言）。 */
 const PERSONA_HEADER = "【人设】";
@@ -125,17 +131,21 @@ export interface BindingPromptOptions {
  * 绑定级两段提示词前缀（用户 2026-11-30 定案：模式说明 + 人设卡，独立可配）。
  *
  * 用户 2026-12-04 m25000 定案「移除档位概念，只按绑定会话的预设」：
- * 模式说明不再按档位读 `bot.mode.*.desc`（设置项已删），只剩两条来源 ——
- * 绑定 `modePromptPath` 指的文件 → 内置 DEFAULT_MODE_PROMPT。
+ * 模式说明不再按档位读 `bot.mode.*.desc`（设置项已删），只剩一条来源 ——
+ * 绑定 `modePromptPath` 指的文件（内置 DEFAULT_MODE_PROMPT 已归零，2026-12-16 定案）。
  *
- * - 模式说明：绑定 modePromptPath 定义时按绑定（undefined=内置、""=不注入、
- *   非空=读文件）；
+ * ⚠️ **2026-12-16 用户定案：内置模式说明不再注入**（「行为和自带预设完全
+ * 一致」—— DSH 自带预设已含这些行为约定，重复注入只占 token、干扰上下文）：
+ * - 模式说明：**undefined = 不注入**（DEFAULT_MODE_PROMPT 已归零）、
+ *   "" = 显式不注入（同义）、非空 = 读文件注入（唯一会注入的形态）；
  * - 人设卡：绑定 personaPath 定义时按绑定（""=不注入、非空=本绑定文件）；
  *   未定义 → 调用方给出的 personaSegmentOverride → 全局默认；
  * - 两段各自为空则不拼；文件按 mtime 缓存，下一条消息热切换。
  */
 export function bindingPromptPrefixOf(binding: BotBinding, opts?: BindingPromptOptions): string {
-	// undefined 与 "" 语义不同：undefined=内置说明，""=显式不注入模式段。
+	// undefined 与 "" 语义现在都收敛为「不注入」（2026-12-16 定案）；undefined
+	// 走 DEFAULT_MODE_PROMPT 引用（值已空），"" 直接空串 —— 分支保留是为了
+	// 语义分明与历史对照，别合并。
 	const customMode = binding.modePromptPath === undefined ? undefined : String(binding.modePromptPath).trim();
 	const modeText = customMode === undefined
 		? DEFAULT_MODE_PROMPT
@@ -173,8 +183,9 @@ export interface BotBinding {
 	 */
 	personaPath?: string;
 	/**
-	 * 模式说明文件（用户 2026-11-30 定案）：undefined = 内置默认模式说明；
-	 * "" = 显式不注入模式段；非空 = 文件内容替换内置文案。
+	 * 模式说明文件（用户 2026-11-30 定案）：undefined = 不注入模式段
+	 * （2026-12-16 用户定案：内置模式说明已移除，行为与 DSH 自带预设一致，
+	 * 重复注入只占 token）；"" = 显式不注入模式段；非空 = 文件内容注入。
 	 * 与人设卡两段独立、各自可编辑。
 	 */
 	modePromptPath?: string;
