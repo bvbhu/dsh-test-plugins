@@ -65,12 +65,19 @@ export interface BuiltinChannelSpec {
      * ⚠️ `username` 是 2026-12-15 加的：插件在**错误路径**上要按账号查额度
      * 窗口的重置时刻（sensenova 的 `x-as-one-reset-at`），而账号名只在凭据
      * 快照顶层（不在 raw 里）。给空串 = 插件拿不到账号（照旧行为）。
+     *
+     * ⚠️ `renewCredential` 是 2026-12-16 加的：401/403 时按**显式账号名**向宿主
+     * 请求「用 refresh_secret 换新 token 并写回凭据库」（宿主注入的
+     * `options.renewCredential`）。返回 `{access}` = 已续期可重试一次；`null` =
+     * 无 refresh_secret / 不可续期；抛错 = 上游拒绝的真实原因。缺省 = 宿主没接
+     * 续期通道 → 插件照旧直接交回 401。
      */
     getContext: () => {
       baseURL: string;
       access: string;
       extra: Record<string, unknown>;
       username: string;
+      renewCredential?: (username: string) => Promise<{ access: string } | null>;
     },
     /**
      * 宿主 fetch（测试替换位；与 `usageOf` 的第二参同款）。
@@ -188,6 +195,14 @@ export function makeBuiltinPlugin(spec: BuiltinChannelSpec): {
           ? (options["fetch"] as typeof fetch)
           : globalThis.fetch.bind(globalThis);
 
+      // 宿主注入的续期通道（2026-12-16）：`options.renewCredential(username)` →
+      // 用库里真值 refresh_token 换新 token 并写回凭据库。插件只拿得到这个函数，
+      // 碰不到 vault —— 写回由宿主的 plugin-host/setup 闭包完成。
+      const renewCredential =
+        typeof options["renewCredential"] === "function"
+          ? (options["renewCredential"] as (username: string) => Promise<{ access: string } | null>)
+          : undefined;
+
       const accountOf = async (
         getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
       ): Promise<{ access: string; extra: Record<string, unknown>; username: string }> => {
@@ -237,9 +252,23 @@ export function makeBuiltinPlugin(spec: BuiltinChannelSpec): {
               init?: RequestInit,
             ): Promise<Response> => {
               const url = `${baseURL.replace(/\/+$/, "")}${path}`;
+              // 2026-12-16：续期重试要换 `Authorization` —— 闭包头是 loader 时的旧 token。
+              // 只允许 `init.headers` 里的 `Authorization` 覆盖（其余头仍由 spec 决定，
+              // 不让调用方改写别的头）：只取这一个键，保持既有行为逐字不变。
+              let outHeaders: Record<string, string> = headers;
+              const overrideAuth =
+                init?.headers instanceof Headers
+                  ? init.headers.get("Authorization")
+                  : init?.headers && typeof init.headers === "object"
+                    ? ((init.headers as Record<string, string>)["Authorization"] ??
+                      (init.headers as Record<string, string>)["authorization"])
+                    : undefined;
+              if (typeof overrideAuth === "string" && overrideAuth !== "") {
+                outHeaders = dedupeHeaders({ ...headers, Authorization: overrideAuth });
+              }
               return hostFetch(url, {
                 method: "POST",
-                headers,
+                headers: outHeaders,
                 body: typeof init?.body === "string" ? init.body : "{}",
                 ...(init?.signal ? { signal: init.signal } : {}),
               });
@@ -247,7 +276,17 @@ export function makeBuiltinPlugin(spec: BuiltinChannelSpec): {
             // task-32（2026-12-14）：sensenova 需要连接器内部 429 重试；其它渠道
             // 不提供 fetchOf → 直接用 baseFetch，行为逐字不变。
             const fetchFn = spec.fetchOf
-              ? spec.fetchOf(baseFetch, () => ({ baseURL, access, extra, username }), hostFetch)
+              ? spec.fetchOf(
+                  baseFetch,
+                  () => ({
+                    baseURL,
+                    access,
+                    extra,
+                    username,
+                    ...(renewCredential ? { renewCredential } : {}),
+                  }),
+                  hostFetch,
+                )
               : baseFetch;
             return { baseURL, fetch: fetchFn as typeof fetch };
           },

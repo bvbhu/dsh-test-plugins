@@ -491,3 +491,67 @@ describe("accountOf：按 secret 从 credential 组装插件账号（2026-12-14 
     host.close();
   });
 });
+
+/**
+ * 插件 401 续期通道（2026-12-16）：`renewCredentialOf` 经 `options.renewCredential`
+ * 注入到插件工厂 —— 插件只拿到 `(username) => Promise<{access}|null>`，按显式
+ * username 由宿主写回，绝不串号。这里以一个捕获 `options` 的假插件验证装配。
+ */
+describe("renewCredentialOf：插件 401 续期的宿主写回通道（2026-12-16）", () => {
+  /** 假插件把工厂第二参的两根函数收集到 loader 返回的 headers 中供断言。 */
+  function writeInspectPlugin(name: string): string {
+    const path = join(dir, `${name}.mjs`);
+    writeFileSync(
+      path,
+      [
+        `export default async (_input, options) => ({`,
+        `  auth: {`,
+        `    loader: async () => {`,
+        `      const renew = options?.renewCredential;`,
+        `      const probe = typeof renew === "function" ? await renew("acc-A") : null;`,
+        `      return {`,
+        `        baseURL: "http://127.0.0.1:9/v1",`,
+        `        headers: {`,
+        `          "x-has-renew": typeof renew,`,
+        `          "x-renew-access": probe?.access ?? "",`,
+        `        },`,
+        `        fetch: async () => new Response("ok"),`,
+        `      };`,
+        `    },`,
+        `  },`,
+        `});`,
+        ``,
+      ].join("\n"),
+      "utf8",
+    );
+    return path;
+  }
+
+  it("注入后插件能按 username 请求续期并拿到新 token", async () => {
+    const seen: string[] = [];
+    setConfig({ p: { spec: writeInspectPlugin("renew-injected") } });
+    const host = await createPluginHost(db, {
+      baseDir: dir,
+      renewCredentialOf: async (provider, username) => {
+        seen.push(`${provider}/${username}`);
+        return { access: `fresh-${username}` };
+      },
+    });
+    const hooks = host.hooksOf("p");
+    const loaded = await hooks?.auth?.loader?.(async () => ({}));
+    expect((loaded?.headers ?? {})["x-has-renew"]).toBe("function");
+    expect((loaded?.headers ?? {})["x-renew-access"]).toBe("fresh-acc-A");
+    expect(seen).toEqual(["p/acc-A"]);
+    host.close();
+  });
+
+  it("未注入 renewCredentialOf → 插件 options 里没有 renewCredential（旧行为不变）", async () => {
+    setConfig({ p: { spec: writeInspectPlugin("renew-absent") } });
+    const host = await createPluginHost(db, { baseDir: dir });
+    const hooks = host.hooksOf("p");
+    const loaded = await hooks?.auth?.loader?.(async () => ({}));
+    expect((loaded?.headers ?? {})["x-has-renew"]).toBe("undefined");
+    expect((loaded?.headers ?? {})["x-renew-access"]).toBe("");
+    host.close();
+  });
+});

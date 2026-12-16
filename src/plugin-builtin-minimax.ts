@@ -68,8 +68,12 @@ function minimaxAccountOfSnapshot(snapshot: Record<string, unknown>) {
  * kind=oauth 的行没有 bearer 字段，手搓字段会走 web JWT 路径直接 401
  * （2026-11-07 修，core/collector/quota.ts:629-633 有完整依据）。
  *
- * ⚠️ 首版不接 `onAuthExpired`：插件 usage 钩子拿不到凭据库写回位，
- * token 约 12 小时过期 —— 401 时如实报错，由用户重新登录。
+ * 凭据续期（2026-12-16，用户报「minimax 为什么老是账号登录失效」）：access token
+ * 约 12 小时过期，refresh_secret 长期有效。**模型请求路径**已由本插件的 `fetchOf`
+ * 接上「401/403 → 请求宿主 `options.renewCredential(username)` 续期 → 重试一次」；
+ * 宿主闭包复用 `panel/minimax-renew.ts` 的 `renewMinimaxAccount`（单飞合并 +
+ * `vault.rotate` 写回库里该 username 的凭据）。面板额度探测路径的原生续期
+ * （`probe_minimax_quota` 的 `onAuthExpired`）行为不变。
  */
 async function usageOf(
   getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
@@ -167,6 +171,66 @@ const spec: BuiltinChannelSpec = {
   usageOf,
   /** 面板签到：复用 core 的 minimax 签到面板（已签 → done；未签 → 领一次）。 */
   checkinOf,
+  /**
+   * 出站 fetch 包装：**401/403 → 自动续期 → 重试一次**（2026-12-16 用户报
+   * 「minimax 为什么老是账号登录失效」）。
+   *
+   * 根因：access token（`mmoat_…`）约 12 小时过期，refresh_secret 长期有效；
+   * 原生额度探测路径早已接了 `onAuthExpired` 自动续期（`panel/minimax-renew.ts`），
+   * 但插件化的**模型请求路径**没接 —— 401 只能手动重登。这里补上。
+   *
+   * 做法：续期能力由宿主经 `options.renewCredential(username)` 注入（宿主闭包
+   * 复用 `renewMinimaxAccount`：单飞合并 + `vault.rotate` 写回 + 上游真实原因），
+   * 插件只负责「401 时请求续期、拿新 token 重试一次」。
+   *
+   * ⚠️ 只重试**一次**（与 `minimax-signin.ts:112` 同口径：续期后仍 401 说明
+   * refresh_token 也废了，再试无意义）。
+   * ⚠️ 续期请求带**显式 username**（凭据快照顶层）——两个账号共用 provider，
+   * 不带账号会串号写回。
+   * ⚠️ 无 refresh_secret / 续期失败 ⇒ 原样交回 401（不伪造错误体，由桥分类器报）。
+   */
+  fetchOf: (baseFetch, getContext) => {
+    /** 当前 token：初始取 loader 快照，续期成功后更新（同一包装 fetch 的后续请求用新 token）。 */
+    let currentAccess = getContext().access;
+    /** 带**当前** token 发一次：覆盖 `Authorization`（baseFetch 闭包里的头是 loader 时的旧 token）。 */
+    const send = (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      if (init === undefined) return baseFetch(input);
+      const headers = new Headers(init.headers);
+      headers.set("Authorization", `Bearer ${currentAccess}`);
+      return baseFetch(input, { ...init, headers });
+    };
+    return async (input, init) => {
+      const response = await send(input, init);
+      if (response.status !== 401 && response.status !== 403) return response;
+      const ctx = getContext();
+      if (ctx.renewCredential === undefined) return response;
+      const username = ctx.username;
+      if (username === "") return response;
+      let renewed: { access: string } | null = null;
+      try {
+        renewed = await ctx.renewCredential(username);
+      } catch (err) {
+        // 续期被拒（invalid_grant 等确定答案）：把真实原因带进交回的错误体，
+        // 而不是让用户只看到裸 401（用户报「老是账号登录失效」就是因为看不到原因）。
+        const detail = err instanceof Error ? err.message : String(err);
+        return new Response(
+          JSON.stringify({
+            type: "error",
+            error: {
+              type: "authentication_error",
+              message: `minimax 自动续期失败: ${detail}`,
+            },
+          }),
+          { status: response.status, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (renewed === null) return response;
+      // 非字符串 body（流/FormData）：不冒险重放，直接交回原 401。
+      if (typeof init?.body !== "string" && init?.body !== undefined) return response;
+      currentAccess = renewed.access;
+      return send(input, init);
+    };
+  },
 };
 
 export default makeBuiltinPlugin(spec);

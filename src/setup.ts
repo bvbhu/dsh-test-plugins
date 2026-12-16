@@ -81,6 +81,8 @@ import type {
 // 装配层只负责「接到网关钩子 + 成功后解冻账号」。这里能直接调,是因为续期
 // 只需要 vault(装配层已持有),不像 sensenova 自愈要建 key + 换池。
 import { renewTraeAccount } from "@as-one/panel/src/trae-renew.js";
+import { renewMinimaxAccount } from "@as-one/panel/src/minimax-renew.js";
+import { minimaxAccountOf } from "@as-one/core/src/connectors/minimax-signin.js";
 // 插件额度/动作的结果类型（L2/L3）—— 与 panel 的 pluginAuth 窄槽同形。
 import type {
   PluginActionResult,
@@ -1089,6 +1091,32 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
         });
       }
       return out;
+    },
+    /**
+     * 插件 401/403 → 自动续期（2026-12-16，用户报「minimax 为什么老是账号登录失效」）。
+     *
+     * 插件（minimax 的 `fetchOf`）拿到 401 时调 `options.renewCredential(username)`，
+     * 这里按**显式 username** 取库里的真值（不用插件传来的可能过期的快照）交给
+     * `renewMinimaxAccount`：它已有单飞合并 + `vault.rotate` 写回 + 上游真实原因。
+     *
+     * ⚠️ 这里**不做第二层单飞**（`minimax-renew.ts` 的 inflight 表已按
+     * `provider/username` 合并并发）；这里只负责「读库 → 调它 → 回 access」。
+     * ⚠️ 只有 `provider === "minimax"` 才有续期实现；其它插件回 null（不续期）。
+     */
+    renewCredentialOf: async (provider, username) => {
+      if (provider !== "minimax" || username === "") return null;
+      const stored = await vault.get(provider, username).catch(() => null);
+      if (stored === null || !stored.refreshSecret) return null;
+      const token = await vault.secret(provider, username).catch(() => null);
+      const raw = (stored.raw ?? {}) as Record<string, unknown>;
+      const account = minimaxAccountOf({
+        token: token ?? stored.secret ?? "",
+        region: raw["region"] == null ? null : String(raw["region"]),
+        extra: raw,
+      });
+      const renewed = await renewMinimaxAccount(account, { vault, provider, username });
+      if (renewed === null) return null;
+      return { access: renewed.token };
     },
   });
 

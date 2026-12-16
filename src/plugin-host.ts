@@ -176,6 +176,22 @@ export interface PluginHost {
 }
 
 /**
+ * 凭据续期入口（2026-12-16）：插件在 401/403 时按**显式 provider/username** 请求
+ * 宿主用 refresh_secret 换新 token 并写回凭据库。
+ *
+ * 为什么不放插件自己写库：插件只持有 `options` 的函数通道，不该 import vault
+ * （`plugin-host.ts` 也保持分层 —— 真实实现由 setup 注入）。为什么带 username：
+ * 网关快照顶层有它（`builtin-factory.ts` 的 `getContext`），按它写回才不会串号。
+ *
+ * 返回 `{access}` = 已续期并写库，插件据此重试一次；返回 null = 无 refresh_secret
+ * 或不该重试，插件如实交回原始 401；抛错 = 上游拒绝的真实原因，插件带进错误文案。
+ */
+export type PluginCredentialRenewer = (
+  provider: string,
+  username: string,
+) => Promise<{ access: string } | null>;
+
+/**
  * 凭据快照（宿主注入，2026-12-14）—— 网关出站组装插件账号用。
  *
  * 为什么用注入位而不是直接 import vault：`plugin-host.ts` 是装配层，但它**不持有**
@@ -428,12 +444,19 @@ function resolveEntry(spec: string, baseDir: string): string {
  */
 async function withProxyFetchOptions(
   options: Record<string, unknown> | undefined,
+  provider: string,
+  renewCredentialOf?: PluginCredentialRenewer,
 ): Promise<Record<string, unknown>> {
   const base = options ?? {};
-  if (typeof base.fetch === "function") return base;
+  // 用户已显式给了 options.fetch 时不覆盖（插件作者/用户的自定义优先），
+  // 但续期通道是宿主能力，永远由宿主覆盖（避免配置表注入假函数）。
+  const renew = renewCredentialOf
+    ? { renewCredential: (username: string) => renewCredentialOf(provider, username) }
+    : {};
+  if (typeof base.fetch === "function") return { ...base, ...renew };
   const proxyFetch = await pluginProxyFetch();
-  if (proxyFetch === undefined) return base;
-  return { ...base, fetch: proxyFetch };
+  if (proxyFetch === undefined) return { ...base, ...renew };
+  return { ...base, fetch: proxyFetch, ...renew };
 }
 async function loadOne(
   config: PluginProviderConfig,
@@ -446,6 +469,9 @@ async function loadOne(
    * 首次加载（mount）不传，保持模块身份稳定（网关生命周期内只加载一次）。
    */
   cacheBust?: string,
+  /** 续期通道（2026-12-16）：永远由宿主提供，不受 config.options 影响。 */
+  providerId?: string,
+  renewCredentialOf?: PluginCredentialRenewer,
 ): Promise<{ hooks: PluginBridgeHooks; bunHost?: BunPluginHost }> {
   const entry = resolveEntry(config.spec, baseDir);
   const runtime = config.runtime ?? "auto";
@@ -464,7 +490,7 @@ async function loadOne(
       // `options.fetch ?? fetch` 取自己的 fetchImpl，然后 `loader()` 返回一个自建
       // fetch —— 那条路径完全绕过桥的 deps.fetch，代理就白配了。
       // 工厂第二参是函数能传进去的唯一通道（setting 表存不了函数）。
-      const withProxy = await withProxyFetchOptions(config.options);
+      const withProxy = await withProxyFetchOptions(config.options, providerId ?? "", renewCredentialOf);
       return { hooks: await resolveHooks(mod, withProxy) };
     } catch (err) {
       nodeError = err;
@@ -513,10 +539,19 @@ async function loadOne(
  */
 export async function createPluginHost(
   db: AsOneDatabase,
-  opts: { baseDir?: string; credentialsOf?: PluginCredentialLister } = {},
+  opts: {
+    baseDir?: string;
+    credentialsOf?: PluginCredentialLister;
+    /**
+     * 插件 401 时的凭据续期通道（2026-12-16）：setup 注入，以复用 `renewMinimaxAccount`。
+     * 未注入 = 插件拿不到 `options.renewCredential`（退回逐字旧行为）。
+     */
+    renewCredentialOf?: PluginCredentialRenewer;
+  } = {},
 ): Promise<PluginHost> {
   const baseDir = opts.baseDir ?? process.cwd();
   const credentialsOf = opts.credentialsOf;
+  const renewCredentialOf = opts.renewCredentialOf;
   const loaded = new Map<string, LoadedPlugin>();
   const configs = new Map<string, PluginProviderConfig>();
 
@@ -536,7 +571,7 @@ export async function createPluginHost(
     for (const [provider, config] of Object.entries(raw)) {
       configs.set(provider, config);
       try {
-        const one = await loadOne(config, baseDir, bust);
+        const one = await loadOne(config, baseDir, bust, provider, renewCredentialOf);
         loaded.set(provider, {
           config,
           hooks: one.hooks,
@@ -570,7 +605,7 @@ export async function createPluginHost(
     for (const [provider, config] of Object.entries(raw)) {
       configs.set(provider, config);
       try {
-        const one = await loadOne(config, baseDir, bust);
+        const one = await loadOne(config, baseDir, bust, provider, renewCredentialOf);
         loaded.set(provider, {
           config,
           hooks: one.hooks,
