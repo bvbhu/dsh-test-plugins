@@ -122,8 +122,18 @@ function niceTicks(max: number, count = 4): number[] {
   return out;
 }
 
-/** Catmull-Rom 桥接(命中率为 null 的那些桶不画点,但保留索引,折线跨过去)。 */
-function smoothPath(pts: { x: number; y: number }[]): string {
+/**
+ * Catmull-Rom 桥接 → 三次贝塞尔,控制点夹紧(issue #28 实测有效)。
+ *
+ * 控制点不夹紧会出两类事故:① y 方向越过绘图区(实测画到 −6.85% / +104.27%);
+ * ② x 方向折返 —— 相邻空档合计超过 4·dx 时 c1x > c2x,三次贝塞尔的 x(t)
+ * 不单调,同一 x 出现两个 y(实测 hour 6 段里 2 段折返)。
+ *
+ * 夹紧依据(2026-12-16 定案):x 控制点有序(c1x ≤ p1x + dx/3 ≤ p2x − dx/3 ≤ c2x)
+ * ⇒ x'(t) 是控制差全非负的二次贝塞尔 ⇒ x(t) 单调;三次贝塞尔是控制点凸组合
+ * ⇒ y(t) 落在 p1y/p2y 之间 ⇒ 不越出 0–100%。这是数学保证,不是碰运气。
+ */
+export function smoothPath(pts: { x: number; y: number }[]): string {
   if (!pts.length) return "";
   if (pts.length === 1) return `M ${pts[0].x.toFixed(2)} ${pts[0].y.toFixed(2)}`;
   let d = `M ${pts[0].x.toFixed(2)} ${pts[0].y.toFixed(2)}`;
@@ -132,14 +142,49 @@ function smoothPath(pts: { x: number; y: number }[]): string {
     const p1 = pts[i];
     const p2 = pts[i + 1];
     const p3 = pts[i + 2] ?? p2;
-    const c1x = p1.x + (p2.x - p0.x) / 6;
-    const c1y = p1.y + (p2.y - p0.y) / 6;
-    const c2x = p2.x - (p3.x - p1.x) / 6;
-    const c2y = p2.y - (p3.y - p1.y) / 6;
+    const dx = p2.x - p1.x;
+    // x:控制点夹进本段 [p1x, p2x] 的三分之一带,x(t) 单调,不再折返。
+    const c1x = Math.min(Math.max(p1.x + (p2.x - p0.x) / 6, p1.x), p1.x + dx / 3);
+    const c2x = Math.min(Math.max(p2.x - (p3.x - p1.x) / 6, p2.x - dx / 3), p2.x);
+    // y:控制点夹进两端点之间,曲线不再越出 0–100%。
+    const lo = Math.min(p1.y, p2.y);
+    const hi = Math.max(p1.y, p2.y);
+    const c1y = Math.min(Math.max(p1.y + (p2.y - p0.y) / 6, lo), hi);
+    const c2y = Math.min(Math.max(p2.y - (p3.y - p1.y) / 6, lo), hi);
     d += ` C ${c1x.toFixed(2)} ${c1y.toFixed(2)} ${c2x.toFixed(2)} ${c2y.toFixed(2)}`
       + ` ${p2.x.toFixed(2)} ${p2.y.toFixed(2)}`;
   }
   return d;
+}
+
+/**
+ * 缓存命中率序列 → 分段折线 + 数据点圆点(issue #28 方案 1/2)。
+ *
+ * null 桶 = 没有样本(不是 0%),**保留占位**以维持横距,但不连线 ——
+ * 连续有数据的桶成一段、每段独立 `M`;孤点(前后皆 null)只产出一个 `M x y`
+ * 子路径(画不出线,靠 dots 圆点标记,否则用户以为那几天没数据)。
+ * dots 是全部非空点,供常驻圆点绘制。
+ */
+export function hitRateSegments(
+  points: Array<{ x: number; y: number } | null>,
+): { paths: string[]; dots: Array<{ x: number; y: number }> } {
+  const paths: string[] = [];
+  const dots: Array<{ x: number; y: number }> = [];
+  let seg: Array<{ x: number; y: number }> = [];
+  const flush = () => {
+    if (seg.length) paths.push(smoothPath(seg));
+    seg = [];
+  };
+  for (const p of points) {
+    if (p == null) {
+      flush();
+      continue;
+    }
+    dots.push(p);
+    seg.push(p);
+  }
+  flush();
+  return { paths, dots };
 }
 
 /** 环形分段:percent 0..1 → 弧长,按累计 offset 排布(null = 无样本,按 0 处理)。 */
@@ -264,9 +309,11 @@ export default function UsageStatsPage(): React.JSX.Element {
       }
     });
 
-    const pts = bs
-      .map((b, i) => (b.cache_hit_rate == null ? null : { x: xOf(i), y: bottom - b.cache_hit_rate * PLOT_H }))
-      .filter((p): p is { x: number; y: number } => p !== null);
+    //: null 桶保留占位(维持横距),由 hitRateSegments 分段断线 —— 不再 filter 掉
+    //: 成一条跨空档的伪趋势(issue #28 定案)。
+    const pts = bs.map((b, i) =>
+      b.cache_hit_rate == null ? null : { x: xOf(i), y: bottom - b.cache_hit_rate * PLOT_H });
+    const hit = hitRateSegments(pts);
 
     const labels: Array<{ x: number; text: string }> = [];
     const want = Math.min(8, n);
@@ -290,7 +337,8 @@ export default function UsageStatsPage(): React.JSX.Element {
       bottom,
       maxTotal,
       bars,
-      path: smoothPath(pts),
+      linePath: hit.paths.join(" "),
+      dots: hit.dots,
       labels,
       ticksLeft: maxTotal > 0
         ? niceTicks(maxTotal, 4).map((v) => ({ v, y: bottom - (v / maxTotal) * PLOT_H, text: fmtCount(v) }))
@@ -557,10 +605,39 @@ export default function UsageStatsPage(): React.JSX.Element {
                   <rect key={b.key} x={b.x} y={b.y} width={b.w} height={Math.max(0, b.h)} fill={b.color} className="usage-bar" />
                 ))}
 
-                {/* 缓存命中率折线(跨过没有样本的桶) */}
-                {chart.path ? (
-                  <path d={chart.path} fill="none" stroke={LINE_COLOR} strokeWidth={2} className="usage-line" />
+                {/* 缓存命中率折线:按「连续有数据的桶」分段,空档处断开;
+                    每个数据点常驻一个小圆点(孤点全靠它)。clipPath 兜底
+                    rate>1 的病态数据(数学上 y 夹紧已保证正常数据不越界)。 */}
+                <defs>
+                  <clipPath id="usage-hitrate-clip">
+                    <rect
+                      x={GEO.padL - 4}
+                      y={GEO.padT - 4}
+                      width={chartW - GEO.padL - GEO.padR + 8}
+                      height={PLOT_H + 8}
+                    />
+                  </clipPath>
+                </defs>
+                {chart.linePath ? (
+                  <path
+                    d={chart.linePath}
+                    fill="none"
+                    stroke={LINE_COLOR}
+                    strokeWidth={2}
+                    className="usage-line"
+                    clipPath="url(#usage-hitrate-clip)"
+                  />
                 ) : null}
+                {chart.dots.map((p, i) => (
+                  <circle
+                    key={`dot${i}`}
+                    cx={p.x}
+                    cy={p.y}
+                    r={2.5}
+                    fill={LINE_COLOR}
+                    clipPath="url(#usage-hitrate-clip)"
+                  />
+                ))}
 
                 {/* 整列透明命中区:负责 hover(柱子太窄时也能点中) */}
                 {chart.bs.map((b, i) => (
