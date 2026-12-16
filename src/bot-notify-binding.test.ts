@@ -11,11 +11,12 @@ import {
 } from "./bot-notify-binding.js";
 
 describe("/通知 指令解析（用户 m20822 定案：通知目标彻底解耦）", () => {
-  it("/通知 /notify 查看，兼容全角 ／ 与旧 # 前缀", () => {
+  it("/通知 /notify 查看，兼容全角 ／（2026-12-16 后 # 前缀已退出识别）", () => {
     expect(parseBindingCommand("/通知")).toEqual({ kind: "notify", action: "list" });
     expect(parseBindingCommand("/notify")).toEqual({ kind: "notify", action: "list" });
     expect(parseBindingCommand("／通知")).toEqual({ kind: "notify", action: "list" });
-    expect(parseBindingCommand("#通知")).toEqual({ kind: "notify", action: "list" });
+    expect(parseBindingCommand("#通知")).toEqual({ kind: "none" });
+    expect(parseBindingCommand("＃通知")).toEqual({ kind: "none" });
   });
 
   it("/通知 开 / 关仍能解析（task-102 E 之后由调用方回「已停用」，不再写库）", () => {
@@ -23,7 +24,7 @@ describe("/通知 指令解析（用户 m20822 定案：通知目标彻底解耦
     expect(parseBindingCommand("／通知　关")).toEqual({ kind: "notify", action: "off" });
     expect(parseBindingCommand("/notify on")).toEqual({ kind: "notify", action: "on" });
     expect(parseBindingCommand("/notify:off")).toEqual({ kind: "notify", action: "off" });
-    expect(parseBindingCommand("#通知 开")).toEqual({ kind: "notify", action: "on" });
+    expect(parseBindingCommand("#通知 开")).toEqual({ kind: "none" });
   });
 
   it("未知 /通知 参数仍回落 none，不吞普通聊天", () => {
@@ -43,10 +44,10 @@ describe("/通知 指令解析（用户 m20822 定案：通知目标彻底解耦
 // 旧词不再接受；解析**只认带 `/` 的写法**（无斜杠兼容已按 m21123 撤销）。
 // ---------------------------------------------------------------------------
 describe("task-115：/列表 与 /追问 指令解析（只认带 `/` 的写法）", () => {
-  it("/列表 页码缺省 1；全角 ／ 与旧 # 前缀同样识别；`/list` 不再接受", () => {
+  it("/列表 页码缺省 1；全角 ／ 同样识别；`/list` 与 `#列表` 不再接受", () => {
     expect(parseBindingCommand("/列表")).toEqual({ kind: "list", page: 1 });
     expect(parseBindingCommand("／列表")).toEqual({ kind: "list", page: 1 });
-    expect(parseBindingCommand("#列表")).toEqual({ kind: "list", page: 1 });
+    expect(parseBindingCommand("#列表")).toEqual({ kind: "none" });
     expect(parseBindingCommand("/LIST")).toEqual({ kind: "none" });
     expect(parseBindingCommand("/list")).toEqual({ kind: "none" });
   });
@@ -68,7 +69,7 @@ describe("task-115：/列表 与 /追问 指令解析（只认带 `/` 的写法�
     expect(parseBindingCommand(`/追问 ${uuid}`)).toEqual({ kind: "deliver", sessionRef: uuid, rest: "" });
     expect(parseBindingCommand(`/追问：session-${uuid}`)).toEqual({ kind: "deliver", sessionRef: `session-${uuid}`, rest: "" });
     expect(parseBindingCommand(`／追问　${uuid}`)).toEqual({ kind: "deliver", sessionRef: uuid, rest: "" });
-    expect(parseBindingCommand(`#追问 session-${uuid}`)).toEqual({ kind: "deliver", sessionRef: `session-${uuid}`, rest: "" });
+    expect(parseBindingCommand(`#追问 session-${uuid}`)).toEqual({ kind: "none" });
     expect(parseBindingCommand("/追问 session-1")).toEqual({ kind: "deliver", sessionRef: "", rest: "session-1" });
     // 不带参 → 回用法提示（由调用方回「未找到该完整 session id」）。
     expect(parseBindingCommand("/追问")).toEqual({ kind: "deliver", sessionRef: "", rest: "" });
@@ -116,11 +117,11 @@ describe("task-115：/列表 与 /追问 指令解析（只认带 `/` 的写法�
 });
 
 describe("parseBindingCommand（用户 2026-12-01 12:03 定案 D）", () => {
-	it("识别 #绑定（全角空格、大小写、引号）", () => {
-		expect(parseBindingCommand("#绑定 会话")).toEqual({ kind: "bind", sessionRef: "会话" });
-		expect(parseBindingCommand("＃绑定　「标题」")).toEqual({ kind: "bind", sessionRef: "标题" });
-		expect(parseBindingCommand("#BIND abc")).toEqual({ kind: "bind", sessionRef: "abc" });
-		expect(parseBindingCommand("#绑定")).toEqual({ kind: "bind", sessionRef: "" });
+	it("旧 # 前缀不再识别（2026-12-16 定案）：全部按普通聊天返回 none", () => {
+		expect(parseBindingCommand("#绑定 会话")).toEqual({ kind: "none" });
+		expect(parseBindingCommand("＃绑定　「标题」")).toEqual({ kind: "none" });
+		expect(parseBindingCommand("#BIND abc")).toEqual({ kind: "none" });
+		expect(parseBindingCommand("#绑定")).toEqual({ kind: "none" });
 	});
 
   it("非指令帧返回 none（含普通文字与未知指令）", () => {
@@ -129,16 +130,16 @@ describe("parseBindingCommand（用户 2026-12-01 12:03 定案 D）", () => {
   });
 
   it("认主指令带 key / 带完整 session id（用户 2026-12-01 12:50 定案 ask A）", () => {
-    expect(parseBindingCommand("#绑定 sk-abc123")).toEqual({ kind: "bind", sessionRef: "sk-abc123" });
-    expect(parseBindingCommand("#绑定:sk-abc123")).toEqual({ kind: "bind", sessionRef: "sk-abc123" });
-    expect(parseBindingCommand("#绑定：sk-abc123")).toEqual({ kind: "bind", sessionRef: "sk-abc123" });
-    expect(parseBindingCommand("#bind sk-abc123")).toEqual({ kind: "bind", sessionRef: "sk-abc123" });
-    expect(parseBindingCommand("＃绑定　sk-abc123")).toEqual({ kind: "bind", sessionRef: "sk-abc123" });
-    expect(parseBindingCommand("#绑定 session-abcdef")).toEqual({ kind: "bind", sessionRef: "session-abcdef" });
+    expect(parseBindingCommand("/绑定 sk-abc123")).toEqual({ kind: "bind", sessionRef: "sk-abc123" });
+    expect(parseBindingCommand("/绑定:sk-abc123")).toEqual({ kind: "bind", sessionRef: "sk-abc123" });
+    expect(parseBindingCommand("/绑定：sk-abc123")).toEqual({ kind: "bind", sessionRef: "sk-abc123" });
+    expect(parseBindingCommand("/bind sk-abc123")).toEqual({ kind: "bind", sessionRef: "sk-abc123" });
+    expect(parseBindingCommand("／绑定　sk-abc123")).toEqual({ kind: "bind", sessionRef: "sk-abc123" });
+    expect(parseBindingCommand("/绑定 session-abcdef")).toEqual({ kind: "bind", sessionRef: "session-abcdef" });
   });
 
-  it("无 # 前缀的 bind 写法一律 none：普通聊天不能被当成指令吞掉", () => {
-    // task-115（用户 m21123 定案）：解析**只认带 `/`（或旧 `#`）前缀的写法**，
+  it("无 / 前缀的 bind 写法一律 none：普通聊天不能被当成指令吞掉", () => {
+    // 2026-12-16 定案：解析**只认带 `/`（或全角 `／`）前缀的写法**，
     // 无前缀一律普通聊天。这同时天然消除了误伤风险 —— 「bind me a coffee」
     // 不会被当指令吞掉，所以也不需要任何「词后必须跟空白」的额外收紧。
     expect(parseBindingCommand("unbind 一下")).toEqual({ kind: "none" });
@@ -149,7 +150,7 @@ describe("parseBindingCommand（用户 2026-12-01 12:03 定案 D）", () => {
   });
 
   // 用户 m19811 定案（2026-12-03 23:xx）：前缀改 `/`，对齐 QQ 客户端 `/` 指令菜单；
-  // 上面整组 `#` 用例即旧写法兼容回归，不要删。
+  // 2026-12-16 定案：旧 `#` 写法已整体退出识别，保留用例是为了防止它被重新启用。
   describe("/ 前缀（用户 m19811 定案）", () => {
     it("识别 /绑定（全角 ／、全角空格、大小写、引号）", () => {
       expect(parseBindingCommand("/绑定 会话")).toEqual({ kind: "bind", sessionRef: "会话" });
@@ -191,6 +192,37 @@ describe("parseBindingCommand（用户 2026-12-01 12:03 定案 D）", () => {
       expect(parseBindingCommand("#解绑")).toEqual({ kind: "none" });
       expect(parseBindingCommand("#状态")).toEqual({ kind: "none" });
     });
+  });
+});
+
+/**
+ * 用户 2026-12-16 定案：「只有显式 `/` 开头的指令才解析指令」。
+ * 这组用例把前缀边界钉死：非 / 前缀（含旧 #、裸命令名）一律普通聊天。
+ */
+describe("只有显式 / 开头才解析指令（用户 2026-12-16 定案）", () => {
+  it("带 / 的指令照常解析（执行逻辑不变）", () => {
+    expect(parseBindingCommand("/总结")).toEqual({ kind: "summary", ref: "" });
+    expect(parseBindingCommand("／绑定　「标题」")).toEqual({ kind: "bind", sessionRef: "标题" });
+    expect(parseBindingCommand("/列表 2")).toEqual({ kind: "list", page: 2 });
+  });
+
+  it("旧 # / 全角 ＃ 前缀的同类文字全部回落 none（不再隐式触发）", () => {
+    for (const text of ["#总结", "#绑定 会话", "＃通知", "#列表", "#追问 session-1", "＃总结"]) {
+      expect(parseBindingCommand(text)).toEqual({ kind: "none" });
+    }
+  });
+
+  it("裸命令名（总结/绑定/通知/列表/bind）一律 none", () => {
+    for (const text of ["总结", "绑定 sk-abc123", "通知", "列表 3", "bind me a coffee", "总结一下这段代码"]) {
+      expect(parseBindingCommand(text)).toEqual({ kind: "none" });
+    }
+  });
+
+  it("前导空白/换行：trim 后仍按行首 / 判定；斜杠不在行首则不识别", () => {
+    expect(parseBindingCommand("  /总结  ")).toEqual({ kind: "summary", ref: "" });
+    expect(parseBindingCommand("\n／列表 3\n")).toEqual({ kind: "list", page: 3 });
+    expect(parseBindingCommand("你好 /总结")).toEqual({ kind: "none" });
+    expect(parseBindingCommand("先说一句\n/总结")).toEqual({ kind: "none" });
   });
 });
 

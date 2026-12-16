@@ -899,7 +899,7 @@ export function recallUrl(target: BotTarget, messageId: string, hideTip = false)
  *
  * 2026-12-04 lead 真实 API 实测：提交 `name:"/绑定"` 回读是 `"绑定"`——平台会吞掉
  * name 开头的 `/`（HTTP 200，正常行为）。不要试图塞两个斜杠补救，解析仍在
- * `parseBindingCommand` 侧按 `/` 或 `#` 前缀识别。
+ * `parseBindingCommand` 侧按 `/` 前缀识别（2026-12-16 定案后 `#` 已不再识别）。
  */
 
 /** 指令面板作用域（官方四种；本插件只清理常用的单聊/群聊）。 */

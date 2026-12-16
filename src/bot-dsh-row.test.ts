@@ -429,7 +429,7 @@ describe("batch3 §A：listGroupMembers 用自动登记的 group_openid", () => 
 });
 
 /**
- * #总结 用：就绪通道 + 当前私聊路由已绑定 session-1（不带参走绑定表）。
+ * /总结 用：就绪通道 + 当前私聊路由已绑定 session-1（不带参走绑定表）。
  *
  * task-103 C 项：夹具不再写历史的 `mode` 字段 —— 用户 m25000 定案删档位后它
  * 已无语义，留着会让读者误以为还有档位分支；旧文件带 `mode` 仍能加载的兼容性
@@ -452,7 +452,7 @@ async function ready(settings: Record<string, string> = {}, extraServices: Recor
 	const bindingsFile = join(home, "bot-bindings.json");
 	writeFileSync(bindingsFile, JSON.stringify({ bindings: [] }), "utf8");
 	process.env.AS_ONE_BOT_BINDINGS = bindingsFile;
-	// #总结 带参走 exactSessionId：需要 sessions/<slug>/<id> 逐字存在。
+	// /总结 带参走 exactSessionId：需要 sessions/<slug>/<id> 逐字存在。
 	// 只在调用方没自带 DSH_HOME 时设置（绑定用例会自带一套 session 目录）。
 	mkdirSync(join(home, "sessions", "default"), { recursive: true });
 	writeFileSync(join(home, "sessions", "default", "session-1"), "", "utf8");
@@ -501,7 +501,7 @@ interface SessionReadSpy {
 let readSessionSpy: SessionReadSpy = vi.fn(async (id: string) => ({ events: SUMMARY_EVENTS }));
 
 /**
- * #总结 引用定位用（task-66）：临时 DSH_HOME 里塞进带标题的会话
+ * /总结 引用定位用（task-66）：临时 DSH_HOME 里塞进带标题的会话
  * （projcache `record.rows.title.val` + sessions/<slug>/<id>，searchSessions 的索引源），
  * 并把当前私聊路由绑定到 `bound`（默认 session-1）。
  * subagentIds：projcache 里带 rows.subagent.val.identity 的子代理会话（task-81）。
@@ -568,7 +568,7 @@ function quoteFrame(quoted: string) {
 		t: "C2C_MESSAGE_CREATE",
 		s: 2,
 		d: {
-			content: "#总结",
+			content: "/总结",
 			author: { user_openid: OPEN_USER },
 			msg_elements: [{ message_type: 103, msg_elements: [{ message_type: 0, content: quoted }] }],
 		},
@@ -713,7 +713,7 @@ describe("/通知 只读查看（task-102 E 项：开关写入改菜单 switch�
 				op: 0,
 				t: "GROUP_AT_MESSAGE_CREATE",
 				s: 2,
-				d: { content: "#绑定 session-aaa1111", group_openid: OPEN_GROUP, author: { member_openid: OPEN_USER_B } },
+				d: { content: "/绑定 session-aaa1111", group_openid: OPEN_GROUP, author: { member_openid: OPEN_USER_B } },
 			});
 			await vi.waitFor(() => expect(f.sent.length).toBe(1));
 			expect(f.sent[0]!.target).toMatchObject({ kind: "group" });
@@ -764,10 +764,10 @@ describe("/通知 只读查看（task-102 E 项：开关写入改菜单 switch�
 });
 
 describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12-01 12:50 定案 ask A）", () => {
-	it("未认主：私聊 #绑定 带正确 key → 成为主人并登记目标，不进 LLM；key 不进日志/回执", async () => {
+	it("未认主：私聊 /绑定 带正确 key → 成为主人并登记目标，不进 LLM；key 不进日志/回执", async () => {
 		process.env.one_api_key = API_KEY;
 		const f = await ready();
-		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: `#绑定 ${API_KEY}`, author: { user_openid: OPEN_USER } } });
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: `/绑定 ${API_KEY}`, author: { user_openid: OPEN_USER } } });
 		await vi.waitFor(() => expect(f.sent.length).toBe(1));
 		expect(f.store.get("bot.owner.openid")).toBe(OPEN_USER);
 		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([{ kind: "private", id: OPEN_USER }]);
@@ -781,7 +781,7 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 	it("未认主：错误 key → 凭证无效，不认主/不登记/不写 bindings", async () => {
 		process.env.one_api_key = API_KEY;
 		const f = await ready();
-		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "#绑定 wrong-key", author: { user_openid: OPEN_USER } } });
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/绑定 wrong-key", author: { user_openid: OPEN_USER } } });
 		await vi.waitFor(() => expect(f.sent.length).toBe(1));
 		expect(f.sent[0]!.text).toContain("凭证无效");
 		expect(f.store.get("bot.owner.openid")).toBeUndefined();
@@ -794,7 +794,7 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 	it("未认主：env 未配置 key → 拒绝认主并 warn「one_api_key 未配置」", async () => {
 		delete process.env.one_api_key;
 		const f = await ready();
-		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "#绑定 anything", author: { user_openid: OPEN_USER } } });
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/绑定 anything", author: { user_openid: OPEN_USER } } });
 		await vi.waitFor(() => expect(f.sent.length).toBe(1));
 		expect(f.sent[0]!.text).toContain("凭证无效");
 		expect(f.store.get("bot.owner.openid")).toBeUndefined();
@@ -811,23 +811,70 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 		f.dispose();
 	});
 
-	it("普通聊天里的 bind 字样不被当指令（无 # 前缀），照常进 LLM", async () => {
+	it("普通聊天里的 bind 字样不被当指令（无 / 前缀），原文照常进 LLM", async () => {
 		process.env.one_api_key = API_KEY;
 		const f = await ready();
-		for (const text of ["bind me a coffee", "bind 一下这个", "bind:whatever", "unbind 一下"]) {
+		const texts = ["bind me a coffee", "bind 一下这个", "bind:whatever", "unbind 一下"];
+		for (const text of texts) {
 			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: text, author: { user_openid: OPEN_USER } } });
 		}
 		await new Promise((r) => setTimeout(r, 0)); // task-56：emit 走异步管线
-		// 四条都照常 emit 给下游（不被指令分支吞掉），且没有任何指令回执。
-		expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(4);
+		// 四条都照常 emit 给下游（不被指令分支吞掉），且**原文逐字**投递（2026-12-16 定案）。
+		const msgs = f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message");
+		expect(msgs).toHaveLength(4);
+		expect(msgs.map((e) => (e as { payload: { text: string } }).payload.text)).toEqual(texts);
 		expect(f.sent).toHaveLength(0);
 		expect(f.store.get("bot.owner.openid")).toBeUndefined();
 		f.dispose();
 	});
 
-	it("主人已定后，他人 #绑定 → ⛔ 仅主人可操作（不写目标、不进 LLM）", async () => {
+	/**
+	 * 用户 2026-12-16 定案：只有显式 `/` 开头才解析指令。
+	 * 端到端断言「解析判定 + 投递」两层一致：/ 走指令分支，非 / 一律原文进聊天流。
+	 */
+	it("只有 / 开头才触发指令：带 / 解析，不带 / 的同样文字原文投递", async () => {
+		process.env.one_api_key = API_KEY;
+		const f = await ready();
+		// 不带 /：旧 # 前缀与裸命令名都只是普通聊天，逐字投递、无回执。
+		const chatTexts = ["#总结", "＃绑定 会话", "总结", "绑定 me a coffee"];
+		for (const text of chatTexts) {
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: text, author: { user_openid: OPEN_USER } } });
+		}
+		await new Promise((r) => setTimeout(r, 0));
+		const msgs = f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message");
+		expect(msgs.map((e) => (e as { payload: { text: string } }).payload.text)).toEqual(chatTexts);
+		expect(f.sent).toHaveLength(0);
+		expect(f.store.get("bot.owner.openid")).toBeUndefined();
+		f.dispose();
+	});
+
+	it("/ 前缀带前导空白/换行仍按指令解析，斜杠不在行首则是普通聊天", async () => {
+		process.env.one_api_key = API_KEY;
+		const f = await ready();
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: `  /绑定 ${API_KEY}\n`, author: { user_openid: OPEN_USER } } });
+		await vi.waitFor(() => expect(f.sent.length).toBe(1));
+		expect(f.store.get("bot.owner.openid")).toBe(OPEN_USER);
+		expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(0);
+		f.dispose();
+	});
+
+	it("群聊 @机器人 /绑定 仍工作（平台已剥 @，行首 / 判定不变）", async () => {
+		const f = await ready({ "bot.owner.openid": OPEN_USER });
+		f.sock.message({
+			op: 0,
+			t: "GROUP_AT_MESSAGE_CREATE",
+			s: 2,
+			d: { content: "/绑定", group_openid: OPEN_GROUP, author: { member_openid: OPEN_USER } },
+		});
+		await vi.waitFor(() => expect(f.sent.length).toBe(1));
+		expect(f.sent[0]!.text).toContain("请发 /绑定 <完整 session id>");
+		expect(f.emitted.filter((e) => (e as { event: string }).event === "asOne:bot-message")).toHaveLength(0);
+		f.dispose();
+	});
+
+	it("主人已定后，他人 /绑定 → ⛔ 仅主人可操作（不写目标、不进 LLM）", async () => {
 		const f = await ready({ "bot.owner.openid": OPEN_USER, "bot.notify.targets": JSON.stringify([{ kind: "private", id: OPEN_USER }]) });
-		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "#绑定", author: { user_openid: OPEN_USER_B } } });
+		f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/绑定", author: { user_openid: OPEN_USER_B } } });
 		await vi.waitFor(() => expect(f.sent.length).toBe(1));
 		expect(f.sent[0]!.text).toContain("仅主人可操作");
 		expect(JSON.parse(String(f.store.get("bot.notify.targets")))).toEqual([{ kind: "private", id: OPEN_USER }]);
@@ -835,13 +882,13 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 		f.dispose();
 	});
 
-	it("群 @ 的 #绑定（主人已定、不带参）m20822 后只提示用完整 session id，不写通知目标", async () => {
+	it("群 @ 的 /绑定（主人已定、不带参）m20822 后只提示用完整 session id，不写通知目标", async () => {
 		const f = await ready({ "bot.owner.openid": OPEN_USER });
 		f.sock.message({
 			op: 0,
 			t: "GROUP_AT_MESSAGE_CREATE",
 			s: 2,
-			d: { content: "#绑定", group_openid: OPEN_GROUP, author: { member_openid: OPEN_USER } },
+			d: { content: "/绑定", group_openid: OPEN_GROUP, author: { member_openid: OPEN_USER } },
 		});
 		await vi.waitFor(() => expect(f.sent.length).toBe(1));
 		expect(f.sent[0]!.target).toEqual({ kind: "group", id: OPEN_GROUP });
@@ -851,13 +898,13 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 		f.dispose();
 	});
 
-	it("群里首次 #绑定 → 不认主（成员 openid 与私聊 openid 不同源），提示去私聊", async () => {
+	it("群里首次 /绑定 → 不认主（成员 openid 与私聊 openid 不同源），提示去私聊", async () => {
 		const f = await ready();
 		f.sock.message({
 			op: 0,
 			t: "GROUP_AT_MESSAGE_CREATE",
 			s: 2,
-			d: { content: "#绑定", group_openid: OPEN_GROUP, author: { member_openid: OPEN_USER } },
+			d: { content: "/绑定", group_openid: OPEN_GROUP, author: { member_openid: OPEN_USER } },
 		});
 		await vi.waitFor(() => expect(f.sent.length).toBe(1));
 		expect(f.sent[0]!.text).toContain("请先在私聊");
@@ -885,7 +932,7 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 				op: 0,
 				t: "C2C_MESSAGE_CREATE",
 				s: 2,
-				d: { content: "#绑定 session-aaa1111", author: { user_openid: OPEN_USER } },
+				d: { content: "/绑定 session-aaa1111", author: { user_openid: OPEN_USER } },
 			});
 			await vi.waitFor(() => expect(f.sent.length).toBe(1));
 			expect(f.sent[0]!.text).toBe("✅ 已绑定会话：我的会话（消息会直接转发到该会话）");
@@ -912,7 +959,7 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 				op: 0,
 				t: "C2C_MESSAGE_CREATE",
 				s: 2,
-				d: { content: "#绑定 session-ccc3333", author: { user_openid: OPEN_USER } },
+				d: { content: "/绑定 session-ccc3333", author: { user_openid: OPEN_USER } },
 			});
 			await vi.waitFor(() => expect(f.sent.length).toBe(1));
 			expect(f.sent[0]!.text).toBe("✅ 已绑定会话：session-ccc3333（消息会直接转发到该会话）");
@@ -937,7 +984,7 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 				op: 0,
 				t: "C2C_MESSAGE_CREATE",
 				s: 2,
-				d: { content: "#绑定 同名会话", author: { user_openid: OPEN_USER } },
+				d: { content: "/绑定 同名会话", author: { user_openid: OPEN_USER } },
 			});
 			await vi.waitFor(() => expect(f.sent.length).toBe(1));
 			expect(f.sent[0]!.text).toContain("未找到该完整 session id");
@@ -976,7 +1023,7 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 				op: 0,
 				t: "GROUP_AT_MESSAGE_CREATE",
 				s: 2,
-				d: { content: "#绑定 session-aaa1111", group_openid: OPEN_GROUP, author: { member_openid: OPEN_USER } },
+				d: { content: "/绑定 session-aaa1111", group_openid: OPEN_GROUP, author: { member_openid: OPEN_USER } },
 			});
 			await vi.waitFor(() => expect(f.sent.length).toBe(2));
 			// 主人私聊回复确认（非拒绝词）→ 本帧被消费，不进 LLM。
@@ -999,7 +1046,7 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 		}
 	});
 
-	it("#总结 成功：渲染 Markdown → sendImage 1 次，**不再**发文字回执（用户 m20530 定案）", async () => {
+	it("/总结 成功：渲染 Markdown → sendImage 1 次，**不再**发文字回执（用户 m20530 定案）", async () => {
 		const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 		const imageSpy = vi.fn(async () => ({ messageId: "img-1" }));
 		const readSession = vi.fn(async () => ({
@@ -1019,7 +1066,7 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 				op: 0,
 				t: "C2C_MESSAGE_CREATE",
 				s: 2,
-				d: { content: "#总结", author: { user_openid: OPEN_USER } },
+				d: { content: "/总结", author: { user_openid: OPEN_USER } },
 			});
 			await vi.waitFor(() => expect(imageSpy).toHaveBeenCalledTimes(1));
 			expect(readSession).toHaveBeenCalledWith("session-1");
@@ -1033,7 +1080,7 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 		}
 	});
 
-	it("#总结 分页：3 张图片，末张带截断标记（用户 2026-12-03 定案）", async () => {
+	it("/总结 分页：3 张图片，末张带截断标记（用户 2026-12-03 定案）", async () => {
 		const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 		const imageSpy = vi.fn(async () => ({ messageId: "img" }));
 		const f = await summaryReady({
@@ -1055,7 +1102,7 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 				op: 0,
 				t: "C2C_MESSAGE_CREATE",
 				s: 2,
-				d: { content: "#总结", author: { user_openid: OPEN_USER } },
+				d: { content: "/总结", author: { user_openid: OPEN_USER } },
 			});
 			await vi.waitFor(() => expect(imageSpy).toHaveBeenCalledTimes(3));
 			expect(f.sent.some((s) => s.text.includes("会话总结图片"))).toBe(false);
@@ -1066,7 +1113,7 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 		}
 	});
 
-	it("#总结 失败：大声回明确错误（不做文本回落，用户 2026-12-03 08:34 定案）", async () => {
+	it("/总结 失败：大声回明确错误（不做文本回落，用户 2026-12-03 08:34 定案）", async () => {
 		const f = await summaryReady({
 			sessionQuery: {
 				readSession: async () => ({
@@ -1084,7 +1131,7 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 				op: 0,
 				t: "C2C_MESSAGE_CREATE",
 				s: 2,
-				d: { content: "#总结", author: { user_openid: OPEN_USER } },
+				d: { content: "/总结", author: { user_openid: OPEN_USER } },
 			});
 			await vi.waitFor(() =>
 				expect(f.sent.some((s) => s.text.includes("❌ 会话总结图片渲染不可用：缺少依赖 @napi-rs/canvas"))).toBe(true),
@@ -1103,7 +1150,7 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 				op: 0,
 				t: "GROUP_AT_MESSAGE_CREATE",
 				s: 2,
-				d: { content: "#绑定 session-aaa1111", group_openid: OPEN_GROUP, author: { member_openid: OPEN_USER } },
+				d: { content: "/绑定 session-aaa1111", group_openid: OPEN_GROUP, author: { member_openid: OPEN_USER } },
 			});
 			await vi.waitFor(() => expect(f.sent.length).toBe(2));
 			// 主人私聊回复拒绝词。
@@ -1121,8 +1168,8 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 		}
 	});
 
-	// 用户 m19811 定案（2026-12-03）：前缀改 `/`，上面整组 `#` 用例即旧写法的兼容回归；
-	// 这里补 `/` 的端到端，确认新前缀真的走到同一套处理，而不只是解析器认识。
+	// 2026-12-16 定案：只有显式 `/` 才触发指令，上面的用例已统一改成 `/` 前缀；
+	// 这里补一条端到端，确认它真的走到同一套处理，而不只是解析器认识。
 	it("/绑定 前缀端到端：私聊带正确 key 认主并登记目标", async () => {
 		process.env.one_api_key = API_KEY;
 		const f = await ready();
@@ -1310,7 +1357,7 @@ describe("D 节指令绑定（m12007 私聊 + lead m12026；安全加固 2026-12
 });
 
 // ---------------------------------------------------------------------------
-// #总结 按引用消息文本定位会话（task-66，用户 2026-12-03 21:59 定案 B 方案；
+// /总结 按引用消息文本定位会话（task-66，用户 2026-12-03 21:59 定案 B 方案；
 // lead 2026-12-03 22:40 补充口径：有引用一律不回落到绑定会话）。
 // ---------------------------------------------------------------------------
 describe("sessionTitleFromQuote：从引用通知文本提会话标题（task-66）", () => {
@@ -1333,7 +1380,7 @@ describe("sessionTitleFromQuote：从引用通知文本提会话标题（task-66
 	});
 });
 
-describe("#总结 引用定位：四种情形行为对照（task-66）", () => {
+describe("/总结 引用定位：四种情形行为对照（task-66）", () => {
 	it("情形② 引用「会话完成」通知 → 总结标题为 asone9 的会话（不是绑定会话）", async () => {
 		const { f, restore } = await quoteReady([
 			{ id: "session-asone9", title: "asone9" },
@@ -1400,7 +1447,7 @@ describe("#总结 引用定位：四种情形行为对照（task-66）", () => {
 				t: "C2C_MESSAGE_CREATE",
 				s: 2,
 				d: {
-					content: "#总结",
+					content: "/总结",
 					author: { user_openid: OPEN_USER },
 					msg_elements: [{ message_type: 103 }], // 引用了，但没正文
 				},
@@ -1430,7 +1477,7 @@ describe("#总结 引用定位：四种情形行为对照（task-66）", () => {
 			// 前置状态：这个 route 刚收到过一条完成通知（生产侧由 bot-notify 行带
 			// noticeSessionId 入站，测试走测试专用入口注入）。
 			rememberLastNoticeForTest("private:" + OPEN_USER, "session-asone9");
-			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "#总结", author: { user_openid: OPEN_USER } } });
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/总结", author: { user_openid: OPEN_USER } } });
 			await vi.waitFor(() => expect(imageSpy).toHaveBeenCalledTimes(1));
 			// 总结的是最近完成通知的会话，而不是绑定会话 session-1。
 			expect(readSessionSpy).toHaveBeenCalledWith("session-asone9");
@@ -1444,7 +1491,7 @@ describe("#总结 引用定位：四种情形行为对照（task-66）", () => {
 	it("情形④ 无 id、无引用、无最近通知 → 明确提示，不渲染不猜绑定会话（task-115 m21119）", async () => {
 		const { f, restore } = await quoteReady([{ id: "session-1", title: "别的会话" }]);
 		try {
-			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "#总结", author: { user_openid: OPEN_USER } } });
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/总结", author: { user_openid: OPEN_USER } } });
 			await vi.waitFor(() =>
 				expect(f.sent.some((s) => s.text.includes("请引用某条「会话完成」通知，或直接用 /总结"))).toBe(true),
 			);
@@ -1458,7 +1505,7 @@ describe("#总结 引用定位：四种情形行为对照（task-66）", () => {
 	});
 
 	it("情形③ 优先级对照：ref id > 最近通知（task-115 m21119）", async () => {
-		// 用户 2026-12-05 定案后：#总结 的显式 id 也只认完整 uuid（短标识 `session-asone9`
+		// 用户 2026-12-05 定案后：/总结 的显式 id 也只认完整 uuid（短标识 `session-asone9`
 		// 不再是合法 id，避免前缀冒充），故此处改用真实 uuid 保持原「ref 优先」断言。
 		const uuid = "8cdfd4d8-9ca1-43a7-9be7-f1fa1cf24e0f";
 		const { f, restore } = await quoteReady([
@@ -1472,7 +1519,7 @@ describe("#总结 引用定位：四种情形行为对照（task-66）", () => {
 		f.channelFull.sendImage = imageSpy;
 		try {
 			rememberLastNoticeForTest("private:" + OPEN_USER, "session-2");
-			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: `#总结 ${uuid}`, author: { user_openid: OPEN_USER } } });
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: `/总结 ${uuid}`, author: { user_openid: OPEN_USER } } });
 			await vi.waitFor(() => expect(imageSpy).toHaveBeenCalledTimes(1));
 			expect(readSessionSpy).toHaveBeenCalledWith(uuid);
 			f.dispose();
@@ -1487,7 +1534,7 @@ describe("#总结 引用定位：四种情形行为对照（task-66）", () => {
 		try {
 			// 只有「另一个用户」的 route 收到过完成通知；当前主人 route 没有。
 			rememberLastNoticeForTest("private:" + OPEN_USER_B, "session-1");
-			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "#总结", author: { user_openid: OPEN_USER } } });
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/总结", author: { user_openid: OPEN_USER } } });
 			await vi.waitFor(() =>
 				expect(f.sent.some((s) => s.text.includes("请引用某条「会话完成」通知，或直接用 /总结"))).toBe(true),
 			);
@@ -1513,7 +1560,7 @@ describe("#总结 引用定位：四种情形行为对照（task-66）", () => {
 				t: "C2C_MESSAGE_CREATE",
 				s: 2,
 				d: {
-					content: `#总结 ${uuid}`,
+					content: `/总结 ${uuid}`,
 					author: { user_openid: OPEN_USER },
 					msg_elements: [{ message_type: 103, msg_elements: [{ message_type: 0, content: "✅ 会话完成：as-one：别的标题" }] }],
 				},
@@ -1607,7 +1654,7 @@ describe("task-117 补充单：完成通知 → /总结 第 3 级回落（跨行
 		try {
 			// 生产者视角：通知行按 route 写记录（这里直接调写入口模拟通知行发通知）。
 			rememberNoticeSession("private:" + OPEN_USER, "session-asone9");
-			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "#总结", author: { user_openid: OPEN_USER } } });
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/总结", author: { user_openid: OPEN_USER } } });
 			await vi.waitFor(() => expect(imageSpy).toHaveBeenCalledTimes(1));
 			// 总结的是通知里记的会话，而不是绑定会话 session-1。
 			expect(readSessionSpy).toHaveBeenCalledWith("session-asone9");
@@ -1627,7 +1674,7 @@ describe("task-117 补充单：完成通知 → /总结 第 3 级回落（跨行
 		try {
 			// 只有「另一个用户」的 route 收到过完成通知。
 			rememberNoticeSession("private:" + OPEN_USER_B, "session-1");
-			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "#总结", author: { user_openid: OPEN_USER } } });
+			f.sock.message({ op: 0, t: "C2C_MESSAGE_CREATE", s: 2, d: { content: "/总结", author: { user_openid: OPEN_USER } } });
 			await vi.waitFor(() =>
 				expect(f.sent.some((s) => s.text.includes("请引用某条「会话完成」通知，或直接用 /总结"))).toBe(true),
 			);

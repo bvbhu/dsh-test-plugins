@@ -168,21 +168,18 @@ export function splitSessionRef(text: string): { id: string; rest: string } {
 }
 
 /**
- * 解析指令：**必须**带 `/` 前缀（兼容全角 `／`，以及旧写法 `#` / `＃`）才返回非 none，
+ * 解析指令：**必须**带 `/` 前缀（兼容全角 `／`，中文输入法打 `/` 的同一按键产物）才返回非 none，
  * 大小写不敏感；群聊由调用方要求 atBot。`/绑定 [会话标识]` 不带标识也合法（只登记通知目标）。
  *
  * 为什么强制前缀：曾短暂兼容过无前缀的 `bind <key>`，结果 `/^bind.../` 会把
  * 「bind me a coffee」这类普通聊天误判成指令，把正常对话吞掉（用户要求的就是
  * 带前缀写法）。普通聊天一律走 none，照常进 LLM。
  *
- * task-115（用户 m21123 定案）复核过这一点：QQ 指令面板会把 `name` 的前导 `/` 剥掉再存
- * （实测 `GET /v2/panels/{id}` 读回是 `列表`），但**客户端点击后填入输入框的文本是带 `/` 的**
- * （用户实测确认行为）。所以解析侧**只认带斜杠的写法**，不做无斜杠兼容 —— 那条路既是
- * 历史踩过的坑（误吞普通聊天），用户也已确认不需要。
+ * 2026-12-16 用户定案：只有**显式 `/` 开头**才解析指令。旧写法 `#` / `＃` 一并退出识别
+ * —— 它们的业务语义（`#总结`/`#绑定`/`#通知`…）全部改由 `/` 承载；收到 `#` 开头的
+ * 消息一律按普通聊天投递，不再触发任何指令。
  *
  * 用户 m19811 定案（2026-12-03）：前缀从 `#` 改为 `/`，对齐 QQ 客户端的 `/` 指令菜单。
- * - `#` 前缀**继续识别**（同一下文逻辑），只是不再出现在任何回执/面板文案里，
- *   避免既有用户习惯断裂；两者都是「行首一个符号 + 指令词」，无歧义。
  * - 新增风险：`/` 在普通聊天里出现概率高于 `#`（如发一个路径 `/home/user/x`），
  *   但仍要求 **行首** 且紧跟已知指令词、否则回落 none，照常进 LLM；
  *   `/` 后带空格（`/ 总结`）是容错：QQ 客户端插入指令时会自动补一个空格。
@@ -192,10 +189,11 @@ export function parseBindingCommand(text: string): BindingCommand {
 	// 用户 2026-12-05 定案要求追问正文一字不改，绝不能被归一化改写。
 	const original = String(text ?? "").trim();
 	const normalized = normalizeArg(original);
-	if (!(normalized.startsWith("/") || normalized.startsWith("／") || normalized.startsWith("#") || normalized.startsWith("＃"))) {
+	// 2026-12-16 定案：行首只认 / 与全角 ／；# / ＃ 与普通聊天一样返回 none。
+	if (!(normalized.startsWith("/") || normalized.startsWith("／"))) {
 		return { kind: "none" };
 	}
-	// 全角 ／ 与 # 前缀兼容：取归一化后首字符对应的原文字符位置。
+	// 全角 ／ 兼容：取归一化后首字符对应的原文字符位置（都是单字符前缀）。
 	const body = original.slice(1).trim();
 	const normalizedBody = normalized.slice(1).trim();
 	if (body === "") return { kind: "none" };

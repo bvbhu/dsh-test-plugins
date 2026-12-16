@@ -838,38 +838,11 @@ export function rememberLastNoticeForTest(routeKey: string, sessionId: string): 
 // 用户原话：「要么通过回复通知指定，要么 sessionid 指定；未指定考虑按回复的最近一条
 // 通知（最新完成的会话）或者不支持」。选择「不支持」而不是「猜一个」正是这里的设计
 // 依据 —— 猜错会话的代价（用户以为看到的是 A 的结果、实际是 B）远高于多问一句。
+//
+// 2026-12-16 定案：原先还有一张「无斜杠指令词剥首词再进 LLM」的表（m21121），
+// 已随「只有显式 `/` 才解析指令」一起删除 —— 不带 `/` 的消息一律原文照投，
+// 不再对聊天文本做任何指令语义的改写。
 // ---------------------------------------------------------------------------
-
-/**
- * 普通聊天里以指令词开头时的剥离规则（task-115，用户 m21121 定案）。
- *
- * 说明：真正决定「这条消息是不是指令」的是 `parseBindingCommand`（词后必须紧跟空白/结束）；
- * 这张表只处理**认成指令之后**剩下的正文该怎么交给 LLM。中文词（总结/列表/通知/追问/
- * 绑定）都不剥 —— 它们在中文口语里作动词/名词开头的句子太常见，「总结一下这段代码」剥掉
- * 「总结」就是丢字；而平台的指令面板填的是**整条指令词**，所以「词后紧跟空白」的判据足够。
- * 英文词保留剥离（`bind me a coffee` → `me a coffee`），这是历史上就有的口径。
- */
-const CHAT_PREFIX_STRIP = /^(?:bind|deliver|send|list)[\s:：]+\S/i;
-
-/**
- * 去掉「无斜杠指令」的首词（task-115，用户 m21121 定案）。
- *
- * 背景：QQ 平台的 c2c/menu 指令面板会把**前导 `/` 剥掉**再存（实测 `GET /v2/panels/{id}`），
- * 客户端点击后填进输入框的文本因此可能是 `列表` 也可能仍是 `/列表`。所以解析侧必须两种
- * 写法都认；但**认出来 ≠ 该把整条消息吞掉**：用户可能是在正常聊天里以该词开头
- * （「列表里的第三个」「总结一下这段代码」）。
- *
- * 口径：认出来之后仍然照常进 LLM，只把**开头那个指令词**剥掉（`列表里的第三个` →
- * `里的第三个`），并且**仅限英文指令词**（见 {@link CHAT_PREFIX_STRIP}）—— 中文口语里
- * 「总结一下」的「一下」是实义副词，剥掉就是丢字。
- */
-export function stripChatCommandPrefix(text: string): string {
-	const raw = String(text ?? "").trim();
-	if (raw === "" || raw.startsWith("/") || raw.startsWith("／") || raw.startsWith("#") || raw.startsWith("＃")) return raw;
-	if (!CHAT_PREFIX_STRIP.test(raw)) return raw;
-	const rest = raw.replace(/^[A-Za-z]+[\s:：]+/, "").trim();
-	return rest === "" ? raw : rest;
-}
 
 /** 回拨某 route 入站记录的 at（测试用：验证 60 分钟 TTL）。 */
 export function backdateInboundForTest(routeKey: string, at: number): void {
@@ -2435,7 +2408,7 @@ export function apply(ctx: Context): void {
           const deliverRouteKey = frameRoute(frame.messageType, frame.targetId, frame.userId);
           const deliverTarget = takeDeliverTarget(deliverRouteKey);
           if (deliverTarget !== "") {
-            void deliverToSession(deliverTarget, stripChatCommandPrefix(String(frame.text ?? "")), frame);
+            void deliverToSession(deliverTarget, String(frame.text ?? ""), frame);
             return;
           }
           // 群绑定私聊回执挂的是**发起请求那条群消息**的 msg_id（handleGroupBindConfirmation 内）。
@@ -2447,12 +2420,8 @@ export function apply(ctx: Context): void {
             rememberLastNotice(frameRoute(frame.messageType, frame.targetId, frame.userId), frame.noticeSessionId.trim());
             return;
           }
-          // task-115（用户 m21121 定案）：无斜杠指令词开头时剥掉首词再进聊天流 ——
-          // 指令词本身不该变成 LLM 的输入（`bind me a coffee` → `me a coffee`）。
-          // 中文指令词不剥（见 stripChatCommandPrefix 的注释）。
-          const chatText = stripChatCommandPrefix(String(frame.text ?? ""));
-          if (chatText !== frame.text) emitter.emit("asOne:bot-message", { ...frame, text: chatText });
-          else emitter.emit("asOne:bot-message", frame);
+          // 2026-12-16 定案：不带 `/` 的消息一律原文进聊天流（不剥任何指令词）。
+          emitter.emit("asOne:bot-message", frame);
           // 「收到」回执 + 60 秒撤回（task-102 H 项，用户 m25000 定案）：
           // **必须放在 emit 之后**——先让下游拿到消息，别让一次网络往返拖慢投递；
           // 而且它是纯 UX 提示，失败了也只 warn（不影响消息本身）。
