@@ -80,14 +80,39 @@ export type ChannelProviderId =
   | "astudio"
   | (string & {});
 
-/** 原生渠道 id 集合:不在里面的 provider 一律按插件渠道处理。 */
-const NATIVE_PROVIDERS = new Set<string>([
-  "trae",
-  "workbuddy",
-  "minimax",
-  "codearts",
-  "astudio",
-]);
+/**
+ * 渠道协议探测结果 → `isPlugin` 判定（2026-12-16 修「minimax 登录没有入口」）。
+ *
+ * ## 为什么不再用「原生渠道黑名单取反」
+ *
+ * 旧实现 `isPlugin = !NATIVE_PROVIDERS.has(provider)`：集合里是
+ * {trae, workbuddy, minimax, codearts, astudio} —— 但 `c1cc2a1` 之后这五家
+ * **全部已插件化**（`protocol=plugin`，真机库核实），集合名与内容完全反义：
+ *   - 五渠道被误判成「原生」⇒ 登录入口（PluginAccountAccess）、额度徽章、挂载
+ *     自动刷额度、「从插件拉模型列表」按钮、目录空提示文案**全部失效**
+ *     （用户报「minimax 登录没有入口」的实锤）；
+ *   - 真原生渠道（fortytwo/hyperai 等 `protocol=openai`）反被误判成插件
+ *     ⇒ 渠道页渲染 PluginAccountAccess（内部报「插件 X 未加载」）+ 额度卡。
+ *
+ * ## 现在按「是否绑定插件」的真实信号判定
+ *
+ * `rendererApi.pluginMethods(provider)` 的返回就是这个信号（与后端
+ * `pluginChannelOf`/`pluginBindingOf` 同源语义，面板登录域本来就用它）：
+ *   - `ok:true`（哪怕 methods 为空，如 sensenova）= plugin 协议且插件已加载
+ *     ⇒ plugin；
+ *   - `ok:false`（「插件 X 未加载或没有 auth 钩子」）= 非插件渠道 ⇒ native。
+ * 一次内存调用、零上游。probe 抛错/超时 ⇒ **fail-open 按 native**（与
+ * `applyDefaultChatModel` 同款姿态：面板不能因为一次探测失败就白屏）。
+ *
+ * 导出仅为单测（纯函数，不碰组件状态）。
+ */
+export function pluginKindOf(result: unknown): "plugin" | "native" {
+  return (
+    result !== null && result !== undefined && (result as { ok?: boolean }).ok === true
+      ? "plugin"
+      : "native"
+  );
+}
 
 /** 完整 id(`provider/模型`)→ 裸模型名(表格行键 + 提交用)。
  *
@@ -186,8 +211,18 @@ export default function ChannelPage({ provider }: ChannelPageProps): React.JSX.E
    * 插件渠道(magpie plugin 协议,2026-12-13 L1):没有 channel 行 —— 开关语义
    * 不适用;账号靠插件的登录流程接入,目录靠插件的 provider.models 钩子,
    * 额度(L2)与签到(2026-12-14)走插件的 auth.usage / auth.checkin 钩子。
+   *
+   * ⚠️ 2026-12-16 修「minimax 登录没有入口」:判定源不再是「原生渠道黑名单取反」
+   * (那五家已全部插件化,集合名反义),而是挂载时探测一次 `pluginMethods`:
+   *   - "plugin" = 绑定插件(ok:true,哪怕 methods 为空);
+   *   - "native" = 非插件渠道,或探测**失败**(fail-open:面板不能因一次探测
+   *     失败就白屏/永久卡 unknown);
+   *   - "unknown" = 还没探完 ⇒ 按原生口径(与旧行为一致,确认后翻转)。
    */
-  const isPlugin = !NATIVE_PROVIDERS.has(provider);
+  const [pluginKind, setPluginKind] = React.useState<"unknown" | "plugin" | "native">(
+    "unknown",
+  );
+  const isPlugin = pluginKind === "plugin";
   /**
    * 插件额度(L2,2026-12-13):`auth.usage` 的返回。
    *
@@ -224,7 +259,15 @@ export default function ChannelPage({ provider }: ChannelPageProps): React.JSX.E
     void (async () => {
       await load();
       if (!alive) return;
-      if (isPlugin) void loadUsage();
+      // 探测渠道协议(2026-12-16):一次内存调用、零上游。失败按 native(fail-open)。
+      try {
+        const methods = await rendererApi.pluginMethods(provider);
+        const kind = pluginKindOf(methods);
+        if (alive) setPluginKind(kind);
+        if (kind === "plugin") void loadUsage();
+      } catch {
+        if (alive) setPluginKind("native");
+      }
     })();
     return () => {
       alive = false;
@@ -496,14 +539,12 @@ export default function ChannelPage({ provider }: ChannelPageProps): React.JSX.E
       />
       {/* 插件渠道:账号靠插件的登录流程接入(2026-12-13 L1)。
           ⚠️ 这一段**只对插件渠道渲染** —— 原生渠道的账号一律由 Agent 写库,
-          面板只读展示(2026-11-08 用户定案),不该在这里给原生渠道开登录入口。 */}
-      {/*
-       * WorkBuddy 不是一个「纯插件渠道」:它还保留原生渠道行/签到/额度展示,
-       * 所以上面的 isPlugin 不能整体改成 true。但 2026-12-14 用户定案给它加了
-       * 扫码登录(插件独立持会话,不被桌面端换号/退出吊销),这里单独把登录入口露出来 ——
-       * 桌面端 at-rest 发现/采纳依旧并存,只是多一条不会被吊销的路。
-       */}
-      {isPlugin || provider === "workbuddy" ? (
+          面板只读展示(2026-11-08 用户定案),不该在这里给原生渠道开登录入口。
+          ⚠️ 2026-12-16:门控从 `isPlugin || provider === "workbuddy"` 收敛为
+          `isPlugin` —— 探测后 workbuddy 自然 isPlugin=true(它已插件化),
+          原先的特判是「黑名单取反」时代的补丁,留着反而让「未确认」阶段也渲染
+          登录入口、行为不一致。 */}
+      {isPlugin ? (
         <PluginAccountAccess providerId={provider} onChanged={() => void load()} />
       ) : null}
 

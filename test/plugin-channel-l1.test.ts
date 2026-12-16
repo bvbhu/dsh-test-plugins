@@ -31,6 +31,7 @@ import {
   type PluginAuthMethodLike,
   type PluginLoginSessionLike,
 } from "../panel-ui/components/plugin-login-view.js";
+import { pluginKindOf } from "../panel-ui/pages/models/ChannelPage.js";
 import { isChannelCardVisible } from "../panel-ui/pages/models/channel-card-visibility.js";
 
 function makeTmpDir(): string {
@@ -310,5 +311,32 @@ describe("插件登录：表单值 → 提交入参", () => {
     expect(pluginMethodLabel(method)).toBe("浏览器登录（浏览器授权）");
     expect(pluginMethodNeedsForm(method)).toBe(true);
     expect(pluginMethodNeedsForm({ index: 2, type: "api", label: "Key", prompts: [] })).toBe(false);
+  });
+});
+
+/**
+ * 渠道页 `isPlugin` 判定（2026-12-16 修「minimax 登录没有入口」）。
+ *
+ * 旧实现 `isPlugin = !NATIVE_PROVIDERS.has(provider)`：五家已插件化的渠道
+ * （minimax/trae/codearts/astudio/workbuddy）被误判成原生 ⇒ 登录入口、额度徽章、
+ * 「从插件拉模型列表」按钮全部失效；真原生渠道（fortytwo 等 protocol=openai）
+ * 反被误判成插件。现在按 `pluginMethods` 的真实信号判定。
+ */
+describe("pluginKindOf：渠道页插件判定源（2026-12-16）", () => {
+  it("pluginMethods ok:true（哪怕 methods 为空，如 sensenova）⇒ plugin", () => {
+    expect(pluginKindOf({ ok: true, methods: [] })).toBe("plugin");
+    expect(pluginKindOf({ ok: true, methods: [{ index: 0, type: "oauth", label: "设备码登录" }] })).toBe(
+      "plugin",
+    );
+  });
+
+  it("pluginMethods ok:false（「插件 X 未加载」）⇒ native（真原生渠道）", () => {
+    expect(pluginKindOf({ ok: false, error: "插件 fortytwo 未加载或没有 auth 钩子" })).toBe("native");
+  });
+
+  it("探测失败/返回 undefined/null ⇒ native（fail-open，不白屏不卡 unknown）", () => {
+    expect(pluginKindOf(undefined)).toBe("native");
+    expect(pluginKindOf(null)).toBe("native");
+    expect(pluginKindOf({ ok: false })).toBe("native");
   });
 });
