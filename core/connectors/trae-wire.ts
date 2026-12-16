@@ -32,7 +32,16 @@ export const CHAT_PATH = "/api/agent/v3/llm_utils_chat";
 export const WORKSPACE_ID = "e04cdd";
 export const DEFAULT_MAX_TOKENS = 4096;
 export const PROMPT_MAX_TOKENS = 168000;
-export const DEFAULT_FUNCTION = "solo_work_lite";
+/**
+ * 默认 chat 通道。
+ *
+ * 2026-12-16 用户定案：「只使用模型最多的『SOLO 工作区 · 远程』通道」——
+ * 即 `solo_work_remote`。此前恒用 `solo_work_lite`，而用户常用的
+ * `deepseek-v4.1-flash` / `glm-5.3-flash` 归 `solo_work_remote` 管（dsh-connect-trae
+ * 的 lastCatalog 里两者 `wireFunction` 都是 `solo_work_remote`），用错通道就 4001 /
+ * 拿不到返回。`TRAE_FUNCTION` 环境变量仍可覆盖。
+ */
+export const DEFAULT_FUNCTION = "solo_work_remote";
 export const _IMAGE_PLACEHOLDER = "[图片未发送:trae 通道无法确认该模型支持图像输入]";
 
 /** 环境覆盖(先环境变量,后默认值)。 */
@@ -331,7 +340,7 @@ export function decodeTraeEvent(event: string, data: string): TraeEvent {
   if (event === "token_usage") {
     return { kind: "usage", usage: toOpenAIUsage(payload) };
   }
-  if (event === "done" || (typeof p.finish_reason === "string" && !String(p.finish_reason).includes("response"))) {
+  if (event === "done" || (typeof p.finish_reason === "string" && p.response === undefined)) {
     return { kind: "done", finish_reason: typeof p.finish_reason === "string" ? p.finish_reason : "stop" };
   }
   if (

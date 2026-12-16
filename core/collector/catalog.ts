@@ -216,30 +216,24 @@ export const TRAE_REMOTE_BASES: Record<string, string> = {
 export const TRAE_WIRE_PATH = "/api/ide/v1/get_detail_param";
 
 /**
- * wire 端点逐 function 问,五个 function 全问。
- * ⚠️ **同 id 取窗口更大的那份**,不取第一个出现的 —— 上游按 function 报告的
- * 能力并不一致(实测 2026-10-11:同一个 `deepseek-v4.1-flash`,work 路由报
- * dev=200K、agent 路由报 dev=200K + max=1M)。先到先得会把 1M 档吞成 200K。
+ * wire 端点只问「SOLO 工作区 · 远程」(`solo_work_remote`) 这一个 function。
+ *
+ * 2026-12-16 用户定案：「只使用模型最多的『SOLO 工作区 · 远程』通道，包括获取模型列表」——
+ * 不再遍历多个 function，也不再用 `solo_work_lite` / `solo_agent_remote` / `chat_v3` /
+ * `solo_coder` 的名单。CN 与 AI 两区域同一份。
  */
 export const TRAE_WIRE_FUNCTIONS: Record<string, readonly string[]> = {
-  cn: ["solo_work_remote", "solo_work_lite", "solo_agent_remote", "chat_v3", "solo_coder"],
-  ai: ["solo_work_remote", "solo_work_lite", "solo_agent_remote", "chat_v3"],
+  cn: ["solo_work_remote"],
+  ai: ["solo_work_remote"],
 };
 
 /**
- * 远程目录要问的 function 组。**两区域同一份**:
- * 只问 `solo_agent_remote` 会漏掉 `solo_agent` 独有的 9 个模型;
- * 不服务的名字上游忽略不报错,所以多问无害。
+ * 远程目录要问的 function 组。**两区域同一份**。
+ *
+ * 2026-12-16 用户定案：同样只留 `solo_work_remote`。此前多问的几个 function 是
+ * 为了补齐其它通道独有的模型，但用户定案统一走「SOLO 工作区 · 远程」后，列表也只认它。
  */
-export const TRAE_REMOTE_FUNCTIONS: readonly string[] = [
-  "solo_agent",
-  "solo_agent_remote",
-  "solo_work_remote",
-  "solo_work_lite",
-  "chat_v3",
-  "solo_coder",
-  "builder_v3",
-];
+export const TRAE_REMOTE_FUNCTIONS: readonly string[] = ["solo_work_remote"];
 
 /** 远程目录的区域化请求头(dsh `remoteDressing`)。 */
 function trae_region_dressing(region: string): Record<string, string> {

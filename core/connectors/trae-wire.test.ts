@@ -144,7 +144,7 @@ describe("trae-wire: buildUpstreamBody / prepareTraeRequest", () => {
     expect(body.request_id).toBe("req-1");
     expect(body.mode).toBe("FunctionCall");
     expect(body.package_type).toBe("stable_cn");
-    expect(body.function).toBe("solo_work_lite");
+    expect(body.function).toBe("solo_work_remote");
   });
 
   it("max_tokens 缺省 → DEFAULT_MAX_TOKENS", () => {
@@ -254,6 +254,15 @@ describe("trae-wire: decodeTraeEvent", () => {
     expect(decodeTraeEvent("output", '{"finish_reason":"stop"}')).toEqual({
       kind: "done",
       finish_reason: "stop",
+    });
+  });
+
+  it("finish_reason 与 response 同帧 → delta(不误判 done)", () => {
+    expect(decodeTraeEvent("output", '{"finish_reason":"stop","response":"hi"}')).toEqual({
+      kind: "delta",
+      text: "hi",
+      reasoning: null,
+      tool_calls: undefined,
     });
   });
 

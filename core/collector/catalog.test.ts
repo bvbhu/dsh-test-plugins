@@ -741,7 +741,7 @@ describe("fetch_trae_catalog", () => {
         expect(init?.method).toBe("POST");
         const body = JSON.parse(String(init?.body));
         expect(Object.keys(TRAE_WIRE_FUNCTIONS).length).toBeGreaterThan(0);
-        expect(body.function).toBeTruthy();
+        expect(body.function).toBe("solo_work_remote");
         return {
           status: 200,
           text: async () =>
@@ -788,7 +788,7 @@ describe("fetch_trae_catalog", () => {
     expect(res.entries[0].callable).toBe(true);
     expect(res.entries[0].context_window).toBe(1000000);
     expect(res.warnings).toEqual([]);
-    // 5 个 function + 1 次 remote
+    // 只拉 solo_work_remote 一个 function + 1 次 remote
     expect(fetchFn).toHaveBeenCalledTimes(TRAE_WIRE_FUNCTIONS.cn.length + 1);
   });
 
@@ -815,23 +815,32 @@ describe("fetch_trae_catalog", () => {
     expect(res.source).toBe("empty");
   });
 
-  it("单个 function 失败不丢弃整轮(其余组仍可用)", async () => {
+  it("wire 名单失败只记一条 warning 且不丢弃整轮(remote 仍可用)", async () => {
     let n = 0;
     const fetchFn = vi.fn(async (url: string | URL) => {
       const u = String(url);
       if (u.includes("/models")) {
-        return { status: 200, text: async () => JSON.stringify({ data: { list: [] } }) };
+        return {
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              data: {
+                list: [
+                  { models: [{ name: "deepseek-v4.1-flash", display_name: "DeepSeek-V4.1-Flash" }] },
+                ],
+              },
+            }),
+        };
       }
       n += 1;
-      if (n === 1) return { status: 500, text: async () => "" };
-      return { status: 200, text: async () => JSON.stringify({ config_info_list: [{ config_name: `m${n}` }] }) };
+      return { status: 500, text: async () => "" };
     });
     const res = await fetch_trae_catalog(ACCOUNT, { fetchFn: fetchFn as never });
-    // 骨架空 → 降级 wire,于是 = 1 条名单失败 + 1 条「改用 chat 名单」
     expect(res.entries.length).toBeGreaterThan(0);
-    expect(res.warnings.length).toBe(2);
+    expect(res.warnings.length).toBe(1);
     expect(res.warnings[0]).toContain("名单失败");
-    expect(res.warnings[1]).toContain("改用 chat 名单");
+    // wire 只问 solo_work_remote 一个 function。
+    expect(n).toBe(1);
   });
 
   it("ai 区域用不同的 wire function 组与远程基址", async () => {

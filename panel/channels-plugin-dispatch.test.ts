@@ -50,6 +50,7 @@ vi.mock("@as-one/core/src/collector/quota.js", async (importOriginal) => {
 });
 
 import { QuotaHub } from "@as-one/core/src/datahub/quota.js";
+import { beijingDayEndSecondsOf } from "./channels-sync.js";
 import { NO_CATALOG_CAPABILITY } from "@as-one/core/src/plugin-protocol/login.js";
 import { fetch_codearts_catalog } from "@as-one/core/src/collector/catalog.js";
 import type { PanelContext } from "./context.js";
@@ -256,6 +257,132 @@ describe("① 插件渠道 chQuotaFetch → QuotaSnapshot", () => {
     // ⚠️ 两个号都在缓存里：失败的号不能被成功的号「覆盖掉」成缺席。
     expect(cache.get("minimax/1118")?.snapshot.remaining).toBeCloseTo(4635.19, 2);
     expect(cache.get("minimax/7565")?.snapshot.error).toContain("401");
+  });
+});
+
+// ── 2026-12-16 用户定案：workrally 可以不写剩余积分，到期固定当日北京 23:59 ──
+// 背景：第三方 magpie-workrally（不在本仓库）的 usage 窗口不带 resetsAt
+// （审计实锤），映射出的 expires_at 恒 null → due-first 排「到期未知」档。
+// as-one 侧改不了插件 ⇒ 装配层按 provider 在**落库前**补固定到期。
+// ─────────────────────────────────────────────────────────────────────────
+describe("workrally 固定到期（2026-12-16 定案）", () => {
+  /** 北京 2026-12-16 21:55:16 = 2026-12-16T13:55:16Z。 */
+  const NOW_MS = Date.parse("2026-12-16T13:55:16Z");
+  /** 当日（北京 12-16）23:59:59 = 2026-12-16T15:59:59Z 的 epoch 秒。 */
+  const DAY_END_S = Date.parse("2026-12-16T15:59:59Z") / 1000;
+
+  /** 直接持有 QuotaHub，断言「覆盖在落库前生效」（quotaRollupOf 才读得到）。 */
+  const makeSyncWithCache = (ctx: PanelContext) => {
+    const cache = new QuotaHub();
+    const sync = createChannelsSyncDomain(ctx, {
+      chQuotaCache: cache,
+      chQuotaGate: new Map<string, number>(),
+      chQuotaInflight: new Map(),
+    });
+    return { sync, cache };
+  };
+
+  it("beijingDayEndSecondsOf：UTC 日期 ≠ 北京日期时按北京算（不写死 UTC+8）", () => {
+    vi.useFakeTimers();
+    try {
+      // 北京 12-16 21:55:16（UTC 12-16）→ 北京当日 23:59:59。
+      expect(beijingDayEndSecondsOf(Math.floor(NOW_MS / 1000))).toBe(DAY_END_S);
+      // 北京 12-17 01:00:00（UTC 12-16 17:00）→ UTC 日期还是 12-16，但北京
+      // 「当日」已是 12-17 —— 用 UTC 日界会把到期错回前一天。
+      expect(beijingDayEndSecondsOf(Date.parse("2026-12-16T17:00:00Z") / 1000)).toBe(
+        Date.parse("2026-12-17T15:59:59Z") / 1000,
+      );
+      // 北京 12-17 00:00:00 整（UTC 12-16 16:00 整）→ 恰在日界上，「当日」= 12-17。
+      expect(beijingDayEndSecondsOf(Date.parse("2026-12-16T16:00:00Z") / 1000)).toBe(
+        Date.parse("2026-12-17T15:59:59Z") / 1000,
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("workrally usage 无 resetsAt → expires_at = 当日北京 23:59:59（含落库值）", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date(NOW_MS));
+      // 真实形状（2026-12-16 审计实测）：今日额度有 amount/limit/used，
+      // 「积分」窗口只有文本 —— 两者都没有 resetsAt。
+      const { sync, cache } = makeSyncWithCache(
+        makeCtx({
+          binding: { pluginProvider: "workrally", vendor: "workrally" },
+          pluginAuth: pluginAuthWith({
+            pluginUsage: async () => ({
+              ok: true,
+              windows: [
+                { name: "今日额度", amount: 60, limit: 100, used: 60 },
+                { name: "积分", used: 100 },
+              ],
+            }),
+          }),
+        }),
+      );
+      const snap = await sync.chQuotaFetch("workrally", "u");
+      expect(snap).toMatchObject({ credentialKey: "workrally/u", expires_at: DAY_END_S });
+      // 覆盖必须在 chQuotaCache.set 之前生效：quotaRollupOf（provider 聚合）
+      // 读的就是这份缓存 —— 落库值没有到期的话，多账号聚合也拿不到。
+      expect(cache.get("workrally/u")?.snapshot.expires_at).toBe(DAY_END_S);
+      // 剩余积分不动（用户口径「可以不写」= 不特殊处理，插件给什么是什么）。
+      expect(snap?.remaining).toBe(60);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("其它 provider 不被覆盖（无 resetsAt 照旧 null）", async () => {
+    const sync = makeSync(
+      makeCtx({
+        binding: { pluginProvider: "minimax-code", vendor: "minimax" },
+        pluginAuth: pluginAuthWith({
+          pluginUsage: async () => ({ ok: true, windows: [{ name: "额度", used: null, amount: 5 }] }),
+        }),
+      }),
+    );
+    const snap = await sync.chQuotaFetch("minimax-code", "u");
+    expect(snap).toMatchObject({ remaining: 5, expires_at: null });
+  });
+
+  it("workrally 自己给了 resetsAt 时不覆盖（插件真值优先）", async () => {
+    const sync = makeSync(
+      makeCtx({
+        binding: { pluginProvider: "workrally", vendor: "workrally" },
+        pluginAuth: pluginAuthWith({
+          pluginUsage: async () => ({
+            ok: true,
+            windows: [{ name: "额度", used: null, amount: 1, resetsAt: 1_900_000_000 }],
+          }),
+        }),
+      }),
+    );
+    const snap = await sync.chQuotaFetch("workrally", "u");
+    expect(snap?.expires_at).toBe(1_900_000_000);
+  });
+
+  it("失败快照不补固定到期（失败就是失败，不能伪装 written）", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date(NOW_MS));
+      const { sync, cache } = makeSyncWithCache(
+        makeCtx({
+          binding: { pluginProvider: "workrally", vendor: "workrally" },
+          pluginAuth: pluginAuthWith({
+            pluginUsage: async () => ({ ok: false, error: "登录已失效" }),
+          }),
+        }),
+      );
+      const snap = await sync.chQuotaFetch("workrally", "u");
+      expect(snap).toMatchObject({ remaining: null, limit: null, error: "登录已失效" });
+      // 固定到期只补「读到了、只是没有 resetsAt」的成功映射；error 态快照
+      // 带到期会把「探针失败」算进 runQuotaSegment 的 written（必读项判定）。
+      expect(snap?.expires_at).toBeNull();
+      expect(cache.get("workrally/u")?.snapshot.expires_at).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

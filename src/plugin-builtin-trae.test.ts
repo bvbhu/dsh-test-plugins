@@ -177,7 +177,7 @@ describe("自带 trae 插件", () => {
     // ③ 报文体：trae 自己的形状（function/usage/model_name）。
     const body = bodyOf(calls[0]!);
     expect(body["model"]).toBe("deepseek-v4.1-flash");
-    expect(body["function"]).toBe("solo_work_lite");
+    expect(body["function"]).toBe("solo_work_remote");
     expect(body["usage"]).toBe("chat_completion");
     expect(body["stream"]).toBe(true);
     expect(typeof body["session_id"]).toBe("string");

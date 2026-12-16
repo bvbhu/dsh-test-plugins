@@ -28,6 +28,7 @@ import {
   type CatalogResult,
 } from "@as-one/core/src/collector/catalog.js";
 import {
+  periodEndSecondsOf,
   probe_trae_quota,
   probe_workbuddy_quota,
   probe_minimax_quota,
@@ -47,6 +48,7 @@ import { NO_CATALOG_CAPABILITY } from "@as-one/core/src/plugin-protocol/login.js
 import { astudioProbeQuota } from "@as-one/core/src/connectors/astudio-usage.js";
 import { parseModelEntries } from "@as-one/core/src/gateway/model-catalog.js";
 import { wallNow } from "@as-one/core/src/scheduler/engine.js";
+import { beijingDayKey, BEIJING_OFFSET_S } from "@as-one/core/src/scheduler/daily-quota.js";
 import {
   CH_QUOTA_PROVIDERS,
   CLIENT_CANDIDATES,
@@ -165,6 +167,34 @@ export function nextDeclaredCapability(
   return upstream ?? null;
 }
 
+/**
+ * 固定到期策略的渠道(用户 2026-12-16 定案:「workrally 可以不写剩余积分,
+ * 到期时间固定为北京时间 23:59」)。
+ *
+ * 背景:第三方 magpie-workrally 插件(不在本仓库)的 usage 窗口**不带 resetsAt**
+ * (2026-12-16 审计实锤:窗口构造 `balanceWindowOf`/`barWindowOf`/`freeQuotaWindowOf`
+ * 都没有 resetsAt 字段)⇒ `quotaSnapshotOf` 的 `expires_at` 恒 null ⇒ due-first
+ * 永远把它排进「到期未知」档末位,即使它的积分其实是**每日刷新**的。
+ * as-one 侧改不了第三方插件 ⇒ 在装配层按 provider 补固定到期。
+ */
+const FIXED_EXPIRY_PROVIDERS = new Set(["workrally"]);
+
+/**
+ * 「当日北京时间 23:59:59」的 epoch 秒(固定到期策略的换算,纯函数)。
+ *
+ * 为什么不能直接 `periodEndSecondsOf(今天)`:`periodEndSecondsOf` 返回的是
+ * **UTC** 23:59:59,比北京 23:59:59 晚 8 小时 —— 直接喂会把到期错后 8 小时
+ * (北京 12-16 的 UTC 23:59:59 = 北京 12-17 07:59:59)。所以先取北京日界
+ * (`beijingDayKey`,mrouter 每日额度同一口径),再减偏移。
+ *
+ * 解析失败(理论不可能:beijingDayKey 恒回合法日期)返回 null,调用方按
+ * 「未知」处理,不虚报。
+ */
+export function beijingDayEndSecondsOf(now: number): number | null {
+  const dayEnd = periodEndSecondsOf(beijingDayKey(now));
+  return dayEnd === null ? null : dayEnd - BEIJING_OFFSET_S;
+}
+
 export function createChannelsSyncDomain(
   ctx: PanelContext,
   deps: ChannelsSyncDeps,
@@ -267,6 +297,19 @@ export function createChannelsSyncDomain(
         fetchedAt: Math.floor(Date.now() / 1000),
         ...(result.error !== undefined ? { error: result.error } : {}),
       });
+      // ── 固定到期覆盖(用户 2026-12-16 定案)───────────────────────────────
+      // workrally 的插件 usage 窗口不带 resetsAt ⇒ `expires_at` 恒 null。
+      // 到期按「当日北京时间 23:59:59」固定补上,让 due-first 按每日刷新的真实
+      // 节奏排它,而不是沉进「到期未知」档末位。
+      //
+      // ⚠️ **只在 null 时覆盖**:插件将来自己给了 resetsAt(真实到期)就尊重它,
+      // 不抢;**失败快照不进这条路径**(上面 result.ok=false 分支直接 return)——
+      // 失败就是失败,给失败快照补到期会把「探针失败」伪装成 written,骗过
+      // `runQuotaSegment` 的「到期时间是必读项」判定。
+      const fixedExpiry =
+        FIXED_EXPIRY_PROVIDERS.has(pid) && mapped.expires_at === null
+          ? beijingDayEndSecondsOf(Math.floor(Date.now() / 1000))
+          : null;
       // 插件的 usage 不带「积分包」（magpie 契约没有这个结构）→ packs 恒空；
       // error 的缺省口径与原生一致（null = 没出错）。
       // ⚠️ **保留上一轮的 sensenova 分层窗口剩余**(2026-12-15 修「卡头显示
@@ -293,7 +336,7 @@ export function createChannelsSyncDomain(
         credentialKey: mapped.credentialKey,
         remaining: mapped.remaining,
         limit: mapped.limit,
-        expires_at: mapped.expires_at,
+        expires_at: mapped.expires_at ?? fixedExpiry,
         fetched_at: mapped.fetched_at,
         packs: [],
         error: mapped.error ?? null,
