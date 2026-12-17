@@ -384,6 +384,15 @@ describe("流式还原：占位符跨 chunk 分裂", () => {
     const p = defaultKeyVault.placeholderFor("x");
     expect(p.length).toBe(PLACEHOLDER_MAX_LEN);
   });
+
+  it("普通花括号按任意 chunk 切分都逐字保留", () => {
+    const full = "const text = await r.text();\nreturn { ms: 1, status: r.status, text };";
+    const r = new StreamingRestorer();
+    let out = "";
+    for (let i = 0; i < full.length; i += 3) out += r.push(full.slice(i, i + 3));
+    out += r.finish();
+    expect(out).toBe(full);
+  });
 });
 
 describe("自定义规则", () => {

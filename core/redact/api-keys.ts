@@ -501,7 +501,8 @@ export class StreamingRestorer {
 
   /** 喂入一个增量，返回**现在可以安全输出**的文本（可能为空串）。 */
   push(delta: string): string {
-    if (delta === "") return "";
+    // 即便 delta 为空也要跑一次 flush：finish 块可能带空 delta，之前的
+    // 尾巴需要按新数据重新判定是否安全输出。
     this.buffer += delta;
     return this.flush(false);
   }
@@ -822,11 +823,15 @@ export class StreamRestoreSession {
       const delta = c.delta;
       if (!delta || typeof delta !== "object") return choice;
       const d = { ...(delta as Record<string, unknown>) };
-      if (typeof d.content === "string" && d.content !== "") {
-        d.content = this.text.push(d.content);
+      if (typeof d.content === "string") {
+        const pushed = this.text.push(d.content);
+        if (pushed === "") delete d.content;
+        else d.content = pushed;
       }
-      if (typeof d.reasoning_content === "string" && d.reasoning_content !== "") {
-        d.reasoning_content = this.reasoning.push(d.reasoning_content);
+      if (typeof d.reasoning_content === "string") {
+        const pushed = this.reasoning.push(d.reasoning_content);
+        if (pushed === "") delete d.reasoning_content;
+        else d.reasoning_content = pushed;
       }
       if (Array.isArray(d.tool_calls)) {
         d.tool_calls = (d.tool_calls as unknown[]).map((call) => {
@@ -842,7 +847,9 @@ export class StreamRestoreSession {
               restorer = new StreamingRestorer({ vault: this.vault });
               this.tools.set(tcIndex, restorer);
             }
-            f.arguments = restorer.push(f.arguments);
+            const pushed = restorer.push(f.arguments);
+            if (pushed === "") delete f.arguments;
+            else f.arguments = pushed;
           }
           return { ...tc, function: f };
         });

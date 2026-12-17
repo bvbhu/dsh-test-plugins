@@ -270,12 +270,40 @@ export function wrapRedactedUpstream(
         for await (const chunk of upstream.stream(redacted)) {
           last = chunk;
           const restored = session.restoreChunk(chunk as unknown as Record<string, unknown>) as unknown as ChatCompletionChunk;
-          // finish 块之前先把尾巴补齐（避免客户端看到 finish 之后还有内容）。
+          // ⚠️ 顺序必须是「当前块」先、「缓冲尾巴」后：restoreChunk 返回的
+          // 是当前 chunk 已能安全输出的前缀，finishAll 返回的是**更早**留在
+          // 缓冲里的后缀。先前反过来 yield 会把两者顺序颠倒，表现为花括号
+          // 被移位（用户 2026-12-17 报「花括号被吞」）。
           const final = Array.isArray(chunk.choices) && chunk.choices.some((c) => c.finish_reason != null);
-          if (final) {
-            for (const extra of session.finishAll()) yield withMeta(extra, last);
+          if (!final) {
+            yield restored;
+            continue;
           }
-          yield restored;
+          const extras = session.finishAll();
+          if (extras.length === 0) {
+            yield restored;
+            continue;
+          }
+          // 有缓冲尾巴：先发当前块（摘掉 finish 标记），再发尾巴，最后补一个只带
+          // finish 标记的块。这样既保持内容顺序，也不会让末尾的 `{` 落在 finish
+          // 之后（有的客户端见到 finish 就停止消费）。
+          const contentChoices = restored.choices.map((c) => ({ ...c, finish_reason: null }));
+          const contentChunk = { ...restored, choices: contentChoices } as ChatCompletionChunk;
+          delete (contentChunk as { usage?: unknown }).usage;
+          const hasContent = contentChoices.some((c) => {
+            const d = (c.delta ?? {}) as Record<string, unknown>;
+            return (
+              (typeof d.content === "string" && d.content !== "") ||
+              (typeof d.reasoning_content === "string" && d.reasoning_content !== "") ||
+              (Array.isArray(d.tool_calls) && d.tool_calls.length > 0)
+            );
+          });
+          if (hasContent) yield contentChunk;
+          for (const extra of extras) yield withMeta(extra, last);
+          yield {
+            ...chunk,
+            choices: chunk.choices.map((c) => ({ ...c, delta: {} })),
+          } as ChatCompletionChunk;
         }
         // 上游没给 finish 块（或异常结束）时仍要 flush，否则尾巴会丢。
         for (const extra of session.finishAll()) yield withMeta(extra, last);
