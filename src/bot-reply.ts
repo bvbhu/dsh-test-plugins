@@ -73,8 +73,11 @@ export interface ReplyChannel {
 	 * 模型回复正文专用：除「无格式纯文字且 ≤200 字」外的正文渲染成图片发送
 	 * （用户 2026-12-03 09:24 定案「一律转图」，11:50 调整为短纯文字直接发文字）。
 	 * 只由 sendReply 调用；控制器回执（/绑定 等）走 send，不经此路。
+	 *
+	 * 2026-12-17 用户定案：图片回复也走被动回复（opts.replyTo 透传，缺省 "auto"）——
+	 * 群聊没有主动消息权限（40034105），不 msg_id 的图片发不进群。
 	 */
-	sendImage?(route: RelayRoute, png: Uint8Array): Promise<unknown>;
+	sendImage?(route: RelayRoute, png: Uint8Array, opts?: { replyTo?: "auto" | "none" | { msgId: string } }): Promise<unknown>;
 }
 
 /** 日志窄接口。 */
@@ -175,7 +178,7 @@ export async function sendReply(sessionId: string, text: string): Promise<ReplyR
 			const pngs = await renderMarkdownPages(body, { width: 1140, maxHeight: 5400 });
 			if (pngs.length === 0) throw new Error("渲染结果为空");
 			rendered = true;
-			for (const png of pngs) await channel.sendImage(route, png);
+			for (const png of pngs) await channel.sendImage(route, png, { replyTo: "auto" });
 		} catch (err) {
 			logger?.warn?.(`[as-one] bot-reply 回复转图片失败 (${sessionId}):`, err);
 			const raw = err instanceof Error ? err.message : String(err);

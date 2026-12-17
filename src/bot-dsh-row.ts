@@ -2135,6 +2135,7 @@ export function apply(ctx: Context): void {
         kind: QqbotMediaKind,
         bytes: Uint8Array,
         fileName?: string,
+        opts?: BotSendOptions,
       ): Promise<{ messageId?: string }> => {
         if (!ready || !socket || socket.readyState !== SOCKET_OPEN) {
           warnOfflineOnce();
@@ -2180,12 +2181,17 @@ export function apply(ctx: Context): void {
           uploaded = await attemptUpload(UPLOAD_RETRY_TIMEOUT_MS);
         }
         const { fileInfo } = parseUploadResponse(uploaded);
+        // 2026-12-17 用户定案：除通知推送外的回复都走被动回复。富媒体（图片/文件）
+        // 以前一律 msg_type=7 主动消息 → 群聊无主动权限（40034105）发不出去；
+        // 这里按 route 解析 msg_id/msg_seq（60 分钟内、≤5 次），有就带上。
+        // 超窗/超次时 resolveReply 回落 {} → 仍是主动消息，失败只在上层 warn、不抛穿。
+        const reply = resolveReply(opts, inboundKeyOf(target.kind, target.id), ctx.logger);
         const resp = await fetchJson(
           sendUrl(target),
           {
             method: "POST",
             headers: auth,
-            body: JSON.stringify(sendMediaBody(fileInfo)),
+            body: JSON.stringify(sendMediaBody(fileInfo, reply)),
           },
           UPLOAD_TIMEOUT_MS,
         );
@@ -2611,17 +2617,18 @@ export function apply(ctx: Context): void {
          * 2026/04/23 起单聊/群聊自定义 Markdown 全量开放，但仍可能受机器人权限影响，
          * 失败自动降级为纯文本重发（用户 2026-12-01 定案）。
          */
-        async sendMarkdown(target: BotTarget, text: string): Promise<{ messageId?: string }> {
+        async sendMarkdown(target: BotTarget, text: string, opts?: BotSendOptions): Promise<{ messageId?: string }> {
           if (!ready || !socket || socket.readyState !== SOCKET_OPEN) {
             warnOfflineOnce();
             return {};
           }
           if (!markdownEnabled()) {
-            await channel!.send(target, text);
+            await channel!.send(target, text, opts);
             return {};
           }
           const token = await ensureAccessToken();
           try {
+            const reply = resolveReply(opts, inboundKeyOf(target.kind, target.id), ctx.logger);
             const resp = await fetchJson(sendUrl(target), {
               method: "POST",
               headers: {
@@ -2629,7 +2636,7 @@ export function apply(ctx: Context): void {
                 "X-Union-Appid": credential.appId,
                 "Content-Type": "application/json",
               },
-              body: JSON.stringify(sendMarkdownBody(text)),
+              body: JSON.stringify(sendMarkdownBody(text, reply)),
             });
             parseSendResponse(resp);
             const messageId = parseSentMessageId(resp);
@@ -2642,7 +2649,7 @@ export function apply(ctx: Context): void {
                 err instanceof Error ? err.message : String(err)
               }`,
             );
-            await channel!.send(target, text);
+            await channel!.send(target, text, opts);
             return {};
           }
         },
@@ -2656,6 +2663,7 @@ export function apply(ctx: Context): void {
           target: BotTarget,
           text: string,
           buttons: Array<{ id: string; label: string; data: string; style?: 0 | 1 }>,
+          opts?: BotSendOptions,
         ): Promise<{ messageId?: string }> {
           if (!ready || !socket || socket.readyState !== SOCKET_OPEN) {
             warnOfflineOnce();
@@ -2663,7 +2671,8 @@ export function apply(ctx: Context): void {
           }
           if (buttons.length === 0) throw new Error("QQ 官方机器人：sendWithButtons 至少需要一个按钮");
           const token = await ensureAccessToken();
-          const body = sendWithButtonsBody(text, buttons, { markdown: markdownEnabled() });
+          const reply = resolveReply(opts, inboundKeyOf(target.kind, target.id), ctx.logger);
+          const body = sendWithButtonsBody(text, buttons, { markdown: markdownEnabled(), reply });
           const resp = await fetchJson(sendUrl(target), {
             method: "POST",
             headers: {
@@ -2686,12 +2695,14 @@ export function apply(ctx: Context): void {
         async sendCard(
           target: BotTarget,
           card: { title: string; content: string; image?: string; link?: string; subtitle?: string },
+          opts?: BotSendOptions,
         ): Promise<{ messageId?: string }> {
           if (!ready || !socket || socket.readyState !== SOCKET_OPEN) {
             warnOfflineOnce();
             return {};
           }
           const token = await ensureAccessToken();
+          const reply = resolveReply(opts, inboundKeyOf(target.kind, target.id), ctx.logger);
           const resp = await fetchJson(sendUrl(target), {
             method: "POST",
             headers: {
@@ -2699,7 +2710,7 @@ export function apply(ctx: Context): void {
               "X-Union-Appid": credential.appId,
               "Content-Type": "application/json",
             },
-            body: JSON.stringify(sendCardBody(card)),
+            body: JSON.stringify(sendCardBody(card, reply)),
           });
           parseSendResponse(resp);
           const messageId = parseSentMessageId(resp);
@@ -2712,11 +2723,11 @@ export function apply(ctx: Context): void {
          * 拿 file_info，再 msg_type=7 发送。
          * 用户 2026-12-01 定案：>5MB 的分片上传暂不做，超限如实抛错（见 sendMediaFromBytes）。
          */
-        async sendImage(target: BotTarget, png: Uint8Array): Promise<{ messageId?: string }> {
-          return sendMediaFromBytes(target, "image", png);
+        async sendImage(target: BotTarget, png: Uint8Array, opts?: BotSendOptions): Promise<{ messageId?: string }> {
+          return sendMediaFromBytes(target, "image", png, undefined, opts);
         },
-        async sendFile(target: BotTarget, name: string, bytes: Uint8Array): Promise<{ messageId?: string }> {
-          return sendMediaFromBytes(target, "file", bytes, name);
+        async sendFile(target: BotTarget, name: string, bytes: Uint8Array, opts?: BotSendOptions): Promise<{ messageId?: string }> {
+          return sendMediaFromBytes(target, "file", bytes, name, opts);
         },
         /** 撤回（官方限 2 分钟内；超时上游报错，这里如实抛）。 */
         async recall(target: BotTarget, messageId: string): Promise<void> {
@@ -2840,11 +2851,12 @@ export function apply(ctx: Context): void {
             // replyTo 被动回复选项原样透传：缺省 "auto" 挂最近入站 msg_id。
             return replyChannel.send(route, text, opts);
           },
-          sendImage: async (route, png) => {
+          sendImage: async (route, png, opts) => {
             if (typeof replyChannel.sendImage !== "function") {
               throw new Error("QQ 通道未就绪：asOneBotChannel.sendImage 不可用");
             }
-            return replyChannel.sendImage(route, png);
+            // 2026-12-17：图片也走被动回复（群聊唯一可发通道），opts 原样透传。
+            return replyChannel.sendImage(route, png, opts);
           },
         },
         {

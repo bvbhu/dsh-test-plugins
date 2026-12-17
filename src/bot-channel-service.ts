@@ -147,22 +147,29 @@ export interface AsOneBotChannelService {
   // SnowLuma 时代的旧通道实现不提供时下游降级（不抛、不改既有语义）。
   /** 群成员列表（官方 /v2/groups/{id}/members）；无权限/失败 → null + 调用方 warn。 */
   listGroupMembers?(groupId: string): Promise<Array<{ id: string; name?: string }> | null>;
-  /** 发图片（PNG 等字节）：上传 file_info 后 msg_type=7。 */
-  sendImage?(target: BotTarget, png: Uint8Array): Promise<{ messageId?: string }>;
+  /**
+   * 发图片（PNG 等字节）：上传 file_info 后 msg_type=7。
+   * opts 透传 BotSendOptions（2026-12-17 用户定案：除通知推送外的回复都走被动回复）：
+   * 缺省 "auto"＝该 route 有 60 分钟内入站 msg_id 就带 msg_id/msg_seq，否则回落主动。
+   * 群聊没有主动消息权限（40034105）→ 群里的图片/回复**必须**带 msg_id 才发得出去。
+   */
+  sendImage?(target: BotTarget, png: Uint8Array, opts?: BotSendOptions): Promise<{ messageId?: string }>;
   /** 发文件（任意字节 + 文件名）。 */
-  sendFile?(target: BotTarget, name: string, bytes: Uint8Array): Promise<{ messageId?: string }>;
+  sendFile?(target: BotTarget, name: string, bytes: Uint8Array, opts?: BotSendOptions): Promise<{ messageId?: string }>;
   /** 发 Markdown（msg_type=2）；实现里失败自动降级纯文本。 */
-  sendMarkdown?(target: BotTarget, text: string): Promise<{ messageId?: string }>;
+  sendMarkdown?(target: BotTarget, text: string, opts?: BotSendOptions): Promise<{ messageId?: string }>;
   /** 发带内联键盘按钮的消息。 */
   sendWithButtons?(
     target: BotTarget,
     text: string,
     buttons: Array<{ id: string; label: string; data: string; style?: 0 | 1 }>,
+    opts?: BotSendOptions,
   ): Promise<{ messageId?: string }>;
   /** 发图文卡片（msg_type=8）。 */
   sendCard?(
     target: BotTarget,
     card: { title: string; content: string; image?: string; link?: string; subtitle?: string },
+    opts?: BotSendOptions,
   ): Promise<{ messageId?: string }>;
   /** 撤回一条自己发的消息（官方限 2 分钟内）。 */
   recall?(target: BotTarget, messageId: string): Promise<void>;

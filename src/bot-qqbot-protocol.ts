@@ -571,7 +571,26 @@ export function sendUrl(target: BotTarget): string {
 
 /** 发送纯文本消息 body（msg_type=0 文本；先只做纯文本，与现状一致）。 */
 export function sendBody(text: string): { msg_type: 0; content: string } {
-  return { msg_type: 0, content: text };
+	return { msg_type: 0, content: text };
+}
+
+/**
+ * 被动回复的公共字段（用户 2026-12-02 批准 replyTo 机制；2026-12-17 扩展到富媒体）。
+ *
+ * QQ 官方 v2 所有消息类型（text=0 / markdown=2 / media=7 / card=8）的发送 body
+ * 都支持顶层 `msg_id` + `msg_seq`：带这两个字段即「回复某条入站消息」，不占群主动消息
+ * 额度（群主动无权限，40034105）。`msg_seq` 从 1 起，同一 msg_id 每次回复递增。
+ * 次数/有效期由调用方的 resolveReply 控（60 分钟、≤5 次），这里只负责拼字段。
+ */
+export interface ReplyFields {
+	msgId?: string;
+	seq?: number;
+}
+
+/** 把被动回复字段合入任意发送 body：无 msgId 时原样返回（= 主动消息）。 */
+export function withReplyFields<T extends Record<string, unknown>>(body: T, reply?: ReplyFields | null): T & { msg_id?: string; msg_seq?: number } {
+	if (reply === null || reply === undefined || reply.msgId === undefined || reply.msgId === "") return body;
+	return { ...body, msg_id: reply.msgId, msg_seq: reply.seq };
 }
 
 /**
@@ -714,13 +733,19 @@ export function parseUploadResponse(resp: unknown): { fileInfo: string; ttlSec: 
 }
 
 /** 富媒体发送 body（msg_type=7 + media.file_info）。 */
-export function sendMediaBody(fileInfo: string): { msg_type: 7; media: { file_info: string } } {
-  return { msg_type: 7, media: { file_info: fileInfo } };
+export function sendMediaBody(
+  fileInfo: string,
+  reply?: ReplyFields | null,
+): { msg_type: 7; media: { file_info: string }; msg_id?: string; msg_seq?: number } {
+  return withReplyFields({ msg_type: 7, media: { file_info: fileInfo } }, reply);
 }
 
 /** Markdown 发送 body（msg_type=2 + markdown.content）。 */
-export function sendMarkdownBody(content: string): { msg_type: 2; markdown: { content: string } } {
-  return { msg_type: 2, markdown: { content } };
+export function sendMarkdownBody(
+  content: string,
+  reply?: ReplyFields | null,
+): { msg_type: 2; markdown: { content: string }; msg_id?: string; msg_seq?: number } {
+  return withReplyFields({ msg_type: 2, markdown: { content } }, reply);
 }
 
 /** 图文卡片发送 body（msg_type=8 + card）。 */
@@ -731,8 +756,8 @@ export function sendCardBody(card: {
   image?: string;
   link?: string;
   subtitle?: string;
-}): { msg_type: 8; card: Record<string, unknown> } {
-  return {
+}, reply?: ReplyFields | null): { msg_type: 8; card: Record<string, unknown>; msg_id?: string; msg_seq?: number } {
+  return withReplyFields({
     msg_type: 8,
     card: {
       type: card.type ?? "image_text",
@@ -742,7 +767,7 @@ export function sendCardBody(card: {
       ...(card.link !== undefined ? { link: card.link } : {}),
       ...(card.subtitle !== undefined ? { subtitle: card.subtitle } : {}),
     },
-  };
+  }, reply);
 }
 
 /** 内联键盘按钮（官方 action.type=2 指令按钮，点击直接回发 data）。 */
@@ -832,13 +857,13 @@ export function buildKeyboard(buttons: readonly QqbotButton[]): {
 export function sendWithButtonsBody(
   text: string,
   buttons: readonly QqbotButton[],
-  opts: { markdown?: boolean } = {},
+  opts: { markdown?: boolean; reply?: ReplyFields | null } = {},
 ): Record<string, unknown> {
   const keyboard = buildKeyboard(buttons);
   if (opts.markdown === true) {
-    return { ...sendMarkdownBody(text), keyboard };
+    return { ...sendMarkdownBody(text, opts.reply), keyboard };
   }
-  return { msg_type: 0, content: text, keyboard };
+  return withReplyFields({ msg_type: 0, content: text, keyboard }, opts.reply);
 }
 
 /**

@@ -189,6 +189,8 @@ describe("bot-reply 次数与路由限制", () => {
 			const result = await sendReply("session-reply-img", "# 一段回复");
 			expect(result.ok).toBe(true);
 			expect(sendImage).toHaveBeenCalledTimes(1);
+			// 2026-12-17 用户定案：图片回复也走被动回复（opts.replyTo:"auto"），群聊无主动权限。
+			expect(sendImage).toHaveBeenCalledWith(expect.anything(), expect.anything(), { replyTo: "auto" });
 			expect(send).not.toHaveBeenCalled();
 			expect(wasDelivered("session-reply-img")).toBe(true);
 		} finally {

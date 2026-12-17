@@ -29,7 +29,12 @@ import {
   panelTextWidth,
   resolveFaceTags,
   sendBody,
+  sendCardBody,
+  sendMarkdownBody,
+  sendMediaBody,
+  sendWithButtonsBody,
   sendUrl,
+  withReplyFields,
 } from "./bot-qqbot-protocol.js";
 
 describe("QQBOT_INTENTS（官方文档核对）", () => {
@@ -147,6 +152,51 @@ describe("sendUrl / sendBody", () => {
 
   it("sendBody 是纯文本 msg_type=0", () => {
     expect(sendBody("hello")).toEqual({ msg_type: 0, content: "hello" });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 被动回复字段（用户 2026-12-17 定案：除通知推送外的回复都走被动回复）。
+// QQ 官方 v2 各消息类型 body 都支持顶层 msg_id/msg_seq；群聊主动无权限（40034105），
+// 富媒体/Markdown/卡片必须带 msg_id 才发得进群。
+// ---------------------------------------------------------------------------
+describe("withReplyFields / 各 body 的 reply 参数", () => {
+  it("sendMediaBody 带 reply → msg_type=7 + media.file_info + msg_id/msg_seq", () => {
+    expect(sendMediaBody("fi-1", { msgId: "MSG-1", seq: 2 })).toEqual({
+      msg_type: 7,
+      media: { file_info: "fi-1" },
+      msg_id: "MSG-1",
+      msg_seq: 2,
+    });
+  });
+
+  it("不带 reply → 形状与旧版逐字一致（主动消息）", () => {
+    expect(sendMediaBody("fi-1")).toEqual({ msg_type: 7, media: { file_info: "fi-1" } });
+    expect(sendMarkdownBody("# 标题")).toEqual({ msg_type: 2, markdown: { content: "# 标题" } });
+    expect(sendWithButtonsBody("hi", [{ id: "b1", label: "点我", data: "d" }])).toEqual({
+      msg_type: 0,
+      content: "hi",
+      keyboard: { content: { rows: [ { buttons: [expect.objectContaining({ id: "b1" })] } ] } },
+    });
+  });
+
+  it("sendMarkdownBody / sendWithButtonsBody / sendCardBody 带 reply → 合入 msg_id/msg_seq", () => {
+    expect(sendMarkdownBody("md", { msgId: "M", seq: 3 })).toMatchObject({ msg_id: "M", msg_seq: 3 });
+    expect(
+      sendWithButtonsBody("hi", [{ id: "b", label: "x", data: "y" }], { reply: { msgId: "M", seq: 1 } }),
+    ).toMatchObject({ msg_id: "M", msg_seq: 1 });
+    expect(sendCardBody({ title: "t", content: "c" }, { msgId: "M", seq: 4 })).toMatchObject({
+      msg_type: 8,
+      msg_id: "M",
+      msg_seq: 4,
+    });
+  });
+
+  it("withReplyFields：空 reply / 空 msgId 原样返回（不塞空字段）", () => {
+    expect(withReplyFields({ a: 1 })).toEqual({ a: 1 });
+    expect(withReplyFields({ a: 1 }, null)).toEqual({ a: 1 });
+    expect(withReplyFields({ a: 1 }, { msgId: "" })).toEqual({ a: 1 });
+    expect(withReplyFields({ a: 1 }, { msgId: "M" })).toEqual({ a: 1, msg_id: "M", msg_seq: undefined });
   });
 });
 
