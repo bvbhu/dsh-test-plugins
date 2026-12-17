@@ -800,8 +800,8 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
   /**
    * 受子组件开关管辖的渠道集合(2026-12-07 修正定案,修「As One 没有这个模型」故障)。
    *
-   * 故障因果:此前把六个渠道**硬编码**成白名单(channelGoverned = CHANNEL_ROWS),
-   * 但当前 desktop profile 的 cordis.patch.yml **只装了 as-one-channel-trae
+   * 故障因果:此前把六个渠道**硬编码**成白名单(channelGoverned = 固定的六渠道表),
+   * 但当时 desktop profile 的 cordis.patch.yml **只装了 as-one-channel-trae
    * 一行** —— codearts / minimax / sensenova / trae / workbuddy 五个渠道根本
    * 没有子组件行,被判「行缺席 = 关闭」→ 模型从内存注册表被摘 → 请求报
    * 「As One 没有这个模型:codearts/deepseek-v4.1-flash-1017」(DB 数据完好)。

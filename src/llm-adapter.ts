@@ -43,6 +43,8 @@ import { rerouteModel, type RerouteSettings } from "./reroute.js";
 import { compressRequestImages, imageCompressDefaults } from "./image-compress.js";
 import type { ImageCodec } from "./image-compress.js";
 import { redactRequestForLog, wrapRedactedUpstream } from "./wire.js";
+import { createLocalPortUpstream, withLocalPortFallback } from "./port-upstream.js";
+import { DEFAULT_GATEWAY_PORT, readGatewayPort } from "./gateway-port-server.js";
 import type {
   DshAttachmentService,
   DshCatalogModelInfo,
@@ -1099,6 +1101,12 @@ export interface AsOneLlmAdapterOptions {
    * 真等刷新，之后 `needsRefresh()` 无效才重刷，其余直接返回）。
    */
   warmup?: { wait(): Promise<unknown> };
+  /**
+   * 2026-12-17 用户定案：DSH 的模型请求默认改走本地 4000 网关（让 bili/bill
+   * 在出口 fetch 上看到 `http://127.0.0.1:4000`）。传 false 可关闭、回落进程内直连。
+   * 缺省开启；网关没起来/连接失败时自动回落直连，并在首次失败告警一次。
+   */
+  localPortForward?: boolean;
 }
 
 /**
@@ -1141,6 +1149,7 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
   private readonly resolveAttachments: (() => DshAttachmentService | undefined) | undefined;
   private readonly reroutes: () => RerouteSettings;
   private readonly warmup: { wait(): Promise<unknown> } | undefined;
+  private readonly localPortForward: boolean;
   constructor(
     private readonly rt: Pick<
       AsOneRuntime,
@@ -1156,6 +1165,7 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
     this.resolveAttachments = opts.resolveAttachments;
     this.reroutes = opts.reroutes ?? (() => ({}));
     this.warmup = opts.warmup;
+    this.localPortForward = opts.localPortForward !== false;
   }
 
   /**
@@ -1681,7 +1691,28 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
     upstream = wrapRedactedUpstream(upstream, (key) => this.rt.getSetting?.(key) ?? null, {
       logger: console,
     });
-    // ⚠️ 不要把 purpose 写进 `extra`:`extra` 除 session_id 外会整体透传进上游
+    // 2026-12-17 用户定案：DSH 的模型请求默认改走本地固定端口网关，让
+    // bili/bill 的出口 fetch 记到 `http://127.0.0.1:4000`。这里只替换出口
+    // Upstream：预热/重路由/图片/脱敏/统计仍走原进程内代码；HTTP 侧 handler
+    // 再调 rt.resolveUpstream 打真实 provider，不会 self-loop。
+    // `gateway.dsh_via_port="0"` 可关（回退开关）；本地端口没起来/连接失败时
+    // withLocalPortFallback 自动回落这条直连 upstream，只告警一次。
+    const directUpstream = upstream;
+    if (this.localPortForward && this.rt.getSetting?.("gateway.dsh_via_port") !== "0") {
+      const runtimeDb = (this.rt as unknown as {
+        runtime?: { db?: Parameters<typeof readGatewayPort>[0] };
+      }).runtime?.db;
+      const port = runtimeDb ? readGatewayPort(runtimeDb) : DEFAULT_GATEWAY_PORT;
+      upstream = withLocalPortFallback({
+        local: createLocalPortUpstream({
+          port,
+          host: "127.0.0.1",
+          logger: console,
+        }),
+        direct: () => directUpstream,
+        logger: console,
+      });
+    }    // ⚠️ 不要把 purpose 写进 `extra`:`extra` 除 session_id 外会整体透传进上游
     // 报文体,多一个未知字段就可能被上游 400(见 types.ts 的 extra 说明)。
     if (options.purpose === "compaction") {
       if (rerouted) {

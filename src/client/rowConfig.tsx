@@ -3,7 +3,8 @@
  *
  * DSH 插件页给每个组件行一个 **Configure** 入口(README 契约:
  * `ctx.slots.register({ name: 'plugins.row.config', key: '<包名>#<行 id>' }, ({ t, view }) => …)`),
- * 点开是这一行自己的配置页。本插件为 external-port 与 bot 组两行注册,
+ * 点开是这一行自己的配置页。2026-12-17 起 external-port 已并入网关行，
+ * 本插件只为 bot-mhy 行注册（网关端口从主面板设置页修改）。
  * 入口常驻不可关 —— 侧栏面板隐藏时,设置仍从插件页可达。
  *
  * 内容与 As One 设置页同源(同一张 setting / bot_setting 表,同一套校验),
@@ -15,11 +16,8 @@
 import React, { useEffect, useState } from "react";
 import {
   fetchBotSettings,
-  fetchPanelSettings,
   saveBotSettings,
-  savePanelSettings,
   type PanelBotSettingsRead,
-  type PanelSettingsRead,
 } from "./api.js";
 
 /** 槽位注入的翻译函数(locale ns 由注册时的 locale 字段绑定)。 */
@@ -143,20 +141,6 @@ function RowConfigForm({
         {state.saving ? t("rowConfig.saving") : t("rowConfig.save")}
       </button>
     </div>
-  );
-}
-
-/** external-port 行:对外网关端口(setting 表 gateway.port)。 */
-export function ExternalPortRowConfig({ t, view }: RowProps): React.JSX.Element {
-  if (view === "summary") return <>{t("rowConfig.externalPort")}</>;
-  return (
-    <RowConfigForm
-      t={t}
-      load={fetchPanelSettings}
-      save={(v) => savePanelSettings({ "gateway.port": v["gateway.port"] ?? "" })}
-      fields={[{ key: "gateway.port", label: t("rowConfig.gatewayPort"), kind: "int" }]}
-      applyHint={t("rowConfig.gatewayPortHint")}
-    />
   );
 }
 

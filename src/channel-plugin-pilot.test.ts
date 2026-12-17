@@ -396,12 +396,9 @@ describe("可选接线：没装插件时原生路径完全不受影响", () => {
     }
   });
 
-  it("渠道行未提供 pluginProvider（老装配点）→ 视为未绑定", async () => {
-    const { defineChannelRow } = await import("./channel-row-factory.js");
-    const row = defineChannelRow("minimax", "MiniMax");
-    // apply 需要 ctx：只验证 schema 的形状（plugin 默认空串 = 未绑定）。
-    expect(row.Config).toBeDefined();
-    const spy = vi.fn();
-    void spy;
+  it("渠道行已删除（2026-12-17 用户定案），插件绑定查询仍对空列表返回未绑定", () => {
+    // 渠道子组件行只剩 magpie 插件驱动；配置层面的「未绑定」语义由
+    // resolveChannelPluginBinding([]) 保持，不再有 defineChannelRow 入口。
+    expect(resolveChannelPluginBinding("minimax", [])).toBeUndefined();
   });
 });

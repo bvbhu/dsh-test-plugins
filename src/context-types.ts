@@ -79,19 +79,10 @@ declare module "cordis" {
     webServer: AsOneWebServer;
     llm: AsOneLlmService;
     /**
-     * 六个渠道子组件行各自 provide 的 live 渠道开关（用户 m11109 定案：
-     * Trae / WorkBuddy / SenseNova / MiniMax / CodeArts 每渠道一个
-     * 子组件，DSH 设置页一个 `enabled` 开关，免重启生效）。
-     *
-     * ⚠️ 2026-12-06 用户定案：开关就是子组件本身，**行缺席（未装载/被禁用）
-     * = 该渠道关闭**（旧注释说「按启用缺省处理」已作废 —— 那正是已关渠道会
-     * 复活的原因）。网关核心经 `runtime.setChannelLive` 记 live 值。
+     * 渠道子组件行已于 2026-12-17 清理（用户定案：channel 系列转成 magpie
+     * 插件后不再有 as-one-channel-* 行）。渠道能力由内置 magpie 插件驱动，
+     * `runtime.isChannelEnabled` 仍可作为运行期开关（未装过行 = 不受管辖）。
      */
-    asOneChannelTrae: import("./channel-service.js").AsOneChannelService;
-    asOneChannelWorkbuddy: import("./channel-service.js").AsOneChannelService;
-    asOneChannelSensenova: import("./channel-service.js").AsOneChannelService;
-    asOneChannelMinimax: import("./channel-service.js").AsOneChannelService;
-    asOneChannelCodearts: import("./channel-service.js").AsOneChannelService;
   }
 
   /**

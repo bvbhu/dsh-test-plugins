@@ -25,8 +25,9 @@ function makeTmpDir(): string {
 /**
  * 播种一个**真渠道**(astudio)的 provider + 账号 + 一条最小可用的逻辑模型。
  *
- * 用 astudio 而不是随便一个 `stub`:只有 `channel-service.ts` 里 CHANNEL_ROWS 的六个
- * 渠道受子组件开关管辖,拿不受管辖的 provider 测会「恒启用」而测不出开关。
+ * 用 astudio 而不是随便一个 `stub`:它曾是 CHANNEL_ROWS 的受管辖渠道之一；
+ * 2026-12-17 清理渠道行后，受管辖集合改由 `setChannelLive` 实际登记决定，
+ * 这里仍用同一 provider 保持既有断言口径。
  */
 function seedChannel(dbPath: string, provider = "astudio"): void {
   const db = openDatabase(dbPath);
@@ -114,7 +115,7 @@ describe("渠道开关 = DSH 子组件(2026-12-06 定案)", () => {
 
     const rt = await setupAsOne({ dbPath, env: {} });
 
-    // 模拟渠道行 apply:行传的是 **getter 属性**(AsOneChannelService 的真身),
+    // 模拟渠道行 apply:行传的是 **getter 属性**(原 AsOneChannelService 的真身),
     // 不是函数 —— 旧实现只认函数形状,于是 live 源从没登记成功、一直靠 db 镜像兜底。
     let flag = true;
     rt.setChannelLive("astudio", {

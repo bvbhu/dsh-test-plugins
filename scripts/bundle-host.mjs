@@ -1,19 +1,14 @@
 // Bundle the host half into ONE esbuild build with MULTIPLE entry points — one
 // per cordis patch row (bundle refactor, user decision D1):
-//   src/index.ts          → lib/index.js       (gateway core row, @bvbhu/as-one)
+//   src/index.ts          → lib/index.js       (gateway core row, @bvbhu/as-one;
+//                                               2026-12-17 起也托管对外固定端口 server)
 //   src/core-row.ts       → lib/core.js        (core service row, @bvbhu/as-one/core)
-//   src/subagent-row.ts   → lib/subagent.js    (subagent row, @bvbhu/as-one/subagent)
-//   src/external-port-row.ts → lib/external-port.js (external port row)
 //   src/external-usage-row.ts → lib/external-usage.js (external usage row)
 //   src/bot-dsh-row.ts       → lib/bot-dsh.js      (bot 四行合一：channel/chat/notify/persona + 桥接)
 //   src/bot-mhy-row.ts       → lib/bot-mhy.js      (Yunzai host row)
-//   src/channel-trae-row.ts  → lib/channel-trae.js  (trae channel sub-row)
-//   src/channel-workbuddy-row.ts → lib/channel-workbuddy.js (workbuddy channel sub-row)
-//   src/channel-sensenova-row.ts → lib/channel-sensenova.js (sensenova channel sub-row)
-//   src/channel-minimax-row.ts  → lib/channel-minimax.js  (minimax channel sub-row)
-//   （示例行）src/channel-xxx-row.ts    → lib/channel-xxx.js    (channel sub-row)
-//   src/channel-codearts-row.ts → lib/channel-codearts.js (codearts channel sub-row)
 //   src/plugin-builtin-trae.ts → lib/trae-magpie-plugin.mjs (自带 trae 插件；自包含单文件，不是 patch 行)
+//   已删除（2026-12-17 用户定案）：external-port 行并入网关行；六个 channel-*-row 随
+//   channel 系列转 magpie 插件清理。
 //
 // `splitting: true` lets esbuild factor modules imported by several rows into
 // shared chunks (lib/chunk-*.js) instead of duplicating them in every bundle.
@@ -62,16 +57,9 @@ const libDir = join(pkg, "lib");
 const entries = [
   { entry: "src/index.ts", out: "index.js" },
   { entry: "src/core-row.ts", out: "core.js" },
-  { entry: "src/external-port-row.ts", out: "external-port.js" },
   { entry: "src/external-usage-row.ts", out: "external-usage.js" },
   { entry: "src/bot-dsh-row.ts", out: "bot-dsh.js" },
   { entry: "src/bot-mhy-row.ts", out: "bot-mhy.js" },
-  { entry: "src/channel-trae-row.ts", out: "channel-trae.js" },
-  { entry: "src/channel-workbuddy-row.ts", out: "channel-workbuddy.js" },
-  { entry: "src/channel-sensenova-row.ts", out: "channel-sensenova.js" },
-  { entry: "src/channel-minimax-row.ts", out: "channel-minimax.js" },
-  { entry: "src/channel-codearts-row.ts", out: "channel-codearts.js" },
-  { entry: "src/channel-astudio-row.ts", out: "channel-astudio.js" },
 ];
 
 const r = await build({

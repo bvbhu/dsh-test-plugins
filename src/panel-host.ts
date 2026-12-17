@@ -7,14 +7,15 @@
  * 面板方法本身全部来自共享包,行为天然一致。
  *
  * ⚠️ 用户 m01373/m01374 定案:OpenAI/Messages 兼容 API(`/v1/*`)由
- * `external-port` 行在**独立固定端口**上自起 node:http server 提供(端口/主机
- * 读 setting 表 `gateway.port` / `gateway.host`,启动时快照一次;改端口需重载
- * 插件,用户 m02265/m02331 定案)。这边的 `gatewayState` 只用于面板
- * 展示 base_url / 就绪状态,不持有真实 server:
- * - `gatewayState.gateway.close` 保持空操作(真实 server 的 disposer 在
- *   `external-port` 行的 ctx.effect 里,跨行不互相 import —— R1);
- * - `restartGateway` 如实说明独立端口由 external-port 行托管,重载插件即重建。
- * 默认端口仍取 4000,不从 external-port 行跨行读取,避免破坏行隔离。
+ * **独立固定端口** node:http server 提供(端口/主机读 setting 表
+ * `gateway.port` / `gateway.host`,启动时快照一次;改端口需重载插件,
+ * 用户 m02265/m02331 定案)。2026-12-17 用户定案「把 port 子组件合并进网关」：
+ * 这个 server 现在由网关行 (`src/index.ts`) apply 时自起（`gateway-port-server.ts`），
+ * 不再有独立 `external-port` 行。这边的 `gatewayState` 只用于面板展示
+ * base_url / 就绪状态,不持有真实 server:
+ * - `gatewayState.gateway.close` 保持空操作(真实 server 归网关行的 ctx.effect 持有);
+ * - `restartGateway` 如实说明独立端口随网关行托管,重载插件即重建。
+ * 默认端口仍取 4000,不跨行读取端口配置,避免破坏行隔离。
  */
 
 import type { PanelContext } from "@as-one/panel/src/context.js";
@@ -279,7 +280,7 @@ export function createPanelHost(rt: AsOneRuntime, options: PanelHostOptions = {}
   const gatewayHost = options.gatewayHost ?? "127.0.0.1";
 
   /**
-   * 网关状态占位:独立端口的真实 server 归 `external-port` 行持有,这里 `close`
+   * 网关状态占位:独立端口的真实 server 归网关行持有（2026-12-17 合并后）,这里 `close`
    * 保持空操作(行间不互相 import —— R1)。`error: null` 表示「网关描述就绪」。
    */
   const gatewayState = {
@@ -422,7 +423,7 @@ export function createPanelHost(rt: AsOneRuntime, options: PanelHostOptions = {}
     gatewayState,
     gatewayHost,
     restartGateway: async (): Promise<string> =>
-      "独立端口由 external-port 行托管,面板不能重启它(重载插件即重建)",
+      "独立端口由网关行托管(2026-12-17 起),面板不能重启它(重载插件即重建)",
     startedAtMs: rt.startedAtMs,
     // 额度就绪门跟着 runtime 走：面板诊断读调度排序前要先等它，否则会把
     // 「还没刷新过」显示成「调度坏了」（2026-11-18 数据统一）。

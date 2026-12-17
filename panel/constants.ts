@@ -218,15 +218,24 @@ export function sanitizeBoundedInt(raw: string, def: string, min: number, max: n
  */
 export const SETTING_FIELDS: SettingFieldSpec[] = [
   {
-    // 对外网关固定端口（src/external-port-row.ts 的 readGatewayPort 读取此键）。
+    // 对外网关固定端口（src/gateway-port-server.ts 的 readGatewayPort 读取此键；2026-12-17 port 子组件并入网关行）。
     // ⚠️ 用户 m00240/m02265 定案：**只登记 gateway.port，绝不登记 gateway.host** ——
-    // host 由 external-port 行直接读 setting 缺失即用默认 127.0.0.1，不进设置页。
+    // host 由网关行中的端口 server 直接读 setting 缺失即用默认 127.0.0.1，不进设置页。
     key: "gateway.port",
     def: "4000",
     kind: "int",
     label: "网关端口",
     min: 1,
     max: 65535,
+    section: "gateway",
+  },
+  {
+    // 2026-12-17 用户定案：DSH 模型请求默认走本地 4000 网关（让 bili/bill 识别
+    // upstreamOrigin 为 4000）。置 0 = 回退进程内直连（本键缺省按开启处理）。
+    key: "gateway.dsh_via_port",
+    def: "1",
+    kind: "bool",
+    label: "DSH 请求经本地网关端口(4000)",
     section: "gateway",
   },
   {

@@ -3,7 +3,7 @@
  *
  * cordis 插件形状(platform "web" 由 package.json 的 dsh.client 声明):
  * 注册 locale 字典、侧栏行(sidebar.panellist,按 ui.sidebar_enabled 显隐)、
- * 主面板(main)与插件页行配置(plugins.row.config,external-port + bot 组常驻入口)。
+ * 主面板(main)与插件页行配置(plugins.row.config,bot 组常驻入口)。
  *
  * 页面本体是共享视图层 @as-one/panel-ui(与 Electron 面板同一套代码);
  * 数据全部走文档相对 fetch(见 ./client/api.ts),不 import 任何宿主/Node 类型。
@@ -17,10 +17,7 @@ import type { Context } from "./client/context.js";
 import { LOCALE_NS, en, zh } from "./client/locales.js";
 import { AsOnePanelIcon, AsOnePanelPage } from "./client/panel.js";
 import { AsOneCurrentModelBadge } from "./client/routeBadge.js";
-import {
-  BotMhyRowConfig,
-  ExternalPortRowConfig,
-} from "./client/rowConfig.js";
+import { BotMhyRowConfig } from "./client/rowConfig.js";
 
 // 共享面板样式内联注入(幂等)+ 数据桥接到 HTTP 路由,使 lib/client.js 自包含。
 injectAsOneStyles();
@@ -87,8 +84,9 @@ export function apply(ctx: Context, _config: Record<string, unknown> = {}): void
   // 入口**常驻不可关** —— 侧栏面板隐藏时,设置仍从插件页可达。行的 patch id
   // 必须与 key 里的行 id 一致;行(或整个 bundle)关闭时入口随宿主消失
   // (README:「a bundle that is off shows no configure control」)。
+  // 2026-12-17 用户定案：external-port 行已并入 as-one-gateway，行配置入口随之
+  // 取消（网关端口 settings 页仍可从主面板设置修改）。
   for (const [rowId, component] of [
-    ["as-one-external-port", ExternalPortRowConfig],
     ["as-one-bot-mhy", BotMhyRowConfig],
   ] as const) {
     ctx.effect(() =>

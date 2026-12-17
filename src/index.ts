@@ -4,7 +4,7 @@
  * 单包多 patch 行拆分（用户 D1 决策：网关核心不拆，拆「子代理相关 / 对外端口 /
  * 外部用量」+ 公共服务层）。本行只做网关核心：面板路由 + LLM adapter（嵌进 DSH
  * 原生模型选择器）+ 压缩增强 + 内部换档触发。子代理路由 / 对外网关路由 /
- * 外部用量采集各自独立成行（见 subagent-row / external-port-row /
+ * 外部用量采集各自独立成行（见 subagent-row / gateway-port-server /
  * external-usage-row），跨行只经 `asOneCore` 服务或宿主事件。
  *
  * 写法仿 dsh-usage-statistics-panel/src/index.ts:
@@ -48,10 +48,19 @@ import {
 } from "./panel-runtime.js";
 import { applyCompaction } from "./components/compaction/index.js";
 import { createCapacityView } from "./components/capacity.js";
+import { startGatewayPortServer } from "./gateway-port-server.js";
 
 export const name = "@bvbhu/as-one";
 export const inject = ["webServer", "asOneCore"];
 
+/**
+ * 2026-12-17 用户定案：「把 port 子组件合并进网关」。
+ *
+ * 原 `as-one-external-port` 独立行（`src/external-port-row.ts`）并入本行：
+ * apply 时自起 node:http 固定端口（默认 4000，读 setting `gateway.port` /
+ * `gateway.host`），不再有第二行。DSH 的 LLM adapter 也默认走这个端口
+ * （见 llm-adapter.ts / port-upstream.ts），让 bili/bill 看到本地 4000 出口。
+ */
 export function apply(ctx: Context): void {
   const core = (ctx as unknown as { get(name: string): unknown }).get("asOneCore") as
     | AsOneCoreService
@@ -62,6 +71,19 @@ export function apply(ctx: Context): void {
     return;
   }
   const runtime = core.runtime;
+
+  // 对外网关固定端口 server 的生命周期归本行（用户定案：合并进网关行）。
+  // 每次 apply 起一个；卸载走 ctx.effect 的 disposer 等连接关完。
+  ctx.effect(
+    () => {
+      const server = startGatewayPortServer({
+        core,
+        logger: ctx.logger as unknown as { info?(m: string): void; warn?(m: string): void; error?(m: string, ...a: unknown[]): void },
+      });
+      return server.dispose;
+    },
+    "@bvbhu/as-one: gateway fixed-port server",
+  );
 
   // 压缩拦截器要挂在有 `llm` 服务的子 fiber 上（下面 llm effect 里装配），
   // 这里先留 disposer 槽位（disposer 在本行 effect 销毁时统一调用）。
