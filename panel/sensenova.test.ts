@@ -14,8 +14,59 @@
  */
 import { describe, expect, it } from "vitest";
 
-import { snQuotaAvailableOf, snQuotaPoolViewsOf, snQuotaResetHintOf } from "./sensenova.js";
+import {
+  jwtNeedsRenewal,
+  snQuotaAvailableOf,
+  snQuotaPoolViewsOf,
+  snQuotaResetHintOf,
+} from "./sensenova.js";
 import type { SensenovaPool, SensenovaQuota } from "./types.js";
+
+/** 造一个标准三段 JWT（payload 只放 exp，够 jwtNeedsRenewal 用）。 */
+function jwtWithExp(exp: number): string {
+  const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
+  const payload = Buffer.from(JSON.stringify({ exp })).toString("base64url");
+  return `${header}.${payload}.sig`;
+}
+
+describe("jwtNeedsRenewal：控制台 JWT 是否需要提前续期", () => {
+  const NOW = 1_800_000_000;
+
+  it("无 JWT / 空串 → true（要先拿一个）", () => {
+    expect(jwtNeedsRenewal(null, NOW)).toBe(true);
+    expect(jwtNeedsRenewal(undefined, NOW)).toBe(true);
+    expect(jwtNeedsRenewal("", NOW)).toBe(true);
+    expect(jwtNeedsRenewal("   ", NOW)).toBe(true);
+  });
+
+  it("exp 已过 → true", () => {
+    expect(jwtNeedsRenewal(jwtWithExp(NOW - 1), NOW)).toBe(true);
+  });
+
+  it("exp 在 lead 内 → true（默认 300s 提前量）", () => {
+    expect(jwtNeedsRenewal(jwtWithExp(NOW + 299), NOW)).toBe(true);
+    expect(jwtNeedsRenewal(jwtWithExp(NOW + 300), NOW)).toBe(true);
+  });
+
+  it("exp 在 lead 外 → false（还早，别频繁续期）", () => {
+    expect(jwtNeedsRenewal(jwtWithExp(NOW + 301), NOW)).toBe(false);
+    expect(jwtNeedsRenewal(jwtWithExp(NOW + 3600), NOW)).toBe(false);
+  });
+
+  it("自定义 leadS 生效", () => {
+    const jwt = jwtWithExp(NOW + 600);
+    expect(jwtNeedsRenewal(jwt, NOW, 300)).toBe(false);
+    expect(jwtNeedsRenewal(jwt, NOW, 900)).toBe(true);
+  });
+
+  it("畸形 / 非标准 JWT（解析不出 exp）→ false（别为此反复登录）", () => {
+    expect(jwtNeedsRenewal("not-a-jwt", NOW)).toBe(false);
+    expect(jwtNeedsRenewal("a.b.c", NOW)).toBe(false); // b 不是合法 base64 JSON
+    // 无 exp 的标准三段 JWT
+    const noExp = `h.${Buffer.from("{}").toString("base64url")}.s`;
+    expect(jwtNeedsRenewal(noExp, NOW)).toBe(false);
+  });
+});
 
 /**
  * 一个池的形状。`window` 用同一组窗口字段,`name` 走面板字段名(不是 core 的

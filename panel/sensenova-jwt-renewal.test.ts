@@ -1,0 +1,327 @@
+/**
+ * 控制台 JWT 到期自动续期（2026-12-17 用户报「jwt到期没有更新」）。
+ *
+ * 根因：JWT 续期只在 `snQuotaFetch` 里发生，而它以前被额度缓存的 5h 冷却闸
+ * (`snMaybeFetchQuota` 的两道 gate) 挡住 ⇒ JWT 约 3h 寿命，过期后约 2h 内
+ * 不会自动续期。修法：状态轮询先判 JWT 快到期（jwtNeedsRenewal，5 分钟
+ * 提前量），是就绕过冷却立即续期；JWT 健康仍守额度冷却。
+ *
+ * 这组测试走 `getSensenovaStatus` → `snMaybeFetchQuota` 的真实链，用
+ * `vi.stubGlobal("fetch")` 假上游计数「有没有触发续期/拉取」，不发真实网络。
+ *
+ * ⚠️ `snMaybeFetchQuota` 是 fire-and-forget（先 await 读凭据才开始拉），所以
+ * 断言前要**等它跑完**：这里用真实时钟 + 轮询等待计数变化，不用 fake timers
+ * （fake timers 只推进 setTimeout，flush 不了那串 await）。
+ *
+ * 模块级缓存（snQuotaCache/snQuotaGate/snQuotaInflight/snQuotaError）用每个用例
+ * 独特的 username 隔离（键形如 `sensenova/<username>`）。
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { tmpdir } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
+
+import { openDatabase, type AsOneDatabase } from "@as-one/core/src/db/database.js";
+import type { PanelContext } from "./context.js";
+import { createSensenovaDomain, type SensenovaDomainDeps } from "./sensenova.js";
+
+let db: AsOneDatabase;
+
+/** 造一个 payload 带指定 exp 的标准三段 JWT。 */
+function jwtWithExp(exp: number): string {
+  const h = Buffer.from(JSON.stringify({ alg: "HS256" })).toString("base64url");
+  const p = Buffer.from(JSON.stringify({ exp })).toString("base64url");
+  return h + "." + p + ".sig";
+}
+
+/** 假 vault：单账号，可指定 console_jwt / refresh_token / 密码。 */
+function makeCtx(
+  username: string,
+  raw: Record<string, unknown>,
+  hasPassword = true,
+  putCalls: { raw: Record<string, unknown>[] } = { raw: [] },
+): PanelContext {
+  const ref = "sensenova/" + username;
+  return {
+    db,
+    registry: {
+      getProvider: () => null,
+      listAccounts: () => [{ credentialRef: ref, enabled: true }],
+      getAccount: () => ({ credentialRef: ref, enabled: true }),
+    },
+    vault: {
+      list: async () => [{ provider: "sensenova", username: username, key: ref }],
+      get: async (_p: string, u: string) =>
+        u === username
+          ? {
+              provider: "sensenova",
+              username: u,
+              secret: "sk-fake",
+              refreshSecret: hasPassword ? "pwd-fake" : null,
+              raw: raw,
+            }
+          : null,
+      secret: async (_p: string, u: string) => (u === username ? "sk-fake" : null),
+      put: async (row: { provider: string; username: string; raw?: Record<string, unknown> }) => {
+        // 记录写入的 raw（续期落库断言用）；其余字段不关心。
+        if (row.raw) putCalls.raw.push(row.raw);
+      },
+    },
+    scheduler: { invalidate: () => undefined },
+    router: {},
+    ledger: { detail: () => [] },
+    health: { get: () => ({ cooldownUntil: 0, lastError: null, lastKind: null, updatedAt: 0 }) },
+    keyProvider: {},
+    gatewayState: { gateway: null, error: null },
+    gatewayHost: "127.0.0.1",
+    restartGateway: async () => "",
+    startedAtMs: Date.now(),
+    accountOverlay: new Map<string, boolean>(),
+    dataDir: tmpdir(),
+    dbPath: ":memory:",
+    secretPresence: () => false,
+    syncRegistry: () => {},
+  } as unknown as PanelContext;
+}
+
+function makeDeps(): SensenovaDomainDeps {
+  return {
+    lastStatsDay: () => null,
+    realModelMap: () => new Map(),
+    modelViewOf: () => undefined,
+    mergedChannelModels: () => [],
+    chCatalogCache: new Map(),
+    chCatalogGate: new Map(),
+    chAwaitCatalog: async () => ({ entries: [], warnings: [] }),
+    mergeCatalog: () => 0,
+    syncSensenovaPool: async () => {},
+  } as unknown as SensenovaDomainDeps;
+}
+
+/** 假上游：记录 fetch 调用次数，回一个最简 pool-usage 报文。 */
+function stubFetch(calls: { n: number }): void {
+  const now = Math.floor(Date.now() / 1000);
+  const window5 = { limit: "120000", used: "1000", remaining: "119000", reset_at: String(now + 3600) };
+  const window7 = { limit: "1200000", used: "1000", remaining: "1199000", reset_at: String(now + 86400) };
+  const pool = {
+    plan: { name: "Free" },
+    pools: [
+      {
+        name: "通用池",
+        pool_type: "default",
+        grant_balance: "0",
+        window_5h: window5,
+        window_7d: window7,
+      },
+    ],
+  };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => {
+      calls.n += 1;
+      return new Response(JSON.stringify(pool), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }),
+  );
+}
+
+/** 等计数达到 atLeast（fire-and-forget 是异步的，轮询等待而非固定 sleep）。 */
+async function waitCallsAtLeast(calls: { n: number }, atLeast: number): Promise<void> {
+  for (let i = 0; i < 200; i++) {
+    if (calls.n >= atLeast) return;
+    await delay(10);
+  }
+}
+
+/**
+ * 假上游（可续期版）：`oauth2/token` 回 access+refresh（续期成功），
+ * pool-usage 回最简报文。用于「续期成功后 JWT/refresh_token 都落库」的断言。
+ */
+function stubFetchRenewable(calls: { n: number }): void {
+  const now = Math.floor(Date.now() / 1000);
+  const pool = {
+    plan: { name: "Free" },
+    pools: [
+      {
+        name: "通用池",
+        pool_type: "default",
+        grant_balance: "0",
+        window_5h: { limit: "120000", used: "1000", remaining: "119000", reset_at: String(now + 3600) },
+        window_7d: { limit: "1200000", used: "1000", remaining: "1199000", reset_at: String(now + 86400) },
+      },
+    ],
+  };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: string | URL | Request) => {
+      calls.n += 1;
+      const url = String(input);
+      // 续期端点：回 access_token + refresh_token（模拟上游下发新凭证）。
+      if (url.includes("/oauth2/token")) {
+        return new Response(
+          JSON.stringify({ access_token: "new-jwt", refresh_token: "new-rt" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify(pool), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }),
+  );
+}
+
+beforeEach(() => {
+  db = openDatabase(":memory:");
+});
+
+afterEach(() => {
+  db.close();
+  vi.unstubAllGlobals();
+});
+
+describe("getSensenovaStatus 的 JWT 续期绕过额度冷却", () => {
+  it("首次 status 会拉一次（基线）", async () => {
+    const username = "renew-baseline";
+    const calls = { n: 0 };
+    stubFetch(calls);
+    const domain = createSensenovaDomain(
+      makeCtx(username, { console_jwt: jwtWithExp(Math.floor(Date.now() / 1000) + 7200) }),
+      makeDeps(),
+    );
+    await domain.methods.getSensenovaStatus();
+    await waitCallsAtLeast(calls, 1);
+    expect(calls.n).toBeGreaterThanOrEqual(1);
+  });
+
+  it("JWT 未过期且额度缓存新鲜 -> 第二次 status 不再打上游", async () => {
+    const username = "renew-healthy";
+    const calls = { n: 0 };
+    stubFetch(calls);
+    const domain = createSensenovaDomain(
+      makeCtx(username, { console_jwt: jwtWithExp(Math.floor(Date.now() / 1000) + 7200) }),
+      makeDeps(),
+    );
+    await domain.methods.getSensenovaStatus();
+    await waitCallsAtLeast(calls, 1);
+    const afterFirst = calls.n;
+    // 稍等让本轮彻底结束（inflight 清空）。
+    await delay(200);
+    await domain.methods.getSensenovaStatus();
+    await delay(300);
+    // JWT 健康 + 额度新鲜 ⇒ 守 5h 冷却，不新增请求。
+    expect(calls.n).toBe(afterFirst);
+  });
+
+  it("JWT 已过期但额度缓存新鲜 -> 第二次 status 仍续期（绕过冷却）", async () => {
+    const username = "renew-expired";
+    const calls = { n: 0 };
+    stubFetch(calls);
+    const domain = createSensenovaDomain(
+      makeCtx(username, { console_jwt: jwtWithExp(Math.floor(Date.now() / 1000) - 10) }),
+      makeDeps(),
+    );
+    await domain.methods.getSensenovaStatus();
+    await waitCallsAtLeast(calls, 1);
+    const afterFirst = calls.n;
+    await delay(200);
+    await domain.methods.getSensenovaStatus();
+    // JWT 已过期 ⇒ 绕过冷却，再拉一次（续期）。
+    await waitCallsAtLeast(calls, afterFirst + 1);
+    expect(calls.n).toBeGreaterThan(afterFirst);
+  });
+
+  it("JWT 在 5 分钟提前量内（快过期但还没过期）-> 也续期", async () => {
+    const username = "renew-soon";
+    const calls = { n: 0 };
+    stubFetch(calls);
+    const domain = createSensenovaDomain(
+      makeCtx(username, { console_jwt: jwtWithExp(Math.floor(Date.now() / 1000) + 120) }),
+      makeDeps(),
+    );
+    await domain.methods.getSensenovaStatus();
+    await waitCallsAtLeast(calls, 1);
+    const afterFirst = calls.n;
+    await delay(200);
+    await domain.methods.getSensenovaStatus();
+    await waitCallsAtLeast(calls, afterFirst + 1);
+    expect(calls.n).toBeGreaterThan(afterFirst);
+  });
+
+  it("无 JWT 且无 refresh_token -> 不打上游，但失败原因进 last_error（失败可见）", async () => {
+    // ⚠️ snQuotaFetch 的既有口径：无 JWT 且无 refresh_token 时**不打上游**
+    //（要用户手动「登录并抓 key」）—— 这里验证的是「绕过冷却确实发生了
+    //（进了 snQuotaFetch）」，且失败原因对用户可见（要求 4），而不是伪造一次拉取。
+    const username = "renew-no-jwt";
+    const calls = { n: 0 };
+    stubFetch(calls);
+    const domain = createSensenovaDomain(makeCtx(username, {}), makeDeps());
+    await domain.methods.getSensenovaStatus();
+    // 等 fire-and-forget 的 snQuotaFetch 跑完（它 bail，不打网络）。
+    await delay(300);
+    expect(calls.n).toBe(0);
+    // 再读一次 status：last_error 应带「没有控制台令牌」（而不是静默无错）。
+    const status = await domain.methods.getSensenovaStatus();
+    const acct = status.accounts.find((a) => a.username === username);
+    expect(acct?.last_error).toContain("没有控制台令牌");
+  });
+
+  it("续期成功 -> 新 JWT 与 refresh_token 都落库（要求 3）", async () => {
+    const username = "renew-store";
+    const calls = { n: 0 };
+    stubFetchRenewable(calls);
+    const puts: { raw: Record<string, unknown>[] } = { raw: [] };
+    // JWT 已过期 + 有 refresh_token ⇒ 走 refreshConsoleJwt 免密码续期。
+    const domain = createSensenovaDomain(
+      makeCtx(username, {
+        console_jwt: jwtWithExp(Math.floor(Date.now() / 1000) - 10),
+        console_refresh_token: "old-rt",
+      }, true, puts),
+      makeDeps(),
+    );
+    await domain.methods.getSensenovaStatus();
+    await waitCallsAtLeast(calls, 2); // 续期端点 + pool-usage 各一次
+    const wroteJwt = puts.raw.some((r) => typeof r["console_jwt"] === "string");
+    const wroteRt = puts.raw.some((r) => typeof r["console_refresh_token"] === "string");
+    expect(wroteJwt).toBe(true); // snStoreConsoleJwt
+    expect(wroteRt).toBe(true); // snStoreFlowRefreshToken（上游这次给了新 rt）
+  });
+
+  it("续期失败（上游拒 refresh_token）-> snQuotaError 有文案、last_error 可见", async () => {
+    const username = "renew-fail";
+    const calls = { n: 0 };
+    // token 端点回 400 ⇒ refreshConsoleJwt 抛错；回落密码重登也失败（无密码）。
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request) => {
+        calls.n += 1;
+        const url = String(input);
+        if (url.includes("/oauth2/token")) {
+          return new Response(JSON.stringify({ error: "invalid_grant" }), {
+            status: 400,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ plan: { name: "Free" }, pools: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }),
+    );
+    const domain = createSensenovaDomain(
+      makeCtx(username, {
+        console_jwt: jwtWithExp(Math.floor(Date.now() / 1000) - 10),
+        console_refresh_token: "dead-rt",
+      }, false), // 无密码：续期失败后连回落重登都没有
+      makeDeps(),
+    );
+    await domain.methods.getSensenovaStatus();
+    await delay(300);
+    const status = await domain.methods.getSensenovaStatus();
+    const acct = status.accounts.find((a) => a.username === username);
+    // 失败原因可见（要求 4），不是静默显示旧额度。refresh_token 被拒 + 无密码
+    // ⇒ bail 文案如实说「没有可用的续期凭证」。
+    expect(acct?.last_error).toContain("没有可用的续期凭证");
+  });
+});
