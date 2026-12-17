@@ -239,7 +239,7 @@ describe("all_busy 与 lastError 的优先级（2026-12-16 事故 §4）", () =>
     expect(JSON.stringify((err as { body?: unknown }).body ?? "")).toContain(BUSY_DETAIL);
   });
 
-  it("planErrorOf 纯函数:all_busy + lastError ⇒ 交出结论(不是 503,限流族包成 ConclusionError)", () => {
+  it("planErrorOf 纯函数:all_busy + lastError ⇒ 原样交出 429(不是 503、也不再结论化)", () => {
     // 事故现场形状:429 → kind=RateLimit(sensenova entitlement 走 429 状态进来)。
     const last = new UpstreamError(UpstreamErrorKind.RateLimit, "token plan entitlement exhausted", {
       statusCode: 429,
@@ -249,17 +249,16 @@ describe("all_busy 与 lastError 的优先级（2026-12-16 事故 §4）", () =>
       model: "deepseek-flash",
       describeBusy: () => "ep[conc=1,inflight=0,cool=30s]",
     });
-    // 2026-12-16 用户定案「限流类错误不送到 DSH」:lastError 属限流族 → 结论式
-    // 出口;但绝不能退化成 503「并发已满」(那会把额度事故伪装成容量事故)。
-    expect(err).not.toBe(last);
-    expect((err as { status?: number }).status).toBeUndefined();
+    // 2026-12-17 用户定案:限流原样交 429 给 DSH 决定重试;绝不能退化成 503
+    // 「并发已满」(那会把额度事故伪装成容量事故)。
+    expect(err).toBe(last);
     expect((err as UpstreamError).statusCode).toBe(429);
-    expect((err as UpstreamError).detail).toContain("限流");
+    expect((err as UpstreamError).kind).toBe(UpstreamErrorKind.RateLimit);
     expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("plan all_busy"));
     expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("ep[conc=1,inflight=0,cool=30s]"));
   });
 
-  it("planErrorOf 纯函数:all_cooldown / 其它 reason 交出 lastError(限流族→结论)", () => {
+  it("planErrorOf 纯函数:all_cooldown / 其它 reason 交出 lastError(限流原样 429)", () => {
     const last = new UpstreamError(UpstreamErrorKind.RateLimit, "rpm exhausted", {
       statusCode: 429,
     });
@@ -267,8 +266,8 @@ describe("all_busy 与 lastError 的优先级（2026-12-16 事故 §4）", () =>
       model: "m",
       describeBusy: () => "",
     });
-    expect(busy).not.toBe(last);
-    expect((busy as UpstreamError).detail).toContain("限流");
+    expect(busy).toBe(last);
+    expect((busy as UpstreamError).statusCode).toBe(429);
     const noErr = planErrorOfError("all_blackout", null, { model: "m", describeBusy: () => "" });
     expect((noErr as UpstreamError).httpStatus).toBe(502);
     expect(String((noErr as UpstreamError).detail ?? "")).toContain("all_blackout");

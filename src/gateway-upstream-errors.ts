@@ -599,51 +599,32 @@ export class ConclusionError extends UpstreamError {
   }
 }
 
-/** 结论文案:限流(网关已内部换号/重试,仍限流)。 */
-const RATE_LIMITED_MESSAGE =
-  "该模型当前限流(网关已自动换号/重试仍未恢复),请稍后再试";
 /** 结论文案:今日免费额度用完(冷却到每日 0 点,重试无意义)。 */
 const QUOTA_EXHAUSTED_MESSAGE =
   "该模型今日免费额度已用完(每日 0 点重置),请稍后再试";
 
 /**
- * 消息级判据:这条上游错误是不是「限流/额度」族(值得结论式出口)。
+ * 最终出口包装:**只有「额度用完」** → {@link ConclusionError}(结论式文案 + 自有码),
+ * 其余(含**限流**)一律返回 null,调用点原样 throw 上游错误。
  *
- * 判据顺序:**kind 先**(结构化信号最可靠),消息正则兜底(有些家把限流
- * 说成别的 kind,文案里却写着 quota/限流)。
+ * ⚠️ **2026-12-17 用户定案(取代 2026-12-16 的「限流也不送 DSH」)**:
+ * 网关内部换号/重试耗尽后,限流必须**原样返回 HTTP 429**(kind=RATE_LIMIT、
+ * statusCode/retryAfter/resetAt/raw 全保留)—— 让 DSH 按它自己的预算决定是否再试,
+ * 而不是被一个宿主不认识的自有码(`ALL_RATE_LIMITED`)钉成「本轮运行失败」。
+ * 用户原话:「重试后要么原样返回 429,让 DSH 决定是否重试,要么一直重试到网关
+ * 重试次数上限,要么重试到网关总超时时间」—— 前两条由既有 retry 配置
+ * (`最大重试次数` / `请求总超时间 (秒)`)负责,这里是第三条的出口口径。
  *
- * ⚠️ 只影响**最终出口**的翻译,不参与内部 retry/cooldown 裁决 ——
- * 内部裁决仍走 `decideRetry` 的规则链(繁忙 retry:true+cooldown:8 与
- * 额度用完 retry:false+cooldown:"00:00" 在库里本来就是两条规则,
- * 这里不重复表达、也不会覆盖它)。
- */
-const RATE_QUOTA_TEXT_RE =
-  /free[_ ]?campaign|too many requests|quota[_ ]?exhausted|rate[_ ]?limit|限流|额度(用完|耗尽)/i;
-
-/** 这条错误是否属于「限流/额度」族(见 {@link ConclusionError} 的判据说明)。 */
-export function isRateQuotaError(gerr: UpstreamError): boolean {
-  if (
-    gerr.kind === UpstreamErrorKind.RateLimit ||
-    gerr.kind === UpstreamErrorKind.QuotaExhausted
-  ) {
-    return true;
-  }
-  const text = `${gerr.detail}\n${gerr.raw?.text ?? ""}`;
-  return RATE_QUOTA_TEXT_RE.test(text);
-}
-
-/**
- * 最终出口包装:限流/额度族 → {@link ConclusionError}(结论式文案 + 自有码),
- * 其余 → 原样返回(auth/超窗/坏请求等保持既有出口口径)。
+ * 额度用完仍保留结论:它要等到重置点(每日 0 点)才恢复,交给 DSH 重试纯属浪费,
+ * 而且结论文案能直接告诉用户「明天再来」。
  *
  * 返回 `UpstreamError | null`:null = 不需要包装,调用点照常 `throw gerr`。
  */
 export function conclusionErrorOf(gerr: UpstreamError): UpstreamError | null {
-  if (!isRateQuotaError(gerr)) return null;
   if (gerr.kind === UpstreamErrorKind.QuotaExhausted) {
     return new ConclusionError(gerr, "QUOTA_EXHAUSTED", QUOTA_EXHAUSTED_MESSAGE);
   }
-  return new ConclusionError(gerr, "ALL_RATE_LIMITED", RATE_LIMITED_MESSAGE);
+  return null;
 }
 
 /**

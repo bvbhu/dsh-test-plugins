@@ -444,6 +444,10 @@ function resetStreamIdleTimeout(
  *   (换号失败不该伪装成容量问题);没有 lastError(第一轮就没选出来)→
  *   502 connection。
  *
+ * ⚠️ 2026-12-17:限流类 lastError **原样交出**(HTTP 429 + kind=RATE_LIMIT),
+ * 不再转成「结论式」自有码 —— 让 DSH 自己决定要不要继续重试(见
+ * `conclusionErrorOf` 的说明)。
+ *
  * ⚠️ 返回错误对象而不是自己 throw:调用点写 `throw planErrorOf(...)`,
  * 这样 `if (!planItem) throw …` 的 never 语义由 `throw` 保证,TS 能正常窄化
  * `planItem`(写成 `if (!x) helper()` 时 TS 不认 const 箭头函数的 never 返回)。
@@ -458,8 +462,8 @@ export function planErrorOfError(
     // 打一行每端点的并发/在途/冷却,下次再出现能立刻分清「真容量满」
     // 还是「租约泄漏/冷却」还是「两台报错+一台在途」的混合形态。
     console.warn(`[as-one] plan all_busy model=${opts.model}: ${opts.describeBusy()}`);
-    // 🧭 结论式出口(2026-12-16):有失败史时交出的 lastError 若属限流族,
-    // 同样换成结论文案 —— 不能让「两台 429 + 一台在途」把上游碎片漏给 DSH。
+    // 🧭 2026-12-17:限流类 lastError 原样交出(429),由 DSH 决定是否重试;
+    // 只有「额度用完」仍走结论式出口(重试到明天才有意义)。
     const concluded = lastError !== null ? conclusionErrorOf(lastError) : null;
     return concluded ?? lastError ?? allBusyError();
   }

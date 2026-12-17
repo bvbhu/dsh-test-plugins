@@ -846,8 +846,8 @@ describe("直连 429:可重试 + 专用退避(§2.7)", () => {
 // 不是最后一次上游错误的原文碎片。
 // ---------------------------------------------------------------------------
 
-describe("conclusionErrorOf(限流类错误的结论式出口)", () => {
-  it("kind=RateLimit → ALL_RATE_LIMITED:结论文案,不透传上游原文", () => {
+describe("conclusionErrorOf(2026-12-17:限流原样交出,只有额度用完做结论)", () => {
+  it("kind=RateLimit → null(调用点原样 throw 429,交 DSH 决定是否重试)", () => {
     const raw = {
       status: 429,
       contentType: "application/json",
@@ -857,15 +857,9 @@ describe("conclusionErrorOf(限流类错误的结论式出口)", () => {
       statusCode: 429,
       raw,
     });
-    const out = conclusionErrorOf(gerr);
-    expect(out).toBeInstanceOf(ConclusionError);
-    expect(out).not.toBe(gerr);
-    expect((out as ConclusionError).conclusionCode).toBe("ALL_RATE_LIMITED");
-    expect((out as ConclusionError).conclusionMessage).toContain("限流");
-    // 状态码与上游原文留底(日志/面板可追溯),但 detail 已是结论不是碎片。
-    expect((out as ConclusionError).statusCode).toBe(429);
-    expect((out as ConclusionError).detail).not.toContain("free_campaign_global_limit");
-    expect((out as ConclusionError).raw).toBe(raw);
+    // ⚠️ 回归点:2026-12-16 曾把限流也包成 ALL_RATE_LIMITED(宿主不认的码),
+    // 用户看到「本轮运行失败:该模型当前限流…」。现在必须原样返回 null。
+    expect(conclusionErrorOf(gerr)).toBeNull();
   });
 
   it("kind=QuotaExhausted → QUOTA_EXHAUSTED(额度用完,另一条结论)", () => {
@@ -886,28 +880,25 @@ describe("conclusionErrorOf(限流类错误的结论式出口)", () => {
     ).toBeNull();
   });
 
-  it("消息级兜底:kind 不是限流但文案点名限流/额度也命中(有些家把限流说成别的 kind)", () => {
+  it("文案里点名限流、但 kind 不是额度 → 同样原样交出(不猜成结论)", () => {
     const gerr = new UpstreamError(UpstreamErrorKind.Upstream, "上游错误:too many requests", {
       statusCode: 503,
     });
-    const out = conclusionErrorOf(gerr) as ConclusionError;
-    expect(out.conclusionCode).toBe("ALL_RATE_LIMITED");
+    expect(conclusionErrorOf(gerr)).toBeNull();
   });
 
-  it("toLlmError 识别 ConclusionError → 自有非重试码 + 结论文案(先于 UpstreamError 分支)", () => {
+  it("限流落到 toLlmError → RATE_LIMIT(宿主默认可重试)+ 上游原文 + 429", () => {
     const gerr = new UpstreamError(UpstreamErrorKind.RateLimit, "上游限流", {
       statusCode: 429,
       raw: { status: 429, contentType: "application/json", text: "Too many requests for this free model" } as never,
     });
-    const out = toLlmError(conclusionErrorOf(gerr), "fallback");
-    // ⚠️ 回归点:ConclusionError 是 UpstreamError 子类,若分支顺序错了会被
-    // KIND_TO_CODE 重新翻成 RATE_LIMIT(宿主默认可重试)→ 宿主自动重试 +
-    // 上游原文碎片漏给 DSH。
-    expect(out.code).toBe("ALL_RATE_LIMITED");
-    expect(out.message).toContain("限流");
-    expect(out.message).not.toContain("Too many requests");
+    const out = toLlmError(gerr, "fallback");
+    // ⚠️ 回归点:必须是宿主认识的 RATE_LIMIT(默认重试名单里),而不是自有码
+    // 「ALL_RATE_LIMITED」—— 后者会让 DSH 直接判「本轮运行失败」。
+    expect(out.code).toBe("RATE_LIMIT");
+    expect(out.message).toContain("Too many requests");
     expect(out.failure.status).toBe(429);
-    // 额度族同理:不再兜底 SERVER(旧 bug:quota_exhausted 在 KIND_TO_CODE
+    // 额度族仍是结论:不再兜底 SERVER(旧 bug:quota_exhausted 在 KIND_TO_CODE
     // 没条目 → SERVER → 宿主照样重试)。
     const quota = toLlmError(
       conclusionErrorOf(new UpstreamError(UpstreamErrorKind.QuotaExhausted, "free quota is exhausted", { statusCode: 429 }))!,

@@ -169,11 +169,14 @@ function capacityFailureOf(err: GatewayHttpError): { message: string; status: nu
 /** 把 As One 侧的任意异常翻译成宿主认得的失败。 */
 export function toLlmError(err: unknown, fallbackMessage: string): AsOneLlmError {
   if (err instanceof AsOneLlmError) return err;
-  // ⚠️ 网关内部已消化完的限流/额度错误:给结论式文案 + 自有非重试码。
+  // ⚠️ 网关内部已消化完的**额度用完**给结论式文案 + 自有非重试码。
+  //
+  // 2026-12-17 用户定案收窄:只有「额度用完」还走结论;**限流不再结论化** ——
+  // 网关重试/换号耗尽后原样交出 429(kind=RATE_LIMIT),落到下面的
+  // `UpstreamError` 分支 → `RATE_LIMIT`(宿主默认可重试),由 DSH 决定再试,
+  // 而不是被自有码钉成「本轮运行失败」。
   // 判据必须在 `UpstreamError` 分支之前 —— ConclusionError 是它的子类,
-  // 落在下面会被 KIND_TO_CODE 重新翻成 RATE_LIMIT(宿主默认可重试),
-  // 用户就会看到「已重试模型请求 (60/50)」与上游原文碎片(2026-12-16 定案)。
-  // 不改 CAPACITY_CODE 的既有语义,自有码与它同一设计口径(不在宿主默认名单)。
+  // 落在下面会被 KIND_TO_CODE 重新翻成 RATE_LIMIT + 透传上游原文。
   if (err instanceof ConclusionError) {
     return new AsOneLlmError(err.conclusionMessage, err.conclusionCode, {
       status: typeof err.statusCode === "number" ? err.statusCode : undefined,
