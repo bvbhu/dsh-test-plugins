@@ -74,6 +74,8 @@ function fixture() {
   const rt = {
     listModels: async () => [],
     resolveUpstream: (model: string) => (model === "auto" || model === "free" ? upstream : undefined),
+    // 重路由单测固定走进程内：本机 4000 网关可能在跑，别让真实端口顶掉假上游。
+    getSetting: (key: string) => (key === "gateway.dsh_via_port" ? "0" : null),
     onRequestDone: () => {},
   } as unknown as AsOneRuntime;
   const adapter = (routes?: RerouteSettings) =>
@@ -184,6 +186,7 @@ describe("AsOneLlmAdapter 重路由", () => {
       {
         listModels: async () => [],
         resolveUpstream: (m: string) => (m === "auto" || m === "free" ? fakeUpstream(captured) : undefined),
+        getSetting: (key: string) => (key === "gateway.dsh_via_port" ? "0" : null),
         onRequestDone: () => {},
       } as unknown as AsOneRuntime,
       { reroutes: () => current },

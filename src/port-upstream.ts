@@ -33,6 +33,20 @@ export interface LocalPortUpstreamOptions {
   logger?: { warn?(message: string): void };
 }
 
+/**
+ * 本地网关自己鉴权拒了（401/403）。
+ *
+ * 为什么不回落直连（2026-12-18 实测回归）：401 是**本机配置问题**（adapter 没带
+ * 上 key），不是「本地端口不可用」。若回落直连，同一个模型请求会被打两次——
+ * 用户看到的是「发一条消息问两遍」；而直连成功又会把真实故障藏起来。
+ * 鉴权失败原样抛给宿主，让它显示错误（与「本地网关不可用 → 落回直连」区分开）。
+ */
+export class LocalPortAuthError extends UpstreamError {
+  constructor(statusCode: number, message: string) {
+    super("auth", message, { statusCode });
+  }
+}
+
 /** 只提示一次「本地网关不可用，已回落直连」，避免每条请求刷日志。 */
 let warnedFallback = false;
 /** 测试复位一次性告警标志。 */
@@ -185,7 +199,12 @@ export function createLocalPortUpstream(opts: LocalPortUpstreamOptions): Upstrea
 
  function checkResponse(res: Response): void {
     if (res.ok) return;
-    throw new UpstreamError("upstream", `本地网关 ${base} 返回 ${res.status}`, {
+    const message = `本地网关 ${base} 返回 ${res.status}`;
+    // 401/403 = 本机网关鉴权拒（adapter 没带对 key）：不回落直连，避免同一请求打两遍。
+    if (res.status === 401 || res.status === 403) {
+      throw new LocalPortAuthError(res.status, message);
+    }
+    throw new UpstreamError("upstream", message, {
       statusCode: res.status,
     });
   }
@@ -200,6 +219,8 @@ export function createLocalPortUpstream(opts: LocalPortUpstreamOptions): Upstrea
           res = await request({ ...req, stream: true });
           checkResponse(res);
         } catch (err) {
+          // 鉴权拒是配置错，不是「本地端口不可用」：原样抛出，不告警回落。
+          if (err instanceof LocalPortAuthError) throw err;
           warnFallback(opts.logger, err);
           throw toUpstreamError(err);
         }
@@ -214,6 +235,7 @@ export function createLocalPortUpstream(opts: LocalPortUpstreamOptions): Upstrea
         res = await request({ ...req, stream: false });
         checkResponse(res);
       } catch (err) {
+        if (err instanceof LocalPortAuthError) throw err;
         warnFallback(opts.logger, err);
         throw toUpstreamError(err);
       }
@@ -238,7 +260,7 @@ export function createLocalPortUpstream(opts: LocalPortUpstreamOptions): Upstrea
  */
 export function withLocalPortFallback(opts: {
   local: Upstream;
- direct: () => Upstream;
+  direct: () => Upstream;
   logger?: { warn?(message: string): void };
 }): Upstream {
   function warn(err: unknown): void {
@@ -255,7 +277,8 @@ export function withLocalPortFallback(opts: {
           }
           return;
         } catch (err) {
-          if (yielded) throw err;
+          // 鉴权拒（401/403）是配置错误：不回落直连（否则同一请求会被打两遍）。
+          if (yielded || err instanceof LocalPortAuthError) throw err;
           warn(err);
           yield* opts.direct().stream(req);
         }
@@ -265,9 +288,10 @@ export function withLocalPortFallback(opts: {
       try {
         return await opts.local.complete(req);
       } catch (err) {
+        if (err instanceof LocalPortAuthError) throw err;
         warn(err);
         return opts.direct().complete(req);
       }
     },
- };
+  };
 }

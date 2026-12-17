@@ -1074,6 +1074,9 @@ function fakeRuntime(chunks: ChatCompletionChunk[], captured: Captured = {}): As
           ? entry({ id: "stub/m1" })
           : undefined,
     resolveUpstream: (model: string) => (model === "auto" || model === "stub/m1" ? upstream : undefined),
+    // 单测默认关掉本地端口转发：本地 4000 网关可能在开发机上真的在跑，
+    // 这些夹具测的是 adapter 进程内行为，不该被真实端口影响（端口用例显式开启）。
+    getSetting: (key: string) => (key === "gateway.dsh_via_port" ? "0" : null),
     onRequestDone: (info: RequestDoneInfo) => {
       captured.done = info;
     },
@@ -1244,6 +1247,8 @@ describe("AsOneLlmAdapter", () => {
             throw new Error("no");
           },
         }) as unknown as Upstream,
+      // 单测走进程内：本机 4000 可能在跑，别让它把这例的假上游顶掉。
+      getSetting: (key: string) => (key === "gateway.dsh_via_port" ? "0" : null),
       onRequestDone: (info: RequestDoneInfo) => {
         captured.done = info;
       },
@@ -1276,6 +1281,8 @@ describe("AsOneLlmAdapter", () => {
             throw new Error("no");
           },
         }) as unknown as Upstream,
+      // 单测走进程内：本机 4000 可能在跑，别让它把这例的假上游顶掉。
+      getSetting: (key: string) => (key === "gateway.dsh_via_port" ? "0" : null),
       onRequestDone: (info: RequestDoneInfo) => {
         captured.done = info;
       },
@@ -1373,6 +1380,8 @@ function compactRuntime(opts: {
           ? entry({ id: "big", max_input_tokens: opts.windowTokens ?? 40_000 })
           : undefined,
     resolveUpstream: () => upstream,
+    // 同上：compact 单测固定走进程内，不受本机 4000 是否启动影响。
+    getSetting: (key: string) => (key === "gateway.dsh_via_port" ? "0" : null),
     onRequestDone: () => undefined,
   } as unknown as AsOneRuntime;
 }
@@ -1619,13 +1628,21 @@ describe("compactStream", () => {
 });
 
 describe("DSH 请求默认走本地 4000 网关（2026-12-17 用户定案）", () => {
-  it("默认把请求 POST 到 http://127.0.0.1:4000/v1/chat/completions（fake fetch）", async () => {
+  /** 端口用例显式打开转发：fixture 默认关闭以免本机真的有 4000 时干扰其它测试。 */
+  function withPortForward(rt: AsOneRuntime, key?: string): AsOneRuntime {
+    return Object.assign({}, rt, {
+      getSetting: (k: string) => (k === "gateway.dsh_via_port" ? "1" : null),
+      ...(key === undefined ? {} : { keyProvider: { getKey: () => key } }),
+    }) as AsOneRuntime;
+  }
+
+  it("默认把请求 POST 到 http://127.0.0.1:4000/v1/chat/completions，并带 runtime.keyProvider 的 Bearer key", async () => {
     const { resetLocalPortFallbackWarning } = await import("../src/port-upstream.js");
     resetLocalPortFallbackWarning();
-    const calls: Array<{ url: string; body: unknown }> = [];
+    const calls: Array<{ url: string; body: unknown; headers?: HeadersInit }> = [];
     const originalFetch = globalThis.fetch;
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      calls.push({ url: String(input), body: JSON.parse(String(init?.body ?? "{}")) });
+      calls.push({ url: String(input), body: JSON.parse(String(init?.body ?? "{}")), headers: init?.headers });
       const sse = [
         `data: ${JSON.stringify({ id: "c1", choices: [{ index: 0, delta: { content: "远端回答" }, finish_reason: "stop" }] })}`,
         "",
@@ -1637,9 +1654,10 @@ describe("DSH 请求默认走本地 4000 网关（2026-12-17 用户定案）", (
       return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
     }) as typeof fetch;
     try {
-      const adapter = new AsOneLlmAdapter(fakeRuntime([], {}), { localPortForward: true });
+      const adapter = new AsOneLlmAdapter(withPortForward(fakeRuntime([], {}), "gateway-key"), { localPortForward: true });
       const chunks = await drain(adapter, { ...emptyOptions, messages: [] } as DshGenerateOptions);
       expect(calls[0]?.url).toBe("http://127.0.0.1:4000/v1/chat/completions");
+      expect((calls[0]?.headers as Record<string, string>)?.Authorization).toBe("Bearer gateway-key");
       expect(chunks.some((c) => c.type === "text-delta" && c.text === "远端回答")).toBe(true);
     } finally {
       globalThis.fetch = originalFetch;
@@ -1654,14 +1672,37 @@ describe("DSH 请求默认走本地 4000 网关（2026-12-17 用户定案）", (
       throw new TypeError("fetch failed");
     }) as typeof fetch;
     try {
-      const chunksOut = [] as ChatCompletionChunk[];
       const adapter = new AsOneLlmAdapter(
-        fakeRuntime([chunk({ content: "直连回答" }, "stop")], {}),
+        withPortForward(fakeRuntime([chunk({ content: "直连回答" }, "stop")], {})),
         { localPortForward: true },
       );
       const chunks = await drain(adapter, { ...emptyOptions, messages: [] } as DshGenerateOptions);
       expect(chunks.some((c) => c.type === "text-delta" && c.text === "直连回答")).toBe(true);
-      void chunksOut;
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("本地网关 401 不回落直连（避免同一条请求打两遍），原样报错", async () => {
+    const { resetLocalPortFallbackWarning } = await import("../src/port-upstream.js");
+    resetLocalPortFallbackWarning();
+    const originalFetch = globalThis.fetch;
+    let fetchCount = 0;
+    globalThis.fetch = (async () => {
+      fetchCount += 1;
+      return new Response(JSON.stringify({ detail: "缺少凭据的网关 key" }), {
+        status: 401, headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+    try {
+      const captured: Captured = {};
+      const adapter = new AsOneLlmAdapter(
+        withPortForward(fakeRuntime([chunk({ content: "不该走直连" }, "stop")], captured)),
+        { localPortForward: true },
+      );
+      await expect(drain(adapter, { ...emptyOptions, messages: [] } as DshGenerateOptions)).rejects.toThrow();
+      expect(fetchCount).toBe(1);
+      expect(captured.req).toBeUndefined();
     } finally {
       globalThis.fetch = originalFetch;
     }

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { ChatCompletionChunk, Upstream, UpstreamRequest } from "@as-one/core/src/gateway/types.js";
 import {
   createLocalPortUpstream,
+ LocalPortAuthError,
   localPortBodyOf,
   parseChatSse,
   resetLocalPortFallbackWarning,
@@ -133,6 +134,21 @@ describe("withLocalPortFallback", () => {
     };
     const upstream = withLocalPortFallback({ local, direct: () => direct });
     await expect(collect(upstream.stream(REQ))).rejects.toThrow("mid-stream");
+    expect(directStream).not.toHaveBeenCalled();
+  });
+
+  it("本地网关 401 → 不回落直连（鉴权失败是配置错，不是端口不可用）", async () => {
+    const directStream = vi.fn();
+    const direct: Upstream = { stream: directStream, complete: async () => ({}) as never };
+    const local: Upstream = {
+      stream: () => (async function* () {
+        throw new LocalPortAuthError(401, "缺少凭据的网关 key");
+      })(),
+      complete: async () => { throw new LocalPortAuthError(401, "缺少凭据的网关 key"); },
+    };
+    const upstream = withLocalPortFallback({ local, direct: () => direct });
+    await expect(collect(upstream.stream(REQ))).rejects.toThrow("缺少凭据的网关 key");
+    await expect(upstream.complete(REQ)).rejects.toThrow("缺少凭据的网关 key");
     expect(directStream).not.toHaveBeenCalled();
   });
 });

@@ -1157,6 +1157,15 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
     > & {
       /** 设置只读口（脱敏开关/规则/白名单/fail-closed）；测试可不传。 */
       getSetting?(key: string): string | null;
+      /**
+       * 网关 key 的来源（与 4000 固定端口的 requireKey 同源）。
+       *
+       * 2026-12-18 实测回归：DSH 请求转发到本地 4000 后没带 Authorization，
+       * 被 `requireKey` 401「缺少凭据的网关 key」。`src/index.ts` 传的是完整
+       * runtime（自带 keyProvider），但这里 Pick 太窄没带上；测试/窄装配点
+       * 可以不给，缺省按「无网关 key」处理（未配置 ONE_API_KEY 时服务端放行）。
+       */
+      keyProvider?: { getKey?(): string | null | undefined };
     },
     opts: AsOneLlmAdapterOptions = {},
   ) {
@@ -1711,6 +1720,8 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
         local: createLocalPortUpstream({
           port,
           host: "127.0.0.1",
+          // 4000 的 requireKey 用同一份 keyProvider 校验；不带 key 会 401。
+          getKey: () => this.rt.keyProvider?.getKey?.() ?? null,
           logger: console,
         }),
         direct: () => directUpstream,
