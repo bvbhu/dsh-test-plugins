@@ -11,22 +11,13 @@ import type {
 } from "./types.js";
 
 /**
- * 指数退避的底数(= 全局序列的倍率)。
+ * 指数退避的底数(退避递增倍数,**固定 2**)。
  *
- * 🔧 2026-12-15 起由设置项 `retry.factor` 提供(用户定案「任何策略都必须在配置中
- * 体现」):本常量降级为**零配置缺省**,由 `RetryPolicy.of` 读取设置后使用 ——
- * 缺省时逐字等于本值,行为不变。
+ * 2026-12-17 用户定案「退避递增倍数固定为 2 即可,移除设置项」:
+ * 原先的设置项 `retry.factor` 已删除,本常量是唯一真源(RETRY_DEFAULTS 里
+ * 也不再保留该键;库里残留的旧键不再被读取)。
  */
 export const DEFAULT_FACTOR = 2.0;
-
-/**
- * should_retry 忽略 reset_deadline 的最小提前量(秒)。
- *
- * 🔧 2026-12-15 起由设置项 `retry.reset_deadline_min_lead_s` 提供(用户定案
- * 「任何策略都必须在配置中体现」):本常量降级为**零配置缺省**,由
- * `RetryPolicy.of` 读取设置后使用 —— 缺省时逐字等于本值,行为不变。
- */
-export const RESET_DEADLINE_MIN_LEAD_S = 60.0;
 
 /** 播种用 7 个 retry 设置键(顺序即播种顺序)。 */
 export const RETRY_KEYS: readonly string[] = [
@@ -48,16 +39,14 @@ export const RETRY_DEFAULTS: Record<string, number | string> = {
   "retry.logical_max": 1,
   "retry.real_max": 10,
   "retry.logical_cooldown": 15,
-  // 全局序列倍率与 reset_deadline 提前量(2026-12-15 策略可配置化审计:进
-  // RETRY_DEFAULTS 供 retrySetting() 读,**不进 RETRY_KEYS** —— 后者被
-  // core/config/types.test.ts 锁死 7 键;面板播种走 SETTING_FIELDS,与 RETRY_KEYS 无关)。
-  //
   // ⚠️ 2026-12-16 用户定案「429 重试策略仅按我提供的配置方法,按设定间隔重试」:
   // 429 不再有专用退避序列与 floor/base/cap/factor 四项设置 —— 429 的等待间隔
   // 由**规则里的 `action.cooldown` 秒数**决定(规则命中即终审),没配规则走通用
   // 退避(delayFor)。原先的 `retry.rate_limit_*` 四键已彻底移除。
-  "retry.factor": 2,
-  "retry.reset_deadline_min_lead_s": 60,
+  // ⚠️ 2026-12-17 用户定案「退避递增倍数固定为 2 即可,移除设置项」+
+  // 「移除设置项和机制:到期前最少提前(秒)60」:`retry.factor` 与
+  // `retry.reset_deadline_min_lead_s` 两键也于当日移除(退避倍率直接用
+  // DEFAULT_FACTOR=2;reset_deadline 不再参与 shouldRetry 裁决)。
 };
 
 /** 缺省可重试码(与 DEFAULT_CODES 逐字一致)。 */
@@ -198,19 +187,8 @@ export class RetryPolicy {
   readonly capS: number;
   readonly jitterRatio: number;
   readonly codes: ReadonlySet<string>;
-  /**
-   * `reset_deadline` 的最小提前量(秒,设置项 `retry.reset_deadline_min_lead_s`)。
-   *
-   * 语义:上游明说「到 T 之前别来」时,若 T 离现在还超过这个提前量,本次**不重试**
-   * (等不到就白撞)。缺省 = {@link RESET_DEADLINE_MIN_LEAD_S}(60s)——
-   * 零配置逐字不变。
-   */
-  readonly resetDeadlineMinLeadS: number;
 
-  constructor(
-    data: RetryPolicyData,
-    resetDeadlineMinLeadS: number = RESET_DEADLINE_MIN_LEAD_S,
-  ) {
+  constructor(data: RetryPolicyData) {
     this.maxAttempts = data.maxAttempts;
     this.cooldownFloorS = data.cooldownFloorS;
     this.baseS = data.baseS;
@@ -218,36 +196,29 @@ export class RetryPolicy {
     this.capS = data.capS;
     this.jitterRatio = data.jitterRatio;
     this.codes = data.codes;
-    this.resetDeadlineMinLeadS = resetDeadlineMinLeadS;
   }
 
   /** 从设置构建:abstract → retry.logical_max(1),否则 retry.real_max(10)。 */
   static of(repo: SettingsRepo, opts: { abstract: boolean }): RetryPolicy {
-    return new RetryPolicy(
-      {
-        maxAttempts: opts.abstract
-          ? retrySetting(repo, "retry.logical_max")
-          : retrySetting(repo, "retry.real_max"),
-        cooldownFloorS: retrySetting(repo, "retry.logical_cooldown") * 60.0,
-        baseS: retrySetting(repo, "retry.base_backoff_s"),
-        // 🔧 退避倍率现由设置项 `retry.factor` 提供(用户定案「任何策略都必须在
-        // 配置中体现」);缺省 == DEFAULT_FACTOR(2.0),零配置行为逐字不变。
-        factor: retrySetting(repo, "retry.factor"),
-        capS: retrySetting(repo, "retry.max_backoff_s"),
-        jitterRatio: retrySetting(repo, "retry.jitter_ratio"),
-        codes: retryCodes(repo),
-      },
-      // 🔧 reset_deadline 提前量同理(设置项 `retry.reset_deadline_min_lead_s`)。
-      retrySetting(repo, "retry.reset_deadline_min_lead_s"),
-    );
+    return new RetryPolicy({
+      maxAttempts: opts.abstract
+        ? retrySetting(repo, "retry.logical_max")
+        : retrySetting(repo, "retry.real_max"),
+      cooldownFloorS: retrySetting(repo, "retry.logical_cooldown") * 60.0,
+      baseS: retrySetting(repo, "retry.base_backoff_s"),
+      // 2026-12-17 用户定案「退避递增倍数固定为 2 即可,移除设置项」:
+      // 倍率不再读设置,直接用 DEFAULT_FACTOR(2)。库里残留的 retry.factor 不再读取。
+      factor: DEFAULT_FACTOR,
+      capS: retrySetting(repo, "retry.max_backoff_s"),
+      jitterRatio: retrySetting(repo, "retry.jitter_ratio"),
+      codes: retryCodes(repo),
+    });
   }
 
   /**
-   * 三分支判定:
-   * 1. reset_deadline > now + 提前量(设置项 `retry.reset_deadline_min_lead_s`,
-   *    缺省 60s)→ False(上游即将复位,不重试);
-   * 2. retryable 显式 false → False;retryable 真值 → True;
-   * 3. 否则 kind(http 名/枚举)与 http_status/status_code 与 codes 求交。
+   * 判定:
+   * 1. retryable 显式 false → False;retryable 真值 → True;
+   * 2. 否则 kind(http 名/枚举)与 http_status/status_code 与 codes 求交。
    *
    * 🔁 限流(429)**由 `retry.codes` 白名单决定**(2026-12-15 用户定案):
    * 「填了 429 才重试 429」——任何策略都必须可在配置中,恒真短路会让
@@ -256,18 +227,15 @@ export class RetryPolicy {
    * ⚠️ 429 的**等待间隔**不再有专用序列(2026-12-16 用户定案):规则配了
    * `action.cooldown` 秒数就等那个秒数,没配规则走通用退避 `delayFor`。
    *
+   * ⚠️ 2026-12-17 用户定案「移除设置项和机制:到期前最少提前(秒)60 … 上游给的
+   * reset_deadline 距现在不足这么多秒就判定「即将复位」不再重试」:
+   * `reset_deadline` **不再参与裁决**(整段判断与其设置项一并删除)。
+   *
    * ⚠️ 码表层之上还有一层**规则终审**:供应商规则命中且显式给了 `retry` 时,
    * 以规则为准(见 `src/gateway-upstream-errors.ts` 的 `ruleRetry` 分支),
    * 本方法不感知规则,只负责码表这一档。
    */
-  shouldRetry(exc: RetryableErrorLike, now?: number): boolean {
-    const t = now ?? Date.now() / 1000;
-    if (
-      typeof exc.reset_deadline === "number" &&
-      exc.reset_deadline > t + this.resetDeadlineMinLeadS
-    ) {
-      return false;
-    }
+  shouldRetry(exc: RetryableErrorLike, _now?: number): boolean {
     if (exc.retryable !== undefined && exc.retryable !== null && !exc.retryable) {
       return false;
     }

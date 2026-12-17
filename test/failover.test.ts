@@ -20,8 +20,6 @@ import { RetryPolicy } from "@as-one/core/src/scheduler/backoff.js";
 import { DEFAULT_CODES } from "@as-one/core/src/scheduler/backoff.js";
 import {
   canFailoverMember,
-  conclusionErrorOf,
-  ConclusionError,
   engineCooldownOptsOf,
   failoverDecision,
   isWorkbuddyBanError,
@@ -102,7 +100,7 @@ describe("failoverDecision", () => {
     expect(timeout.delayS).toBe(2);
   });
 
-  it("逻辑模型:401 换档,且间隔是短的线性递增(不拖 TTFT)", () => {
+  it("逻辑模型:401 换档,且**无换档间隔**(delayS=0;2026-12-17 定案移除换档间隔)", () => {
     const first = failoverDecision({
       gerr: err(UpstreamErrorKind.Auth),
       provider: "trae",
@@ -112,7 +110,9 @@ describe("failoverDecision", () => {
       alternativeChannel: false,
     });
     expect(first.allowed).toBe(true);
-    expect(first.delayS).toBeCloseTo(0.2);
+    // 2026-12-17 用户定案「移除逻辑模型换挡间隔,不同成员一般是不同上游,无意义」:
+    // 换档立刻进行(不再有 0.2s×attempt 的线性递增间隔)。
+    expect(first.delayS).toBe(0);
 
     const third = failoverDecision({
       gerr: err(UpstreamErrorKind.Auth),
@@ -122,7 +122,7 @@ describe("failoverDecision", () => {
       attempt: 3,
       alternativeChannel: false,
     });
-    expect(third.delayS).toBeCloseTo(0.6);
+    expect(third.delayS).toBe(0);
   });
 
   it("逻辑模型:400 也换(2026-12-14 用户定案「任何错误都先换挡」)", () => {
@@ -799,7 +799,7 @@ describe("直连 429:可重试 + 专用退避(§2.7)", () => {
     expect(timeout.delayS).toBeLessThanOrEqual(3); // 旧序列 attempt=2 → 3s
   });
 
-  it("逻辑模型路径不受影响(一律换成员 + 短间隔)", () => {
+  it("逻辑模型路径不受影响(一律换成员 + 无间隔 delayS=0)", () => {
     const d = failoverDecision({
       gerr: rateLimitErr(),
       provider: "fortytwo",
@@ -810,7 +810,7 @@ describe("直连 429:可重试 + 专用退避(§2.7)", () => {
       remainingBudgetS: 5, // 即使预算紧,逻辑模型也不吃 429 预算闸
     });
     expect(d.allowed).toBe(true);
-    expect(d.delayS).toBeCloseTo(0.2); // LOGICAL_SWITCH_DELAY_S
+    expect(d.delayS).toBe(0); // 2026-12-17:换档间隔已移除
   });
 
   it("规则 retry:false 终审直连 429(workbuddy 6004 那种:等重置,不重试)", () => {
@@ -840,53 +840,16 @@ describe("直连 429:可重试 + 专用退避(§2.7)", () => {
   });
 });
 
+
 // ---------------------------------------------------------------------------
-// 结论式出口(2026-12-16 用户定案「限流类错误不送到 DSH,直接在网关内部
-// 完成重试」):内部换号/重试耗尽后,给 DSH 的是结论 + 非重试自有码,
-// 不是最后一次上游错误的原文碎片。
+// 「请求过上游 → 原样返回上游错误,不自造错误」(2026-12-17 用户定案)。
+//
+// 原先的「结论式出口」(ConclusionError / utils QUOTA_EXHAUSTED 自造文案 /
+// conclusionErrorOf)已整段删除:所有调用点改为 throw lastError ?? gerr / throw gerr。
+// 这里锁死下游翻译(toLlmError)仍正确:kind → 宿主码 + 上游原文 + 状态码。
 // ---------------------------------------------------------------------------
 
-describe("conclusionErrorOf(2026-12-17:限流原样交出,只有额度用完做结论)", () => {
-  it("kind=RateLimit → null(调用点原样 throw 429,交 DSH 决定是否重试)", () => {
-    const raw = {
-      status: 429,
-      contentType: "application/json",
-      text: 'Too many requests for this free model {"code":"free_campaign_global_limit"}',
-    } as never;
-    const gerr = new UpstreamError(UpstreamErrorKind.RateLimit, "上游限流", {
-      statusCode: 429,
-      raw,
-    });
-    // ⚠️ 回归点:2026-12-16 曾把限流也包成 ALL_RATE_LIMITED(宿主不认的码),
-    // 用户看到「本轮运行失败:该模型当前限流…」。现在必须原样返回 null。
-    expect(conclusionErrorOf(gerr)).toBeNull();
-  });
-
-  it("kind=QuotaExhausted → QUOTA_EXHAUSTED(额度用完,另一条结论)", () => {
-    const gerr = new UpstreamError(
-      UpstreamErrorKind.QuotaExhausted,
-      "Today's free quota is exhausted. It resets at 00:00 (Asia/Shanghai).",
-      { statusCode: 429 },
-    );
-    const out = conclusionErrorOf(gerr) as ConclusionError;
-    expect(out.conclusionCode).toBe("QUOTA_EXHAUSTED");
-    expect(out.conclusionMessage).toContain("额度");
-  });
-
-  it("非限流族(auth/超窗等)→ null,调用点原样 throw(既有口径不变)", () => {
-    expect(conclusionErrorOf(new UpstreamError(UpstreamErrorKind.Auth, "认证失败", { statusCode: 401 }))).toBeNull();
-    expect(
-      conclusionErrorOf(new UpstreamError(UpstreamErrorKind.BadRequest, "context length exceeded", { statusCode: 400 })),
-    ).toBeNull();
-  });
-
-  it("文案里点名限流、但 kind 不是额度 → 同样原样交出(不猜成结论)", () => {
-    const gerr = new UpstreamError(UpstreamErrorKind.Upstream, "上游错误:too many requests", {
-      statusCode: 503,
-    });
-    expect(conclusionErrorOf(gerr)).toBeNull();
-  });
-
+describe("原样返回上游错误(2026-12-17:不自造结论式文案)", () => {
   it("限流落到 toLlmError → RATE_LIMIT(宿主默认可重试)+ 上游原文 + 429", () => {
     const gerr = new UpstreamError(UpstreamErrorKind.RateLimit, "上游限流", {
       statusCode: 429,
@@ -898,13 +861,38 @@ describe("conclusionErrorOf(2026-12-17:限流原样交出,只有额度用完做�
     expect(out.code).toBe("RATE_LIMIT");
     expect(out.message).toContain("Too many requests");
     expect(out.failure.status).toBe(429);
-    // 额度族仍是结论:不再兜底 SERVER(旧 bug:quota_exhausted 在 KIND_TO_CODE
-    // 没条目 → SERVER → 宿主照样重试)。
-    const quota = toLlmError(
-      conclusionErrorOf(new UpstreamError(UpstreamErrorKind.QuotaExhausted, "free quota is exhausted", { statusCode: 429 }))!,
+  });
+
+  it("额度用完(QuotaExhausted)也原样落 toLlmError:上游原文 + 429 + 既有兜底码 SERVER", () => {
+    // 2026-12-17 用户定案「如果确实请求了上游,那么返回上游原始报错,不自造错误」:
+    // 原先的结论式文案(QUOTA_EXHAUSTED 自有码)已删,quota_exhausted 落到
+    // UpstreamError 分支 → KIND_TO_CODE 无条目 → 兜底 SERVER(既有兜底,
+    // 不为此新造码)。消息是上游原文(raw.text 优先)。
+    const gerr = new UpstreamError(
+      UpstreamErrorKind.QuotaExhausted,
+      "free quota is exhausted",
+      {
+        statusCode: 429,
+        raw: { status: 429, contentType: "application/json", text: "free quota is exhausted" } as never,
+      },
+    );
+    const out = toLlmError(gerr, "fallback");
+    expect(out.code).toBe("SERVER");
+    expect(out.message).toBe("free quota is exhausted");
+    expect(out.failure.status).toBe(429);
+    // 没有自造文案了。
+    expect(out.message).not.toContain("额度已用完");
+  });
+
+  it("auth / 超窗等非限流族原样透传(既有口径不变)", () => {
+    const auth = toLlmError(new UpstreamError(UpstreamErrorKind.Auth, "认证失败", { statusCode: 401 }), "fallback");
+    expect(auth.code).toBe("AUTH");
+    expect(auth.message).toBe("认证失败");
+    const overflow = toLlmError(
+      new UpstreamError(UpstreamErrorKind.BadRequest, "context length exceeded", { statusCode: 400 }),
       "fallback",
     );
-    expect(quota.code).toBe("QUOTA_EXHAUSTED");
-    expect(quota.message).toContain("额度");
+    expect(overflow.code).toBe("INVALID_REQUEST");
+    expect(overflow.message).toBe("context length exceeded");
   });
 });

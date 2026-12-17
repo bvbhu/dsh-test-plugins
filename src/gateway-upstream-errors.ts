@@ -171,7 +171,9 @@ export function cooldownUntilOf(
  * - `auth_challenge`:验证码类,要人介入,换号只是把风控触发得更勤。
  *
  * ⚠️ 这是**第一层**判据;第二层是 `RetryPolicy.shouldRetry`(可重试白名单 +
- * `retryable` 显式否决 + reset_deadline 远期否决)。两层都过才换档。
+ * `retryable` 显式否决)。两层都过才换档。
+ * (2026-12-17 用户定案「移除设置项和机制:到期前最少提前」:`reset_deadline`
+ * 不再参与裁决,原先「reset_deadline 远期否决」已整段删除。)
  *
  * ⚠️ 第三层(2026-10-30):**「粘性期间不换号」一族**(sensenova)的限流
  * 失败**不换档**。换档会重新 plan,而重新 plan 在「同模型多账号」的链上必然
@@ -246,21 +248,9 @@ export function canFailoverMember(
   return true;
 }
 
-/**
- * 逻辑模型换档前的**等待**秒数(每次尝试递增)。
- *
- * 直连路径用 `RetryPolicy.delayFor()`(指数退避,默认 1s→2s→4s…):那是
- * 「同一台机器再敲一次门」,等一等有意义。逻辑模型的换档是「换一台机器」,
- * 退避只变成用户白等 —— 链上 3 个成员就是 4.5 秒的纯等待,而且往往第 2 个
- * 成员立刻就能应答。所以这里只留一个**递增的短间隔**(200ms/400ms/…),
- * 足够让出事件循环、避免紧循环打上游,又不至于把 TTFT 拖长。
- *
- * 🔧 2026-12-15 起暴露成设置项 `retry.logical_switch_delay_s`(用户定案
- * 「任何策略都必须在配置中体现」):本常量降级为**零配置缺省**,由网关装配层
- * 读设置后经 {@link failoverDecision} 的 `logicalSwitchDelayS` 参数传入;
- * 未注入/缺省时逐字等于本值。「间隔随尝试次数递增」是不变量,变的是基数。
- */
-export const LOGICAL_SWITCH_DELAY_S = 0.2;
+// (`LOGICAL_SWITCH_DELAY_S` 常量与 `retry.logical_switch_delay_s` 设置项已于
+// 2026-12-17 用户定案「移除逻辑模型换挡间隔,不同成员一般是不同上游,无意义」
+// 一并删除:逻辑模型换档 delayS 固定 0。)
 
 // ---------------------------------------------------------------------------
 // 每供应商重试策略引擎接线(2026-12-15,任务卡 docs/provider-retry-policy-task.md)
@@ -416,9 +406,12 @@ export function canFailoverByRule(gerr: UpstreamError, provider?: string): boole
 
  * 两套语义刻意分开:
  * - **直连真实模型**:`canFailover`(错误族)+ `RetryPolicy.shouldRetry`(白名单 /
- *   `retryable` 显式否决 / reset_deadline 远期否决)+ 指数退避 —— **429 例外**:
+ *   `retryable` 显式否决)+ 指数退避 —— **429 例外**:
  *   走专用退避序列 + 预算闸(见 direct 分支,2026-12-15 §2.7 的 429 连打修复);
- * - **逻辑模型**:{@link canFailoverMember}(换成员)+ 短间隔,不走白名单。
+ * - **逻辑模型**:{@link canFailoverMember}(换成员)+ **无间隔**(`delayS: 0`),
+ *   不走白名单。2026-12-17 用户定案「移除逻辑模型换挡间隔,不同成员一般是不同
+ *   上游,无意义」—— 原先的 `retry.logical_switch_delay_s` 设置项与
+ *   `LOGICAL_SWITCH_DELAY_S` 常量已删除。
  *
  * 🔌 **引擎接线(2026-12-15,任务卡 §6.1 三档合并口径)**:
  * 0. **网关自造错误硬闸**先短路(§3.3-1):这些文案是 as-one 自己在 commit
@@ -463,12 +456,6 @@ export function failoverDecision(input: {
    * 的预算闸注释(等得起就等;等不起就立刻交回,不做半截等待)。
    */
   remainingBudgetS?: number;
-  /**
-   * 逻辑模型换档的间隔基数(秒,设置项 `retry.logical_switch_delay_s`)。
-   * 缺省 = {@link LOGICAL_SWITCH_DELAY_S}(0.2)—— 纯函数不读库,设置由
-   * 调用方(gateway-upstream 装配层)读好递进来;零配置行为逐字不变。
-   */
-  logicalSwitchDelayS?: number;
 }): { allowed: boolean; delayS: number } {
   // 🔒 网关自造错误硬闸(§3.3-1):即使调用方没接引擎也要挡 —— 判据只看文案,
   // 不依赖任何配置。这些错误实践中在 commit 之前抛出、到不了这里,此闸是
@@ -541,91 +528,33 @@ export function failoverDecision(input: {
       delayS: input.policy.delayFor(input.attempt),
     };
   }
-  const switchDelayS = input.logicalSwitchDelayS;
-  const switchBase =
-    switchDelayS !== undefined && Number.isFinite(switchDelayS) && switchDelayS >= 0
-      ? switchDelayS
-      : LOGICAL_SWITCH_DELAY_S;
+  // 🧹 2026-12-17 用户定案「移除逻辑模型换挡间隔,不同成员一般是不同上游,
+  // 无意义」:逻辑模型换档**不留间隔**(delayS: 0)。切换本身就是换去另一家
+  // 上游/另一个成员,等一等只会白白拉长 TTFT(原先 0.2s×attempt 的旧口径与
+  // 其设置项 `retry.logical_switch_delay_s` 一并删除)。
   return {
     allowed: canFailoverMember(input.gerr, {
       provider: input.provider,
       alternativeChannel: input.alternativeChannel,
     }),
-    delayS: switchBase * Math.max(1, input.attempt),
+    delayS: 0,
   };
 }
 
-// ---------------------------------------------------------------------------
-// 结论式出口(2026-12-16 用户定案:「限流类错误不送到 DSH,直接在网关内部
-// 完成重试」)
-// ---------------------------------------------------------------------------
-
 /**
- * 限流/额度类错误的**结论式出口** —— 网关内部重试/换号耗尽后,把「最后一次
- * 上游原文碎片」换成「人能读懂的结论」。
+ * 2026-12-17 用户定案「如果确实请求了上游,那么返回上游原始报错,不自造错误」。
  *
- * ## 为什么要单独一个子类而不是直接改 detail
- *
- * `UpstreamError` 有两类消费者,口径相反:
- * - **对外网关**(`src/routes.ts` 的 `instanceof UpstreamError` 分支):走
- *   `upstreamErrorToHttp` **逐字透传上游原文**(用户 m36329 定案)——
- *   子类 `instanceof UpstreamError` 仍为真,这条路径零改动;
- * - **DSH adapter**(`toLlmError`):该给用户**结论**,不该倒内部碎片。
- *
- * 所以结论只挂在子类上:kind/detail/raw 原样保留(对外网关不受影响、
- * `raw.text` 仍在,日志/面板可追溯),adapter 认子类后翻译成人话 +
- * 非重试自有码。
+ * 原先的「结论式出口」(`ConclusionError` / `QUOTA_EXHAUSTED` 自造文案 /
+ * `conclusionErrorOf()` / `QUOTA_EXHAUSTED_MESSAGE`)已**整段删除**:
+ * - `conclusionErrorOf(gerr)` 的调用点(`gateway-upstream.ts` 的
+ *   `planErrorOfError` / stream 预算耗尽 / stream 最终 throw / complete 同款)
+ *   全部改为**原样**交出 `lastError ?? gerr` / `gerr`;
+ * - `llm-adapter.ts` 的 `toLlmError` 删掉 `ConclusionError` 分支 ——
+ *   `quota_exhausted` 落到 `UpstreamError` 分支,KIND_TO_CODE 无条目 ⇒
+ *   兜底码 `SERVER`(既有兜底,不新造码),消息仍是上游原文;
+ * - 唯一保留的自造错误:首档 `all_busy`(`allBusyError()` 503 capacity)——
+ *   那**没请求上游**,不算「自造上游错误」。
  */
-export class ConclusionError extends UpstreamError {
-  /** 宿主出口码(as-one 自有码,不在宿主 `DEFAULT_RETRYABLE_CODES` 里)。 */
-  readonly conclusionCode: string;
-  /** 给用户看的结论文案(不含上游原文碎片)。 */
-  readonly conclusionMessage: string;
-
-  constructor(
-    gerr: UpstreamError,
-    conclusionCode: string,
-    conclusionMessage: string,
-  ) {
-    super(gerr.kind, conclusionMessage, {
-      statusCode: gerr.statusCode,
-      ...(gerr.retryAfter !== undefined ? { retryAfter: gerr.retryAfter } : {}),
-      ...(gerr.resetAt !== undefined ? { resetAt: gerr.resetAt } : {}),
-      ...(gerr.raw !== undefined ? { raw: gerr.raw } : {}),
-    });
-    this.name = "ConclusionError";
-    this.conclusionCode = conclusionCode;
-    this.conclusionMessage = conclusionMessage;
-  }
-}
-
-/** 结论文案:今日免费额度用完(冷却到每日 0 点,重试无意义)。 */
-const QUOTA_EXHAUSTED_MESSAGE =
-  "该模型今日免费额度已用完(每日 0 点重置),请稍后再试";
-
-/**
- * 最终出口包装:**只有「额度用完」** → {@link ConclusionError}(结论式文案 + 自有码),
- * 其余(含**限流**)一律返回 null,调用点原样 throw 上游错误。
- *
- * ⚠️ **2026-12-17 用户定案(取代 2026-12-16 的「限流也不送 DSH」)**:
- * 网关内部换号/重试耗尽后,限流必须**原样返回 HTTP 429**(kind=RATE_LIMIT、
- * statusCode/retryAfter/resetAt/raw 全保留)—— 让 DSH 按它自己的预算决定是否再试,
- * 而不是被一个宿主不认识的自有码(`ALL_RATE_LIMITED`)钉成「本轮运行失败」。
- * 用户原话:「重试后要么原样返回 429,让 DSH 决定是否重试,要么一直重试到网关
- * 重试次数上限,要么重试到网关总超时时间」—— 前两条由既有 retry 配置
- * (`最大重试次数` / `请求总超时间 (秒)`)负责,这里是第三条的出口口径。
- *
- * 额度用完仍保留结论:它要等到重置点(每日 0 点)才恢复,交给 DSH 重试纯属浪费,
- * 而且结论文案能直接告诉用户「明天再来」。
- *
- * 返回 `UpstreamError | null`:null = 不需要包装,调用点照常 `throw gerr`。
- */
-export function conclusionErrorOf(gerr: UpstreamError): UpstreamError | null {
-  if (gerr.kind === UpstreamErrorKind.QuotaExhausted) {
-    return new ConclusionError(gerr, "QUOTA_EXHAUSTED", QUOTA_EXHAUSTED_MESSAGE);
-  }
-  return null;
-}
 
 /**
  * 上游是否**因为 `reasoning_effort`** 拒了请求(用户 m09081:「只原样透传,

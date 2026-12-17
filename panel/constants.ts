@@ -330,34 +330,16 @@ export const SETTING_FIELDS: SettingFieldSpec[] = [
   // ── 2026-12-16 用户定案「429 重试策略仅按我提供的配置方法,按设定间隔重试」──
   // ⚠️ 429 的四项全局等待参数(floor/base/cap/factor)已**从面板移除**:429 的
   // 等待间隔改由**规则里的 `action.cooldown` 秒数**决定(规则命中即终审),没配
-  // 规则走通用退避。保留 `retry.rate_limit_max_retries` 只是「同端点重试次数」
-  // 上限,与「等待间隔」无关。下面四项是 arch-scan 落地的其它策略常量。
-  // ── arch-scan 落地的另外四项(2026-12-15「所有策略可见化」) ──
-  // 代码侧已读设置(src/gateway-upstream*.ts),此前只登记在代码里、面板看不见。
-  {
-    key: "retry.max_failover_attempts",
-    def: "10",
-    kind: "int",
-    label: "直连换档次数上限",
-    min: 0,
-    help: "直连请求失败后最多换几个端点再放弃(0 = 不限)。与「最大重试次数(次)」分开:那个管重试,这个管换档。",
-  },
-  {
-    key: "retry.rate_limit_max_retries",
-    def: "2",
-    kind: "int",
-    label: "429 同端点重试上限",
-    min: 0,
-    help: "429 后对同一端点最多重试几次(超过就换档/交回客户端)。429 的**等待间隔**由供应商规则里的冷却秒数决定(规则配 cooldown 秒数 = 等该秒数;没配走通用退避)。",
-  },
-  {
-    key: "retry.logical_switch_delay_s",
-    def: "0.2",
-    kind: "float",
-    label: "逻辑模型换档间隔（秒）",
-    min: 0,
-    help: "逻辑模型成员之间换档的最小间隔(秒):刚换过就再撞,等这么久再换下一个成员,避免连环撞同一个额度窗口。",
-  },
+  // 规则走通用退避。
+  // ── 2026-12-17 用户定案「精简重试策略」:以下五项已移除(死开关不留)──
+  // - `retry.max_failover_attempts`(直连换档次数上限)→ maxAttempts 统一为
+  //   `max(策略上限, 链长)`;
+  // - `retry.rate_limit_max_retries`(429 同端点重试上限)→ 跟随 maxAttempts;
+  // - `retry.logical_switch_delay_s`(逻辑模型换档间隔)→ 固定无间隔;
+  // - `retry.factor`(退避递增倍数)→ 固定 2;
+  // - `retry.reset_deadline_min_lead_s`(到期前最少提前)→ 机制已删,reset_deadline
+  //   不再参与 shouldRetry 裁决。
+  // 库里残留的旧键不再被读取(沿用 fast.* 先例:读不到即等价不存在)。
   {
     key: "retry.max_honored_retry_after_s",
     def: "86400",
@@ -365,22 +347,6 @@ export const SETTING_FIELDS: SettingFieldSpec[] = [
     label: "上游 Retry-After 最长采纳（秒）",
     min: 0,
     help: "上游给的 Retry-After 最多采纳多久(默认一天):超过的按这个值封顶,免得上游回一个荒谬的大数(如一周)就把端点单方面下线。",
-  },
-  {
-    key: "retry.factor",
-    def: "2",
-    kind: "float",
-    label: "退避递增倍数",
-    min: 1,
-    help: "退避递增倍数(默认 2):初始退避 × 倍数^(尝试次数-1),再由最大退避封顶。5xx/timeout/429 共用这一条序列(2026-12-16 起 429 不再有专用序列;429 要等特定秒数就在供应商规则里配冷却秒数)。",
-  },
-  {
-    key: "retry.reset_deadline_min_lead_s",
-    def: "60",
-    kind: "float",
-    label: "到期前最少提前（秒）",
-    min: 0,
-    help: "上游给的 reset_deadline 距现在不足这么多秒(默认 60)就判定「即将复位」不再重试 —— 等不到就白撞。",
   },
   {
     key: "retry.codes",

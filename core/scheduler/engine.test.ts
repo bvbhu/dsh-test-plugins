@@ -267,12 +267,16 @@ describe("RetryPolicy", () => {
     expect(real.delayFor(1)).toBeLessThanOrEqual(1);
   });
 
-  it("shouldRetry 三分支:reset_deadline / retryable / kind∩status", () => {
+  it("shouldRetry 分支:retryable / kind∩status(reset_deadline 已不参与,2026-12-17 定案)", () => {
     const repo = new InMemoryRepo();
     seedRetrySettings(repo);
     const p = RetryPolicy.of(repo, { abstract: false });
     const now = wallNow();
+    // 2026-12-17 用户定案移除「到期前最少提前」机制:reset_deadline 不再否决。
+    // 无 kind/status/retryable ⇒ 三项都不命中 ⇒ 仍为 false(不重试)。
     expect(p.shouldRetry({ reset_deadline: now + 1000 }, now)).toBe(false);
+    // 但码表命中的错误不再因为远期 reset_deadline 被否决。
+    expect(p.shouldRetry({ kind: "timeout", reset_deadline: now + 1000 }, now)).toBe(true);
     expect(p.shouldRetry({ retryable: false }, now)).toBe(false);
     expect(p.shouldRetry({ retryable: true }, now)).toBe(true);
     expect(p.shouldRetry({ kind: "timeout" }, now)).toBe(true);

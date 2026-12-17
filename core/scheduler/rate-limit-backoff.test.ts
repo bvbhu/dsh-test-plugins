@@ -70,13 +70,16 @@ describe("RetryPolicy.shouldRetry:429 由码表决定(2026-12-15 用户定案)",
     expect(p.shouldRetry({ http_status: 503 })).toBe(true);
   });
 
-  it("retryable:false 仍是否决;reset_deadline 远期否决仍在前", () => {
+  it("retryable:false 仍是否决;reset_deadline 不再参与裁决(2026-12-17 定案移除「到期前最少提前」机制)", () => {
     const p = policy("timeout,connection,429,500,502,503,504");
     expect(p.shouldRetry({ kind: "rate_limit", retryable: false })).toBe(false);
     const now = 1_000_000;
+    // 原先 `reset_deadline > now + 60s` 会否决「即将复位」的重试;该机制与其
+    // 设置项 `retry.reset_deadline_min_lead_s` 已按用户 2026-12-17 定案删除 ——
+    // 现在只按码表裁决:429 在白名单里,远期 reset_deadline 也不再否决。
     expect(
       p.shouldRetry({ kind: "rate_limit", reset_deadline: now + 1000 }, now),
-    ).toBe(false);
+    ).toBe(true);
   });
 });
 

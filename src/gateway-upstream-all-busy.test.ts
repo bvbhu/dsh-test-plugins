@@ -100,8 +100,9 @@ function makeRuntime(over: { maxAttempts?: number } = {}) {
     router,
     vault: memoryVault(),
     registry: {} as UpstreamRuntime["registry"],
-    // 换档间隔调 0：本用例只关心「all_busy 时 lastError 是否被交出」，不等退避。
-    failoverLimits: () => ({ ...DEFAULT_FAILOVER_LIMITS, logicalSwitchDelayS: 0 }),
+    // 换档间隔已于 2026-12-17 移除(delayS 恒 0),这里不再需要调间隔;
+    // 保留 failoverLimits 注入仅为与生产装配同形(只含 maxHonoredRetryAfterS)。
+    failoverLimits: () => ({ ...DEFAULT_FAILOVER_LIMITS }),
     // 不设总预算：避免「预算用完」分支抢在 all_busy 之前抛错。
     requestTimeoutMs: () => 0,
     // maxAttempts=1：全忙时不换档重试（否则会睡 N 次退避才把错误交出去）。
@@ -215,11 +216,13 @@ describe("all_busy 与 lastError 的优先级（2026-12-16 事故 §4）", () =>
     }
     expect(caught).toBeDefined();
     const detail = String((caught as UpstreamError).detail ?? (caught as Error).message ?? "");
-    // ⚠️ 关键断言：不是 503「并发已满」—— 也不是上游原文碎片（2026-12-16 定案
-    // 「限流类错误不送到 DSH」）：429 额度耗尽翻成结论式文案，原文留在 raw/日志。
+    // ⚠️ 关键断言：不是 503「并发已满」—— 而是**原样**交出上游错误（2026-12-17 用户
+    // 定案「如果确实请求了上游,那么返回上游原始报错,不自造错误」：结论式文案
+    // 已删,交回上游 429 + 原文 + 原始状态码）。
     expect(detail).not.toContain(BUSY_DETAIL);
-    expect(detail).toContain("限流");
+    expect(detail).toContain("token plan entitlement exhausted");
     expect((caught as UpstreamError).statusCode).toBe(429);
+    expect((caught as UpstreamError).kind).toBe(UpstreamErrorKind.RateLimit);
     // P1 诊断：all_busy 时打印每端点的并发/在途/冷却。
     expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("plan all_busy"));
 

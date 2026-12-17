@@ -1,18 +1,18 @@
 /**
  * **策略配置化**单测(2026-12-15 用户定案「任何策略都必须在配置中体现」)。
  *
- * 本文件锁死的是**「零配置逐字不变」**这条硬约束:
- * 七项新暴露的策略设置,每一项都要有「没配 ⇒ 与改造前的旧常量逐字一致」的对照,
- * 以及「配了 ⇒ 真的生效」的正向断言。
+ * 2026-12-17 用户定案「精简重试策略」后,本文件只剩保留下来的设置项:
  *
  * | 设置键 | 默认 | 归属模块 |
  * |---|---|---|
- * | `retry.factor` | 2 | core/scheduler/backoff.ts(退避序列倍率) |
- * | `retry.reset_deadline_min_lead_s` | 60 | core/scheduler/backoff.ts(reset 提前量) |
- * | `retry.logical_switch_delay_s` | 0.2 | src/gateway-upstream-errors.ts |
  * | `retry.max_honored_retry_after_s` | 86400 | src/gateway-upstream-errors.ts |
- * | `retry.max_failover_attempts` | 10 | src/gateway-upstream.ts |
- * | `retry.rate_limit_max_retries` | 2 | src/gateway-upstream.ts |
+ *
+ * 已移除(整段删除,不再有断言):
+ * - `retry.factor` → 退避递增倍数固定 2;
+ * - `retry.reset_deadline_min_lead_s` → 机制删除,reset_deadline 不再参与裁决;
+ * - `retry.logical_switch_delay_s` → 逻辑模型换档固定无间隔(delayS 0);
+ * - `retry.max_failover_attempts` → maxAttempts 统一 `max(策略上限, 链长)`;
+ * - `retry.rate_limit_max_retries` → 429 同端点重试跟随 maxAttempts。
  *
  * ⚠️ 2026-12-16 用户定案「429 重试策略仅按我提供的配置方法,按设定间隔重试」:
  * 429 的专用退避序列与 `retry.rate_limit_{floor,base,cap}_s` / `_factor` 四项已删;
@@ -21,11 +21,7 @@
  */
 
 import { describe, expect, it } from "vitest";
-import {
-  DEFAULT_FACTOR,
-  RESET_DEADLINE_MIN_LEAD_S,
-  RetryPolicy,
-} from "@as-one/core/src/scheduler/backoff.js";
+import { RetryPolicy } from "@as-one/core/src/scheduler/backoff.js";
 import type { SettingsRepo } from "@as-one/core/src/scheduler/types.js";
 import { UpstreamError, UpstreamErrorKind } from "@as-one/core/src/gateway/types.js";
 import {
@@ -33,7 +29,6 @@ import {
   type FailoverLimits,
 } from "../src/gateway-upstream.js";
 import {
-  LOGICAL_SWITCH_DELAY_S,
   MAX_HONORED_RETRY_AFTER_S,
   cooldownUntilOf,
   engineCooldownOptsOf,
@@ -68,86 +63,47 @@ function policy(overrides: Partial<{ factor: number }> = {}): RetryPolicy {
   });
 }
 
-describe("retry.factor(5xx 序列倍率)", () => {
-  it("零配置:缺省 == DEFAULT_FACTOR(2.0),序列逐字不变", () => {
-    const p = RetryPolicy.of(repoOf(), { abstract: false });
-    expect(p.factor).toBe(DEFAULT_FACTOR);
-    expect(p.factor).toBe(2);
-    // 旧序列:base 1 → 1 / 2 / 4 / 8 / 15(cap 15)。
-    // ⚠️ `RetryPolicy.of` 读的是默认 jitter_ratio=0.2(抖动只向下)⇒ 只能断言区间;
-    // 精确序列由下面的 jitter=0 用例锁。
-    expect(p.delayFor(1)).toBeLessThanOrEqual(1);
-    expect(p.delayFor(1)).toBeGreaterThanOrEqual(0.8);
-    expect(p.delayFor(3)).toBeLessThanOrEqual(4);
-    expect(p.delayFor(3)).toBeGreaterThanOrEqual(3.2);
-    expect(p.delayFor(5)).toBeLessThanOrEqual(15);
-  });
+// ── 2026-12-17 用户定案「精简重试策略」:两项已移除 ──────────────────────────
+// - `retry.factor`(退避递增倍数)→ 固定 2;
+// - `retry.reset_deadline_min_lead_s`(到期前最少提前)→ 机制删除,
+//   reset_deadline 不再参与 shouldRetry 裁决。
+// ─────────────────────────────────────────────────────────────────────────
 
-  it("零配置:jitter=0 时序列逐字 == 1 / 2 / 4 / 8 / 15", () => {
-    // 精确值口径:直接构造 policy(jitterRatio=0),绕开默认抖动。
-    const p = policy();
+describe("已移除的 retry.factor / retry.reset_deadline_min_lead_s(2026-12-17 定案)", () => {
+  it("`retry.factor` 不再被读取:配了 3 倍率仍是固定的 2(序列逐字 == 1/2/4/8/15)", () => {
+    const repo = repoOf({ "retry.factor": "3", "retry.jitter_ratio": "0" });
+    const p = RetryPolicy.of(repo, { abstract: false });
+    // 设置项已删:倍率恒为 DEFAULT_FACTOR(2),不读库里的残留值。
+    expect(p.factor).toBe(2);
     expect(p.delayFor(1)).toBe(1);
     expect(p.delayFor(2)).toBe(2);
     expect(p.delayFor(3)).toBe(4);
     expect(p.delayFor(4)).toBe(8);
-    expect(p.delayFor(5)).toBe(15);
+    expect(p.delayFor(5)).toBe(15); // cap 封顶
   });
 
-  it("设了值:倍率真的生效(序列变陡)", () => {
-    const repo = repoOf({ "retry.factor": "3", "retry.jitter_ratio": "0" });
-    const p = RetryPolicy.of(repo, { abstract: false });
-    expect(p.factor).toBe(3);
-    expect(p.delayFor(1)).toBe(1);
-    expect(p.delayFor(2)).toBe(3);
-    expect(p.delayFor(3)).toBe(9);
-    expect(p.delayFor(4)).toBe(15); // cap 封顶
-  });
-
-  it("坏值写回缺省(与 retrySetting 同口径)", () => {
-    const repo = repoOf({ "retry.factor": "abc" });
-    expect(RetryPolicy.of(repo, { abstract: false }).factor).toBe(DEFAULT_FACTOR);
-    expect(repo.getSetting("retry.factor")).toBe(String(DEFAULT_FACTOR));
-  });
-});
-
-describe("retry.reset_deadline_min_lead_s(reset 提前量)", () => {
-  it("零配置:提前量 == 60s,远期 reset 仍否决(逐字不变)", () => {
+  it("`reset_deadline` 不再参与裁决:远期 reset 也照常按码表重试(机制已删)", () => {
     const p = RetryPolicy.of(repoOf(), { abstract: false });
-    expect(p.resetDeadlineMinLeadS).toBe(RESET_DEADLINE_MIN_LEAD_S);
-    expect(p.resetDeadlineMinLeadS).toBe(60);
     const now = 1_000_000;
-    // 距现在 1000s > 60s ⇒ 上游明说「到点别来」⇒ 不重试。
-    expect(p.shouldRetry({ kind: "upstream", reset_deadline: now + 1000 }, now)).toBe(false);
-    // 距现在 10s(不足提前量)⇒ 照常重试(kind 用码表里的 503)。
+    // 2026-12-17 用户定案「移除设置项和机制:到期前最少提前(秒)60 … 上游给的
+    // reset_deadline 距现在不足这么多秒就判定「即将复位」不再重试」:
+    // 整段判断删除后,远期 reset_deadline 不再否决 —— 只看码表。
+    expect(p.shouldRetry({ kind: "upstream", status_code: 503, reset_deadline: now + 1000 }, now)).toBe(
+      true,
+    );
     expect(p.shouldRetry({ kind: "upstream", status_code: 503, reset_deadline: now + 10 }, now)).toBe(
       true,
     );
-  });
-
-  it("设了值:提前量真的生效(提前量越小 ⇒ 越早否决远期 reset)", () => {
-    const repo = repoOf({ "retry.reset_deadline_min_lead_s": "5" });
-    const p = RetryPolicy.of(repo, { abstract: false });
-    expect(p.resetDeadlineMinLeadS).toBe(5);
-    const now = 1_000_000;
-    // 提前量缩到 5s ⇒ 距现在 10s 的 reset 也算「远期」⇒ 否决
-    // (零配置 60s 时它还够不着阈值 ⇒ 放行)。
-    expect(p.shouldRetry({ kind: "upstream", status_code: 503, reset_deadline: now + 10 }, now)).toBe(
-      false,
+    // 残留键 `retry.reset_deadline_min_lead_s` 不再被读取(不改变任何结论)。
+    const leftover = RetryPolicy.of(
+      repoOf({ "retry.reset_deadline_min_lead_s": "5" }),
+      { abstract: false },
     );
-    // 距现在 3s(不足 5s)仍放行。
-    expect(p.shouldRetry({ kind: "upstream", status_code: 503, reset_deadline: now + 3 }, now)).toBe(
-      true,
-    );
-    // 反向:提前量调大 ⇒ 同一个 reset 不再否决(用户想让远期 reset 也照常重试)。
-    const wide = repoOf({ "retry.reset_deadline_min_lead_s": "300" });
-    const p2 = RetryPolicy.of(wide, { abstract: false });
-    expect(p2.resetDeadlineMinLeadS).toBe(300);
-    expect(p2.shouldRetry({ kind: "upstream", status_code: 503, reset_deadline: now + 100 }, now)).toBe(
+    expect(leftover.shouldRetry({ kind: "upstream", status_code: 503, reset_deadline: now + 10 }, now)).toBe(
       true,
     );
   });
 });
-
 
 describe("retry.max_honored_retry_after_s(上游 Retry-After 封顶)", () => {
   it("零配置:封顶 == 86400(一天),逐字不变", () => {
@@ -268,9 +224,10 @@ describe("sensenova 限流恢复时刻(resetAt → 绝对冷却截止)", () => {
   });
 });
 
-describe("retry.logical_switch_delay_s(逻辑模型换档间隔)", () => {
-  it("零配置:间隔基数 == 0.2s,逐字不变", () => {
-    expect(LOGICAL_SWITCH_DELAY_S).toBe(0.2);
+// ── 2026-12-17 用户定案「精简重试策略」:逻辑模型换档间隔已移除(delayS 0)──
+
+describe("逻辑模型换档无间隔(2026-12-17 定案:不同成员一般是不同上游,无意义)", () => {
+  it("delayS 固定 0(不再随 attempt 递增),且入参上已无 logicalSwitchDelayS", () => {
     const d = failoverDecision({
       gerr: new UpstreamError(UpstreamErrorKind.Upstream, "boom", { statusCode: 500 }),
       provider: "trae",
@@ -279,8 +236,8 @@ describe("retry.logical_switch_delay_s(逻辑模型换档间隔)", () => {
       attempt: 1,
       alternativeChannel: true,
     });
-    expect(d.delayS).toBeCloseTo(0.2);
-    // attempt=2 ⇒ 0.4(间隔随尝试次数递增是不变量)。
+    expect(d.allowed).toBe(true);
+    expect(d.delayS).toBe(0);
     const d2 = failoverDecision({
       gerr: new UpstreamError(UpstreamErrorKind.Upstream, "boom", { statusCode: 500 }),
       provider: "trae",
@@ -289,77 +246,40 @@ describe("retry.logical_switch_delay_s(逻辑模型换档间隔)", () => {
       attempt: 2,
       alternativeChannel: true,
     });
-    expect(d2.delayS).toBeCloseTo(0.4);
-  });
-
-  it("设了值:间隔真的生效", () => {
-    const d = failoverDecision({
-      gerr: new UpstreamError(UpstreamErrorKind.Upstream, "boom", { statusCode: 500 }),
-      provider: "trae",
-      direct: false,
-      policy: policy(),
-      attempt: 1,
-      alternativeChannel: true,
-      logicalSwitchDelayS: 1.5,
-    });
-    expect(d.delayS).toBeCloseTo(1.5);
-  });
-
-  it("坏值回落默认(0.2s)", () => {
-    const d = failoverDecision({
-      gerr: new UpstreamError(UpstreamErrorKind.Upstream, "boom", { statusCode: 500 }),
-      provider: "trae",
-      direct: false,
-      policy: policy(),
-      attempt: 1,
-      alternativeChannel: true,
-      logicalSwitchDelayS: Number.NaN,
-    });
-    expect(d.delayS).toBeCloseTo(0.2);
+    expect(d2.delayS).toBe(0);
   });
 });
 
-describe("retry.max_failover_attempts / retry.rate_limit_max_retries(换档预算)", () => {
-  it("零配置:缺省 == 旧常量(10 / 2)", () => {
-    expect(DEFAULT_FAILOVER_LIMITS.maxFailoverAttempts).toBe(10);
-    expect(DEFAULT_FAILOVER_LIMITS.rateLimitMaxSameEndpointRetries).toBe(2);
-    expect(DEFAULT_FAILOVER_LIMITS.logicalSwitchDelayS).toBe(LOGICAL_SWITCH_DELAY_S);
+// ── 2026-12-17 用户定案:max_failover_attempts 硬顶已移除,换档次数统一为
+//    `max(策略上限, 链长)`(直连与逻辑模型同式)─────────────────────────────
+
+describe("FailoverLimits(2026-12-17:只剩 maxHonoredRetryAfterS)", () => {
+  it("零配置:缺省 = 旧常量 86400", () => {
     expect(DEFAULT_FAILOVER_LIMITS.maxHonoredRetryAfterS).toBe(MAX_HONORED_RETRY_AFTER_S);
+    expect(DEFAULT_FAILOVER_LIMITS.maxHonoredRetryAfterS).toBe(86_400);
   });
 
-  it("零配置:换档硬顶仍是 10(策略上限之上再夹一层)", () => {
-    // 直连换档 = min(policy.maxAttempts=10, 硬顶 10, 链长)。
-    const limits = DEFAULT_FAILOVER_LIMITS;
-    expect(Math.min(10, limits.maxFailoverAttempts, 3)).toBe(3);
-    expect(Math.min(10, limits.maxFailoverAttempts, 12)).toBe(10);
+  it("maxAttempts 统一公式:max(策略上限, 链长)(含直连;不再有硬顶夹 min)", () => {
+    // 2026-12-17 用户追加修正:maxAttempts = max(最大重试次数, 链长),直连与逻辑模型统一。
+    const maxAttemptsOf = (policyMax: number, chainLen: number): number =>
+      Math.max(1, Math.max(policyMax, chainLen));
+    expect(maxAttemptsOf(10, 3)).toBe(10); // 策略上限更大 → 取策略上限
+    expect(maxAttemptsOf(1, 12)).toBe(12); // 链长更大 → 取链长(链上还有成员就继续试)
+    expect(maxAttemptsOf(10, 12)).toBe(12);
+    // 旧的「直连按 min(策略, 10, 链长) 夹小」口径已废:链长 12 时不再被夹成 10。
+    expect(maxAttemptsOf(10, 12)).not.toBe(10);
   });
-});
 
-describe("FailoverLimits:坏值逐项回落默认(配置写错不能炸请求路径)", () => {
-  it("负数 / NaN 各自回落", () => {
-    const given = {
-      maxFailoverAttempts: -1,
-      rateLimitMaxSameEndpointRetries: Number.NaN,
-      logicalSwitchDelayS: -5,
-      maxHonoredRetryAfterS: -1,
-    } as FailoverLimits;
-    // 这里只锁「回落语义」:负的换档上限被夹到 0(0 = 不夹硬顶),其余回落默认。
-    const pick = (value: number, fallback: number, min: number): number => {
+  it("FailoverLimits 类型只剩一项:错传的旧字段被丢弃(坏值回落默认)", () => {
+    const given = { maxHonoredRetryAfterS: -1 } as FailoverLimits;
+    const pick = (value: unknown, fallback: number, min: number): number => {
       const n = Number(value);
       return Number.isFinite(n) && n >= min ? n : fallback;
     };
-    expect(Math.max(0, Math.trunc(pick(given.maxFailoverAttempts, 10, 0)))).toBe(10);
-    expect(Math.max(0, Math.trunc(pick(given.rateLimitMaxSameEndpointRetries, 2, 0)))).toBe(2);
-    expect(pick(given.logicalSwitchDelayS, 0.2, 0)).toBe(0.2);
     expect(pick(given.maxHonoredRetryAfterS, 86_400, 0)).toBe(86_400);
-  });
-
-  it("换档硬顶 0 = 不夹这一层(与设置页说明「0 = 不限」一致)", () => {
-    // 0 ⇒ 换档次数只由策略上限与链长决定。
-    const noCap = 0;
-    expect(Math.min(10, noCap > 0 ? noCap : Number.POSITIVE_INFINITY, 12)).toBe(10);
-    expect(Math.min(10, noCap > 0 ? noCap : Number.POSITIVE_INFINITY, 3)).toBe(3);
-    // 非 0 ⇒ 仍然夹住。
-    expect(Math.min(10, 4, 12)).toBe(4);
+    // 旧字段不再存在于类型里(编译期已被拦)。
+    expect("maxFailoverAttempts" in DEFAULT_FAILOVER_LIMITS).toBe(false);
+    expect("rateLimitMaxSameEndpointRetries" in DEFAULT_FAILOVER_LIMITS).toBe(false);
+    expect("logicalSwitchDelayS" in DEFAULT_FAILOVER_LIMITS).toBe(false);
   });
 });

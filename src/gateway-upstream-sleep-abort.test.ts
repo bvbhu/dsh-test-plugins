@@ -79,17 +79,17 @@ function makeRuntime(over: { policies?: string; rateLimitRetries?: number } = {}
     router,
     vault: memoryVault(),
     registry: {} as UpstreamRuntime["registry"],
-    // 直连 429 同端点重试：1 次（第一次 429 → 睡 → 重试同一台）。
-    failoverLimits: () => ({
-      ...DEFAULT_FAILOVER_LIMITS,
-      rateLimitMaxSameEndpointRetries: over.rateLimitRetries ?? 1,
-    }),
+    // 2026-12-17 用户定案「移除 429 同端点重试上限,跟随最大重试次数」:
+    // `rate_limit_max_retries` 设置项与 `rateLimitMaxSameEndpointRetries` 字段已删,
+    // 429 同端点重试上限 = 通用 `attempt < maxAttempts`(下方 retryPolicy 的 maxAttempts 决定)。
+    // `over.rateLimitRetries` 保留为对 maxAttempts 的别名,让既有用例语义不变。
+    failoverLimits: () => ({ ...DEFAULT_FAILOVER_LIMITS }),
     // 不设总预算：让「客户端取消」成为唯一打断因素。
     requestTimeoutMs: () => 0,
     providerRetryPolicies: () => (over.policies ? parseProviderRetryPolicies(over.policies) : []),
     retryPolicy: () =>
       new RetryPolicy({
-        maxAttempts: 1,
+        maxAttempts: 1 + (over.rateLimitRetries ?? 1),
         cooldownFloorS: 0,
         baseS: 0,
         factor: 1,
