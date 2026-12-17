@@ -53,6 +53,7 @@ import type {
   RecentRequest,
   RendererApi,
   RequestLogStatus,
+  RedactStatsView,
   UsageGranularity,
   UsageGroup,
   UsageSource,
@@ -118,6 +119,8 @@ export interface Panel extends RendererApi {
   setAccountEnabled(provider: string, index: number, enabled: boolean): Promise<void>;
   getRecentRequests(limit?: number): Promise<RecentRequest[]>;
   getRequestLogStatus(): Promise<RequestLogStatus>;
+  /** API key 占位替换的只读观测（类型/长度/前后缀，绝不含原值）。 */
+  getRedactStats(limit?: number): Promise<RedactStatsView>;
   getUsageSummary(): Promise<UsageHistory>;
   /** 网关运维:重启监听(托盘菜单与面板按钮同一实现,返回人话结论)。 */
   restartGateway(): Promise<ApiResult>;
@@ -1074,6 +1077,13 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
     // 插件登录(magpie auth.methods):转发宿主窄槽,未注入时如实报能力不可用。
     ...pauth.methods,
 
+    // ── 脱敏观测（只读；数据来自进程内的 ring buffer，不落盘、不含原值）──
+    getRedactStats: async (limit?: number): Promise<RedactStatsView> => {
+      const { defaultRedactStats } = await import("@as-one/core/src/redact/api-keys.js");
+      const requests = defaultRedactStats.recent(limit);
+      return { requests, count: requests.length };
+    },
+
     // ── 签到总览 / 一键全部签到(总览页「每日签到」卡)────────────────────
     checkinOverview: () => checkinOverviewImpl(),
     channelOverview: () => channelOverviewImpl(),
@@ -1437,6 +1447,8 @@ export function dispatchPanel(panel: Panel, method: string, args: unknown[]): Pr
     // 请求日志
     case "getRequestLog": return panel.getRequestLog();
     case "setRequestLog": return panel.setRequestLog((a[0] ?? {}) as { enabled?: boolean; content_mode?: "off" | "structure" | "full" | "edges" });
+    case "getRedactStats":
+      return panel.getRedactStats(a[0] === undefined ? undefined : Number(a[0]));
     // SenseNova
     case "getSensenovaStatus": return panel.getSensenovaStatus();
     case "getSensenovaModels": return panel.getSensenovaModels();

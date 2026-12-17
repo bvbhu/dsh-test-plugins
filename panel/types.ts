@@ -1198,6 +1198,28 @@ export interface RequestLogStatus {
   last_error: string | null;
 }
 
+/** 一条脱敏命中摘要：只有类型 + 长度 + 前后几个字符，**绝不含原值**。 */
+export interface RedactHitView {
+  type: string;
+  length: number;
+  prefix: string;
+  suffix: string;
+}
+
+/** 一次请求的脱敏观测。 */
+export interface RedactStatsEntryView {
+  at: number;
+  hits: RedactHitView[];
+  total: number;
+}
+
+/** `getRedactStats` 的只读返回；`requests` 不含任何 API key 原值。 */
+export interface RedactStatsView {
+  requests: RedactStatsEntryView[];
+  /** 返回条数（最多 50）。 */
+  count: number;
+}
+
 // ─────────────────────────── 设置 ───────────────────────────
 
 export type SettingKind = "str" | "int" | "float" | "bool" | "enum" | "json";
@@ -1897,6 +1919,12 @@ export interface RendererApi {
     enabled?: boolean;
     content_mode?: RequestLogContentMode;
   }): Promise<ApiResult>;
+  /**
+   * API key 占位替换的**只读观测**（用户 2026-12-17 定案）：
+   * 返回最近 N 次命中的「类型 + 长度 + 前后几个字符 + 总数」，**绝不返回原值**。
+   * 前端可据此让用户左右对照，但不要把这里的数据再拼回提示词。
+   */
+  getRedactStats(limit?: number): Promise<RedactStatsView>;
   // SenseNova
   getSensenovaStatus(): Promise<SensenovaStatus>;
   getSensenovaModels(): Promise<SensenovaCatalogRow[]>;

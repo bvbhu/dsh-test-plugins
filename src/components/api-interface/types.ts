@@ -74,6 +74,11 @@ export interface ApiInterfaceDeps {
    */
   onFailure?(exc: unknown): Promise<void> | void;
   logger?: ApiLogger;
+  /**
+   * 设置只读口（脱敏开关/规则/白名单）；不注入时脱敏走默认（开启）。
+   * 由 routes.ts 装配时传 `rt.getSetting`。
+   */
+  getSetting?(key: string): string | null;
   /** 请求完成钩子（请求日志/统计的唯一入口，语义同 `GatewayOptions`）。 */
   onRequestDone?(info: RequestDoneInfo): void;
   /**

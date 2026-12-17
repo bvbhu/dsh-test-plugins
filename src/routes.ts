@@ -35,7 +35,14 @@ import {
   classifyRequestFields,
 } from "@as-one/core/src/gateway/request-fields.js";
 import type { AsOneWebRoute } from "./context-types.js";
-import { readJsonBody, toUpstreamRequest, writeJson } from "./wire.js";
+import {
+  RedactRejectedError,
+  readJsonBody,
+  redactRequestForLog,
+  toUpstreamRequest,
+  wrapRedactedUpstream,
+  writeJson,
+} from "./wire.js";
 import { applyApiInterface } from "./components/api-interface/index.js";
 import type { AsOneRuntime } from "./setup.js";
 import {
@@ -125,7 +132,9 @@ export function buildGatewayRoutes(
   /** 请求完成 → 统计/明细(electron 由 core handleRequest 触发,这里手写同口径)。 */
   const done = (info: RequestDoneInfo): void => {
     try {
-      rt.onRequestDone(info);
+      // 请求日志落盘前把 API key 换成占位符（用户 2026-12-17 定案：绝不打印原值）。
+      // 失败时 redactRequestForLog 返回 undefined —— 宁可丢字段，不写明文。
+      rt.onRequestDone({ ...info, request: redactRequestForLog(info.request, rt.getSetting) });
     } catch (err) {
       logger.error?.("[as-one] onRequestDone failed", err);
     }
@@ -203,6 +212,8 @@ export function buildGatewayRoutes(
    * 装在一起，是为了让「对外 API」只有一份契约；chat 的宿主实现是后续独立迁移。
    */
   const api = applyApiInterface({
+    // ⚠️ 不在这里包脱敏：两个 handler（chat.ts / message.ts）各自在拿到 upstream
+    // 后包一次。若这里再包，/v1/messages 会被包两层 —— 观测/日志重复计数。
     resolveUpstream: (model) => rt.resolveUpstream(model),
     // 会话派生沿用宿主口径：Anthropic 的 messages 里 `content[].text` 与 chat 的
     // 文本块对 `sessionIdOf` 同形，所以两种入站共享同一个派生结果。
@@ -220,6 +231,7 @@ export function buildGatewayRoutes(
       }
     },
     logger,
+    getSetting: (key: string) => rt.getSetting(key),
     onRequestDone: done,
   });
   const messagesRoute = api.routeOf("/v1/messages");
@@ -302,6 +314,9 @@ export function buildGatewayRoutes(
 
           const upstream = rt.resolveUpstream(model);
           if (!upstream) throw new GatewayHttpError(404, { detail: `未知模型: ${model}` });
+          // ⚠️ 脱敏必须在**真正发上游之前**：这里包一层 Upstream，请求侧替换
+          // key、回复侧换回真值（流式跨 chunk 也在包装里处理）。
+          const redactedUpstream = wrapRedactedUpstream(upstream, rt.getSetting, { logger });
 
           const signal = clientDisconnectSignal(nreq, nres);
           const upstreamReq = toUpstreamRequest(body, stream);
@@ -313,7 +328,7 @@ export function buildGatewayRoutes(
           if (stream) {
             await forwardStream(
               nres,
-              upstream,
+              redactedUpstream,
               upstreamReq,
               signal,
               (outcome, usage, firstChunkMs, totalMs, streamTiming) => {
@@ -354,7 +369,7 @@ export function buildGatewayRoutes(
             return;
           }
 
-          const payload = await upstream.complete(upstreamReq);
+          const payload = await redactedUpstream.complete(upstreamReq);
           const totalMs = Date.now() - t0;
           writeJson(nres, 200, payload);
           done({
@@ -373,6 +388,27 @@ export function buildGatewayRoutes(
             request: body,
           });
         } catch (exc) {
+          // 脱敏 fail-closed：绝不把可能含明文 key 的请求发出去。
+          if (exc instanceof RedactRejectedError) {
+            writeJson(nres, exc.status, { detail: exc.message });
+            done({
+              model,
+              stream,
+              ok: false,
+              status: exc.status,
+              error: exc.message,
+              error_kind: null,
+              latency_ms: Date.now() - t0,
+              ttft_ms: null,
+              usage: null,
+              session_id: sessionId,
+              prompt_cache_key: cacheKey,
+              discarded_fields: discarded,
+              // request 原文不进日志（可能含 key）。
+              request: null,
+            });
+            return;
+          }
           // ⚠️ WorkBuddy 11140(账号异常/被限)→ **彻底熔断**(2026-11-07 用户定案):
           // 物理删除该渠道全部凭据 + 写持久化标记,之后请求在选路前就被拦。
           // 为什么不等「冷却窗口」:调研结论是换号重试会导致设备指纹连坐

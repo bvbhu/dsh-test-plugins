@@ -42,6 +42,7 @@ import { estimateMessagesTokens } from "./gateway-upstream-context.js";
 import { rerouteModel, type RerouteSettings } from "./reroute.js";
 import { compressRequestImages, imageCompressDefaults } from "./image-compress.js";
 import type { ImageCodec } from "./image-compress.js";
+import { wrapRedactedUpstream } from "./wire.js";
 import type {
   DshAttachmentService,
   DshCatalogModelInfo,
@@ -1141,7 +1142,13 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
   private readonly reroutes: () => RerouteSettings;
   private readonly warmup: { wait(): Promise<unknown> } | undefined;
   constructor(
-    private readonly rt: Pick<AsOneRuntime, "listModels" | "resolveModelEntry" | "resolveUpstream" | "onRequestDone">,
+    private readonly rt: Pick<
+      AsOneRuntime,
+      "listModels" | "resolveModelEntry" | "resolveUpstream" | "onRequestDone"
+    > & {
+      /** 设置只读口（脱敏开关/规则/白名单/fail-closed）；测试可不传。 */
+      getSetting?(key: string): string | null;
+    },
     opts: AsOneLlmAdapterOptions = {},
   ) {
     this.provider = opts.provider ?? AS_ONE_PROVIDER;
@@ -1571,11 +1578,14 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
     // 与 stream() 同口径：兜底选路同样是 resolveUpstream（内部 chain()），
     // 也要在到期排序前先更新额度。门幂等，已预热时零开销。
     await this.awaitWarmup();
-    const fbUpstream = this.rt.resolveUpstream(model);
-    if (!fbUpstream) {
+    const resolved = this.rt.resolveUpstream(model);
+    if (!resolved) {
       console.warn(`[as-one] compact 会话模型兜底不可用(库里没有 ${model})`);
       return undefined;
     }
+    const fbUpstream = wrapRedactedUpstream(resolved, (key) => this.rt.getSetting?.(key) ?? null, {
+      logger: console,
+    });
     try {
       const result = await fbUpstream.complete({ ...body, model, minInputTokens });
       const text = result.choices?.[0]?.message?.content;
@@ -1664,6 +1674,13 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
         logger: console,
       },
     );
+    // 🔐 API key 占位替换（用户 2026-12-17 定案「主要识别替换 apikey」）：
+    // DSH 会话的请求不走 HTTP 路由，必须在适配器这一层包一次 —— 否则
+    // `llm-adapter` 这条入口会把用户贴的 key 明文发给上游。
+    // 包在 Upstream 层：压缩分块 / 会话模型兜底同样经过它。
+    upstream = wrapRedactedUpstream(upstream, (key) => this.rt.getSetting?.(key) ?? null, {
+      logger: console,
+    });
     // ⚠️ 不要把 purpose 写进 `extra`:`extra` 除 session_id 外会整体透传进上游
     // 报文体,多一个未知字段就可能被上游 400(见 types.ts 的 extra 说明)。
     if (options.purpose === "compaction") {

@@ -9,7 +9,27 @@
 
 import { GatewayHttpError } from "@as-one/core/src/gateway/server.js";
 import { inboundReasoningEffort } from "@as-one/core/src/gateway/thinking-control.js";
-import type { UpstreamRequest } from "@as-one/core/src/gateway/types.js";
+import type {
+  ChatCompletion,
+  ChatCompletionChunk,
+  Upstream,
+  UpstreamRequest,
+} from "@as-one/core/src/gateway/types.js";
+import {
+  defaultKeyVault,
+  defaultRedactStats,
+  parseAllowlist,
+  parseExtraPatterns,
+  redactBlocksRequest,
+  redactMessages,
+  redactUnknownStrings,
+  restoreCompletion,
+  StreamRestoreSession,
+  type ExtraPattern,
+  type KeyPlaceholderVault,
+  type RedactObservation,
+  type RedactStats,
+} from "@as-one/core/src/redact/api-keys.js";
 import type { AsOneHttpRequest, AsOneHttpResponse } from "./context-types.js";
 
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
@@ -102,4 +122,192 @@ export function toUpstreamRequest(
     ...(reasoningEffort === undefined ? {} : { reasoning_effort: reasoningEffort }),
     extra: {} as Record<string, unknown>,
   };
+}
+
+// ---------------------------------------------------------------------------
+// API key 占位符替换（用户 2026-12-17 定案「主要识别替换 apikey」）
+// ---------------------------------------------------------------------------
+
+/** `setting` 表只读口（宿主注入 `rt.getSetting`；测试可传内存实现）。 */
+export type RedactSettingReader = (key: string) => string | null;
+
+/** 一次请求用到的脱敏配置（每次请求现读，设置改了下一请求生效）。 */
+export interface RedactSettings {
+  enabled: boolean;
+  failClosed: boolean;
+  extraPatterns: ExtraPattern[];
+  allowlist: string[];
+}
+
+/** 脱敏逻辑异常且 fail-closed 时抛这个；宿主按 500 拒绝请求，绝不把明文发出去。 */
+export class RedactRejectedError extends Error {
+  readonly status = 500;
+  constructor(message = "脱敏失败，请求已按 fail-closed 拦截") {
+    super(message);
+    this.name = "RedactRejectedError";
+  }
+}
+
+/** 读设置项；缺省值：开关开、fail-closed 开、无额外规则/白名单。 */
+export function readRedactSettings(read: RedactSettingReader | undefined): RedactSettings {
+  const get = (key: string): string | null => {
+    try {
+      return read?.(key) ?? null;
+    } catch {
+      return null;
+    }
+  };
+  return {
+    enabled: get("redact.enabled") !== "0",
+    failClosed: get("redact.fail_closed") !== "0",
+    extraPatterns: parseExtraPatterns(get("redact.extra_patterns") ?? ""),
+    allowlist: parseAllowlist(get("redact.allowlist") ?? ""),
+  };
+}
+
+/** 命中摘要的日志文案 —— 只有类型 + 数量，**绝不打印原值/占位符映射**。 */
+export function redactLogLine(observations: readonly RedactObservation[]): string {
+  const counts = new Map<string, number>();
+  for (const o of observations) counts.set(o.type, (counts.get(o.type) ?? 0) + 1);
+  const parts = [...counts.entries()].map(([type, n]) => `${type}×${n}`);
+  return `[as-one] API key 已占位替换：${parts.join(", ")}（共 ${observations.length} 处）`;
+}
+
+/**
+ * `Upstream` 包装：请求侧脱敏、回复侧还原。
+ *
+ * 为什么包在 Upstream 这一层（而不是逐个请求构造点改）：`/v1/chat`、
+ * `/v1/messages`、DSH 的 `llm-adapter`、压缩分块与「会话模型兜底」最终都调
+ * `upstream.stream/complete` —— 在这里包一次，所有路径都覆盖，不会漏掉某条
+ * 旁路把明文发出去。
+ *
+ * 流式：chunk 增量经 {@link StreamRestoreSession} 的滚动缓冲还原；占位符被
+ * 切成 2~3 段也不会漏。收尾时把尾巴补成额外 chunk（常规情况下没有尾巴）。
+ */
+export function wrapRedactedUpstream(
+  upstream: Upstream,
+  read: RedactSettingReader | undefined,
+  deps: {
+    logger?: { warn?(message: string): void };
+    vault?: KeyPlaceholderVault;
+    stats?: RedactStats;
+  } = {},
+): Upstream {
+  const vault = deps.vault ?? defaultKeyVault;
+  const stats = deps.stats ?? defaultRedactStats;
+  const logger = deps.logger ?? console;
+
+  const prepare = (req: UpstreamRequest): UpstreamRequest => {
+    const settings = readRedactSettings(read);
+    if (!settings.enabled) return req;
+    try {
+      const opts = {
+        extraPatterns: settings.extraPatterns,
+        allowlist: settings.allowlist,
+        vault,
+      };
+      const messages = redactMessages(
+        req as unknown as { messages?: Array<Record<string, unknown>> },
+        opts,
+      );
+      let blocksObservations: RedactObservation[] | undefined;
+      let blocks: unknown;
+      if (req.blocks !== undefined) {
+        const r = redactBlocksRequest(req.blocks as unknown as Record<string, unknown>, opts);
+        blocks = r.request;
+        blocksObservations = r.observations;
+      }
+      // 只统计「真正会被上游读到」的那份投影：有 blocks 的 Messages 线族读
+      // blocks，chat 线族读 messages。两份内容同源，重复统计只会虚增计数。
+      const observations = blocksObservations ?? messages.observations;
+      if (observations.length > 0) {
+        stats.record(Date.now(), observations);
+        logger.warn?.(redactLogLine(observations));
+      }
+      return {
+        ...req,
+        messages: messages.request.messages as unknown as UpstreamRequest["messages"],
+        ...(blocks !== undefined ? { blocks: blocks as UpstreamRequest["blocks"] } : {}),
+      };
+    } catch (err) {
+      if (settings.failClosed) {
+        logger.warn?.(
+          `[as-one] 脱敏失败，已按 fail-closed 拒绝请求：${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+        throw new RedactRejectedError();
+      }
+      logger.warn?.(
+        `[as-one] 脱敏失败（fail-open，按原样转发）：${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+      return req;
+    }
+  };
+
+  const withMeta = (
+    extra: { choices: Array<{ index: number; delta: Record<string, unknown>; finish_reason: string | null }> },
+    last: ChatCompletionChunk | undefined,
+  ): ChatCompletionChunk => {
+    const now = Math.floor(Date.now() / 1000);
+    return {
+      id: last?.id ?? `as-one-redact-${now}`,
+      object: "chat.completion.chunk",
+      created: last?.created ?? now,
+      model: last?.model ?? "",
+      choices: extra.choices,
+    } as ChatCompletionChunk;
+  };
+
+  return {
+    stream(req: UpstreamRequest): AsyncIterable<ChatCompletionChunk> {
+      const redacted = prepare(req);
+      const session = new StreamRestoreSession({ vault });
+      return (async function* () {
+        let last: ChatCompletionChunk | undefined;
+        for await (const chunk of upstream.stream(redacted)) {
+          last = chunk;
+          const restored = session.restoreChunk(chunk as unknown as Record<string, unknown>) as unknown as ChatCompletionChunk;
+          // finish 块之前先把尾巴补齐（避免客户端看到 finish 之后还有内容）。
+          const final = Array.isArray(chunk.choices) && chunk.choices.some((c) => c.finish_reason != null);
+          if (final) {
+            for (const extra of session.finishAll()) yield withMeta(extra, last);
+          }
+          yield restored;
+        }
+        // 上游没给 finish 块（或异常结束）时仍要 flush，否则尾巴会丢。
+        for (const extra of session.finishAll()) yield withMeta(extra, last);
+      })();
+    },
+    async complete(req: UpstreamRequest): Promise<ChatCompletion> {
+      const redacted = prepare(req);
+      const payload = await upstream.complete(redacted);
+      return restoreCompletion(payload, { vault });
+    },
+    ...(upstream.hasModel ? { hasModel: (model: string) => upstream.hasModel!(model) } : {}),
+  };
+}
+
+/**
+ * 请求日志脱敏：`RequestDoneInfo.request` 是请求体原文，里面可能带用户贴的
+ * API key —— 落盘前必须换成占位符。失败时**宁可丢掉整份 request**，绝不
+ * 把原文写进日志（用户定案「绝不打印原值」）。
+ */
+export function redactRequestForLog(
+  request: unknown,
+  read: RedactSettingReader | undefined,
+): unknown {
+  if (request === undefined) return undefined;
+  const settings = readRedactSettings(read);
+  if (!settings.enabled) return request;
+  try {
+    return redactUnknownStrings(request, {
+      extraPatterns: settings.extraPatterns,
+      allowlist: settings.allowlist,
+    }).value;
+  } catch {
+    return undefined;
+  }
 }

@@ -87,6 +87,7 @@ export const PANEL_METHODS = [
   "saveSettings",
   "getRequestLog",
   "setRequestLog",
+  "getRedactStats",
   // sensenova 页
   "getSensenovaStatus",
   "getSensenovaModels",

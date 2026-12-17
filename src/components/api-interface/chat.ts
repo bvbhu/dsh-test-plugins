@@ -32,6 +32,11 @@ import {
 } from "@as-one/core/src/gateway/types.js";
 
 import { forwardStream } from "./stream.js";
+import {
+  RedactRejectedError,
+  redactRequestForLog,
+  wrapRedactedUpstream,
+} from "../../wire.js";
 import type { ApiHttpRequest, ApiHttpResponse, ApiInterfaceDeps } from "./types.js";
 
 // ---------------------------------------------------------------------------
@@ -170,7 +175,12 @@ export function requestSourceOf(
 export function fireRequestDone(deps: ApiInterfaceDeps, info: RequestDoneInfo): void {
   if (!deps.onRequestDone) return;
   try {
-    deps.onRequestDone(info);
+  // 请求日志落盘前脱敏（用户 2026-12-17 定案：绝不打印原值）。
+  const redactedInfo =
+    info.request === undefined
+      ? info
+      : { ...info, request: redactRequestForLog(info.request, deps.getSetting) };
+  deps.onRequestDone(redactedInfo);
   } catch (exc) {
     deps.logger?.error?.("[gateway] onRequestDone 挂钩抛错", exc);
   }
@@ -263,6 +273,7 @@ export async function handleChatCompletions(
     // 逻辑模型与真实模型都算 —— 这里由注入方的 resolveUpstream 决定存在性)
     throw new GatewayHttpError(404, { detail: `未知模型: ${model}` });
   }
+  const redactedUpstream = wrapRedactedUpstream(upstream, deps.getSetting, { logger: deps.logger });
 
   const signal = clientDisconnectSignal(req, res);
   const fieldReport = classifyRequestFields(body);
@@ -283,7 +294,7 @@ export async function handleChatCompletions(
   const t0 = Date.now();
   if (stream) {
     try {
-      await forwardStream(res, upstream, upstreamReq, signal, (outcome, usage, firstChunkMs, totalMs, streamTiming) => {
+      await forwardStream(res, redactedUpstream, upstreamReq, signal, (outcome, usage, firstChunkMs, totalMs, streamTiming) => {
         if (outcome !== "ok") {
           deps.logger?.warn?.(
             `[gateway] stream ${outcome} model=${model} ttft=${firstChunkMs ?? "-"}ms total=${totalMs}ms`,
@@ -335,7 +346,7 @@ export async function handleChatCompletions(
 
   // 非流式:可以在任何时刻换号(响应还没发出去)—— 换档语义在注入方。
   try {
-    const payload = await upstream.complete(upstreamReq);
+    const payload = await redactedUpstream.complete(upstreamReq);
     sendJson(res, 200, payload);
     fireRequestDone(deps, {
       model,

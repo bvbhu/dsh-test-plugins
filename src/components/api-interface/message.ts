@@ -60,6 +60,7 @@ import { inboundReasoningEffort } from "@as-one/core/src/gateway/thinking-contro
 
 import { doneFromError, fireRequestDone, requestSourceOf, runFailureHook, toUpstreamRequest, usageToTokens } from "./chat.js";
 import { forwardSseStream, sseEventFrame, type SseStreamCodec } from "./stream.js";
+import { wrapRedactedUpstream } from "../../wire.js";
 import type { ApiHttpRequest, ApiHttpResponse, ApiInterfaceDeps } from "./types.js";
 
 /** Anthropic Messages 端点的路径（路由表与宿主挂载共用）。 */
@@ -792,6 +793,7 @@ export async function handleMessages(
   if (!upstream) {
     throw new GatewayHttpError(404, { detail: `未知模型: ${model}` });
   }
+  const redactedUpstream = wrapRedactedUpstream(upstream, deps.getSetting, { logger: deps.logger });
 
   if (inbound.discarded.length > 0) {
     deps.logger?.warn?.(
@@ -821,7 +823,7 @@ export async function handleMessages(
   if (stream) {
     const codec = createAnthropicSseCodec({ id: messageId, model });
     try {
-      await forwardSseStream(res, upstream, upstreamReq, signal, codec, (outcome, usage, firstChunkMs, totalMs, streamTiming) => {
+      await forwardSseStream(res, redactedUpstream, upstreamReq, signal, codec, (outcome, usage, firstChunkMs, totalMs, streamTiming) => {
         if (outcome !== "ok") {
           deps.logger?.warn?.(
             `[gateway] messages stream ${outcome} model=${model} ttft=${firstChunkMs ?? "-"}ms total=${totalMs}ms`,
@@ -862,7 +864,7 @@ export async function handleMessages(
   }
 
   try {
-    const payload = await upstream.complete(upstreamReq);
+    const payload = await redactedUpstream.complete(upstreamReq);
     sendJson(res, 200, toAnthropicMessage(payload, { id: messageId, model }));
     fireRequestDone(deps, {
       ...doneBase,

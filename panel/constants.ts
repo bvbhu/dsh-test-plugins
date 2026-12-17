@@ -378,6 +378,42 @@ export const SETTING_FIELDS: SettingFieldSpec[] = [
       { value: "400", label: "400" },
     ],
   },
+  // ── 敏感信息（API key）占位替换（用户 2026-12-17 定案「主要识别替换 apikey」）──
+  // 语义：本地把 prompt / 工具参数里的 API key 换成 `{{API_KEY_xxx}}` 再发上游；
+  // 上游回复里的占位符换回真值；原值只在进程内存，日志/统计只记类型+长度+前后缀。
+  // ⚠️ 默认开关开、fail-closed 开：脱敏逻辑异常时拒绝请求，绝不把明文发出去。
+  {
+    key: "redact.enabled",
+    def: "1",
+    kind: "bool",
+    label: "API key 占位替换",
+    help:
+      "本地识别 prompt 与工具调用参数里的 API key，换成占位符后再发上游；上游回复里的占位符会自动换回真值，Agent 拿到的仍是真 key。原值只存在进程内存，不会落盘。",
+  },
+  {
+    key: "redact.extra_patterns",
+    def: "",
+    kind: "json",
+    label: "脱敏额外规则",
+    help:
+      '用户自定义正则，JSON 数组，每项 {"name":"规则名","pattern":"正则"}。坏条目会跳过并在日志里提示；内置规则（OpenAI/Anthropic/GitHub/Google/AWS/JWT/Bearer/PEM 等）始终生效。',
+  },
+  {
+    key: "redact.allowlist",
+    def: "",
+    kind: "str",
+    label: "脱敏白名单",
+    help:
+      "从不脱敏的字面量或正则，按换行或逗号分隔；命中则不替换（用于误伤保护，例如已知的公开示例 key）。",
+  },
+  {
+    key: "redact.fail_closed",
+    def: "1",
+    kind: "bool",
+    label: "脱敏失败时拒绝请求",
+    help:
+      "默认开启：脱敏逻辑异常时直接拦下请求（5xx），绝不把可能含明文 key 的请求发出去。关闭后异常时按原样转发（fail-open，风险自负）。",
+  },
   {
     // 每供应商重试与冷却策略(2026-12-15,docs/provider-retry-policy-task.md §3.1)。
     // ⚠️ 键名必须与引擎(core/scheduler/retry-policy.ts 的

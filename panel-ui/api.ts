@@ -50,6 +50,7 @@ import type {
   ModelProvider,
   ProviderPage,
   QuotaRead,
+  RedactStatsView,
   RequestLogContentMode,
   RequestLogStatus,
   RuntimeSnapshot,
@@ -638,6 +639,9 @@ export function createPanelApi(): PanelRendererApi {
     },
     async setRequestLog(patch: { enabled?: boolean; content_mode?: RequestLogContentMode }) {
       return call<ApiResult>("setRequestLog", patch);
+    },
+    async getRedactStats(limit?: number) {
+      return call<RedactStatsView>("getRedactStats", ...(limit === undefined ? [] : [limit]));
     },
     // SenseNova
     async getSensenovaStatus() {
