@@ -910,8 +910,11 @@ export async function probe_codearts_quota(
   //
   // 规则（两条，优先级从上到下）：
   //   1. `expiring_credit_amount > 0` → 有积分马上作废 → **明天此刻**（24h 后）；
-  //   2. 否则 → `end_date` 的**前一天 23:59:59**（end_date 是次日起始日；
-  //      end_date 读不到时写死 2026-12-16 23:59:59 —— 当前唯一实测样本）。
+  //   2. 否则 → `end_date` 的**前一天 23:59:59**（end_date 是次日起始日）；
+  //      end_date 读不到时，用「本周期 end_date 的下一个自然月起始日的前一天」兜底
+  //      （⚠️ 2026-12-17 改：旧兜底把 2026-12-16 23:59:59 写死，过了那个时刻
+  //      下面 `expiresAt <= fetchedAt` 会把它裁成 null，到期估算就此永久失效；
+  //      周期按月滚动，所以按 fetchedAt 所在月的下一个自然月推算）。
   let expiresAt: number | null = null;
   let expiryBasis:
     | "checkin-record"
@@ -960,9 +963,14 @@ export async function probe_codearts_quota(
       /* end_date 读不到 → 走写死兜底 */
     }
     if (expiresAt === null) {
-      // 写死 2026-12-16 23:59:59（体验版周期，当前唯一实测样本；end_date 每月
-      // 会变，读不到再写死是保底而不是长期方案 —— 面板刷新每轮都会重新读）。
-      expiresAt = periodEndSecondsOf("2026-12-16");
+      // 2026-12-17：不再写死过去日期。周期按月滚动（实测 end_date 是次月起始日），
+      // 推「下一个自然月 1 号」→ 前一天 23:59:59。若 fetchedAt 恰好落在那个
+      // 时刻之后（极端边界），下面的 expiresAt <= fetchedAt 仍会裁成 null（不猜）。
+      const now = new Date(fetchedAt * 1000);
+      const nextMonthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
+      expiresAt = periodEndSecondsOf(
+        new Date(nextMonthStart.getTime() - 86_400 * 1000).toISOString().slice(0, 10),
+      );
       expiryBasis = "period-end-fallback";
     }
   }

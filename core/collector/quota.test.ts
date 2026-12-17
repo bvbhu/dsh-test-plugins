@@ -1,7 +1,7 @@
 /**
  * collector/quota 探针的纯函数测试 —— 数据形状对齐采集器实测口径。
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   earliest_expiry,
   number_of,
@@ -353,14 +353,24 @@ describe("probe_codearts_quota:到期取活动 endTime", () => {
   //
   // 背景实测：活动的 extra.endTime 是「可领取截止时间」而非积分作废（已证伪弃用）；
   // 签到积分只有 24h；订阅套餐 end_date=2026-12-17 → 前一天 23:59:59 到期。
-  it("无即将到期 → end_date 前一天 23:59:59（end_date=2026-12-17 → 12/16 23:59:59）", async () => {
+  // ⚠️ 2026-12-17：旧的绝对日期样本（end_date=2026-12-17 → 12/16）在 12-17 之后
+  // 被 `expiresAt <= fetchedAt` 裁成 null。改用**相对未来日期**，让测试不随时间失效。
+  const futureEndDate = (daysAhead: number): string =>
+    new Date(Date.now() + daysAhead * 86_400_000).toISOString().slice(0, 10);
+  const endDateMinusOne = (endDate: string): number => {
+    const [y, m, d] = endDate.split("-").map(Number);
+    return Math.floor(Date.UTC(y!, m! - 1, d! - 1, 23, 59, 59) / 1000);
+  };
+
+  it("无即将到期 → end_date 前一天 23:59:59（end_date=未来 D+20 → D+19 23:59:59）", async () => {
+    const endDate = futureEndDate(20);
     const fetchFn = routed({
       "package/overview": overviewBody,
-      "/statistics/plugin": { start_date: "2026-11-16", end_date: "2026-12-17" },
+      "/statistics/plugin": { start_date: "2026-11-16", end_date: endDate },
     });
     const snap = await probe_codearts_quota(account, { fetchFn });
     expect(snap.remaining).toBeCloseTo(4499.35);
-    expect(snap.expires_at).toBe(Math.floor(Date.UTC(2026, 11, 16, 23, 59, 59) / 1000));
+    expect(snap.expires_at).toBe(endDateMinusOne(endDate));
     expect(snap.error).toBeNull();
   });
 
@@ -376,16 +386,27 @@ describe("probe_codearts_quota:到期取活动 endTime", () => {
     expect(snap.expires_at).toBe(snap.fetched_at + 86_400);
   });
 
-  it("end_date 读不到 → 写死 2026-12-16 23:59:59（保底）", async () => {
-    const fetchFn = routed({
-      "package/overview": overviewBody,
-      "/statistics/plugin": { foo: 1 },
-    });
-    const snap = await probe_codearts_quota(account, { fetchFn });
-    expect(snap.expires_at).toBe(Math.floor(Date.UTC(2026, 11, 16, 23, 59, 59) / 1000));
+  // 2026-12-17 改：兜底不再写死过去日期，改为「下一个自然月 1 号的前一天 23:59:59」。
+  // 用 vi.useFakeTimers 固定「现在」= 2026-12-17（UTC），断言 2026-12-31 23:59:59。
+  it("end_date 读不到 → 下个自然月起始日的前一天 23:59:59（保底）", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-17T00:00:00Z"));
+    try {
+      const fetchFn = routed({
+        "package/overview": overviewBody,
+        "/statistics/plugin": { foo: 1 },
+      });
+      const snap = await probe_codearts_quota(account, { fetchFn });
+      // 下个自然月 1 号 = 2027-01-01 → 前一天 = 2026-12-31 23:59:59 UTC。
+      expect(snap.expires_at).toBe(Math.floor(Date.UTC(2026, 11, 31, 23, 59, 59) / 1000));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
-  it("statistics 读失败 → 仍走写死兜底", async () => {
+  it("statistics 读失败 → 仍走兜底（下个自然月起始日的前一天 23:59:59）", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-17T00:00:00Z"));
     const fetchFn = (async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.includes("package/overview")) {
@@ -393,8 +414,12 @@ describe("probe_codearts_quota:到期取活动 endTime", () => {
       }
       return new Response("boom", { status: 500 });
     }) as unknown as typeof fetch;
-    const snap = await probe_codearts_quota(account, { fetchFn });
-    expect(snap.expires_at).toBe(Math.floor(Date.UTC(2026, 11, 16, 23, 59, 59) / 1000));
+    try {
+      const snap = await probe_codearts_quota(account, { fetchFn });
+      expect(snap.expires_at).toBe(Math.floor(Date.UTC(2026, 11, 31, 23, 59, 59) / 1000));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("缺 accessKey/secretKey → 直接报错（不去打上游）", async () => {
