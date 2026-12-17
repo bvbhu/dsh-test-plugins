@@ -217,15 +217,22 @@ describe("getSensenovaStatus 的 JWT 续期绕过额度冷却", () => {
   it("JWT 已过期但额度缓存新鲜 -> 第二次 status 仍续期（绕过冷却）", async () => {
     const username = "renew-expired";
     const calls = { n: 0 };
-    stubFetch(calls);
+    // 用可续期的假上游（token 端点回新凭证）+ 有 refresh_token：让续期**成功**，
+    // 否则续期失败会触发 5 分钟退避，第二轮就被退避挡住（那测的是退避不是绕过冷却）。
+    stubFetchRenewable(calls);
     const domain = createSensenovaDomain(
-      makeCtx(username, { console_jwt: jwtWithExp(Math.floor(Date.now() / 1000) - 10) }),
+      makeCtx(username, {
+        console_jwt: jwtWithExp(Math.floor(Date.now() / 1000) - 10),
+        console_refresh_token: "rt-live",
+      }),
       makeDeps(),
     );
     await domain.methods.getSensenovaStatus();
     await waitCallsAtLeast(calls, 1);
+    // 等第一轮彻底结束（含 token 端点 + pool-usage 两个请求都回来，
+    // 否则 inflight 未清，第二轮会被单飞挡住而测不出「绕过冷却」）。
+    await delay(400);
     const afterFirst = calls.n;
-    await delay(200);
     await domain.methods.getSensenovaStatus();
     // JWT 已过期 ⇒ 绕过冷却，再拉一次（续期）。
     await waitCallsAtLeast(calls, afterFirst + 1);
@@ -323,5 +330,157 @@ describe("getSensenovaStatus 的 JWT 续期绕过额度冷却", () => {
     // 失败原因可见（要求 4），不是静默显示旧额度。refresh_token 被拒 + 无密码
     // ⇒ bail 文案如实说「没有可用的续期凭证」。
     expect(acct?.last_error).toContain("没有可用的续期凭证");
+  });
+});
+
+/**
+ * 续期失败退避（2026-12-17 追加，用户报「jwt到期没有更新」的剩余风险 2）。
+ *
+ * `snSerialized`（锁 + 2s 间隔）只防并发不防高频；续期失败时 JWT 仍过期 ⇒
+ * 每轮 status 都命中 `jwtNeedsRenewal`。失败后记 5 分钟退避，期间不发请求。
+ */
+describe("JWT 续期失败退避（5 分钟）", () => {
+  /** 假上游：token 端点一律 400（续期必失败）+ 记录所有 fetch。 */
+  function stubFetchFailing(calls: { n: number }): void {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        calls.n += 1;
+        return new Response(JSON.stringify({ error: "invalid_grant" }), {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        });
+      }),
+    );
+  }
+
+  it("失败一次 -> 5 分钟窗口内再来 N 次 status 都不再发请求；窗口过后再试一次", async () => {
+    const username = "backoff-1";
+    const calls = { n: 0 };
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-17T00:00:00Z"));
+    stubFetchFailing(calls);
+    const domain = createSensenovaDomain(
+      makeCtx(
+        username,
+        {
+          console_jwt: jwtWithExp(Math.floor(Date.now() / 1000) - 10),
+          console_refresh_token: "dead-rt",
+        },
+        false,
+      ),
+      makeDeps(),
+    );
+    try {
+      await domain.methods.getSensenovaStatus();
+      await vi.advanceTimersByTimeAsync(200);
+      const afterFirst = calls.n;
+      expect(afterFirst).toBeGreaterThanOrEqual(1); // 第一次真的试了（token 端点被拒）
+      // 窗口内：多次 status 都不再发请求。
+      for (let i = 0; i < 5; i++) {
+        await vi.advanceTimersByTimeAsync(30_000); // 累计 150s < 300s
+        await domain.methods.getSensenovaStatus();
+      }
+      expect(calls.n).toBe(afterFirst);
+      // 窗口过后（累计 > 5 分钟）：再试一次。
+      await vi.advanceTimersByTimeAsync(240_000); // 累计 390s > 300s
+      await domain.methods.getSensenovaStatus();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(calls.n).toBeGreaterThan(afterFirst);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("退避期间 last_error 仍能看到上次失败原因", async () => {
+    const username = "backoff-2";
+    const calls = { n: 0 };
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-17T00:00:00Z"));
+    stubFetchFailing(calls);
+    const domain = createSensenovaDomain(
+      makeCtx(
+        username,
+        {
+          console_jwt: jwtWithExp(Math.floor(Date.now() / 1000) - 10),
+          console_refresh_token: "dead-rt",
+        },
+        false,
+      ),
+      makeDeps(),
+    );
+    try {
+      await domain.methods.getSensenovaStatus();
+      await vi.advanceTimersByTimeAsync(200);
+      // 窗口内再轮询：不发请求，但 last_error 仍带上次失败原因。
+      await vi.advanceTimersByTimeAsync(30_000);
+      const status = await domain.methods.getSensenovaStatus();
+      const acct = status.accounts.find((a) => a.username === username);
+      expect(acct?.last_error).toContain("没有可用的续期凭证");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("续期成功后失败退避被清掉（下一轮 JWT 过期能立即续）", async () => {
+    const username = "backoff-clear";
+    const calls = { n: 0 };
+    // 第一轮：续期失败（token 端点 400）；第二轮：上游恢复（token 端点 200）。
+    let tokenOk = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request) => {
+        calls.n += 1;
+        const url = String(input);
+        if (url.includes("/oauth2/token")) {
+          if (!tokenOk) {
+            return new Response(JSON.stringify({ error: "invalid_grant" }), {
+              status: 400,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          return new Response(JSON.stringify({ access_token: "new-jwt" }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ plan: { name: "Free" }, pools: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }),
+    );
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-17T00:00:00Z"));
+    const domain = createSensenovaDomain(
+      makeCtx(
+        username,
+        {
+          console_jwt: jwtWithExp(Math.floor(Date.now() / 1000) - 10),
+          console_refresh_token: "rt-1",
+        },
+        false,
+      ),
+      makeDeps(),
+    );
+    try {
+      await domain.methods.getSensenovaStatus();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(calls.n).toBeGreaterThanOrEqual(1);
+      // 窗口过后（>5min），上游恢复 → 续期成功。
+      tokenOk = true;
+      await vi.advanceTimersByTimeAsync(310_000);
+      await domain.methods.getSensenovaStatus();
+      await vi.advanceTimersByTimeAsync(200);
+      // 成功后再来一轮（JWT 仍过期，因为 vault 是假的没真存新 JWT）：
+      // 退避已清 → 会再试一次（证明成功清了退避）。
+      const afterRenew = calls.n;
+      await vi.advanceTimersByTimeAsync(30_000);
+      await domain.methods.getSensenovaStatus();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(calls.n).toBeGreaterThan(afterRenew);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

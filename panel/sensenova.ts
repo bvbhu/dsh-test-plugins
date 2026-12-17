@@ -702,6 +702,20 @@ const snQuotaGate = new Map<string, number>(); // 上次尝试拉取时刻(冷�
 const snQuotaInflight = new Map<string, Promise<SensenovaQuota | null>>();
 /** 上次拉取失败的原因(账号 → 文案)。snQuotaFetch 吞异常返回 null,页面要看得见原因。 */
 const snQuotaError = new Map<string, string>();
+/**
+ * **JWT 续期失败的退避闸门**(账号 → 上次失败时刻,毫秒)。
+ *
+ * ⚠️ 为什么需要它(2026-12-17 用户报「jwt到期没有更新」修复的追加修):
+ * `snSerialized`(锁 + 2s 间隔)只能防**并发**登录,防不了**高频** ——
+ * 风控看的是频率。JWT 续期失败时 JWT 仍然过期 ⇒ 下一次状态轮询(页面开着时
+ * 每几秒一次)又满足 `jwtNeedsRenewal` ⇒ 每轮一次密码登录。5 分钟退避把它
+ * 压到每 5 分钟至多一次。
+ *
+ * ⚠️ 只闸「JWT 续期」这条:额度数据的常规补拉仍走 `snQuotaGate`(5h 冷却),
+ * 两者语义不混 —— 续期失败不代表额度数据有问题。
+ */
+const SN_JWT_RENEW_FAIL_BACKOFF_MS = 5 * 60_000;
+const snJwtRenewFailGate = new Map<string, number>();
 
 /** 单账号拉积分池:JWT 未过期直接用;过期但有存密码 → 串行免登录换新 JWT 并落库;
  *  换不到(没密码/登录失败)→ null;拉取失败 → null(绝不抛)。
@@ -914,11 +928,18 @@ const snQuotaFetch = async (username: string): Promise<SensenovaQuota | null> =>
   * 立即走 `snQuotaFetch`（它内部会 refresh_token → 密码重登并落库）；
   * 否才走原来的额度冷却。
   *
-  * 防抖仍靠 `snQuotaInflight` 单飞：3 个账号状态轮询同时命中也不会并发登录
-  * 同一个号；密码登录本身再走 `snSerialized` 全局串行（避免风控）。
-  *
-  * ⚠️ 这是 fire-and-forget（调用方不 await）：内部异步读凭据，续期/拉取都吞
-  * 异常（snQuotaFetch 承诺不抛），绝不让状态轮询 500。 */
+   * 防抖仍靠 `snQuotaInflight` 单飞：3 个账号状态轮询同时命中也不会并发登录
+   * 同一个号；密码登录本身再走 `snSerialized` 全局串行（避免风控）。
+   *
+   * ⚠️ **续期失败要退避**（2026-12-17 追加）：`snSerialized` 只防并发、防不了
+   * 高频（风控看频率）。续期失败时 JWT 仍过期 ⇒ 每轮 status 都命中
+   * `jwtNeedsRenewal` ⇒ 每轮一次密码登录。所以失败后 `snJwtRenewFailGate`
+   * 记下时刻，`SN_JWT_RENEW_FAIL_BACKOFF_MS`（5 分钟）内不再尝试；续期成功
+   * 则清掉退避。退避期间不发请求，但 `snQuotaError` 仍保留上次失败原因
+   * （状态里的 `last_error` 照样能看到）。
+   *
+   * ⚠️ 这是 fire-and-forget（调用方不 await）：内部异步读凭据，续期/拉取都吞
+   * 异常（snQuotaFetch 承诺不抛），绝不让状态轮询 500。 */
 const snMaybeFetchQuota = (username: string): void => {
   const run = async (): Promise<void> => {
     const now = Date.now();
@@ -929,6 +950,12 @@ const snMaybeFetchQuota = (username: string): void => {
     const rawJwt = cred?.raw?.console_jwt;
     const jwtForCheck = typeof rawJwt === "string" ? rawJwt : null;
     const needsRenewal = jwtNeedsRenewal(jwtForCheck, Math.floor(now / 1000));
+    // ③ 续期失败的退避：窗口内不再尝试（这是给「续期路径」单独加的闸，
+    //    与下面 ② 的额度冷却互不影响 —— 续期失败不等于额度数据有问题）。
+    if (needsRenewal) {
+      const failedAt = snJwtRenewFailGate.get(username) ?? 0;
+      if (now - failedAt < SN_JWT_RENEW_FAIL_BACKOFF_MS) return;
+    }
     if (!needsRenewal) {
       // ② JWT 健康才走原来的额度数据冷却（5h）。
       if (cached && now - cached.fetchedAtMs < cooldownMs) return;
@@ -936,7 +963,16 @@ const snMaybeFetchQuota = (username: string): void => {
     }
     snQuotaGate.set(username, now);
     if (!snQuotaInflight.has(username)) {
-      const p = snQuotaFetch(username).finally(() => snQuotaInflight.delete(username));
+      const p = snQuotaFetch(username)
+        // 续期结果 → 更新退避闸门：成功清掉（下次 JWT 过期可立即续），
+        // 失败记下时刻（5 分钟内不再尝试）。只在「需要续期」的轮次记失败 ——
+        // JWT 健康的常规额度补拉失败不该闸住续期。
+        .then((quota) => {
+          if (quota !== null) snJwtRenewFailGate.delete(username);
+          else if (needsRenewal) snJwtRenewFailGate.set(username, Date.now());
+          return quota;
+        })
+        .finally(() => snQuotaInflight.delete(username));
       snQuotaInflight.set(username, p);
     }
   };
