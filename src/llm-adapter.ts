@@ -42,7 +42,7 @@ import { estimateMessagesTokens } from "./gateway-upstream-context.js";
 import { rerouteModel, type RerouteSettings } from "./reroute.js";
 import { compressRequestImages, imageCompressDefaults } from "./image-compress.js";
 import type { ImageCodec } from "./image-compress.js";
-import { wrapRedactedUpstream } from "./wire.js";
+import { redactRequestForLog, wrapRedactedUpstream } from "./wire.js";
 import type {
   DshAttachmentService,
   DshCatalogModelInfo,
@@ -1778,7 +1778,11 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
         session_id: typeof request.extra?.session_id === "string" ? request.extra.session_id : null,
         prompt_cache_key: request.prompt_cache_key ?? null,
         discarded_fields: null,
-        request: { model: request.model, messages: request.messages, stream: true },
+        // DSH 路径的请求日志同样绝不落盘原 key（用户 2026-12-17 定案）。
+        request: redactRequestForLog(
+          { model: request.model, messages: request.messages, stream: true },
+          (key) => this.rt.getSetting?.(key) ?? null,
+        ),
       });
     } catch {
       /* 统计失败不影响调用 */
