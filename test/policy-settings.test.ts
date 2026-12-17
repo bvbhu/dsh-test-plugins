@@ -28,6 +28,11 @@ import {
   DEFAULT_FAILOVER_LIMITS,
   type FailoverLimits,
 } from "../src/gateway-upstream.js";
+import { maxHonoredRetryAfterSeconds } from "../src/setup.js";
+import { openDatabase, type AsOneDatabase } from "@as-one/core/src/db/database.js";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   MAX_HONORED_RETRY_AFTER_S,
   cooldownUntilOf,
@@ -281,5 +286,55 @@ describe("FailoverLimits(2026-12-17:只剩 maxHonoredRetryAfterS)", () => {
     expect("maxFailoverAttempts" in DEFAULT_FAILOVER_LIMITS).toBe(false);
     expect("rateLimitMaxSameEndpointRetries" in DEFAULT_FAILOVER_LIMITS).toBe(false);
     expect("logicalSwitchDelayS" in DEFAULT_FAILOVER_LIMITS).toBe(false);
+  });
+});
+
+// ── 2026-12-17 EditHere 批注:面板单位从秒改成小时(86400 对人不可读)──────
+// 注入仍是秒(下游 gateway-upstream* 语义不变);库里旧秒值一次性迁移成小时。
+
+describe("retry.max_honored_retry_after_s 按小时读、按秒注入(2026-12-17 单位变更)", () => {
+  function tmpDb(): AsOneDatabase {
+    return openDatabase(join(mkdtempSync(join(tmpdir(), "as-one-retry-h-")), "as-one.db"));
+  }
+
+  it("缺省(无行)⇒ 24 小时 = 86400 秒,与 DEFAULT_FAILOVER_LIMITS 逐字一致", () => {
+    const db = tmpDb();
+    expect(maxHonoredRetryAfterSeconds(db)).toBe(86_400);
+    db.close();
+  });
+
+  it("新值按小时直读 ×3600 注入(24 → 86400;0 → 0)", () => {
+    const db = tmpDb();
+    db.setting.set("retry.max_honored_retry_after_s", "24");
+    expect(maxHonoredRetryAfterSeconds(db)).toBe(86_400);
+    db.setting.set("retry.max_honored_retry_after_s", "0");
+    expect(maxHonoredRetryAfterSeconds(db)).toBe(0);
+    db.close();
+  });
+
+  it("坏值回落 86400(不把请求路径炸掉)", () => {
+    const db = tmpDb();
+    db.setting.set("retry.max_honored_retry_after_s", "abc");
+    expect(maxHonoredRetryAfterSeconds(db)).toBe(86_400);
+    db.close();
+  });
+
+  it("旧秒值 86400 首轮被迁移:返回仍是 86400 秒,库里改写成 24 并记标记", () => {
+    const db = tmpDb();
+    db.setting.set("retry.max_honored_retry_after_s", "86400");
+    expect(maxHonoredRetryAfterSeconds(db)).toBe(86_400);
+    expect(db.setting.get("retry.max_honored_retry_after_s")?.v).toBe("24");
+    expect(db.setting.get("setting.migrated.retry_retry_after_hours")?.v).toBe("1");
+    db.close();
+  });
+
+  it("迁移只做一次:标记已写后不再改库(用户后来填的大小时值不会被误迁移)", () => {
+    const db = tmpDb();
+    db.setting.set("retry.max_honored_retry_after_s", "86400");
+    db.setting.set("setting.migrated.retry_retry_after_hours", "1");
+    // 标记在 → 不当秒值迁,按小时读(86400 小时,用户显式写的怪值也如实生效)。
+    expect(maxHonoredRetryAfterSeconds(db)).toBe(86_400 * 3600);
+    expect(db.setting.get("retry.max_honored_retry_after_s")?.v).toBe("86400");
+    db.close();
   });
 });

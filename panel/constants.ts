@@ -183,6 +183,12 @@ export interface SettingFieldSpec {
    */
   suggestions?: ReadonlyArray<{ value: string; label: string }>;
   /**
+   * 多值字段(逗号分隔清单,如 `retry.codes`) —— 2026-12-17 EditHere 批注:
+   * 「这里是多个值不是单个值」。页面用 MultiValueInput(chip + 输入框)渲染;
+   * 存储格式仍是逗号拼接串,引擎侧不变。
+   */
+  many?: boolean;
+  /**
    * 字段下方的**直接显示**说明(2026-12-15「所有策略可见化」:不只靠 hover)。
    * 透传到 SettingSpec.help,由 field() 渲染成 .field-help。
    */
@@ -342,24 +348,25 @@ export const SETTING_FIELDS: SettingFieldSpec[] = [
   // 库里残留的旧键不再被读取(沿用 fast.* 先例:读不到即等价不存在)。
   {
     key: "retry.max_honored_retry_after_s",
-    def: "86400",
+    def: "24",
     kind: "int",
-    label: "上游 Retry-After 最长采纳（秒）",
+    label: "上游 Retry-After 最长采纳（小时）",
     min: 0,
-    help: "上游给的 Retry-After 最多采纳多久(默认一天):超过的按这个值封顶,免得上游回一个荒谬的大数(如一周)就把端点单方面下线。",
+    help: "",
   },
   {
     key: "retry.codes",
     def: "timeout,connection,429,500,502,503,504",
     kind: "str",
     // 2026-12-15 用户定案:label 从「可重试错误码(全局兜底)」改为
-    // 「默认可重试错误」(单行)。help 里说清 429:填了 429 才重试 429,
-    // 等待间隔走规则里的冷却秒数(2026-12-16 定案,专用等待参数已删)。
+    // 「默认可重试错误」(单行)。help 长文案按 2026-12-17 EditHere 批注删空。
     label: "默认可重试错误",
-    help:
-      "没配供应商规则时的白名单；匹配错误族或 HTTP 状态码。填了 429 才重试 429；429 的等待间隔 = 供应商规则里的冷却秒数（没配走通用退避），在规则里按错误码与消息逐条决定。逐供应商规则在渠道页/兼容供应商页配。",
+    help: "",
     // 候选提示(2026-12-15「可配置 ≠ 看得懂」):错误族 + 常见状态码。
     // 走 SuggestionInput(可搜索弹层)—— 设置页禁用原生 datalist。
+    // ⚠️ 2026-12-17 EditHere 批注:这里是**多个值**(逗号清单)不是单个值,
+    // 页面用 MultiValueInput(chip + 输入框)渲染,对外仍输出逗号拼接串。
+    many: true,
     suggestions: [
       { value: "rate_limit", label: "rate_limit(限流)" },
       { value: "timeout", label: "timeout(超时)" },

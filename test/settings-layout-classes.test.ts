@@ -1086,4 +1086,29 @@ describe("设置页长标签卡片布局类", () => {
     // 不暴露派生算法细节（用户不需要知道怎么派生的）。
     expect(constantsTs).not.toContain("SHA-256");
   });
+
+  it("重试策略卡按 EditHere 批注重排（2026-12-17）：小时单位 + 独立行 + 多值错误码", () => {
+    // #3 单位改小时:def 24、label 带（小时）;help 长文案删空(#1)。
+    expect(constantsTs).toContain('key: "retry.max_honored_retry_after_s"');
+    expect(constantsTs).toContain('def: "24"');
+    expect(constantsTs).toContain('label: "上游 Retry-After 最长采纳（小时）"');
+    // #2 #5:retry.codes 的 help 删空,many: true 走 MultiValueInput(chip 多值)。
+    expect(constantsTs).toContain("many: true");
+    const codesBlock = constantsTs.slice(constantsTs.indexOf('key: "retry.codes"'));
+    expect(codesBlock).toContain('help: ""');
+    // #5:多值控件存在且不用原生 datalist(哨兵见上)。
+    expect(panelTs).toContain("MultiValueInput");
+    // #3 #4:maxHonored 从「重试次数」分组移出,渲染顺序 = codesField 行 →
+    // maxHonoredField 行 → chartBlock(用户拖框指定的位置)。
+    const idxCodes = panelTs.indexOf("codesField ?");
+    const idxMaxHonored = panelTs.indexOf("maxHonoredField ?");
+    const idxChart = panelTs.indexOf("{chartBlock}");
+    expect(idxCodes).toBeGreaterThanOrEqual(0);
+    expect(idxMaxHonored).toBeGreaterThan(idxCodes);
+    expect(idxChart).toBeGreaterThan(idxMaxHonored);
+    // 迁移入口:setup 按小时读、×3600 注入(一次性迁移标记)。
+    const setupTs = readFileSync(join(here, "..", "src", "setup.ts"), "utf8");
+    expect(setupTs).toContain("maxHonoredRetryAfterSeconds(db)");
+    expect(setupTs).toContain("setting.migrated.retry_retry_after_hours");
+  });
 });

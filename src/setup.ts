@@ -538,6 +538,39 @@ function numSetting(db: AsOneDatabase, key: string, def: number, min = 0): numbe
   return n;
 }
 
+/**
+ * `retry.max_honored_retry_after_s` 按小时读、按秒注入(2026-12-17 单位变更)。
+ *
+ * - 面板字段单位从秒改成小时(EditHere 批注:86400 秒对人不可读);下游
+ *   (`gateway-upstream*.ts` 的 maxHonoredRetryAfterS)语义仍是秒,不变。
+ * - ⚠️ **一次性迁移**:库里旧值是秒(如 86400)。第一次读到 ≥1000 的值时,
+ *   ÷3600 改写回设置表并记迁移标记;之后直接按小时读。**不做**「>1000 就
+ *   当秒猜」的常驻魔法 —— 迁移一次之后,新值全是小时,歧义窗口只存在一瞬。
+ * - 缺省 24(小时)= 86400 秒,与 `DEFAULT_FAILOVER_LIMITS` 逐字一致。
+ */
+export function maxHonoredRetryAfterSeconds(db: AsOneDatabase): number {
+  const MIGRATED_KEY = "setting.migrated.retry_retry_after_hours";
+  const HOUR_S = 3600;
+  const raw = settingOf(db, "retry.max_honored_retry_after_s");
+  if (raw === null || raw === "") return 24 * HOUR_S;
+  const n = Number(raw);
+  if (Number.isNaN(n) || n < 0) return 24 * HOUR_S;
+  // 旧秒值(86400 一类)首轮被改写成小时;写表失败也不阻断 —— 每轮重试
+  // 迁移直到成功,语义幂等。
+  if (n >= 1000 && settingOf(db, MIGRATED_KEY) !== "1") {
+    try {
+      db.setting.set("retry.max_honored_retry_after_s", String(Math.round(n / HOUR_S)));
+      db.setting.set(MIGRATED_KEY, "1");
+    } catch (err) {
+      console.warn(
+        `[as-one] retry-After 单位迁移(秒→小时)写库失败,下轮重试: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    return Math.round(n / HOUR_S) * HOUR_S;
+  }
+  return n * HOUR_S;
+}
+
 /** 逻辑模型 members 的 JSON 数组 → 成员对(兼容 {provider,model} 对象与 "p/m" 串)。 */
 function parseMembers(raw: string | null | undefined): Array<{ provider: string; model: string }> {
   if (!raw) return [];
@@ -1288,8 +1321,10 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
     //
     // ⚠️ **缺省值必须与 `gateway-upstream.ts` 的 DEFAULT_FAILOVER_LIMITS 逐字一致**
     // (86400)—— 零配置时两者相等 ⇒ 行为逐字不变(见 test/policy-settings.test.ts)。
+    // ⚠️ 2026-12-17 起面板按**小时**编辑该值,注入仍是秒(maxHonoredRetryAfterSeconds
+    // 里 ×3600 + 库内旧秒值的一次性迁移),下游语义逐字不变。
     failoverLimits: () => ({
-      maxHonoredRetryAfterS: numSetting(db, "retry.max_honored_retry_after_s", 86400),
+      maxHonoredRetryAfterS: maxHonoredRetryAfterSeconds(db),
     }),
     // ⚠️ **凭据类失败 → 后台换 key**(用户 m16528)。这里是**不阻塞**的:换 key
     //    要登录 + 建 key + 等 IAM 传播(实测 ~8s),原地等会把这次请求的 TTFT

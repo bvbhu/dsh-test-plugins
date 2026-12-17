@@ -5265,6 +5265,70 @@ body {
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
 }
+/* 多值输入（chip）—— 2026-12-17 EditHere 批注：
+   「这里是多个值不是单个值」(`retry.codes`)。外观对齐 .input 的高度与圆角，
+   chip 内联换行；输入框本身无边框，占满剩余宽度。 */
+.mv-input {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  box-sizing: border-box;
+  min-height: 32px;
+  width: 100%;
+  padding: 3px 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  cursor: text;
+}
+.mv-input:focus-within {
+  border-color: var(--accent);
+}
+.mv-input.is-disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.mv-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  max-width: 100%;
+  padding: 1px 2px 1px 7px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.mv-chip-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mv-chip-del {
+  border: 0;
+  padding: 0 4px;
+  background: transparent;
+  color: inherit;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  border-radius: 3px;
+}
+.mv-chip-del:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+.mv-field {
+  flex: 1 1 80px;
+  min-width: 80px;
+  padding: 2px 4px;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+}
 .settings-select-option {
   display: flex;
   align-items: flex-start;

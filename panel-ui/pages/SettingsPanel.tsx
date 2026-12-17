@@ -42,6 +42,7 @@ import type { RuleGroups, TierRule, WindowProfileRow } from "./settings-rules";
 import { moveItemTo, insertIndexAt, outsideRect } from "../components/logical-model-dnd.js";
 import { sanitizeBoundedInt, BOT_SETTING_FIELDS } from "../../panel/constants.js";
 import { SettingsSelect, SuggestionInput } from "../components/SettingsSelect.js";
+import { MultiValueInput } from "../components/MultiValueInput.js";
 import { PopoverField } from "../components/PopoverField.js";
 import { BotFileLibraryCard } from "../components/BotBindingTools.js";
 import { fmtBytes } from "../format.js";
@@ -1766,8 +1767,20 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
       // ⚠️ 2026-12-15:带 suggestions 的 str 字段走 `SuggestionInput`(可搜索 portal
       // 弹层)—— 设置页**禁用原生候选下拉**(test/settings-layout-classes.test.ts
       // 的哨兵:原生下拉长选项会被截断,2026-11-30 用户定案改弹层)。
+      // ⚠️ 2026-12-17 EditHere 批注:多值字段(`retry.codes`,逗号清单)用
+      // `MultiValueInput`(chip + 输入框),对外仍输出逗号串、存储格式不变。
       const suggestions = spec.suggestions ?? [];
-      if (suggestions.length > 0) {
+      if (spec.many === true) {
+        control = (
+          <MultiValueInput
+            label={spec.label}
+            value={value}
+            busy={busy}
+            suggestions={suggestions.map((s) => ({ value: s.value, label: s.label }))}
+            onChange={(next) => setValue(section, spec, next)}
+          />
+        );
+      } else if (suggestions.length > 0) {
         control = (
           <SuggestionInput
             label={spec.label}
@@ -1831,6 +1844,9 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
       // ⚠️ 2026-12-16 用户定案「429 重试策略仅按我提供的配置方法,按设定间隔重试」
       // ⇒ 429 的全局等待参数已移除(429 的等待由规则里的冷却秒数决定),只留
       // 「429 同端点重试上限」(次数上限,不是等待间隔)。
+      // ⚠️ 2026-12-17 EditHere 批注:`retry.max_honored_retry_after_s`(Retry-After
+      // 采纳上限,单位小时)从本组移出 —— 与 codesField 同款独立整行,排在
+      // 「默认可重试错误」之下、退避曲线图之上(用户拖框指定的位置)。
       {
         title: "重试次数",
         fields: pick([
@@ -1841,7 +1857,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
           "retry.max_failover_attempts",
           "retry.logical_switch_delay_s",
           "retry.reset_deadline_min_lead_s",
-          "retry.max_honored_retry_after_s",
         ]),
       },
     ];
@@ -2319,6 +2334,11 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
           {codesField ? (
             <div className="kv-grid">{field("retry", codesField, true)}</div>
           ) : null}
+          {/* Retry-After 采纳上限(小时) —— 2026-12-17 EditHere 批注:从「重试次数」
+              分组移出,排在「默认可重试错误」之下、退避曲线之上(用户拖框指定位置)。 */}
+          {maxHonoredField ? (
+            <div className="kv-grid">{field("retry", maxHonoredField, true)}</div>
+          ) : null}
           {chartBlock}
         </div>
       );
@@ -2346,6 +2366,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
 
   const chart = backoffChart(draft);
   const codesField = specOf("retry.codes");
+  const maxHonoredField = specOf("retry.max_honored_retry_after_s");
   const pinSecondsSpec = specOf("scheduler.pin_seconds");
 
   /** 主人 openid（batch5 §F；bot.owner.openid，认主由 QQ 私聊 `/绑定` 写入）。 */

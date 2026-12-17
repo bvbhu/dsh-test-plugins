@@ -1242,6 +1242,8 @@ export interface SettingSpec {
    * 用户 m07165 定案）。
    */
   suggestions?: Array<{ value: string; label: string }>;
+  /** 多值字段(逗号分隔清单):页面用 chip 输入而非单值输入框。 */
+  many?: boolean;
   min?: number;
   max?: number;
   help?: string;

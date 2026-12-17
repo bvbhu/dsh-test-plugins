@@ -1838,6 +1838,7 @@ function validateSettingWrites(
         ...(f.section === undefined ? {} : { section: f.section }),
         ...(f.options === undefined ? {} : { options: f.options.map((o) => ({ ...o })) }),
         ...(f.suggestions === undefined ? {} : { suggestions: f.suggestions.map((o) => ({ ...o })) }),
+        ...(f.many === undefined ? {} : { many: f.many }),
         ...(f.help === undefined ? {} : { help: f.help }),
         ...(f.hidden === undefined || !f.hidden ? {} : { hidden: f.hidden }),
       }));
