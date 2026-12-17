@@ -1617,3 +1617,53 @@ describe("compactStream", () => {
     expect(captured.req?.messages).toHaveLength(1);
   });
 });
+
+describe("DSH 请求默认走本地 4000 网关（2026-12-17 用户定案）", () => {
+  it("默认把请求 POST 到 http://127.0.0.1:4000/v1/chat/completions（fake fetch）", async () => {
+    const { resetLocalPortFallbackWarning } = await import("../src/port-upstream.js");
+    resetLocalPortFallbackWarning();
+    const calls: Array<{ url: string; body: unknown }> = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ url: String(input), body: JSON.parse(String(init?.body ?? "{}")) });
+      const sse = [
+        `data: ${JSON.stringify({ id: "c1", choices: [{ index: 0, delta: { content: "远端回答" }, finish_reason: "stop" }] })}`,
+        "",
+        `data: ${JSON.stringify({ id: "c1", choices: [], usage: { prompt_tokens: 3, completion_tokens: 2 } })}`,
+        "",
+        "data: [DONE]",
+        "",
+      ].join("\n");
+      return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+    }) as typeof fetch;
+    try {
+      const adapter = new AsOneLlmAdapter(fakeRuntime([], {}), { localPortForward: true });
+      const chunks = await drain(adapter, { ...emptyOptions, messages: [] } as DshGenerateOptions);
+      expect(calls[0]?.url).toBe("http://127.0.0.1:4000/v1/chat/completions");
+      expect(chunks.some((c) => c.type === "text-delta" && c.text === "远端回答")).toBe(true);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("4000 没起来/连接失败 → 回落进程内直连（不把请求弄挂）", async () => {
+    const { resetLocalPortFallbackWarning } = await import("../src/port-upstream.js");
+    resetLocalPortFallbackWarning();
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      throw new TypeError("fetch failed");
+    }) as typeof fetch;
+    try {
+      const chunksOut = [] as ChatCompletionChunk[];
+      const adapter = new AsOneLlmAdapter(
+        fakeRuntime([chunk({ content: "直连回答" }, "stop")], {}),
+        { localPortForward: true },
+      );
+      const chunks = await drain(adapter, { ...emptyOptions, messages: [] } as DshGenerateOptions);
+      expect(chunks.some((c) => c.type === "text-delta" && c.text === "直连回答")).toBe(true);
+      void chunksOut;
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});

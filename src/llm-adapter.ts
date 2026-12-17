@@ -1699,9 +1699,13 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
     // withLocalPortFallback 自动回落这条直连 upstream，只告警一次。
     const directUpstream = upstream;
     if (this.localPortForward && this.rt.getSetting?.("gateway.dsh_via_port") !== "0") {
-      const runtimeDb = (this.rt as unknown as {
+      // 端口取自 runtime.db 的 setting（与网关行的 gateway-port-server 同源）；
+      // 测试/老装配点没有 db 时按默认 4000。
+      const adapterRt = this.rt as unknown as {
+        db?: Parameters<typeof readGatewayPort>[0];
         runtime?: { db?: Parameters<typeof readGatewayPort>[0] };
-      }).runtime?.db;
+      };
+      const runtimeDb = adapterRt.db ?? adapterRt.runtime?.db;
       const port = runtimeDb ? readGatewayPort(runtimeDb) : DEFAULT_GATEWAY_PORT;
       upstream = withLocalPortFallback({
         local: createLocalPortUpstream({
@@ -1712,7 +1716,8 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
         direct: () => directUpstream,
         logger: console,
       });
-    }    // ⚠️ 不要把 purpose 写进 `extra`:`extra` 除 session_id 外会整体透传进上游
+    }
+    // ⚠️ 不要把 purpose 写进 `extra`:`extra` 除 session_id 外会整体透传进上游
     // 报文体,多一个未知字段就可能被上游 400(见 types.ts 的 extra 说明)。
     if (options.purpose === "compaction") {
       if (rerouted) {
