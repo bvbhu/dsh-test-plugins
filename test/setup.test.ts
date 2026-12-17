@@ -350,6 +350,57 @@ describe("setupAsOne", () => {
     rt.dispose();
   });
 
+  it("遗留 channel.governed 启动时被清掉(2026-12-18):6 渠道不再被误判关闭,maskedSnapshot 不摘模型", async () => {
+    const dir = makeTmpDir();
+    const dbPath = join(dir, "as-one.db");
+    const governed = ["trae", "workbuddy", "sensenova", "minimax", "codearts", "astudio"];
+
+    // 模拟 1beb00d 用户的真实库:6 渠道有 provider/real_model/凭据,
+    // setting 表残留旧 governed 集合,但渠道行已全部删除(无 live getter)。
+    const seed = openDatabase(dbPath);
+    for (const id of governed) {
+      seed.provider.insert({ id, base_url: "http://127.0.0.1:9", protocol: "openai", env_prefix: null });
+      seed.realModel.set({
+        provider: id,
+        model: `m-${id}`,
+        name: null,
+        supports_vision: 0,
+        max_input_tokens: null,
+        max_output_tokens: null,
+        hidden: 0,
+        concurrency: 1,
+      });
+      seed.credential.set({
+        provider: id,
+        username: `u-${id}`,
+        secret: "sk-dummy-not-real",
+        refresh_secret: null,
+        expires_at: null,
+        raw_json: null,
+      });
+    }
+    seed.setting.set("channel.governed", JSON.stringify(governed));
+    seed.close();
+
+    const rt = await setupAsOne({ dbPath, env: {} });
+    // ① 迁移:旧键在启动清理时被删掉。
+    expect(rt.db.setting.get("channel.governed")).toBeUndefined();
+    // ② 6 渠道全部按「不受管辖 = 恒启用」:不摘模型、面板/清单能看到。
+    for (const id of governed) {
+      expect(rt.isChannelEnabled(id), id).toBe(true);
+      expect(rt.registry.getRealModel(id, `m-${id}`), id).not.toBeNull();
+    }
+    const ids = (await rt.listModels()).map((m) => m.id).sort();
+    for (const id of governed) expect(ids).toContain(`${id}/m-${id}`);
+    rt.dispose();
+
+    // ③ 幂等:再次 setup(重启)同样干净、不再误判。
+    const rt2 = await setupAsOne({ dbPath, env: {} });
+    expect(rt2.db.setting.get("channel.governed")).toBeUndefined();
+    for (const id of governed) expect(rt2.isChannelEnabled(id), id).toBe(true);
+    rt2.dispose();
+  });
+
   it("重路由设置来自 setting 表(默认空 → 不重路由)", async () => {
     const dir = makeTmpDir();
     const rt = await setupAsOne({ dbPath: join(dir, "as-one.db"), env: {} });

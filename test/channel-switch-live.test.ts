@@ -200,27 +200,31 @@ describe("渠道开关 = DSH 子组件(2026-12-06 定案)", () => {
     const dbPath = join(makeTmpDir(), "as-one.db");
     seedChannel(dbPath, "astudio");
 
-    // A 先 apply(写 governed 集合落库),**之后**才起 B —— B 启动时从库读到
-    // governed 集合,于是 astudio 受管辖但 B 没有 live 源 → 关闭。
-    // (若 B 先于 A 启动,其内存集合为空,astudio 不受管辖 → 恒启用;这也是
-    // 「从未装过行」语义的自然结果,重启后以库为准。)
+    // A 先 apply(写 governed 集合落库),**之后**才起 B —— B 启动时清掉了遗留的
+    // channel.governed(2026-12-18 迁移,见 setup.ts 1.1)且没有 live 源。
+    // 2026-12-18 起:库值不再跨实例传递「受管辖」,各实例只认自己的 live 登记;
+    // 没有 live 行 = 不受管辖 = 恒启用。
     const a = await setupAsOne({ dbPath, env: {} });
     a.setChannelLive("astudio", () => true);
+    // a 写入了 governed(旧语义的库值);B 启动前的快照。
+    expect(JSON.parse(a.db.setting.get("channel.governed")?.v ?? "[]")).toEqual(["astudio"]);
     const b = await setupAsOne({ dbPath, env: {} });
 
     // 同一份库:A 装载了行就开;B 的 live 状态与 A 无关(各自的 channelLive)。
     expect(a.isChannelEnabled("astudio")).toBe(true);
-    expect(b.isChannelEnabled("astudio")).toBe(false);
-    // 库里的镜像键族始终没有新行;governed 集合写的是另一个键。
+    expect(b.isChannelEnabled("astudio")).toBe(true);
+    // 库里的镜像键族始终没有新行;governed 旧键被 B 的启动清理删掉。
     expect(a.db.setting.get("channel.enabled.astudio")).toBeUndefined();
-    expect(JSON.parse(a.db.setting.get("channel.governed")?.v ?? "[]")).toEqual(["astudio"]);
+    expect(b.db.setting.get("channel.governed")).toBeUndefined();
     a.dispose();
     b.dispose();
   });
 
   // 2026-12-07 修正定案:apply 过的渠道关掉后,governed 集合持久化在库 →
   // **重启后仍屏蔽**(重新 setup 同一库即模拟重启)。
-  it("apply astudio 后关闭:屏蔽且写库;重启(重新 setup 同一库)后仍屏蔽", async () => {
+  // 2026-12-18 变更:启动迁移清掉遗留 channel.governed,旧语义(库值跨重启生效)
+  // 已撤销 —— 重启后不残留旧值,渠道不受管辖、恒启用。见 setup.ts 1.1 的清理。
+  it("apply astudio 后关闭:本进程内屏蔽;重启后 governed 旧值被清掉,渠道恢复可见", async () => {
     const dbPath = join(makeTmpDir(), "as-one.db");
     seedChannel(dbPath, "astudio");
 
@@ -230,11 +234,12 @@ describe("渠道开关 = DSH 子组件(2026-12-06 定案)", () => {
     expect(rt1.isChannelEnabled("astudio")).toBe(false);
     expect(rt1.registry.getRealModel("astudio", "m1")).toBeNull();
 
-    // 模拟重启:重新 setup 同一个库。governed 集合从 setting 读回 → astudio 仍受
-    // 管辖、仍无 live → 仍屏蔽;DB 里的 real_model 行原样保留(屏蔽不删库)。
+    // 模拟重启:重新 setup 同一个库 —— 启动迁移删掉 channel.governed 旧键,
+    // astudio 不再受管辖(无 live 行 = 恒启用);DB 里的 real_model 行原样保留。
     const rt2 = await setupAsOne({ dbPath, env: {} });
-    expect(rt2.isChannelEnabled("astudio")).toBe(false);
-    expect(rt2.registry.getRealModel("astudio", "m1")).toBeNull();
+    expect(rt2.db.setting.get("channel.governed")).toBeUndefined();
+    expect(rt2.isChannelEnabled("astudio")).toBe(true);
+    expect(rt2.registry.getRealModel("astudio", "m1")).not.toBeNull();
     expect(rt2.db.realModel.listByProvider("astudio")).toHaveLength(1);
     expect(rt2.db.provider.get("astudio")).toBeDefined();
     rt1.dispose();
