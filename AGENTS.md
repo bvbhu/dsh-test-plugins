@@ -90,7 +90,7 @@
 
 `scripts/bundle-host.mjs` 是**先清 `lib/`、再跑 esbuild**，所以 build 中途失败 = `lib/` 当场只剩 4 件，此时提交/安装安装态直接崩（2026-12-04 真实事故，靠 `git checkout -- lib` 从 4 个还原回 78 个）。
 
-**`pnpm check:hygiene` 已强制这条**：`lib/` 少于 `LIB_MIN_FILES` 个文件（当前 **60**）或缺少 `client.js` / `client.js.map` 就报错。所以只剩两条判断留给文字：
+**`pnpm check:hygiene` 已强制这条**：`lib/` 少于 `LIB_MIN_FILES` 个文件（当前 **44**）或缺少 `client.js` / `client.js.map` 就报错。所以只剩两条判断留给文字：
 
 - **build 失败后立即** `git checkout -- lib` 还原，不要带着残缺 `lib/` 继续 install / 打包 / 再 build。
 - **不改 `bundle-host.mjs` 去做「先构建到临时目录再替换」**：用户不要求，且 `lib/` 在版本控制下，`git status` 一眼可见的成本远低于改构建脚本引入的风险。
@@ -100,6 +100,7 @@
 ## 边界
 
 **✅ Always do**
+- **Bug 无须经用户确认，直接修**（2026-12-18 用户定案）：发现或定位到 bug（含回归、越界、语义失效）时，直接定位、修复、补测试并走正常提交流程，**不要再问「要不要我修」**。若修法本身必须触碰下面「⚠️ Ask first」列出的结构性变更，先给出最小方案并说明，再按流程处理；其余一律直接动手。
 - 改完跑 `pnpm verify`；改源码后重建并提交 `lib/`。
 - 保持 `core/` 不依赖宿主、行之间不互相 import。
 - 所有状态从 `as-one.db` 读写；例外仅限 `~/.as-one/bot-bindings.json` 与 Bot 文件库（`personas/` / `audio/` / `prompts/`），不引入其它第二真源或旁路配置。
