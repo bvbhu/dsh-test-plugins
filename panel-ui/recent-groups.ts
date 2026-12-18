@@ -124,6 +124,87 @@ export function sourceLabel(r: RecentRequest): { text: string; heuristic: boolea
 export const BILL_SESSION_RE = /^free[^:]*:/;
 
 /**
+ * session_id → 短展示名（纯函数，2026-12-18 修复）。
+ *
+ * ⚠️ 为什么不能用 `slice(0, 8)`：as-one 派生的会话号形如
+ * `auto:lnx-218fe4179aeca7c1`（core/gateway/session.ts 的 deriveSessionId 产出
+ * `lnx-<sha256 前 32 位>`，前面再拼逻辑模型名 `auto:`）。前 8 位正好被
+ * `auto:lnx` 前缀吃光，哈希一个字符都没露出来 —— 同屏 7 条在途租约全部截成
+ * `auto:lnx`，用户无法区分是哪个会话（本 bug 的根因）。
+ *
+ * 规则：
+ * - `<前缀>:lnx-<hash>` → `<前缀>:<hash 前 8 位>`（如 `auto:218fe417`）；
+ * - 其它含 `lnx-<hash>` 的 → hash 前 8 位；
+ * - 都不是 → 取末段 8 位（uuid 类 id 的末段天然互异）；
+ *   id 本身 ≤ 8 位就原样返回。
+ */
+export function shortSessionId(sid: string): string {
+  const s = sid.trim();
+  // 形如 <前缀>:lnx-<hash>：保留前缀（它承载逻辑模型名信息），露 hash 前 8 位。
+  const prefixed = /^([^:]+):lnx-([0-9a-fA-F]+)$/.exec(s);
+  if (prefixed) {
+    const hash = prefixed[2];
+    return `${prefixed[1]}:${hash.slice(0, 8)}`;
+  }
+  // 裸 lnx-<hash>（无前缀）：直接露 hash 前 8 位。
+  const bare = /(?:^|:)lnx-([0-9a-fA-F]+)/.exec(s);
+  if (bare) return bare[1].slice(0, 8);
+  // 退化：非 lnx 形态（uuid / 自定义 id）取末段 8 位；短 id 原样。
+  return s.length <= 8 ? s : s.slice(-8);
+}
+
+/**
+ * 在途租约 → 会话来源标签（2026-12-13 用户定案「运行中的请求也标注来源」；
+ * 2026-12-18 修复 sid 回退被前缀吃掉的 bug 后从 OverviewPage 抽成纯函数导出）。
+ *
+ * 优先级 = 会话标题（prettySessionTitle 规整）→ session_id 短名（shortSessionId，
+ * 保证不同会话截出不同字符串）→ 空串（调用方不渲染）。
+ *
+ * ⚠️ 标题规整复用 `prettySessionTitle`：subagent 的 DSH 标题就是提示词首行
+ * （`六项交接包：①**任务文件**`），不规整的话「运行中」卡片会被这类噪声撑爆
+ * —— 与组头共用同一个纯函数才能保证两处显示一致。
+ */
+export function leaseOriginLabel(l: Pick<InflightLease, "session_title" | "session_id">): string {
+  const title = typeof l.session_title === "string" ? l.session_title.trim() : "";
+  if (title !== "") return prettySessionTitle(title);
+  const sid = typeof l.session_id === "string" ? l.session_id.trim() : "";
+  return sid !== "" ? shortSessionId(sid) : "";
+}
+
+/**
+ * 一组在途租约 → 去重后的来源标签列表（同一真实模型下展示用）。
+ *
+ * 去重按**标签**，但要保证「不同会话不被合并成一条」：
+ * 两个不同会话可能撞出同一个标签（标题相同，或短名撞车）—— 这时按会话号消歧，
+ * 追加 `·<短会话号>`，与「实时日志」同名组消歧（disambiguateSessionLabels）同一套做法。
+ * 没有 session_id 的那一档（直连/探针）不追加后缀。
+ */
+export function leaseOriginLabels(leases: readonly Pick<InflightLease, "session_title" | "session_id">[]): string[] {
+  // 标签 → 出现过的不同 session_id（保序）。
+  const groups = new Map<string, string[]>();
+  for (const l of leases) {
+    const label = leaseOriginLabel(l);
+    if (label === "") continue;
+    const sid = typeof l.session_id === "string" ? l.session_id.trim() : "";
+    const sids = groups.get(label) ?? [];
+    if (!sids.includes(sid)) sids.push(sid);
+    groups.set(label, sids);
+  }
+  const out: string[] = [];
+  for (const [label, sids] of groups) {
+    // 只有一个会话（或拿不到会话号）→ 标签本身够区分，不加后缀。
+    if (sids.length <= 1) {
+      out.push(label);
+      continue;
+    }
+    for (const sid of sids) {
+      out.push(sid === "" ? label : `${label} ·${shortSessionId(sid)}`);
+    }
+  }
+  return out;
+}
+
+/**
  * 「读不到标题」归并组的 id（2026-12-13 用户定案）。
  *
  * 这类行的组头只能显示 sid 前 8 位 / #conv / 真实模型 —— 全是无信息量的 id。
@@ -320,7 +401,10 @@ function groupLabel(mode: RecentGroupMode, rows: RecentRequest[]): string {
     const pretty = prettyTitleOf(first);
     if (pretty !== null) return pretty;
     const sid = first.session_id;
-    if (typeof sid === "string" && sid !== "") return sid.slice(0, 8);
+    // ⚠️ 2026-12-18:必须走 `shortSessionId`,不能用 `slice(0, 8)` ——
+    // as-one 派生的会话号形如 `auto:lnx-218fe4179aeca7c1`,前 8 位被
+    // `auto:lnx` 前缀吃光,同屏多组会显示成同一个名字。
+    if (typeof sid === "string" && sid !== "") return shortSessionId(sid);
     const conv = first.conv;
     if (conv !== null && conv !== "0" && conv !== "") return `#${conv}`;
     return first.real_model_id;
@@ -372,7 +456,9 @@ function disambiguateSessionLabels(groups: RecentGroup[]): void {
   for (const g of groups) {
     if ((counts.get(g.label) ?? 0) < 2) continue;
     const sid = g.rows[0]?.session_id;
-    if (typeof sid === "string" && sid !== "") g.label = `${g.label} ·${sid.slice(0, 8)}`;
+    // 同 2026-12-18 修复:走 `shortSessionId`,否则 `auto:lnx-*` 会话的
+    // 消歧后缀全是 `auto:lnx`,等于没消歧。
+    if (typeof sid === "string" && sid !== "") g.label = `${g.label} ·${shortSessionId(sid)}`;
   }
 }
 

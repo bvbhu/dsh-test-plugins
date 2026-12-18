@@ -8,7 +8,10 @@ import {
   groupRecentRequests,
   isBillCompaction,
   isCompaction,
+  leaseOriginLabel,
+  leaseOriginLabels,
   sessionGroupKey,
+  shortSessionId,
   inflightRows,
   logicalModelSummary,
   median,
@@ -308,6 +311,77 @@ describe("在途区 + 展开记忆", () => {
 });
 
 /**
+ * 在途租约来源标签（2026-12-18 修复：`session_id.slice(0,8)` 把
+ * `auto:lnx-<hash>` 全截成 `auto:lnx`，同屏 7 条在途租约无法区分）。
+ */
+describe("在途租约来源标签（2026-12-18）", () => {
+  it("shortSessionId:auto:lnx-<hash> 露 hash 前 8 位，两个不同 hash 得到不同标签", () => {
+    // 根因场景：as-one 派生的会话号形如 auto:lnx-218fe4179aeca7c1，
+    // slice(0,8) 正好被 auto:lnx 吃光（旧实现的 bug）。
+    expect(shortSessionId("auto:lnx-218fe4179aeca7c1")).toBe("auto:218fe417");
+    expect(shortSessionId("auto:lnx-9a2bc3d4e5f60718")).toBe("auto:9a2bc3d4");
+    // 同一前缀、不同 hash → 必须不同
+    expect(shortSessionId("auto:lnx-218fe4179aeca7c1")).not.toBe(
+      shortSessionId("auto:lnx-9a2bc3d4e5f60718"),
+    );
+    // 换挡前缀同理（maas/spark-x2.6-4b:lnx-…）
+    expect(shortSessionId("maas/spark-x2.6-4b:lnx-79bbd4e3")).toBe("maas/spark-x2.6-4b:79bbd4e3");
+  });
+
+  it("shortSessionId:裸 lnx-<hash>（无逻辑模型前缀）直接露 hash 前 8 位", () => {
+    expect(shortSessionId("lnx-218fe4179aeca7c1")).toBe("218fe417");
+    expect(shortSessionId("free:lnx-6761ca")).toBe("free:6761ca");
+  });
+
+  it("shortSessionId:非 lnx 形态（uuid）取末段 8 位；短 id 原样；空串给空", () => {
+    expect(shortSessionId("65051dc6-090b-4ace-9f2e-1a2b3c4d5e6f")).toBe("3c4d5e6f");
+    expect(shortSessionId("abc")).toBe("abc");
+    expect(shortSessionId("")).toBe("");
+    expect(shortSessionId("   ")).toBe("");
+  });
+
+  it("leaseOriginLabel:有 title 优先 title（现状不变）", () => {
+    expect(leaseOriginLabel({ session_title: "清理回收站", session_id: null })).toBe("清理回收站");
+    // 模板话术标题经 prettySessionTitle 规整（与组头同口径）
+    expect(leaseOriginLabel({ session_title: "六项交接包：①**任务文件**", session_id: null })).toBe("①任务文件");
+    // 两者都没有（直连/探针）→ 空串
+    expect(leaseOriginLabel({ session_title: null, session_id: null })).toBe("");
+  });
+
+  it("leaseOriginLabel:无 title 退 session_id 短名（修复后不再截成 auto:lnx）", () => {
+    expect(leaseOriginLabel({ session_title: null, session_id: "auto:lnx-218fe4179aeca7c1" })).toBe(
+      "auto:218fe417",
+    );
+    expect(leaseOriginLabel({ session_title: null, session_id: "65051dc6-090b-4ace-9f2e-1a2b3c4d5e6f" })).toBe(
+      "3c4d5e6f",
+    );
+  });
+
+  it("leaseOriginLabels:同一真实模型下不同会话不合并成一条来源", () => {
+    // 两个不同 hash、同一前缀 auto → 两条不同标签（修复前会合并成一条 auto:lnx）
+    const labels = leaseOriginLabels([
+      { session_title: null, session_id: "auto:lnx-218fe4179aeca7c1" },
+      { session_title: null, session_id: "auto:lnx-9a2bc3d4e5f60718" },
+      { session_title: null, session_id: null }, // 直连，无来源
+    ]);
+    expect(labels).toEqual(["auto:218fe417", "auto:9a2bc3d4"]);
+
+    // 两个会话撞出同一标签（标题相同）→ 按会话号消歧
+    const dup = leaseOriginLabels([
+      { session_title: "任务文件", session_id: "auto:lnx-218fe4179aeca7c1" },
+      { session_title: "任务文件", session_id: "auto:lnx-9a2bc3d4e5f60718" },
+    ]);
+    expect(dup).toEqual(["任务文件 ·auto:218fe417", "任务文件 ·auto:9a2bc3d4"]);
+    expect(dup[0]).not.toBe(dup[1]);
+
+    // 单个会话不追加后缀
+    expect(leaseOriginLabels([{ session_title: null, session_id: "auto:lnx-218fe4179aeca7c1" }])).toEqual([
+      "auto:218fe417",
+    ]);
+  });
+});
+
+/**
  * 按会话分组 + bill 压缩独立组（用户 2026-12-11 定案）。
  *
  * 判据来自真实日志实测：bill 调 free* 逻辑模型时 session_id 形如
@@ -523,7 +597,7 @@ describe("会话组头标签规整（2026-12-13）", () => {
     expect(groups[0]?.rows.length).toBe(3);
   });
 
-  it("消歧：两个会话同标题 → 末尾各附 sid 前 8 位，组头可区分；唯一标题不附加", () => {
+  it("消歧：两个会话同标题 → 末尾各附 sid 短名（shortSessionId），组头可区分；唯一标题不附加", () => {
     const rows = [
       req({ seq: 1, session_id: "aaa11111-x", session_title: "六项交接包： ①**任务文件**" }),
       req({ seq: 2, session_id: "bbb22222-y", session_title: "六项交接包： ①**任务文件**" }),
@@ -531,10 +605,10 @@ describe("会话组头标签规整（2026-12-13）", () => {
     ];
     const groups = groupRecentRequests(rows, "session");
     const label = (sid: string): string => groups.find((g) => g.id === `s:${sid}`)!.label;
-    // 同标题的两组互不相同，且各带自己 sid 的前 8 位。
+    // 同标题的两组互不相同，且各带自己 sid 的短名（非 lnx 形态取末段 8 位）。
     expect(label("aaa11111-x")).not.toBe(label("bbb22222-y"));
-    expect(label("aaa11111-x")).toBe("①任务文件 ·aaa11111");
-    expect(label("bbb22222-y")).toBe("①任务文件 ·bbb22222");
+    expect(label("aaa11111-x")).toBe("①任务文件 ·a11111-x");
+    expect(label("bbb22222-y")).toBe("①任务文件 ·b22222-y");
     // 唯一标题不附加尾缀。
     expect(label("ccc33333-z")).toBe("清理回收站");
   });

@@ -19,7 +19,6 @@ import React from "react";
 import { rendererApi } from "../api";
 import type {
   GatewayStatus,
-  InflightLease,
   InflightLogicalGroup,
   RecentRequest,
   RuntimeSnapshot,
@@ -31,8 +30,8 @@ import {
   groupRecentRequests,
   inflightRows,
   isBillCompaction,
+  leaseOriginLabels,
   parseExpandedGroups,
-  prettySessionTitle,
   repeatCountOf,
   repeatTotal,
   sortRecentGroups,
@@ -122,41 +121,39 @@ async function copyText(text: string): Promise<boolean> {
  *
  * 同一真实模型可能被多个会话并发占用，所以来源是**列表**（去重、保序）；
  * 全部读不到来源时 `origins` 为空数组，调用方不渲染来源位。
+ *
+ * 去重交给 `leaseOriginLabels`：它保证「不同会话不被合并成一条」——
+ * 两个会话标签撞车时按会话号追加 `·<短会话号>`（2026-12-18）。
  */
 function realModelRows(
   lm: InflightLogicalGroup,
 ): Array<{ real_model: string; n: number; origins: string[] }> {
   const counts = new Map<string, number>();
-  const origins = new Map<string, string[]>();
+  const leasesByModel = new Map<string, typeof lm.leases>();
   for (const l of lm.leases) {
     counts.set(l.real_model_id, (counts.get(l.real_model_id) ?? 0) + 1);
-    const label = leaseOriginLabel(l);
-    if (label === "") continue;
-    const list = origins.get(l.real_model_id) ?? [];
-    if (!list.includes(label)) list.push(label);
-    origins.set(l.real_model_id, list);
+    const list = leasesByModel.get(l.real_model_id) ?? [];
+    list.push(l);
+    leasesByModel.set(l.real_model_id, list);
   }
   return [...counts.entries()]
-    .map(([real_model, n]) => ({ real_model, n, origins: origins.get(real_model) ?? [] }))
+    .map(([real_model, n]) => ({
+      real_model,
+      n,
+      origins: leaseOriginLabels(leasesByModel.get(real_model) ?? []),
+    }))
     .sort((a, b) => b.n - a.n || a.real_model.localeCompare(b.real_model));
 }
 
 /**
- * 在途租约 → 会话来源标签（2026-12-13 用户定案「运行中的请求也标注来源」）。
+ * 在途租约 → 会话来源标签已抽到 `recent-groups.ts` 的 `leaseOriginLabel`
+ * / `leaseOriginLabels`（2026-12-18）：那是纯函数、可单测，且与「实时日志」
+ * 组头共用同一套 session_id 短名规则（`shortSessionId`）。
  *
- * 与「实时日志」的组头同口径：优先用会话标题，读不到退 session_id 短名，
- * 两者都没有（客户端没给 session_id，如直连/探针）返回空串，由调用方决定不渲染。
- *
- * ⚠️ 标题规整复用 `prettySessionTitle`（`recent-groups.ts`）：subagent 的 DSH
- * 标题就是提示词首行（`六项交接包：①**任务文件**`），不规整的话「运行中」卡片
- * 会被这类噪声撑爆 —— 与组头共用同一个纯函数才能保证两处显示一致。
+ * ⚠️ 曾经的实现用 `session_id.slice(0, 8)`，而 as-one 派生的会话号形如
+ * `auto:lnx-218fe4179aeca7c1` —— 前 8 位正好被 `auto:lnx` 吃光，同屏所有
+ * 在途租约都显示成 `auto:lnx`，用户完全无法区分来源（2026-12-18 修复）。
  */
-function leaseOriginLabel(l: InflightLease): string {
-  const title = typeof l.session_title === "string" ? l.session_title.trim() : "";
-  if (title !== "") return prettySessionTitle(title);
-  const sid = typeof l.session_id === "string" ? l.session_id.trim() : "";
-  return sid !== "" ? sid.slice(0, 8) : "";
-}
 
 /** 供应商/真实模型拆列:provider 淡色 + 模型名;title 保留全名。 */
 function RealModelCell({ id }: { id: string }): React.JSX.Element {
