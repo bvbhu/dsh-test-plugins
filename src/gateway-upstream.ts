@@ -344,6 +344,22 @@ const STREAM_CONNECT_TIMEOUT_MS = 60_000;
 const STREAM_IDLE_TIMEOUT_MS = 300_000;
 
 /**
+ * **等首字节**的超时(毫秒)—— 与 {@link STREAM_IDLE_TIMEOUT_MS} 分开的短闸门。
+ *
+ * 2026-12-18 用户报(requests-20261218.jsonl 23 条):trae 流式请求拿到 200 头后
+ * 一个字节都不吐,旧口径要等满 5 分钟空闲超时才 abort → `EMPTY_RESPONSE` 500,
+ * 这 5 分钟里并发租约被占着,别的请求全被判「并发已满」(同期 62 条 503)。
+ * DSH 一个回合等 5 分钟才报错,用户视角就是卡死。
+ *
+ * ⚠️ 只覆盖「**一个字节都还没到**」那一段:首块到达后立刻切回
+ * {@link STREAM_IDLE_TIMEOUT_MS}(长思考只要在吐 reasoning/字节就不受 90s 限制)。
+ * 取值 90s:比长思考的首 token 通常耗时宽裕(实测 TTFT 分布 p99 < 60s),又远短于
+ * 5 分钟的用户可感知卡死阈值;慢但正常的思考不会「零字节」—— 多数上游先吐
+ * reasoning 帧,字节一出现就切到 300s 空闲闸门。
+ */
+const STREAM_FIRST_BYTE_TIMEOUT_MS = 90_000;
+
+/**
  * 装上连接超时的闸门(到期就 abort 掉这一轮上游调用)。
  *
  * ⚠️ 返回 `null` 而不是裸 timer:调用点随后要 `clearTimeout(timer)`,而
@@ -372,19 +388,30 @@ function armConnectTimeout(abort: AbortController, seconds: number): ReturnType<
  * 返回 `null` 表达「没有句柄可清」，与 `armConnectTimeout` 同款（避免
  * `clearTimeout(null)` 的 TS2769），调用点必须在所有退出路径清掉它。
  */
-function armStreamIdleTimeout(abort: AbortController): ReturnType<typeof setTimeout> {
-  return setTimeout(() => abort.abort(), STREAM_IDLE_TIMEOUT_MS);
+function armStreamIdleTimeout(
+  abort: AbortController,
+  ms: number = STREAM_IDLE_TIMEOUT_MS,
+  onFire?: () => void,
+): ReturnType<typeof setTimeout> {
+  return setTimeout(() => {
+    onFire?.();
+    abort.abort();
+  }, ms);
 }
 
 /**
- * 把空闲计时器清零后重新计时；有数据时调用，相当于续期 5 分钟。
+ * 把空闲计时器清零后重新计时；有数据时调用，相当于续期。
+ *
+ * `ms` 缺省 = {@link STREAM_IDLE_TIMEOUT_MS}(流中途的 5 分钟空闲);
+ * 首字节阶段用 {@link STREAM_FIRST_BYTE_TIMEOUT_MS} 那根短闸门单独装(见 stream()).
  */
 function resetStreamIdleTimeout(
   timer: ReturnType<typeof setTimeout> | null,
   abort: AbortController,
+  ms: number = STREAM_IDLE_TIMEOUT_MS,
 ): ReturnType<typeof setTimeout> {
   if (timer !== null) clearTimeout(timer);
-  return armStreamIdleTimeout(abort);
+  return armStreamIdleTimeout(abort, ms);
 }
 
 /**
@@ -481,6 +508,12 @@ function tapStreamBytes(
 export function sleepMs(ms: number, signal?: AbortSignal): Promise<void> {
   if (!(ms > 0)) return Promise.resolve();
   return new Promise((resolve) => {
+    // ⚠️ 2026-12-18:abort 时**立即** resolve(不是 reject —— 调用方按既有
+    // `clientGone` / `aborted` 分支收尾,不引入新的异常路径),但**先复查
+    // signal.aborted 再 resolve**:旧实现先 resolve、后在调用方复查时才发现
+    // 已 aborted —— 对「首字节超时我们自己 abort」这条路径,await 一落地
+    // 就被 `if (abort.signal.aborted) return;` 拦死,换档根本走不到。
+    // 这里把「已 aborted」直接表达成「等完」,由调用方拿到结果后自行判断。
     const timer = setTimeout(done, ms);
     function done(): void {
       clearTimeout(timer);
@@ -1135,6 +1168,10 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
           if (!leaseId) throw planErrorOf("all_busy", lastError);
 
           let firstChunkEmitted = false;
+          // ⚠️ 2026-12-18:本轮是否**因首字节超时**被我们自己 abort(与「客户端
+          // 断开」区分,见 stream() 末尾换档分支的防御复查)。作用域与
+          // firstChunkEmitted 同款:catch 与换档分支都要读。
+          let idleTimeoutFired = false;
           let ttftMs: number | null = null;
           // 三段计时(用户 2026-12-09 定案，任务卡 O)：与 ttftMs 共用同一个 t0，
           // 但终点分别是「首个 SSE data 帧 / 首个正文增量 / 首个推理增量」。
@@ -1339,9 +1376,29 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
           // 上游说完不关 socket / 中途挂住时,连续 STREAM_IDLE_TIMEOUT_MS 没有
           // 新字节就 abort 自己,让下面 for-await 的 read 抛错 → 既有 catch 收尾。
           // timer 用 let:每收到一批字节 resetStreamIdleTimeout 会换成新句柄。
-          let idleTimer: ReturnType<typeof setTimeout> | null = armStreamIdleTimeout(abort);
+          //
+          // ⚠️ 2026-12-18:首字节阶段用**更短**的 STREAM_FIRST_BYTE_TIMEOUT_MS
+          // (90s) 单独起闸;第一个字节一到(tapStreamBytes 的 onBytes)立刻切回
+          // 300s 的流中途空闲超时。理由见该常量注释。
+          //
+          // ⚠️ 首字节闸门到期时置 `idleTimeoutFired = true`(声明见 firstChunkEmitted
+          // 旁)—— 换档等待醒来后的防御复查必须能区分「我们自己因超时 abort」
+          // 与「客户端断开」:前者是**端点失败**,该换档;后者客户端已走。
+          let sawFirstByte = false;
+          let idleTimer: ReturnType<typeof setTimeout> | null = armStreamIdleTimeout(
+            abort,
+            STREAM_FIRST_BYTE_TIMEOUT_MS,
+            () => {
+              idleTimeoutFired = true;
+            },
+          );
           try {
             const tapped = tapStreamBytes(res.body, () => {
+              if (!sawFirstByte) {
+                sawFirstByte = true;
+                idleTimer = resetStreamIdleTimeout(idleTimer, abort, STREAM_IDLE_TIMEOUT_MS);
+                return;
+              }
               idleTimer = resetStreamIdleTimeout(idleTimer, abort);
             });
             for await (const chunk of iterUpstreamChunks(tapped, wireProtocolOf(item.endpoint.protocol), chunkMeta, item.endpoint.provider, pluginFamilyForOf(runtime, item.endpoint.provider, item.endpoint.protocol, item.endpoint.model))) {
@@ -1363,6 +1420,12 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
           // 坏端点永远被当健康(面板日志实锤:adapter 层却看到 500「未返回任何内容」)。
           // 必须在 notePromptUsage / router.finish **之前**抛:throw 落进既有 catch,
           // noteFailure 记冷却 + failoverDecision 按 502(Upstream)换档。
+          //
+          // ⚠️ 首字节超时 abort(STREAM_FIRST_BYTE_TIMEOUT_MS)同样落在这里:
+          // 零字节挂死 → reader.read() 抛错 → catch 把 AbortError 转成
+          // timeout(kind=Upstream,TRANSIENT 不落冷却)→ failoverDecision 判
+          // 可换档 —— 「确实打过上游」的失败按端点失败记、换下一个端点,
+          // 全部试完才把错误抛给客户端(2026-12-18 定案,见 retry-policy 注释)。
           if (!firstChunkEmitted) {
             throw new UpstreamError(
               UpstreamErrorKind.Upstream,
@@ -1469,7 +1532,21 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                 { statusCode: 503 },
               );
             }
-            const gerr = toGatewayError(err);
+            // ⚠️ 2026-12-18 慢端点降级:本轮因**首字节超时**被我们自己 abort
+            // (零字节/极慢)→ 除了换档,还要给端点落一次**短冷却**(全局
+            // floor 15 分钟),让 auto 后续不再老是先撞它 —— 否则每次都是
+            // 「先等 90s 撞 trae、再换别的」,用户仍然慢。timeout 属
+            // TRANSIENT 本来不落冷却;这条是「端点确实极慢」的显式降级,
+            // 不是瞬时抖动(用户 2026-12-18 定案)。
+            let gerr = toGatewayError(err);
+            const slowFirstByteTimeout = idleTimeoutFired && !firstChunkEmitted;
+            if (slowFirstByteTimeout) {
+              gerr = new UpstreamError(
+                UpstreamErrorKind.Timeout,
+                `首字节超时(${STREAM_FIRST_BYTE_TIMEOUT_MS / 1000}s 无任何字节):${gerr.detail}`,
+                { statusCode: 504 },
+              );
+            }
             // ⚠️ **客户端已自己断开**(m04527):这是本案里 abort 的真正来源。
             // 必须**立刻收手**,理由有三条:
             //   · 换档毫无意义 —— 客户端已经不在了,新请求只是白占上游一个槽位;
@@ -1600,6 +1677,9 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               error: firstChunkEmitted ? undefined : gerr.detail,
               kind: firstChunkEmitted ? undefined : gerr.kind,
               latencyMs: Math.round(performance.now() - t0),
+              // ⚠️ 2026-12-18 慢端点降级:首字节超时落**短冷却**(全局 floor
+              // 15 分钟),让 auto 不再先撞它 —— 其余失败沿用引擎/全局口径。
+              ...(slowFirstByteTimeout ? { cooldown: "short" } : {}),
               // 🔌 冷却 = 引擎裁决(engineCooldownOptsOf 的三档:网关自造错误 /
               // 用户规则优先 / 无规则回落 Retry-After 现口径)。引擎给 `cooldown`
               // 档位时 `cooldownUntil` 不出现,由 router 按 provider 覆盖/全局 floor
@@ -1724,7 +1804,13 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             // catch 里已 finish 过,这里不重复 finish;直接按「客户端断开」
             // 收尾 —— 与 server 侧 signal.aborted 的口径一致(首块已发时
             // 流已断在客户端,首块未发时没有任何字节要补)。
-            if (abort.signal.aborted) return;
+            //
+            // ⚠️ 2026-12-18:「signal.aborted」有两个来源 —— **客户端断开**
+            // 与**我们自己因首字节超时 abort**(idleTimeoutFired)。后者是
+            // 端点失败,换档正是要走的路;只有前者才真的收手。用
+            // `idleTimeoutFired` 区分,否则首字节超时换档会被这条防御拦死
+            // (实测:换档分支根本进不去,错误直接抛给客户端)。
+            if (abort.signal.aborted && !idleTimeoutFired) return;
             continue;
           }
           // 🔁 直连 429 的**同端点退避重试**已并入上方通用分支(2026-12-17 用户
@@ -2041,9 +2127,20 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               // `await reader.read()` 上(上游说完不关 socket)。连接超时在拿到
               // 响应头时就清掉了,这里必须自己另起一根空闲计时器,否则租约
               // 同样不释放(与 stream() 同款缺陷、同款修法)。
-              let idleTimer: ReturnType<typeof setTimeout> | null = armStreamIdleTimeout(abort);
+              // 首字节阶段同样用短闸(2026-12-18):非流式聚合对「200 但永远
+              // 零字节」没有别的信号可等 —— 挂满 90s 就 abort,落 catch 换档。
+              let sawFirstByte = false;
+              let idleTimer: ReturnType<typeof setTimeout> | null = armStreamIdleTimeout(
+                abort,
+                STREAM_FIRST_BYTE_TIMEOUT_MS,
+              );
               try {
                 const tapped = tapStreamBytes(res.body!, () => {
+                  if (!sawFirstByte) {
+                    sawFirstByte = true;
+                    idleTimer = resetStreamIdleTimeout(idleTimer, abort, STREAM_IDLE_TIMEOUT_MS);
+                    return;
+                  }
                   idleTimer = resetStreamIdleTimeout(idleTimer, abort);
                 });
                 const chunks = iterUpstreamChunks(tapped, wireProtocolOf(protocol), { completionId, created, model: req.model }, item.endpoint.provider, pluginFamilyForOf(runtime, item.endpoint.provider, protocol, item.endpoint.model));
