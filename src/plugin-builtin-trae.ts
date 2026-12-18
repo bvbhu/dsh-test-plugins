@@ -251,6 +251,38 @@ async function* traeChunks(
   }
 }
 
+/**
+ * 排队/进度事件 → **SSE 注释帧**字节（`: ...\n\n`）。
+ *
+ * 为什么必须有字节（2026-12-18，task-11）：trae 排队是**分钟级常态**，上游靠
+ * `request_wait_in_queue` / `progress_notice` 事件保活，而 `TraeChunkBuilder`
+ * 对这两类事件**一个 chunk 都不产**（空事件绝不发空块）。于是插件输出流在
+ * 排队期**一字节都不吐**，而网关的 90s 首字节闸门（gateway-upstream.ts 的
+ * STREAM_FIRST_BYTE_TIMEOUT_MS）装在插件输出流上、**按字节**探针判定
+ * （tapStreamBytes）——「上游健康排队」被误判成「上游零字节真死」→ abort
+ * → 504「首字节超时」+ 端点短冷却 15 分钟（dsh-connect-trae 没有这道闸门，
+ * 所以同一个上游它不超时）。
+ *
+ * 吐一条注释帧就同时满足两侧：
+ * - 字节探针见到**任何字节**即解除 90s 闸门、并持续 reset 300s 空闲超时；
+ * - 网关 SSE 解析（gateway-upstream-stream.ts 的 sseDataPayload 与
+ *   core/gateway/sse.ts 的 parseSseData）**丢弃以 `:` 开头的注释行**，
+ *   不产 chunk、客户端完全无感 —— 90s 闸门的语义回到它注释里真正想表达的
+ *   「上游一个字节都没有」（真死），健康排队永不误杀。
+ */
+function keepaliveFramesOf(encoder: TextEncoder, events: TraeEvent[]): Uint8Array[] {
+  const frames: Uint8Array[] = [];
+  for (const ev of events) {
+    if (ev.kind === "queue") {
+      const position = typeof ev.position === "number" ? String(ev.position) : "?";
+      frames.push(encoder.encode(`: trae queue position=${position}\n\n`));
+    } else if (ev.kind === "progress") {
+      frames.push(encoder.encode(": trae waiting\n\n"));
+    }
+  }
+  return frames;
+}
+
 function completionIdOf(): string {
   return `chatcmpl-${randomUUID().replace(/-/g, "")}`;
 }
@@ -304,10 +336,11 @@ function openAiChunkStream(
           if (done) {
             flushed = true;
             const tail = parser.finish();
-            emit(
-              controller,
-              builder.feed(tail.map(([event, data]) => decodeTraeEvent(event, data))),
-            );
+            const tailEvents = tail.map(([event, data]) => decodeTraeEvent(event, data));
+            // 收尾残帧里也可能混着排队/进度事件（上游把保活与内容分批推）：
+            // 同样要吐注释字节，否则最后一批排队事件又白吞了。
+            for (const frame of keepaliveFramesOf(encoder, tailEvents)) controller.enqueue(frame);
+            emit(controller, builder.feed(tailEvents));
             emit(controller, builder.finish());
             controller.enqueue(encoder.encode("data: [DONE]\n\n"));
             controller.close();
@@ -315,6 +348,9 @@ function openAiChunkStream(
           }
           const pairs = parser.push(decoder.decode(value, { stream: true }));
           const { before, done: sawDone } = splitTraeDoneEvents(pairs);
+          // ⚠️ 排队/进度事件不产 chunk，但必须吐 SSE 注释字节 —— 网关的 90s
+          // 首字节闸门按字节探针判定，零字节即误杀健康排队（见 keepaliveFramesOf）。
+          for (const frame of keepaliveFramesOf(encoder, before)) controller.enqueue(frame);
           emit(controller, builder.feed(before));
           if (sawDone) {
             // ⚠️ 不能等上游 FIN：trae 说完之后 socket 常挂着 keep-alive，

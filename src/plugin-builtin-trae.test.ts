@@ -14,6 +14,7 @@
 import { describe, expect, it } from "vitest";
 
 import { createPluginFetch, resolveHooks } from "@as-one/core/src/connectors/plugin-bridge.js";
+import { parseSseData } from "@as-one/core/src/gateway/sse.js";
 import * as traePluginModule from "./plugin-builtin-trae.js";
 
 /** 一段最小可用的 trae SSE（output 增量 + usage + done）。 */
@@ -195,6 +196,141 @@ describe("自带 trae 插件", () => {
       .map((d) => (d && typeof d["content"] === "string" ? (d["content"] as string) : ""))
       .join("");
     expect(contents).toBe("你好世界");
+  });
+
+  // ── 排队期保活注释帧（2026-12-18，task-11）────────────────────────────────
+  //
+  // 根因：trae 排队是**分钟级常态**，上游靠 `request_wait_in_queue` /
+  // `progress_notice` 事件保活，插件此前对这两类事件一个 chunk 都不产 ⇒
+  // 插件输出流排队期**零字节** ⇒ 网关 90s 首字节闸门（tapStreamBytes 按字节
+  // 探针）把「健康排队」误判成「上游零字节真死」→ abort → 504 + 端点短冷却
+  // 15 分钟。修法：排队/进度事件吐 SSE 注释帧（`: ...\n\n`）—— 字节探针见
+  // 字节即解除闸门并续期 300s 空闲；网关 SSE 解析丢弃注释行、不产 chunk，
+  // 客户端完全无感（判据就是 parseSseData：注释行一个不剩、chunk 数不变）。
+  describe("排队期保活注释帧", () => {
+    /** 排队 + 进度 + 正常输出混合（position 递减 = 排队推进）。 */
+    const QUEUE_MIXED_SSE = [
+      `event: request_wait_in_queue`,
+      `data: {"position":3}`,
+      ``,
+      `event: progress_notice`,
+      `data: {"message":"正在排队"}`,
+      ``,
+      `event: output`,
+      `data: {"response":"你好"}`,
+      ``,
+      `event: request_wait_in_queue`,
+      `data: {"position":1}`,
+      ``,
+      `event: output`,
+      `data: {"response":"世界"}`,
+      ``,
+      `event: token_usage`,
+      `data: {"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}`,
+      ``,
+      `event: done`,
+      `data: {"finish_reason":"stop"}`,
+      ``,
+      `data: [DONE]`,
+      ``,
+      ``,
+    ].join("\n");
+
+    /** 只有排队/进度事件的纯排队形态（最极端的零内容场景）。 */
+    const QUEUE_ONLY_SSE = [
+      `event: request_wait_in_queue`,
+      `data: {"position":7}`,
+      ``,
+      `event: progress_notice`,
+      `data: {"message":"排队中"}`,
+      ``,
+      `event: request_wait_in_queue`,
+      `data: {"position":2}`,
+      ``,
+      `event: progress_notice`,
+      `data: {"stage":"compiling"}`,
+      ``,
+      `event: output`,
+      `data: {"response":""}`,
+      ``,
+      `event: done`,
+      `data: {"finish_reason":"stop"}`,
+      ``,
+      `data: [DONE]`,
+      ``,
+      ``,
+    ].join("\n");
+
+    /** 假上游回放一段 trae SSE → 插件流式响应全文。 */
+    async function streamTextOf(sse: string): Promise<string> {
+      const fake = (async () =>
+        new Response(sse, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        })) as unknown as typeof fetch;
+      const hooks = await resolveHooks(traePluginModule, { fetch: fake });
+      const pluginFetch = createPluginFetch({
+        hooks,
+        account: ACCOUNT,
+        provider: { id: "trae" },
+        providerId: "trae",
+        sessionId: "sess-1",
+      });
+      const res = await pluginFetch("http://127.0.0.1:9/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "deepseek-v4.1-flash",
+          messages: [{ role: "user", content: "hi" }],
+          stream: true,
+        }),
+      });
+      return res.text();
+    }
+
+    it("排队/进度事件 → 输出流吐 SSE 注释帧，解析后不产生任何额外 chunk", async () => {
+      const text = await streamTextOf(QUEUE_MIXED_SSE);
+      // ① 注释帧真的写进了返回给网关的 SSE 字节流（探针只看得到字节）。
+      expect(text).toContain(": trae queue position=3\n\n");
+      expect(text).toContain(": trae queue position=1\n\n");
+      expect(text).toContain(": trae waiting\n\n");
+      // ② 网关口径解析（parseSseData 丢弃注释行）：chunk 序列与「没有排队事件」
+      //    的正常响应**逐块一致** —— 排队/进度事件一个 chunk 都不产。
+      const payloads = parseSseData(text).filter((p) => p["__done__"] !== true);
+      expect(payloads.length).toBe(3); // role 首块 + 正文增量 + finish 块
+      const contents = payloads
+        .map((p) => (p["choices"] as Array<Record<string, unknown>> | undefined)?.[0]?.["delta"] as Record<string, unknown> | undefined)
+        .map((d) => (d && typeof d["content"] === "string" ? (d["content"] as string) : ""))
+        .join("");
+      expect(contents).toBe("你好世界");
+      const finish = payloads.find(
+        (p) => (p["choices"] as Array<Record<string, unknown>> | undefined)?.[0]?.["finish_reason"],
+      );
+      expect(finish).toMatchObject({ choices: [expect.objectContaining({ finish_reason: "stop" })] });
+      // ③ 注释帧绝不伪装成 data 行（客户端无感的另一半）：每个 data 行都是
+      //    带 choices 的合法 chunk，没有一个 data: 行以 ':' 开头。
+      for (const line of text.split("\n")) {
+        if (!line.startsWith("data:")) continue;
+        const payload = line.slice("data:".length).trim();
+        if (payload === "[DONE]") continue; // 结束哨兵，不是 chunk
+        expect(payload.startsWith(":")).toBe(false);
+        expect(JSON.parse(payload)).toBeTruthy();
+      }
+    });
+
+    it("纯排队（只有 queue/progress 事件）→ 注释帧照吐、一个内容 chunk 都不产", async () => {
+      const text = await streamTextOf(QUEUE_ONLY_SSE);
+      expect(text).toContain(": trae queue position=7\n\n");
+      expect(text).toContain(": trae queue position=2\n\n");
+      // 两个 progress 事件 → 两条注释帧（注释帧就是单独一行 `: trae waiting`）。
+      expect(text.split("\n").filter((line) => line === ": trae waiting")).toHaveLength(2);
+      // 网关解析后只有 done 事件的收尾块：排队/进度事件零 chunk、零内容。
+      const payloads = parseSseData(text).filter((p) => p["__done__"] !== true);
+      expect(payloads.length).toBe(1);
+      const choice = (payloads[0]!["choices"] as Array<Record<string, unknown>>)[0]!;
+      expect(choice).toMatchObject({ finish_reason: "stop" });
+      expect(choice["delta"]).toEqual({});
+    });
   });
 
   it("非流式：返回完整 ChatCompletion JSON（桥会 res.json()）", async () => {
