@@ -33,6 +33,7 @@ import {
   loginSessionView,
   normalizeAuthMethods,
   validatePrompts,
+  LOGIN_SEAT_INPUT_KEY,
   type ExistingAccount,
   type LoginSession,
   type LoginSessionView,
@@ -254,6 +255,12 @@ interface SessionRecord {
   /** Node 直调插件：authorize 返回的 callback 闭包（oauth+auto 立刻调它）。 */
   callbackFn?: (code?: string, opts?: { signal?: AbortSignal }) => Promise<unknown>;
   controller: AbortController;
+  /**
+   * 就地覆盖的目标座位（task-9，2026-12-18）：面板从 inputs 的保留键
+   * `__seat` 剥离出来。persistSuccess 对它**跳过 accountKeyOf 判重**、
+   * 直接覆盖该 username 那一行（保留原 username，不改名）。
+   */
+  targetUsername?: string;
   /** 成功落库后的 credential username（多账号展示用；不进会话状态本身）。 */
   username?: string;
   /** 进入终态的时刻（ms）；undefined = 还在等用户/在途（不算过期）。 */
@@ -487,6 +494,9 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
         username: r.username,
         uid: typeof r.raw?.uid === "string" ? r.raw.uid : null,
         accountId: typeof r.raw?.accountId === "string" ? r.raw.accountId : null,
+        // region 也在 raw 里（task-9）：匿名身份（设备码拿不到 phone/email/user_id）
+        // 的登录按 region 选座位，region 是凭据行自带的、不随 token 轮换。
+        region: typeof r.raw?.region === "string" ? r.raw.region : null,
       }));
     } catch {
       return [];
@@ -496,13 +506,47 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
   /**
    * 登录成功 → 凭据落库 + 密钥在场刷新（顺序照 adoptChannelAccount 2026-12-13 修复：
    * 先 syncRegistry 再 secretsFor 重探测，反了会读到空注册表）。
+   *
+   * 座位判定（task-9，2026-12-18 三级）：
+   * 1. **显式座位**（`targetUsername` 命中库里已有行）：跳过 accountKeyOf 判重，
+   *    直接覆盖那一行 —— 面板「重新授权某个账号」点名座位时的语义。
+   * 2. **匿名身份 + 声明 region**：minimax 设备码登录拿不到真实身份（uid/accountId
+   *    全空），metadata 里有 region（设备码的地区作用域）。此时复用**同 region
+   *    的已有座位**就地覆盖 —— 不然每次重登都开新座位（minimax#2/#3…），旧行被
+   *    上游作废 refresh_token 变死号。座位原有的 uid/accountId 继承进新 raw
+   *    （判重键稳定；不会把显示名弄丢）。region 匹配不到任何行时不猜（首次登录
+   *    走 accountKeyOf 开新座位）。
+   * 3. 其余：accountKeyOf 原逻辑（uid/accountId 命中已有行 → 复用；否则新座位）。
    */
   const persistSuccess = async (
     providerId: string,
     result: LoginSuccess,
+    targetUsername?: string,
   ): Promise<{ username: string } | { error: string }> => {
     const existing = await existingAccountsOf(providerId);
-    const key = accountKeyOf(providerId, result, existing);
+    const explicitSeat =
+      targetUsername !== undefined
+        ? existing.find((a) => a.username === targetUsername)
+        : undefined;
+    if (targetUsername !== undefined && explicitSeat === undefined) {
+      return { error: `目标座位 ${providerId}/${targetUsername} 不存在，无法就地覆盖（先不带座位登录可新建）` };
+    }
+    const hasIdentity =
+      (typeof result.uid === "string" && result.uid !== "") ||
+      (typeof result.accountId === "string" && result.accountId !== "");
+    const regionOf = (v: unknown): string | undefined =>
+      typeof v === "string" && v !== "" ? v : undefined;
+    const loginRegion = regionOf((result.metadata ?? {})["region"]);
+    // 匿名身份 + 声明了 region ⇒ 同 region 座位就地覆盖（理由见 docstring 第 2 级）。
+    // 旧行没写 region 的（早期设备码脚本产物）也算候选 —— 没有更准的信号时不猜，
+    // 但也不让「字段缺失」把活座位判成不可复用。
+    const anonymousSeat =
+      !hasIdentity && loginRegion !== undefined
+        ? existing.find((a) => a.region == null || a.region === loginRegion)
+        : undefined;
+    const seat = explicitSeat ?? anonymousSeat;
+    const username =
+      seat !== undefined ? seat.username : accountKeyOf(providerId, result, existing).username;
     // 先补建 provider 行（credential.provider 是外键）——否则首次登录必撞
     // FOREIGN KEY constraint failed。幂等，已存在不动。
     try {
@@ -513,7 +557,7 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
     try {
       await deps.vault.put({
         provider: providerId,
-        username: key.username,
+        username,
         // api 型用 key，oauth 型用 access（两种凭据都映射到 secret 列）。
         secret: String(result.key ?? result.access ?? ""),
         refreshSecret:
@@ -521,10 +565,18 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
         expiresAt: normalizeExpiresSeconds(result.expires),
         raw: {
           ...(result.metadata ?? {}),
-          ...(typeof result.uid === "string" && result.uid !== "" ? { uid: result.uid } : {}),
+          // 覆盖座位时继承该座位已有的 uid/accountId：本次登录拿不到身份时，
+          // 下一轮判重/面板展示仍有稳定键（不伪造上游身份，只保留库里已有的）。
+          ...(typeof result.uid === "string" && result.uid !== ""
+            ? { uid: result.uid }
+            : typeof seat?.uid === "string" && seat.uid !== ""
+              ? { uid: seat.uid }
+              : {}),
           ...(typeof result.accountId === "string" && result.accountId !== ""
             ? { accountId: result.accountId }
-            : {}),
+            : typeof seat?.accountId === "string" && seat.accountId !== ""
+              ? { accountId: seat.accountId }
+              : {}),
         },
       });
     } catch (err) {
@@ -539,7 +591,7 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
     } catch {
       /* 探测失败不改行为：下次启动/下次写库会重新探测 */
     }
-    return { username: key.username };
+    return { username };
   };
 
   /** 拿某个 provider 的 auth.methods 原始数组（Bun 插件在子进程里，走 RPC 取元数据）。 */
@@ -595,7 +647,7 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
   const finishSuccess = async (record: SessionRecord): Promise<void> => {
     const { session } = record;
     if (session.state !== "success" || !session.result) return;
-    const persisted = await persistSuccess(session.providerId, session.result);
+    const persisted = await persistSuccess(session.providerId, session.result, record.targetUsername);
     if ("error" in persisted) {
       session.state = "failed";
       session.error = persisted.error;
@@ -627,13 +679,21 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
       const raw = await rawMethodsOf(providerId, bun);
       if (!raw.ok) return { ok: false, error: raw.error };
 
-      const started = beginLogin({ providerId, methodIndex, rawMethods: raw.methods, inputs });
+      // 保留键 `__seat`（task-9）：面板「重新授权某个账号」点名要覆盖的座位。
+      // 从 inputs 剥离后随会话保留 —— 插件只认自己 prompts 声明的字段，
+      // 保留键绝不进 authorize/ask（否则插件会把它当业务输入）。
+      const seatInput =
+        typeof inputs[LOGIN_SEAT_INPUT_KEY] === "string" ? inputs[LOGIN_SEAT_INPUT_KEY].trim() : "";
+      const pluginInputs = { ...inputs };
+      if (seatInput !== "") delete pluginInputs[LOGIN_SEAT_INPUT_KEY];
+      const started = beginLogin({ providerId, methodIndex, rawMethods: raw.methods, inputs: pluginInputs });
       if (!started.ok) return { ok: false, error: started.error };
       const { session } = started;
       const record: SessionRecord = {
         session,
         rawMethods: raw.methods,
         controller: new AbortController(),
+        ...(seatInput !== "" ? { targetUsername: seatInput } : {}),
       };
       sessions.set(session.id, record);
 

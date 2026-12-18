@@ -113,7 +113,15 @@ export interface PluginAccountEntry {
 export interface PluginAuthMethods {
   /** 列该插件的登录方法元数据（前端渲染登录表单）。 */
   pluginMethods(providerId: string): Promise<PluginMethodsResult>;
-  /** 开始登录；返回会话视图（含 url/instructions/要不要 code）。 */
+  /**
+   * 开始登录；返回会话视图（含 url/instructions/要不要 code）。
+   *
+   * 「重新授权某个已有账号」（task-9，2026-12-18）：`inputs` 里带保留键
+   * `__seat`（= 目标 credential username，如 `minimax#2`）时，宿主会**跳过
+   * 账号判重、就地覆盖该座位**；不带则按身份/region 推断（同 region 匿名登录
+   * 覆盖已有座位）。保留键由宿主剥离，插件永远看不到 —— 常量见
+   * `core/plugin-protocol/login.ts` 的 `LOGIN_SEAT_INPUT_KEY`。
+   */
   pluginLogin(
     providerId: string,
     methodIndex: number,

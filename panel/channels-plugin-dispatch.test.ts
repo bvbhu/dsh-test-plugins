@@ -227,6 +227,47 @@ describe("① 插件渠道 chQuotaFetch → QuotaSnapshot", () => {
     expect(cache.get("minimax/7565")?.snapshot.error).toContain("插件钩子炸了");
   });
 
+  // ── task-9（2026-12-18）：死号标记跳过探测 ──────────────────────────────────
+  // 续期被上游确定拒绝（invalid_grant）后，minimax-renew 会把 raw.signIn =
+  // "expired" 写进凭据行（结论）。这里锁死：额度探测读到该标记**不再打上游**
+  // —— 直接回「需重新授权」失败快照并写缓存（面板看得见原因），而不是反复撞
+  // 401。重新授权（设备码登录就地覆盖）会清掉标记，探测自然恢复。
+  it("死号（raw.signIn=expired）跳过探测：不打 pluginUsage，回「需重新授权」快照", async () => {
+    const cache = new QuotaHub();
+    let usageCalled = false;
+    const ctx = makeCtx({
+      binding: { pluginProvider: "minimax", vendor: "minimax" },
+      pluginAuth: pluginAuthWith({
+        pluginUsage: async () => {
+          usageCalled = true;
+          return { ok: true, windows: [{ name: "额度", used: 0, amount: 100 }] };
+        },
+      }),
+    });
+    // vault.get 回「带 expired 标记的凭据行」（领域形态，raw 已解析成对象）。
+    (ctx as { vault: { get: unknown } }).vault.get = async () => ({
+      provider: "minimax",
+      username: "7565",
+      secret: "mmoat_dead",
+      refreshSecret: "rt_dead",
+      expiresAt: null,
+      raw: { region: "cn", kind: "oauth", signIn: "expired" },
+    });
+    const sync = createChannelsSyncDomain(ctx, {
+      stripMemberFromLogicalModels: () => 0,
+      chQuotaCache: cache,
+      chQuotaGate: new Map<string, number>(),
+      chQuotaInflight: new Map(),
+    });
+    const snap = await sync.chQuotaFetch("minimax", "7565");
+    expect(usageCalled).toBe(false); // 没打上游
+    expect(snap).not.toBeNull();
+    expect(snap?.error).toContain("重新授权");
+    expect(snap?.remaining).toBeNull();
+    // 失败快照进缓存（面板看得见原因，不是「未采集」）。
+    expect(cache.get("minimax/7565")?.snapshot.error).toContain("重新授权");
+  });
+
   it("两个号各探一次：一个成功一个失败，缓存里两个号都在（互不拖累）", async () => {
     const cache = new QuotaHub();
     const calls: string[] = [];

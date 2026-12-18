@@ -167,6 +167,38 @@ export function credentialKey(provider: string, username: string): CredentialId 
 }
 
 /**
+ * 凭据行是否被标记为确证死号（task-9，2026-12-18）。
+ *
+ * 标记来源：`panel/minimax-renew.ts` 的续期被上游**确定拒绝**
+ * （`invalid_grant` / `no longer be used`）时写进凭据 raw 的 `signIn:"expired"`；
+ * 面板 `pluginAccounts` 也按同一标记报「需重新授权」。
+ *
+ * 为什么调度/探测侧必须读它：死号以前只靠 `endpoint_cooldown`（15 分钟）挡一下，
+ * 冷却到期又被拉出来撞一次 401，永无止境（fails 已滚到 13/8）。标记是
+ * **结论**而不是临时冷却 ⇒ 展开端点/额度探测时就跳过该行。
+ *
+ * 放在 core 的理由：`src/repo.ts`（调度展开）与 `panel/channels-sync.ts`
+ * （额度探测）都要读，**单一真源**，两处各写一份解析必然漂移。
+ *
+ * `raw_json` 是库里的 JSON 字符串（`core/db/types.ts:31-32`），坏 JSON 按
+ * 「没标」处理 —— 宁可多试一次，也不因为解析失败误杀活号。
+ */
+export function isExpiredCredentialRaw(rawJson: string | null | undefined): boolean {
+  if (typeof rawJson !== "string" || rawJson.trim() === "") return false;
+  try {
+    const raw: unknown = JSON.parse(rawJson);
+    return (
+      typeof raw === "object" &&
+      raw !== null &&
+      !Array.isArray(raw) &&
+      (raw as { signIn?: unknown }).signIn === "expired"
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 令牌到期时刻(epoch 秒),``null`` = 未知。
  *
  * 镜像 ``expires_epoch_seconds``:
@@ -671,12 +703,21 @@ export class CredentialVault {
    *   (``token_expires_at_ms`` / ``expires_at``,若存在)同步成**毫秒**
    *   (L293-298 —— 否则库里两处并存且不一致,下次直接读 raw 的代码会拿到
    *   过期数据);
+   * - ``rawPatch`` **浅合并**进 raw(task-9,2026-12-18):续期被上游确定拒绝
+   *   (``invalid_grant`` 等)时调用方把 ``{ signIn: "expired" }`` 这类**结论
+   *   标记**写进凭据行 —— 调度(``src/repo.ts``)与额度探测据此跳过该行,
+   *   不再只靠 15 分钟冷却反复撞 401。不给 = 不动 raw(既有调用方零影响);
    * - 发射 ``rotate`` 事件(在途请求手里仍是旧令牌字符串副本,用到失效为止)。
    */
   async rotate(
     provider: string,
     username: string,
-    update: { secret?: string | null; refreshSecret?: string | null; expiresAt?: number | null },
+    update: {
+      secret?: string | null;
+      refreshSecret?: string | null;
+      expiresAt?: number | null;
+      rawPatch?: Record<string, unknown>;
+    },
   ): Promise<Credential> {
     this.assertWritable("rotate");
     const existing = await this.get(provider, username);
@@ -690,19 +731,24 @@ export class CredentialVault {
         update.refreshSecret !== undefined ? update.refreshSecret : existing.refreshSecret,
       expiresAt: update.expiresAt !== undefined ? update.expiresAt : existing.expiresAt,
     };
+    let raw = next.raw;
     if (update.expiresAt !== undefined) {
       // 同步 raw 里的到期字段(credentials.py L293-298):毫秒口径。
       const stamp = update.expiresAt === null ? null : Math.trunc(update.expiresAt * 1000);
-      const raw = { ...next.raw };
+      const withExpiry = { ...raw };
       let touched = false;
       for (const key of ["token_expires_at_ms", "expires_at"]) {
-        if (key in raw) {
-          raw[key] = stamp;
+        if (key in withExpiry) {
+          withExpiry[key] = stamp;
           touched = true;
         }
       }
-      if (touched) next.raw = raw;
+      if (touched) raw = withExpiry;
     }
+    if (update.rawPatch !== undefined) {
+      raw = { ...raw, ...update.rawPatch };
+    }
+    next.raw = raw;
     await this.backend.put(toStored(next));
     this.emit([{ type: "rotate", provider, username }]);
     return next;

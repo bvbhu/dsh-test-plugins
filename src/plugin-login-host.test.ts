@@ -311,6 +311,116 @@ describe("createPluginLoginHost（假插件钩子，零网络）", () => {
     expect(f.secretPresence.get("demo/demo#2")).toBe(true);
   });
 
+  // ── task-9（2026-12-18）：同账号重登不再产生新座位 ──────────────────────────
+  //
+  // 事故形态（minimax 设备码登录）：上游拿不到真实身份（phone/email/user_id 全空），
+  // uid 兜底又是 access_token 哈希（每次登录都变）⇒ accountKeyOf 判重永远失败
+  // ⇒ 同一账号每次重登都开新座位（minimax#2/#3…），旧行被上游作废 refresh_token
+  // 变死号。修法两级：①匿名身份 + metadata.region ⇒ 复用同 region 已有座位；
+  // ②面板显式 `__seat` 保留键 ⇒ 直接覆盖点名座位。
+
+  /** 匿名成功（无 uid/accountId）+ metadata.region 的假钩子（minimax 设备码同款）。 */
+  function anonymousRegionHooks(): PluginBridgeHooks {
+    return {
+      auth: {
+        methods: [
+          {
+            type: "api",
+            label: "设备码登录",
+            prompts: [],
+            authorize: async () => ({
+              type: "success",
+              key: "mmoat-anon",
+              metadata: { kind: "oauth", region: "cn" },
+            }),
+          },
+        ],
+        loader: async () => ({ baseURL: "http://127.0.0.1:9/v1" }),
+      },
+      provider: { id: "demo", models: async () => ({ "m-1": { name: "模型一" } }) },
+    };
+  }
+
+  it("匿名身份 + region：重登复用同 region 座位，不开新座位（minimax 事故形态）", async () => {
+    const f = makeFixture("demo", { hooks: anonymousRegionHooks() });
+    // 第一次登录：库里没有座位 → 开第一座位 demo（region 落 raw）。
+    const first = await f.host.pluginLogin("demo", 0, {});
+    expect(first.session?.username).toBe("demo");
+    let row = await f.vault.get("demo", "demo");
+    expect(row?.secret).toBe("mmoat-anon");
+    expect(row?.raw?.region).toBe("cn");
+    // 库里已有的 uid（如早期脚本产物）应被继承进新 raw（判重键稳定）。
+    await f.vault.put({
+      provider: "demo",
+      username: "demo",
+      secret: "mmoat-anon",
+      raw: { region: "cn", uid: "uid-legacy", kind: "oauth" },
+    });
+
+    // 第二次登录（同一账号重新授权）：拿不到真实身份、uid 每次都变 ——
+    // 必须**就地覆盖 demo**，而不是开 demo#2。
+    const second = await f.host.pluginLogin("demo", 0, {});
+    expect(second.session?.username).toBe("demo");
+    const rows = await f.vault.list("demo");
+    expect(rows.map((r) => r.username)).toEqual(["demo"]); // 仍只有一个座位
+    row = await f.vault.get("demo", "demo");
+    expect(row?.secret).toBe("mmoat-anon");
+    expect(row?.raw?.region).toBe("cn");
+    expect(row?.raw?.uid).toBe("uid-legacy"); // 座位原有 uid 继承（不伪造身份）
+  });
+
+  it("匿名身份 + region：region 对不上任何座位（全新地区）→ 才开新座位", async () => {
+    const f = makeFixture("demo", { hooks: anonymousRegionHooks() });
+    await f.host.pluginLogin("demo", 0, {});
+    // 把已有座位标成 global（模拟两地区各一号）：再来一个 cn 匿名登录，
+    // region 匹配不上 global 座位 ⇒ 开新座位（cn 号），不覆盖 global 号。
+    await f.vault.put({
+      provider: "demo",
+      username: "demo",
+      secret: "mmoat-global",
+      raw: { region: "global", kind: "oauth" },
+    });
+    const second = await f.host.pluginLogin("demo", 0, {});
+    expect(second.session?.username).toBe("demo#2");
+    const row = await f.vault.get("demo", "demo#2");
+    expect(row?.raw?.region).toBe("cn");
+  });
+
+  it("显式座位（inputs.__seat）：跳过判重直接覆盖该 username 那一行", async () => {
+    const f = makeFixture("demo", { hooks: anonymousRegionHooks() });
+    await seedCredential(f.vault, {
+      provider: "demo", username: "demo", secret: "sk-a", raw: { region: "cn", uid: "uid-a" },
+    });
+    await seedCredential(f.vault, {
+      provider: "demo", username: "demo#2", secret: "sk-b", raw: { region: "cn", uid: "uid-b" },
+    });
+    // 面板「重新授权 demo#2」⇒ inputs 带保留键 __seat（宿主剥离后插件看不到）。
+    const res = await f.host.pluginLogin("demo", 0, { __seat: "demo#2" });
+    expect(res.ok).toBe(true);
+    expect(res.session?.username).toBe("demo#2"); // 原位覆盖，不改名
+    const rows = await f.vault.list("demo");
+    expect(rows.map((r) => r.username).sort()).toEqual(["demo", "demo#2"]);
+    // demo#2 被就地覆盖；demo 原样。
+    expect((await f.vault.get("demo", "demo#2"))?.secret).toBe("mmoat-anon");
+    expect((await f.vault.get("demo", "demo"))?.secret).toBe("sk-a");
+    // 座位原有 uid 继承（本次登录拿不到身份时判重键仍稳定）。
+    expect((await f.vault.get("demo", "demo#2"))?.raw?.uid).toBe("uid-b");
+    // 在场标记刷新。
+    expect(f.secretPresence.get("demo/demo#2")).toBe(true);
+  });
+
+  it("显式座位不存在 → 如实报错（不新建、不误覆盖别的座位）", async () => {
+    const f = makeFixture("demo", { hooks: anonymousRegionHooks() });
+    await seedCredential(f.vault, {
+      provider: "demo", username: "demo", secret: "sk-a", raw: { region: "cn" },
+    });
+    const res = await f.host.pluginLogin("demo", 0, { __seat: "demo#9" });
+    expect(res.ok).toBe(false);
+    // 落库失败把会话转 failed 并如实带原因（session.error）。
+    expect(res.session?.error).toContain("demo#9");
+    expect((await f.vault.get("demo", "demo"))?.secret).toBe("sk-a");
+  });
+
   it("pluginMethods：元数据可渲染（prompts 保留、函数剥离）", async () => {
     const f = makeFixture();
     const res = await f.host.pluginMethods("demo");

@@ -133,7 +133,7 @@ describe("renewMinimaxAccount", () => {
     expect(rotate).toHaveBeenCalledTimes(1);
   });
 
-  it("上游拒绝续期:抛出带原因和重新授权指引的错误,不写库", async () => {
+  it("上游拒绝续期:抛出带原因和重新授权指引的错误;revoked 判据命中时写死号标记(不换 token)", async () => {
     resetMinimaxRenewInflight();
     refreshMock.mockReset();
     refreshMock.mockRejectedValue(
@@ -143,6 +143,24 @@ describe("renewMinimaxAccount", () => {
     await expect(
       renewMinimaxAccount(ACCOUNT, { vault, provider: "minimax", username: "u1" }),
     ).rejects.toThrow(/no longer be used.*重新授权|重新授权/s);
+    // task-9(2026-12-18):确定作废 ⇒ 唯一一次写库是**死号标记**(
+    // `rawPatch.signIn="expired"`),让调度/额度探测读到后跳过该行 ——
+    // 不是「不写库」,但也没有任何 token 覆盖(secret/refreshSecret 不动)。
+    expect(rotate).toHaveBeenCalledTimes(1);
+    expect(rotate.mock.calls[0][0]).toBe("minimax");
+    expect(rotate.mock.calls[0][1]).toBe("u1");
+    expect(rotate.mock.calls[0][2]).toEqual({ rawPatch: { signIn: "expired" } });
+  });
+
+  it("上游拒绝但非 revoked(网络类错误):抛错,不写死号标记", async () => {
+    resetMinimaxRenewInflight();
+    refreshMock.mockReset();
+    // 500/超时一类:没有证据说 refresh_token 作废,不能把活号标死。
+    refreshMock.mockRejectedValue(new Error("fetch failed: ECONNRESET"));
+    const { vault, rotate } = makeVault({});
+    await expect(
+      renewMinimaxAccount(ACCOUNT, { vault, provider: "minimax", username: "u1" }),
+    ).rejects.toThrow(/ECONNRESET/);
     expect(rotate).not.toHaveBeenCalled();
   });
 
@@ -163,6 +181,17 @@ describe("minimaxAccountFor", () => {
     const { vault } = makeVault({});
     (vault.get as unknown as ReturnType<typeof vi.fn>).mockResolvedValue(null);
     expect(await minimaxAccountFor(vault, "minimax", "u1")).toBeNull();
+  });
+
+  it("已标记 signIn=expired 的死号：不再打上游 refresh(直接抛需重新授权)", async () => {
+    resetMinimaxRenewInflight();
+    refreshMock.mockReset();
+    const { vault, rotate } = makeVault({ raw: { region: "cn", signIn: "expired" } });
+    await expect(
+      renewMinimaxAccount(ACCOUNT, { vault, provider: "minimax", username: "u1" }),
+    ).rejects.toThrow(/需重新授权/);
+    expect(refreshMock).not.toHaveBeenCalled();
+    expect(rotate).not.toHaveBeenCalled();
   });
 
   it("绑定 onAuthExpired:回调能真正续期", async () => {

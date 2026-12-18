@@ -19,6 +19,9 @@ import type {
 } from "@as-one/core/src/scheduler/types.js";
 import { endpointIdOf, splitModelId } from "@as-one/core/src/scheduler/engine.js";
 import { defaultConcurrencyOf } from "@as-one/core/src/config/concurrency-defaults.js";
+// 死号判据（task-9）：与面板额度探测共用 core 的**单一真源**（两处各写一份
+// 解析必然漂移）。
+import { isExpiredCredentialRaw } from "@as-one/core/src/config/credentials.js";
 
 /** 装配层注入的环境函数(repo 不直接依赖 vault/overlay 实现)。 */
 export interface RepoEnv {
@@ -212,6 +215,12 @@ export class AppSchedulerRepo implements SchedulerRepo {
       if (!this.env.hasSecret(credentialRef) || !this.env.isAccountEnabled(credentialRef)) continue;
       const username = credentialRef.slice(provider.length + 1);
       if (!username) continue;
+      const credRow = this.db.credential.get(provider, username);
+      // 死号跳过（task-9，2026-12-18）：续期被上游确定拒绝过（raw.signIn =
+      // "expired"，minimax-renew 落的结论）的行**不进候选池** —— 以前只靠
+      // 15 分钟 endpoint_cooldown，到期又拉出来撞一次 401（fails 13/8）。
+      // 重新授权（设备码登录就地覆盖）会写回新凭据并清掉标记，自然回池。
+      if (isExpiredCredentialRaw(credRow?.raw_json)) continue;
       const endpoint: RawEndpointData = {
         endpoint_id: endpointIdOf(provider, model, username),
         provider,
@@ -231,7 +240,7 @@ export class AppSchedulerRepo implements SchedulerRepo {
         cooldown_until: 0,
         // 用户 m16865:WB 号池调用按 token 到期更早优先。credential.expires_at
         // 单位是秒,0/null 都当未知(engine._expiryOf 最后回落,不覆盖额度到期)。
-        credential_expires_at: this.db.credential.get(provider, username)?.expires_at ?? 0,
+        credential_expires_at: credRow?.expires_at ?? 0,
       };
       if (member) {
         rows.push({ member, real_model_id: `${provider}/${model}`, endpoint });

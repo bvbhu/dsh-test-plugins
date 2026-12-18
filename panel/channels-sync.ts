@@ -276,6 +276,24 @@ export function createChannelsSyncDomain(
     if (auth === undefined) return undefined; // 老装配点没有插件能力 → 原生（不报错）
     const scope = credentialProviderOf(binding, pid);
     const key = credentialKey(scope, username);
+    // 死号跳过（task-9，2026-12-18）：续期被上游确定拒绝（raw.signIn =
+    // "expired"，minimax-renew 落的结论）的行**不再打上游** —— 直接回带
+    // 「需重新授权」的失败快照（仍写缓存，面板看得见原因），调度侧
+    // （src/repo.ts）读到同一标记后连端点都不展开。
+    //
+    // ⚠️ `vault.get` 回的是领域形态（`raw` 已解析成对象），不是库的
+    // `raw_json` 字符串 —— 判据直接读对象键（与 pluginAccounts 的
+    // `raw.signIn === "expired"` 同口径）。
+    try {
+      const credRow = await ctx.vault.get(scope, username);
+      if (credRow?.raw?.signIn === "expired") {
+        const failed = failedSnapshotOf(key, "该账号的 refresh_token 已被上游作废，需重新授权");
+        chQuotaCache.set(key, { fetchedAtMs: Date.now(), snapshot: failed });
+        return failed;
+      }
+    } catch {
+      /* 读标记失败不挡正常探测（宁可多试一次） */
+    }
     try {
       // ⚠️ 2026-12-14 修（用户报「minimax/workbuddy/astudio 读不到到期数据」）：
       // 必须**带上 username**。不传时 pluginUsage 内部取 `accountSnapshotOf(pid,

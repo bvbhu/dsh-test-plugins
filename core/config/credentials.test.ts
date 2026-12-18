@@ -25,6 +25,7 @@ import {
   CredentialError,
   expiresAtOf,
   fingerprint,
+  isExpiredCredentialRaw,
   MemoryCredentialBackend,
   FileCredentialBackend,
   needsRefresh,
@@ -230,9 +231,61 @@ describe("CredentialVault.rotate", () => {
     expect(rotated.raw).toEqual({ label: "x" });
   });
 
+  // ── task-9（2026-12-18）：rawPatch（死号标记）+ isExpiredCredentialRaw ─────────
+  //
+  // 背景：minimax 续期被上游确定拒绝（invalid_grant 等）时，调用方要把
+  // `signIn:"expired"` 写进凭据行，调度/额度探测读到后跳过该行（不再只靠
+  // 15 分钟冷却反复撞 401）。
+
+  it("rawPatch 浅合并进 raw(不覆盖其他键)", async () => {
+    const vault = new CredentialVault(new MemoryCredentialBackend());
+    await vault.put({ provider: "p", username: "u", secret: "s", raw: { region: "cn", uid: "uid-x" } });
+
+    const rotated = await vault.rotate("p", "u", { rawPatch: { signIn: "expired" } });
+    expect(rotated.raw).toEqual({ region: "cn", uid: "uid-x", signIn: "expired" });
+    // secret/refreshSecret/expiresAt 未提供 ⇒ 不动（同 rotate 既有语义）。
+    expect(rotated.secret).toBe("s");
+    expect((await vault.get("p", "u"))?.raw?.signIn).toBe("expired");
+  });
+
+  it("rawPatch 可与 secret 覆盖同用(token 轮换 + 标记一次写)", async () => {
+    const vault = new CredentialVault(new MemoryCredentialBackend());
+    await vault.put({ provider: "p", username: "u", secret: "s", raw: { region: "cn" } });
+
+    const rotated = await vault.rotate("p", "u", { secret: "s2", rawPatch: { label: "y" } });
+    expect(rotated.secret).toBe("s2");
+    expect(rotated.raw).toEqual({ region: "cn", label: "y" });
+  });
+
   it("轮换不存在的凭据 → CredentialConfigError", async () => {
     const vault = new CredentialVault(new MemoryCredentialBackend());
     await expect(vault.rotate("p", "nope", { secret: "x" })).rejects.toThrow(CredentialConfigError);
+  });
+});
+
+// ===========================================================================
+// isExpiredCredentialRaw（task-9，2026-12-18：死号标记判据）
+// ===========================================================================
+
+describe("isExpiredCredentialRaw", () => {
+  it("标记为 signIn:\"expired\" 的 raw_json → true", () => {
+    expect(isExpiredCredentialRaw(JSON.stringify({ region: "cn", signIn: "expired" }))).toBe(true);
+  });
+
+  it("未标记 / signIn 是其他值 → false(不误杀活号)", () => {
+    expect(isExpiredCredentialRaw(JSON.stringify({ region: "cn", signIn: "kept" }))).toBe(false);
+    expect(isExpiredCredentialRaw(JSON.stringify({ region: "cn" }))).toBe(false);
+  });
+
+  it("空串 / null / undefined / 坏 JSON → false(宁可多试一次)", () => {
+    expect(isExpiredCredentialRaw("")).toBe(false);
+    expect(isExpiredCredentialRaw(null)).toBe(false);
+    expect(isExpiredCredentialRaw(undefined)).toBe(false);
+    expect(isExpiredCredentialRaw("{not-json")).toBe(false);
+  });
+
+  it("数组形态的 raw_json → false(判据只认对象形态)", () => {
+    expect(isExpiredCredentialRaw(JSON.stringify(["expired"]))).toBe(false);
   });
 });
 

@@ -117,7 +117,23 @@ export interface ExistingAccount {
   username: string;
   uid?: string | null;
   accountId?: string | null;
+  /** 凭据 raw 里的 region（匿名身份判重时按 region 选座位；缺省 = 该行没写 region）。 */
+  region?: string | null;
 }
+
+/**
+ * 登录会话的保留输入键（task-9，2026-12-18）：`pluginLogin` 的 inputs 里带
+ * `__seat` = **就地覆盖的目标座位**（凭据 username，如 `minimax#2`）。
+ *
+ * 为什么要有这个键：minimax 设备码登录拿不到真实身份（phone/email/user_id 全空），
+ * uid 兜底又是 access_token 哈希（每次登录都变）⇒ accountKeyOf 判重永远失败 ⇒
+ * 同一账号每次重登都开新座位（minimax#2/#3…），旧行成死号。用户在面板「重新授权」
+ * 某个具体账号时必须能点名座位，宿主据此跳过判重、直接覆盖那一行。
+ *
+ * 纪律：宿主在 `beginLogin` 前把该键从 inputs 里**剥离**再交给插件 —— 插件永远
+ * 看不到保留键（它只认自己 prompts 声明的字段）。
+ */
+export const LOGIN_SEAT_INPUT_KEY = "__seat";
 
 // ===========================================================================
 // 收窄（插件返回的不规则形状 → 明确类型；坏条目跳过，不炸整份）

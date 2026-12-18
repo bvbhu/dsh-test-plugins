@@ -62,6 +62,15 @@ export async function renewMinimaxAccount(
     const stored = await deps.vault.get(deps.provider, deps.username).catch(() => null);
     const refreshToken = stored?.refreshSecret ?? "";
     if (!refreshToken) return null; // 无 refresh_token:不重试,按原 401 报错
+    // task-9（2026-12-18）：已确证作废的凭据（raw.signIn="expired"，本函数在
+    // revoked 分支落的标记）**不再打上游** —— 模型路径 fetchOf 的在途请求也会
+    // 调本函数，不能因为「调度/额度已跳过」就让在途请求继续用死 refresh token
+    // 撞上游。重新授权（设备码登录就地覆盖）会写新 raw、清掉标记，账号自然恢复。
+    if (stored?.raw?.signIn === "expired") {
+      throw new CheckinError(
+        "minimax 自动续期失败:该账号的 refresh_token 已作废,需重新授权（重新授权后自动恢复）",
+      );
+    }
 
     let res;
     try {
@@ -77,6 +86,17 @@ export async function renewMinimaxAccount(
       // 现在把上游原因 + 可操作指引抛给网络层,由它接进最终 401 文案。
       const detail = err instanceof Error ? err.message : String(err);
       const revoked = /invalid_grant|no longer be used|invalid.?refresh|expired/i.test(detail);
+      if (revoked) {
+        // task-9（2026-12-18）：确证死号 ⇒ 把结论写进凭据 raw（`raw.signIn =
+        // "expired"`），调度（src/repo.ts）与额度探测（panel/channels-sync.ts）
+        // 读到该标记后**跳过该行** —— 不只靠 15 分钟 endpoint_cooldown
+        // 到期又拉出来撞一次 401 的反复死号循环。写库失败不挡报错（报错优先）。
+        try {
+          await deps.vault.rotate(deps.provider, deps.username, { rawPatch: { signIn: "expired" } });
+        } catch {
+          /* 写标记失败不影响本次如实报错；下次续期失败还会再试写 */
+        }
+      }
       throw new CheckinError(
         `minimax 自动续期失败: ${detail} —— ` +
           (revoked

@@ -14,7 +14,7 @@
  * 只属于 `/minimax-cloud/api/v1/*`）。access token 是不透明令牌（`mmoat_…`），约 12 小时过期。
  */
 
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 
 import { makeBuiltinPlugin } from "@as-one/core/src/plugin-protocol/builtin-factory.js";
 import { resetsAtOf } from "@as-one/core/src/plugin-protocol/builtin-factory.js";
@@ -230,7 +230,12 @@ const spec: BuiltinChannelSpec = {
    * ⚠️ 设备指纹：每次授权生成**新** uuid / device_id（官方客户端每账号一套，
    * 签名请求要用；旧指纹绑定的旧会话本来就已失效，不复用 —— 脚本同款定案）。
    * ⚠️ 身份：access token 是不透明令牌（`mmoat_…`），uid 按 id_token/access_token
-   * 的 claims 取 phone/email/user_id，全没有就用令牌哈希（保证一定落库）。
+   * 的 claims 取 phone/email/user_id。**全都没有时不写 uid**（task-9，2026-12-18）：
+   * 早前的兜底是 access_token 哈希（`mm-<sha256前8>`）—— access_token 每次登录
+   * 都变 ⇒ uid 每次都变 ⇒ accountKeyOf 判重永远失败 ⇒ 同一账号每次重登都开新
+   * 座位（minimax#2/#3…），旧行被上游作废 refresh_token 变死号。拿不到真身份就
+   * 不写 uid，由宿主 persistSuccess 对「匿名身份 + metadata.region」复用
+   * **同 region 已有座位**就地覆盖（座位原有的 uid 继承进新 raw，判重键仍稳定）。
    * ⚠️ 区域：当前用户两个号都是国内版（account.minimax.cn）；国际版如需再扩。
    */
   authMethods: [
@@ -256,9 +261,11 @@ const spec: BuiltinChannelSpec = {
               fetchFn: hostFetch,
               signal: opts?.signal,
             });
-            // 身份优先级与脚本一致：phone > email > user_id > 令牌哈希兜底。
-            const fallback = `mm-${createHash("sha256").update(tok.accessToken).digest("hex").slice(0, 8)}`;
-            const uid = tok.phone || tok.email || tok.userId || fallback;
+            // 身份优先级与脚本一致：phone > email > user_id。全都没有时**不写 uid**
+            // （task-9：不再用 access_token 哈希兜底 —— 它每次登录都变，会让
+            // accountKeyOf 判重永远失效、每次重登开新座位；座位复用由宿主按
+            // region 做，见 authMethods 的 docstring）。
+            const uid = tok.phone || tok.email || tok.userId || "";
             return {
               type: "success" as const,
               access: tok.accessToken,
@@ -267,7 +274,9 @@ const spec: BuiltinChannelSpec = {
               ...(tok.expiresInS !== null && tok.expiresInS > 0
                 ? { expires: Math.floor(Date.now() / 1000) + tok.expiresInS }
                 : {}),
-              uid,
+              // 空串时整个键都不给（persistSuccess 对「无 uid + metadata.region」
+              // 走座位复用，不会把空串当身份）。
+              ...(uid !== "" ? { uid } : {}),
               // metadata → raw_json（persistSuccess）：形状与脚本/既有行逐字对齐。
               metadata: {
                 kind: "oauth",
@@ -330,13 +339,17 @@ const spec: BuiltinChannelSpec = {
       } catch (err) {
         // 续期被拒（invalid_grant 等确定答案）：把真实原因带进交回的错误体，
         // 而不是让用户只看到裸 401（用户报「老是账号登录失效」就是因为看不到原因）。
-        const detail = err instanceof Error ? err.message : String(err);
+        //
+        // ⚠️ 这里**只透传**宿主的错误文本（task-9，2026-12-18）：宿主续期闭包
+        // （setup.renewCredentialOf → renewMinimaxAccount）已经带了
+        // 「minimax 自动续期失败: …」前缀，插件再包一层会变成
+        // 「minimax 自动续期失败: minimax 自动续期失败: …」双前缀。
         return new Response(
           JSON.stringify({
             type: "error",
             error: {
               type: "authentication_error",
-              message: `minimax 自动续期失败: ${detail}`,
+              message: err instanceof Error ? err.message : String(err),
             },
           }),
           { status: response.status, headers: { "content-type": "application/json" } },

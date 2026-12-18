@@ -270,13 +270,18 @@ describe("minimax 插件 401 自动续期（假 fetch，零网络）", () => {
     expect(up.calls).toHaveLength(2);
   });
 
-  it("续期失败（上游拒绝）⇒ 交回的错误体带真实原因", async () => {
+  it("续期失败（上游拒绝）⇒ 交回的错误体带真实原因（只透传，不再叠前缀）", async () => {
     const up = upstream([401]);
     const opts = await load(
       { access: "mmoat_old", username: "1118", raw: { region: "cn" } },
       up.fetchFn,
       async () => {
-        throw new Error("minimax 续期被拒(HTTP 400): invalid_grant —— 需重新授权");
+        // 宿主续期闭包（renewMinimaxAccount）抛出的真实形状：自带一层
+        // 「minimax 自动续期失败:」前缀 —— 插件 fetchOf 只透传（task-9：早前
+        // 插件再包一层会产生「minimax 自动续期失败: minimax 自动续期失败: …」）。
+        throw new Error(
+          "minimax 自动续期失败: minimax 续期被拒(HTTP 400): invalid_grant —— 需重新授权",
+        );
       },
     );
     const res = await opts.fetch("https://x/chat/completions", REQ);
@@ -284,6 +289,8 @@ describe("minimax 插件 401 自动续期（假 fetch，零网络）", () => {
     const body = (await res.json()) as { error?: { message?: string } };
     expect(body.error?.message).toContain("自动续期失败");
     expect(body.error?.message).toContain("invalid_grant");
+    // 恰好一层前缀（双前缀回归钉）。
+    expect(body.error?.message?.match(/minimax 自动续期失败/g)).toHaveLength(1);
     expect(up.calls).toHaveLength(1);
   });
 
