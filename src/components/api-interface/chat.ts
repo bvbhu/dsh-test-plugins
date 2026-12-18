@@ -328,7 +328,13 @@ export async function handleChatCompletions(
       });
     } catch (exc) {
       // 首块前失败:响应未发,错误交外层统一出口;请求日志仍要记一笔。
+      // ⚠️ 2026-12-18 用户报「可能没有正确归入 bill 压缩请求」:这里原先漏了
+      // `...source`,于是**所有首块前失败的请求**(并发已满 503、鉴权失败、
+      // 未知模型…)origin/purpose 全落 null —— bill 的压缩摘要一旦撞上并发上限,
+      // 在明细日志里就退化成「来源不明」，面板/统计无法把它们算进 bill 名下。
+      // 来源判定与成败无关(它读的是入站头与 body)，四条出口必须一致带上。
       fireRequestDone(deps, {
+        ...source,
         model,
         stream: true,
         ...doneFromError(exc, Date.now() - t0),
@@ -364,7 +370,10 @@ export async function handleChatCompletions(
       request: body,
     });
   } catch (exc) {
+    // 同流式的首块前失败分支:非流式失败也必须带 `...source`,
+    // 否则 bill 的压缩摘要请求失败后照样落「来源不明」。
     fireRequestDone(deps, {
+      ...source,
       model,
       stream: false,
       ...doneFromError(exc, Date.now() - t0),
