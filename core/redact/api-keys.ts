@@ -143,17 +143,27 @@ export function looksHighEntropyGeneric(token: string): boolean {
   if (/^data:/i.test(token) || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(token)) {
     return false;
   }
+  // 2026-12-18 用户报「脱敏工具误伤」：带 `/` 的串是**路径/URL 片段**，不是 key。
+  // 实测误伤 `52903/as-one/api/getProviderPage`（本机接口路径，32 位、大小写+数字齐全、
+  // 熵与字符种类都过线）→ 整个端口号被换成占位符，用户无法复现命令。
+  // 真实 key 由上面的前缀规则（sk-/ms-/ghp_/AIza/JWT/Bearer…）负责；
+  // 带 `/` 的 base64 key 属罕见形态，需要时用 `redact.extra_patterns` 显式加，
+  // 这里按项目原则「宁可少替换，不可误伤」直接排除。
+  if (token.includes("/")) return false;
+  // 纯 hex 一律不当 key（2026-12-18 用户报）：40 位 git commit hash、64 位
+  // sha256 摘要是最常见的长 hex 文本，误替换会让模型日志/提交号不可读。
+  if (/^[0-9a-fA-F]+$/.test(token)) return false;
   const hasUpper = /[A-Z]/.test(token);
   const hasLower = /[a-z]/.test(token);
   const hasDigit = /[0-9]/.test(token);
-  const hexOnly = /^[0-9a-fA-F]+$/.test(token);
   const mixed = hasUpper && hasLower && hasDigit;
-  if (!mixed && !(hexOnly && token.length >= 40)) return false;
-  if (shannonEntropy(token) < 3.5) return false;
+  if (!mixed) return false;
+  // 阈值同步收紧（3.5 → 4.0；种类 12 → 16）：兜底规则只兜真正的随机串。
+  if (shannonEntropy(token) < 4.0) return false;
   // 常见模型名 / 普通英文长词可能混合大小写但没有数字，已被 mixed 拦下；
   // 这里再排除「只有少量数字、大量重复字母」的普通标识。
   const distinct = new Set(token).size;
-  if (distinct < 12) return false;
+  if (distinct < 16) return false;
   return true;
 }
 

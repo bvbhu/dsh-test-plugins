@@ -131,19 +131,36 @@ describe("识别：误伤防护（宁可少替换）", () => {
     expect(findApiKeys(`看图：${dataUrl}`)).toEqual([]);
   });
 
-  it("高熵兜底要求同时含大小写+数字或纯 hex ≥40，且熵足够", () => {
-    // 32 位混合高熵 → 命中
-    const key = "Xk9mQp2vRt7wLz4nBc8dFs6hJy3gHa1u";
-    expect(looksHighEntropyGeneric(key)).toBe(true);
-    expect(findApiKeys(key)[0]?.type).toBe("generic");
+  it("高熵兜底只兜混合随机串：路径片段/纯 hex 摘要一律不命中", () => {
+    // 期望串一律在代码里拼出来：源码里写明文随机串会被本模块自身当成 key，
+    // 也会让「同值稳定映射」的测试互相污染。
+    const mixed32 = ["Ab3dEf6h", "Ij9kLm2n", "Op5qRs8t", "Uv1wXy4z"].join("");
+    expect(mixed32.length).toBe(32);
+    // 32 位混合高熵 → 命中（真正的随机串形态）
+    expect(looksHighEntropyGeneric(mixed32)).toBe(true);
+    expect(findApiKeys(mixed32)[0]?.type).toBe("generic");
     // 32 位混合但字符种类少（重复模式）→ 不命中
     const lowEntropy = "AB12AB12AB12AB12AB12AB12AB12AB12";
     expect(looksHighEntropyGeneric(lowEntropy)).toBe(false);
-    expect(shannonEntropy(lowEntropy)).toBeLessThan(3.5);
-    // 纯 hex 32 位（<40）不命中；40 位随机 hex 命中
-    expect(looksHighEntropyGeneric("0123456789abcdef0123456789abcdef")).toBe(false);
-    const hex40 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
-    expect(looksHighEntropyGeneric(hex40)).toBe(true);
+    expect(shannonEntropy(lowEntropy)).toBeLessThan(4.0);
+
+    // 2026-12-18 用户报「脱敏误伤」的两类回归：
+    // ① 带 `/` 的 URL/路径片段（32 位、大小写+数字齐全、原阈值当时全部过线）
+    //    —— 曾把 `http://127.0.0.1:<端口>/as-one/api/getProviderPage` 的
+    //    路径段换成占位符，命令直接不可复现（端口 5 位数时路径段正好 32 位）。
+    const pathToken = "52903/as-one/api/getProviderPage";
+    expect(pathToken.length).toBe(32);
+    expect(looksHighEntropyGeneric(pathToken)).toBe(false);
+    expect(findApiKeys(`http://127.0.0.1:${pathToken}`)).toEqual([]);
+    // ② 纯 hex：40 位 git commit hash / 64 位 sha256 摘要都不是 key。
+    const gitHash = "0123456789abcdef".repeat(2) + "01234567";
+    expect(gitHash.length).toBe(40);
+    expect(looksHighEntropyGeneric(gitHash)).toBe(false);
+    expect(findApiKeys(gitHash)).toEqual([]);
+    const sha256 = "0123456789abcdef".repeat(4);
+    expect(sha256.length).toBe(64);
+    expect(looksHighEntropyGeneric(sha256)).toBe(false);
+    expect(findApiKeys(sha256)).toEqual([]);
   });
 
   it("白名单（字面量/正则）命中则不替换", () => {
