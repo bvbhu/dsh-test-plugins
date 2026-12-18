@@ -34,6 +34,7 @@ import {
   WINDOW_RETRY_BACKOFF_S,
 } from "@as-one/core/src/connectors/sensenova-pool.js";
 import { sensenovaRateLimitResetAt } from "@as-one/core/src/connectors/sensenova-reset.js";
+import { SENSENOVA_LOGIN_STATE } from "@as-one/core/src/config/credentials.js";
 
 export const PLUGIN_ID = "sensenova";
 
@@ -102,6 +103,20 @@ function waitAbortable(ms: number, signal: AbortSignal | undefined): Promise<voi
 }
 
 /**
+ * 密码登录失败的退避闸门（账号 → 上次失败时刻，毫秒）—— 插件路径专用。
+ *
+ * ⚠️ 为什么需要它（2026-12-18 用户报「sensenova 触发风控」）：插件路径的
+ * usageOf 每次探针都会重走一遍「JWT 过期 → 密码重登」，旧实现**无任何退避**
+ * —— 冷却只闸额度数据（5h），登录失败照样每轮探针重打 `/nova/login`。
+ * 风控看频率 ⇒ 这条退避把重登压到「每 5 分钟至多一次」，与原生侧
+ * `panel/sensenova.ts` 的 `SN_JWT_RENEW_FAIL_BACKOFF_MS` 同级。
+ *
+ * 进程内存，重启即清（重启后至多再打一次，风控窗口按分钟计，影响可忽略）。
+ */
+const SN_LOGIN_FAIL_BACKOFF_MS = 5 * 60_000;
+const snLoginFailAt = new Map<string, number>();
+
+/**
  * 面板「额度」（2026-12-14 补，task-28）：控制台 pool-usage → 窗口。
  *
  * ⚠️ sensenova 的额度形态与其它五家**不同**：它要**控制台 JWT**（不是推理用的
@@ -112,6 +127,11 @@ function waitAbortable(ms: number, signal: AbortSignal | undefined): Promise<voi
  *
  * ⚠️ **JWT 过期时不能静默降级**：宁可如实报 error（面板显示「读不到」），也不要
  * 拿一个假的到期时间糊过去 —— due-first 的排序键全靠它。
+ *
+ * ⚠️ **「令牌不可用」的文案必须区分两种状态**（2026-12-18 用户报：三个号全部
+ * 报「无 JWT、续期与密码重登都没成功」，实际是**从来没存过密码** ——
+ * `refresh_secret_len=10`）：「未保存密码」要说清「去面板补存密码」，
+ * 「密码已存但登录被拒」要说清「上游疑似风控、稍后重试」，并受退避/冻结闸约束。
  */
 async function usageOf(
   getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
@@ -128,33 +148,74 @@ async function usageOf(
   const password = typeof snapshot["refresh"] === "string" ? snapshot["refresh"] : "";
 
   const flow = new SensenovaAuthFlow(hostFetch);
-  let jwt = consoleJwt;
   // JWT 过期（约 3h）→ 先试 refresh_token 换新（不用密码、不触风控）。
   const exp = consoleJwt ? jwt_expiry_epoch_s(consoleJwt) : null;
   const expired = exp !== null && exp <= Math.floor(Date.now() / 1000) + 30;
+  /** 上一次密码登录被拒的原文（退避期内展示用）。 */
+  let lastLoginRejected = "";
+  /** 本轮是否因退避而没发起登录（决定被拒文案的口径）。 */
+  let backoffActive = false;
+  let jwt = consoleJwt;
   if (!jwt || expired) {
+    let renewed = "";
     if (refreshToken) {
       try {
-        jwt = await flow.refreshConsoleJwt(account, refreshToken);
+        renewed = await flow.refreshConsoleJwt(account, refreshToken);
       } catch {
-        jwt = "";
+        renewed = "";
       }
     }
     // 回落「用密码重新登录」（与原生 snQuotaFetch 同一条路径）。
-    if (!jwt && password) {
-      try {
-        const fresh = await flow.login(account, username, password);
-        jwt = typeof fresh === "string" ? fresh : "";
-      } catch {
-        jwt = "";
+    if (!renewed && password) {
+      if (SENSENOVA_LOGIN_STATE.frozen) {
+        // 冻结中：不打 /nova/login（上游风控已确认，用户 2026-12-18 定案）。
+        lastLoginRejected = "上游风控中，登录尝试已临时冻结";
+      } else {
+        // 退避：上次被拒后 5 分钟内不再自动重打 —— 风控看频率，
+        // 每 5 分钟一次的自动重登正是加重风控的来源（与原生侧
+        // panel/sensenova.ts 的 SN_JWT_RENEW_FAIL_BACKOFF_MS 同级）。
+        const lastFailMs = snLoginFailAt.get(account);
+        if (lastFailMs !== undefined && Date.now() - lastFailMs < SN_LOGIN_FAIL_BACKOFF_MS) {
+          lastLoginRejected = "上次登录刚被拒（5 分钟退避内，不再自动重试）";
+          backoffActive = true;
+        } else {
+          try {
+            const fresh = await flow.login(account, username, password);
+            renewed = typeof fresh === "string" ? fresh : "";
+            if (renewed) snLoginFailAt.delete(account);
+          } catch (err) {
+            lastLoginRejected = err instanceof Error ? err.message : String(err);
+            snLoginFailAt.set(account, Date.now());
+          }
+        }
       }
     }
+    // ⚠️ 换新失败就**空着**：绝不用过期 JWT 冒充有效去打 pool-usage ——
+    // 那只会多打一次上游 401，把「令牌不可用」藏成「接口失败」。
+    jwt = renewed;
   }
   if (!jwt) {
     // 如实报「读不到」：不伪造额度数字，也不给假到期时间。
+    // ⚠️ 文案必须把「没配密码」与「密码被拒」分开（用户 2026-12-18 报：
+    // 旧文案「无 JWT、续期与密码重登都没成功」把两者混成一句，用户以为
+    // 是密码错，实际是三个号**从来没存过密码**（refresh_secret_len=10）。
+    let error: string;
+    if (!password) {
+      error =
+        "该账号未保存密码，无法自动重登：请在面板为该账号补存密码" +
+        "（「登录并抓 key」或「只保存密码」入口）后重试";
+    } else if (SENSENOVA_LOGIN_STATE.frozen) {
+      error =
+        "上游风控中，sensenova 登录尝试已临时冻结：暂不再自动重试，" +
+        "请稍后手动重试或换网络";
+    } else if (backoffActive) {
+      error = `上游拒绝登录（疑似风控）：${lastLoginRejected}`;
+    } else {
+      error = `上游拒绝登录（疑似风控）：${lastLoginRejected} —— 请稍后重试或换网络`;
+    }
     return {
       windows: [],
-      error: "sensenova 控制台令牌不可用（无 JWT、续期与密码重登都没成功）",
+      error,
       signIn: "expired",
     };
   }

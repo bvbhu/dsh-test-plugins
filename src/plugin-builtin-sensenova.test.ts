@@ -14,6 +14,7 @@
 import { describe, it, expect, vi } from "vitest";
 import type { BuiltinChannelSpec } from "@as-one/core/src/plugin-protocol/builtin-factory.js";
 import { quotaHub } from "@as-one/core/src/datahub/quota.js";
+import { SENSENOVA_LOGIN_STATE } from "@as-one/core/src/config/credentials.js";
 import { SENSENOVA_RESET_AT_HEADER } from "./plugin-builtin-sensenova.js";
 
 /** 插件钩子形状（测试内局部类型，避免跨文件声明）。 */
@@ -376,6 +377,79 @@ describe("插件：sensenova", () => {
     } finally {
       quotaHub.clear();
       vi.useRealTimers();
+    }
+  });
+
+  // ── 2026-12-18 用户报「sensenova 没有账号密码兜底」+「触发风控了」──────────
+  // 事故：三个号全部报「无 JWT、续期与密码重登都没成功」——旧文案把
+  // 「从来没存过密码」与「密码被拒」混成一句，用户以为密码错。
+  // 修复：文案拆成两种可操作状态；登录尝试受冻结/退避闸约束，不加重风控。
+  // ────────────────────────────────────────────────────────────────────────────
+  it("未保存密码 → 提示「补存密码」，且绝不拿空密码打 /nova/login", async () => {
+    const fetch = makeRecorder();
+    const plugin = await loadPlugin();
+    const hooks = (await plugin.server({} as never, { fetch })) as Record<string, unknown>;
+    const authHooks = hooks.auth as {
+      usage: (getAuth: () => Promise<Record<string, unknown>>) => Promise<Record<string, unknown>>;
+    };
+    // 现场三号的形态：**过期的** console_jwt、无 refresh_token、**没存密码**（无 refresh 字段）。
+    const res = (await authHooks.usage(async () => ({
+      type: "api", key: TEST_API_KEY, username: "buhhuv",
+      console_jwt: `x.${Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) - 10 })).toString("base64url")}.y`,
+    }))) as { error?: string };
+    // ⚠️ 必须是「补存密码」口径，不能再出现混了两种原因的旧文案。
+    expect(res.error).toContain("未保存密码");
+    expect(res.error).toContain("补存密码");
+    // ⚠️ 一次上游都不该打：既不拿空密码去 /nova/login，也不拿**过期 JWT**
+    // 冒充有效去打 pool-usage（旧实现后者照打，把「令牌不可用」藏成接口 401）。
+    expect(fetch.calls).toHaveLength(0);
+  });
+
+  it("冻结中：已存密码也不发起登录尝试，文案提示临时冻结", async () => {
+    // SENSENOVA_LOGIN_STATE.frozen 默认 true（2026-12-18 用户定案：上游已风控）。
+    const fetch = makeRecorder();
+    const plugin = await loadPlugin();
+    const hooks = (await plugin.server({} as never, { fetch })) as Record<string, unknown>;
+    const authHooks = hooks.auth as {
+      usage: (getAuth: () => Promise<Record<string, unknown>>) => Promise<Record<string, unknown>>;
+    };
+    const res = (await authHooks.usage(async () => ({
+      type: "api", key: TEST_API_KEY, username: "buhhuv",
+      console_jwt: `x.${Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) - 10 })).toString("base64url")}.y`,
+      refresh: "s3cret", // 密码已存，但冻结中不许打 /nova/login
+    }))) as { error?: string };
+    expect(res.error).toContain("临时冻结");
+    expect(res.error).toContain("风控");
+    expect(fetch.calls).toHaveLength(0); // 冻结 = 一次上游都不打
+  });
+
+  it("登录被拒 → 提示风控（不是密码错），且退避期内不再自动重试", async () => {
+    const prevFrozen = SENSENOVA_LOGIN_STATE.frozen;
+    SENSENOVA_LOGIN_STATE.frozen = false; // 解冻态验证「被拒」分支
+    try {
+      const fetch = makeRecorder();
+      const plugin = await loadPlugin();
+      const hooks = (await plugin.server({} as never, { fetch })) as Record<string, unknown>;
+      const authHooks = hooks.auth as {
+        usage: (getAuth: () => Promise<Record<string, unknown>>) => Promise<Record<string, unknown>>;
+      };
+      const snapshot = async () => ({
+        type: "api", key: TEST_API_KEY, username: "buhhuv",
+        console_jwt: `x.${Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) - 10 })).toString("base64url")}.y`,
+        refresh: "s3cret",
+      });
+      const res1 = (await authHooks.usage(snapshot)) as { error?: string };
+      // ⚠️ 「密码被拒」口径：上游拒绝 + 风控提示，不是「没配置」。
+      expect(res1.error).toContain("上游拒绝登录");
+      expect(res1.error).toContain("风控");
+      expect(res1.error).not.toContain("未保存密码");
+      const callsAfterFirst = fetch.calls.length;
+      // ⚠️ 退避期内第二次探针**不再打上游**（不加重风控）。
+      const res2 = (await authHooks.usage(snapshot)) as { error?: string };
+      expect(res2.error).toContain("上次登录刚被拒");
+      expect(fetch.calls.length).toBe(callsAfterFirst);
+    } finally {
+      SENSENOVA_LOGIN_STATE.frozen = prevFrozen;
     }
   });
 
