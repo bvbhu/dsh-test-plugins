@@ -1167,6 +1167,14 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
           // 不再用「并发已满」盖住真实原因)。
           if (!leaseId) throw planErrorOf("all_busy", lastError);
 
+          // ⚠️ **幂等收尾闸**(2026-12-18):每次 attempt 的 `router.finish`
+          // 调用后置 true。`finally` 里若仍为 false,说明这次 attempt 的收尾
+          // 被 **`.return()` 的 return completion 绕过 catch** 而漏掉了 ——
+          // async generator 的 `.return()` 会走完所有 finally,但**不会进入
+          // catch**;客户端断开走 `forwardSseStream` 的 `iterator.return?.()`
+          // 时,只有 finally 一定会跑。租约没人归还 → 卡到 600s TTL 被 purge
+          // → 面板显示 `lease expired (no outcome reported)`。
+          let leaseSettled = false;
           let firstChunkEmitted = false;
           // ⚠️ 2026-12-18:本轮是否**因首字节超时**被我们自己 abort(与「客户端
           // 断开」区分,见 stream() 末尾换档分支的防御复查)。作用域与
@@ -1472,6 +1480,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             completionTokens: usage?.completion_tokens,
             cachedTokens: usage?.prompt_tokens_details?.cached_tokens,
           });
+          leaseSettled = true;
           // 「实测这个模型不接受 reasoning_effort」的学习结果(2026-10-24 m09328):
           // 本轮是**丢掉参数之后**才成功的 ⇒ 把库里的能力表清空,下次直接不发。
           if (stripReasoningEffort) {
@@ -1504,6 +1513,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                 error: preemptedBy,
                 latencyMs: Math.round(performance.now() - t0),
               });
+              leaseSettled = true;
               if (firstChunkEmitted) {
                 // ⚠️ 已发过字节 → **不能换档**(客户端已经拿到了半个流,换模型
                 // 续上会内容重复/错乱,与「已发字节不改投其它端点」同款)。
@@ -1575,6 +1585,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                 kind: "client_disconnected",
                 latencyMs: Math.round(performance.now() - t0),
               });
+              leaseSettled = true;
               return;
             }
             // 🧯 **上游说装不下 → 直接给用户可执行的错,不重发**(2026-12-02
@@ -1658,6 +1669,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                 error: `reasoning_effort 不被支持,丢参重试:${gerr.detail}`,
                 latencyMs: Math.round(performance.now() - t0),
               });
+              leaseSettled = true;
               stripReasoningEffort = true;
               console.warn(
                 `[as-one] reasoning_effort rejected (${model}, ${item.endpoint.endpointId}) → 丢参重试: ${gerr.detail}`,
@@ -1689,6 +1701,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                 ? {}
                 : engineCooldown),
             });
+            leaseSettled = true;
             // ⚠️ **凭据类失败 → 通知装配层后台换 key**(用户 m16528)。
             //    这里是**不阻塞**的:换 key 要登录 + 建 key + 等 IAM 传播
             //    (实测 ~8s),原地等会把这次请求的 TTFT 硬拖 8 秒起跳;
@@ -1825,6 +1838,30 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             scheduler.invalidate();
           } catch {
             /* 缓存失效失败不影响请求结果 */
+          }
+          // ⚠️ **幂等收尾闸**(2026-12-18):`.return()` 走 return completion,
+          // 绕过 catch —— 只有 finally 一定会跑。若 leaseSettled 仍为 false,
+          // 说明这次 attempt 的收尾被 `.return()` 绕过了(catch 里一条
+          // router.finish 都没执行),租约仍占着,会卡到 600s TTL 被 purge
+          // (面板:lease expired (no outcome reported))。
+          //
+          // 按**客户端断开**口径补一次收尾:`client_disconnected` 已在
+          // `TRANSIENT_KINDS` 里,只记账、不冷却(不能让「用户按了停止」把
+          // 端点打进冷却)。
+          if (!leaseSettled) {
+            try {
+              router.finish(item, {
+                ...(req.requestSource ?? {}),
+                leaseId,
+                ok: false,
+                status: 0,
+                error: "客户端断开",
+                kind: "client_disconnected",
+                latencyMs: Math.round(performance.now() - t0),
+              });
+            } catch {
+              /* 收尾异常不能掩盖原始错误/正常返回 */
+            }
           }
         }
         }
@@ -2393,6 +2430,12 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             } catch {
               /* 忽略 */
             }
+            // ⚠️ **不需要 stream() 的幂等收尾闸**(2026-12-18):
+            // 非流式无 `.return()` 路径 —— complete() 是普通 async 函数,不是
+            // 生成器,消费方没有 `iterator.return?.()` 可调;`catch` 一定会跑
+            // (正常 return 的出口 `return data` 在 router.finish 之后,失败
+            // 出口全在 catch 里 finish 后才 return/throw/continue),不存在
+            // 「finally 跑了但 catch 没跑」的绕行路径,不为对称硬加闸。
           }
         }
       },
