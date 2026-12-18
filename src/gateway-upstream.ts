@@ -1180,6 +1180,12 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
           // 断开」区分,见 stream() 末尾换档分支的防御复查)。作用域与
           // firstChunkEmitted 同款:catch 与换档分支都要读。
           let idleTimeoutFired = false;
+          // ⚠️ 2026-12-19 task-15:本轮是否**收到过任何字节**(字节探针
+          // tapStreamBytes 的 onBytes 置位)。与 `idleTimeoutFired` 同款
+          // attempt 作用域、声明并列:catch 里的 slowFirstByteTimeout 判据
+          // 要读它 —— 「首字节超时」必须是「从未收到任何字节」,不是
+          // 「没吐出 chunk」(注释帧 / 畸形帧有字节无 chunk,见 catch 判据注释)。
+          let sawFirstByte = false;
           let ttftMs: number | null = null;
           // 三段计时(用户 2026-12-09 定案，任务卡 O)：与 ttftMs 共用同一个 t0，
           // 但终点分别是「首个 SSE data 帧 / 首个正文增量 / 首个推理增量」。
@@ -1392,7 +1398,6 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
           // ⚠️ 首字节闸门到期时置 `idleTimeoutFired = true`(声明见 firstChunkEmitted
           // 旁)—— 换档等待醒来后的防御复查必须能区分「我们自己因超时 abort」
           // 与「客户端断开」:前者是**端点失败**,该换档;后者客户端已走。
-          let sawFirstByte = false;
           let idleTimer: ReturnType<typeof setTimeout> | null = armStreamIdleTimeout(
             abort,
             STREAM_FIRST_BYTE_TIMEOUT_MS,
@@ -1549,7 +1554,22 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             // TRANSIENT 本来不落冷却;这条是「端点确实极慢」的显式降级,
             // 不是瞬时抖动(用户 2026-12-18 定案)。
             let gerr = toGatewayError(err);
-            const slowFirstByteTimeout = idleTimeoutFired && !firstChunkEmitted;
+            // ⚠️ 2026-12-19 task-15 复核修:判据必须是「**从未收到任何字节**」,
+            // 不是「没吐出 chunk」—— 两者不是一回事:
+            // - `firstChunkEmitted` 只在**解析出 chunk** 时置位。字节到了却一个
+            //   chunk 都不产的形态真实存在:task-11 的 trae 排队保活就是 SSE
+            //   注释帧(`: trae queue position=N`),`sseDataPayload` 对注释行
+            //   返回 null → 不产 chunk;畸形帧 / 非 data 行同理。字节探针
+            //   (tapStreamBytes)见到它们照样置 `sawFirstByte`、照样解除 90s
+            //   闸门 —— 上游**活着**,只是这句还没轮到它说话;
+            // - 旧判据 `idleTimeoutFired && !firstChunkEmitted` 会把这种
+            //   「有字节但没 chunk」在 90s 后判成首字节超时:错误文案谎称
+            //   「90s 无任何字节」,还给活着的端点落 15 分钟短冷却 —— 正是
+            //   task-11 要消灭的误杀,只是入口从「排队无字节」换成了
+            //   「有保活字节但无正文」。
+            // `sawFirstByte` 声明在 attempt 开头(与 `idleTimeoutFired` 并列),
+            // 直接复用,不在闸门处重复声明。
+            const slowFirstByteTimeout = idleTimeoutFired && !sawFirstByte;
             if (slowFirstByteTimeout) {
               gerr = new UpstreamError(
                 UpstreamErrorKind.Timeout,
@@ -1691,6 +1711,9 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               latencyMs: Math.round(performance.now() - t0),
               // ⚠️ 2026-12-18 慢端点降级:首字节超时落**短冷却**(全局 floor
               // 15 分钟),让 auto 不再先撞它 —— 其余失败沿用引擎/全局口径。
+              // ⚠️ 2026-12-19 task-15 复核:`slowFirstByteTimeout` 已收窄成
+              // 「从未收到任何字节」(判据见 catch 开头),有保活字节的慢上游
+              // 不再吃这 15 分钟。
               ...(slowFirstByteTimeout ? { cooldown: "short" } : {}),
               // 🔌 冷却 = 引擎裁决(engineCooldownOptsOf 的三档:网关自造错误 /
               // 用户规则优先 / 无规则回落 Retry-After 现口径)。引擎给 `cooldown`

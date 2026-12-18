@@ -157,6 +157,43 @@ function stubZeroByteHangingFetch(): void {
   }));
 }
 
+/**
+ * 假 fetch：返回 200 + 一个「**只吐 SSE 注释帧**、之后永远挂着」的 body。
+ *
+ * 关键在 `pull`：第一帧是 `: trae queue position=1\n\n`（task-11 的 trae 排队
+ * 保活同款 —— 字节探针见到它就置 `sawFirstByte`、解除 90s 闸门，但
+ * `sseDataPayload` 对注释行返回 null，**一个 chunk 都不产**）；第二 pull
+ * 返回永不 settle 的 Promise，只有 300s 流中途空闲超时 abort 后才 reject。
+ */
+function stubCommentFrameOnlyFetch(): void {
+  vi.stubGlobal("fetch", vi.fn(async (_url: unknown, init?: RequestInit) => {
+    const encoder = new TextEncoder();
+    let sent = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (!sent) {
+          sent = true;
+          controller.enqueue(encoder.encode(": trae queue position=1\n\n"));
+          return;
+        }
+        return new Promise<void>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            // undici 在 abort 后 reader.read() 抛的就是这个名字 ——
+            // toGatewayError 据此落成 kind=timeout(TRANSIENT,不落冷却)。
+            const err = new Error("aborted by stream idle timeout");
+            err.name = "AbortError";
+            reject(err);
+          }, { once: true });
+        });
+      },
+    });
+    return new Response(stream, {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    });
+  }));
+}
+
 describe("stream 空闲超时:上游吐一块后挂住不再吐", () => {
   it("空闲超时后请求自己结束,并且 router.finish 归还并发租约", async () => {
     vi.useFakeTimers();
@@ -517,5 +554,97 @@ describe("首字节超时 → 按端点失败处理并切下一个端点(不是�
     expect(cooled).toBeDefined();
     expect(cooled!.kind).toBe("timeout");
     expect(cooled!.error).toContain("首字节超时");
+  });
+});
+
+describe("首字节超时口径:判据是「从未收到任何字节」而不是「没吐出 chunk」(2026-12-19 task-15)", () => {
+  it("只吐注释帧(有字节、无 data 行):90s 闸门被字节解除,不算首字节超时、不落短冷却", async () => {
+    vi.useFakeTimers();
+    const { runtime, router, scheduler } = makeRuntime();
+    const finishSpy = vi.spyOn(router, "finish");
+    stubCommentFrameOnlyFetch();
+    const probeChain = () => toRouterChain(scheduler.chain("logical-model"));
+
+    const resolve = buildResolveUpstream(runtime);
+    const chunks: unknown[] = [];
+    // 单端点链:流中途空闲后错误如实抛给客户端(预期结局,不是挂死)。
+    const consume = (async () => {
+      for await (const c of resolve("logical-model")!.stream({
+        messages: [{ role: "user", content: "hi" }],
+        model: "logical-model",
+        stream: true,
+      })) {
+        chunks.push(c);
+      }
+    })().then(
+      () => ({ ok: true as const }),
+      (err: unknown) => ({ ok: false as const, err }),
+    );
+
+    // ① 注释帧到达:字节探针置 sawFirstByte → 90s 闸门解除、切 300s;
+    //    但 sseDataPayload 丢弃注释行 → 一个 chunk 都不产。
+    await vi.advanceTimersByTimeAsync(1);
+    expect(chunks.length).toBe(0);
+    expect(router.snapshot().inflightTotal).toBe(1);
+
+    // ② 只推进 90s:首字节闸门早已被字节解除,**不能**在这里 abort
+    //    (旧判据 `!firstChunkEmitted` 会在这里误杀并谎称「无任何字节」)。
+    await vi.advanceTimersByTimeAsync(FIRST_BYTE_TIMEOUT_MS);
+    expect(router.snapshot().inflightTotal).toBe(1);
+
+    // ③ 推进满 300s:流中途空闲 abort —— 收尾按普通 timeout 记账,
+    //    **不落短冷却**、错误文案**不带**「首字节超时」。
+    await vi.advanceTimersByTimeAsync(IDLE_MS);
+    const outcome = await consume;
+
+    expect(outcome.ok).toBe(false);
+    expect(String((outcome as { err?: unknown }).err)).not.toContain("首字节超时");
+    expect(chunks.length).toBe(0);
+    expect(router.snapshot().inflightTotal).toBe(0);
+    const infos = finishSpy.mock.calls.map(([, info]) => info as { cooldown?: string });
+    expect(infos.some((info) => info.cooldown === "short")).toBe(false);
+    // 槽位归还后再 plan 仍可用。
+    expect(router.plan({ chain: probeChain(), sessionId: "probe-after" }).item).not.toBeNull();
+  });
+
+  it("收到字节后流中途 300s 空闲:走 300s 闸门,不算首字节超时、不落短冷却", async () => {
+    vi.useFakeTimers();
+    const { runtime, router } = makeRuntime();
+    const finishSpy = vi.spyOn(router, "finish");
+    stubHangingFetch();
+
+    const resolve = buildResolveUpstream(runtime);
+    const chunks: unknown[] = [];
+    const consume = (async () => {
+      for await (const c of resolve("logical-model")!.stream({
+        messages: [{ role: "user", content: "hi" }],
+        model: "logical-model",
+        stream: true,
+      })) {
+        chunks.push(c);
+      }
+    })();
+
+    // ① 第一块(真实 chunk)到达 → 首字节闸门切走,300s 起算。
+    await vi.advanceTimersByTimeAsync(1);
+    expect(chunks.length).toBe(1);
+
+    // ② 推进远超 90s:首字节闸门早已失效,不能中途砍。
+    await vi.advanceTimersByTimeAsync(FIRST_BYTE_TIMEOUT_MS + 60_000);
+    expect(chunks.length).toBe(1);
+    expect(router.snapshot().inflightTotal).toBe(1);
+
+    // ③ 推进满 300s(自首字节起):流中途空闲 → 已发字节,按「调用成功、断流」
+    //    收尾,不是端点失败 —— 全程不得出现「首字节超时」与短冷却。
+    await vi.advanceTimersByTimeAsync(IDLE_MS - FIRST_BYTE_TIMEOUT_MS - 60_000);
+    await consume;
+
+    expect(chunks.length).toBe(1);
+    expect(router.snapshot().inflightTotal).toBe(0);
+    const infos = finishSpy.mock.calls.map(([, info]) => info as { cooldown?: string; error?: string });
+    expect(infos.some((info) => info.cooldown === "short")).toBe(false);
+    expect(infos.some((info) => typeof info.error === "string" && info.error.includes("首字节超时"))).toBe(
+      false,
+    );
   });
 });
