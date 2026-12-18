@@ -36,6 +36,49 @@ import type {
 export type StreamOutcome = "ok" | "client_disconnected" | "failed_after_start";
 
 /**
+ * 断开信号 → 立即 reject 的 Promise（与 `iterator.next()` 赛跑用）。
+ *
+ * 命中后 `next()` 的结果不再需要 —— 调用方按断连语义收尾。**不 remove 监听**
+ * 也没关系：命中即 `{ once: true }`，signal 只会 abort 一次。
+ */
+function abortRace(signal: AbortSignal): Promise<never> {
+  return new Promise((_resolve, reject) => {
+    if (signal.aborted) {
+      reject(new Error("client disconnected"));
+      return;
+    }
+    signal.addEventListener("abort", () => reject(new Error("client disconnected")), {
+      once: true,
+    });
+  });
+}
+
+/**
+ * 关掉上游生成器：**有界等待** `.return()` 落地（2026-12-19 task-18）。
+ *
+ * 为什么不能裸 `await iterator.return?.()`：`.return()` 是 return completion,
+ * 生成器若悬在内层 await（上游 `reader.read()`）上,它的 Promise 要等那个
+ * await 落地才 settle —— 裸等会把本函数（进而整个请求处理函数）一起挂住。
+ * 上游 fetch 没被 abort 时那个 await 可能永远不落地（旧代码没把断开信号
+ * 递给上游,正是本次泄漏的成因）。给一个 250ms 宽限:正常路径（fetch 已
+ * abort / 生成器悬在 yield）下 `.return()` 微任务级落地,宽限永远用不到;
+ * 病态路径至多拖住收尾 250ms,绝不挂死请求。
+ */
+const CLOSE_GRACE_MS = 250;
+async function closeIterator(
+  iterator: AsyncIterator<ChatCompletionChunk>,
+): Promise<void> {
+  try {
+    await Promise.race([
+      Promise.resolve(iterator.return?.()),
+      new Promise<void>((resolve) => setTimeout(resolve, CLOSE_GRACE_MS)),
+    ]);
+  } catch {
+    /* 收尾失败不掩盖断连语义 */
+  }
+}
+
+/**
  * 流式结果回调（注入方记账用）。
  *
  * 第 5 参 `streamTiming` 是新增的三段计时（用户 2026-12-09 定案，任务卡 O），
@@ -96,6 +139,16 @@ export async function forwardSseStream(
   // 不传就没有计时（纯 mock upstream 的既有用例行为不变）。
   const streamTiming: StreamTiming = { firstByteMs: null, firstContentMs: null, firstReasoningMs: null, dispatchMs: null };
   req.streamTiming = streamTiming;
+  // ⚠️ **断开信号必须递给上游**（2026-12-19 task-18 真因）：上游 `stream()`
+  // 生成器靠 `req.clientSignal` 打断自己的 fetch（`abort.abort()` →
+  // `reader.read()` reject → catch 里 `clientGone` 分支 `router.finish` 归还
+  // 租约）。`chat.ts` / `message.ts` 两个调用点都手工接了这根线,而**对外网关
+  // 端口 `routes.ts` 漏接** —— 于是那条路上客户端断开时 fetch 永远不被 abort:
+  // 生成器悬在内层 `reader.read()` 上（sensenova 心跳字节不产 chunk,既不吐
+  // 块也不抛错）,`finally` 收尾闸跑不到,租约卡到 600s TTL 才 purge
+  // （面板「依旧租约泄漏」）。在这里统一接上,三个调用点全覆盖;已接过
+  // 的（同一 signal 对象）重复赋值是幂等 no-op。
+  req.clientSignal = signal;
   const iterator = upstream.stream(req)[Symbol.asyncIterator]();
 
   const writeHead = (): void => {
@@ -114,16 +167,13 @@ export async function forwardSseStream(
         // 它的 finally 不跑 ⇒ 网关 `stream()` 里包着空闲计时器的 finally 也
         // 不跑 ⇒ `router.finish` 不执行 ⇒ 并发租约卡到 600s TTL 才被 purge。
         // 实测用户丢下会话后换新请求，50 分钟空转仍报 503「并发已满」。
-        // 收尾异常吞掉:客户端已走，别让清理路径再抛给对端。
-        try {
-          await iterator.return?.();
-        } catch {
-          /* 收尾失败不掩盖断连语义 */
-        }
+        // 有界收尾(closeIterator):生成器悬在内层 await 时裸等 return 会
+        // 把本函数一起挂住(2026-12-19 task-18)。
+        await closeIterator(iterator);
         onStreamResult?.("client_disconnected", usage, firstChunkMs, Date.now() - t0, streamTiming);
         return;
       }
-      const next = await iterator.next();
+      const next = await nextOrAbort(iterator, signal);
       if (next.done) break;
       if (!headSent) {
         firstChunkMs = Date.now() - t0;
@@ -145,11 +195,8 @@ export async function forwardSseStream(
   } catch (exc) {
     if (signal.aborted) {
       // 同上一处:断开路径也要关上游生成器(理由见循环头部的说明)。
-      try {
-        await iterator.return?.();
-      } catch {
-        /* 收尾失败不掩盖断连语义 */
-      }
+      // 有界收尾(closeIterator),与循环头部同口径(2026-12-19 task-18)。
+      await closeIterator(iterator);
       onStreamResult?.("client_disconnected", usage, firstChunkMs, Date.now() - t0, streamTiming);
       return;
     }
@@ -163,16 +210,46 @@ export async function forwardSseStream(
       }
       return;
     }
-    try {
-      await iterator.return?.();
-    } catch {
-      // 上游生成器收尾失败不掩盖原错误
-    }
+    // 有界收尾(closeIterator),与断开路径同口径 —— 收尾异常吞掉,不掩盖原错误。
+    await closeIterator(iterator);
     throw exc; // 未发字节:交给外层统一错误出口(换档/错误映射是注入方的事)
   }
 }
 
-/** OpenAI chat 语义的编码器：逐块 `data: {json}\n\n`，收尾 `[DONE]`。 */
+/**
+ * 取下一块,与断开信号**赛跑**（2026-12-19 task-18）。
+ *
+ * 裸 `await iterator.next()` 的洞：生成器悬在内层 await（上游 `reader.read()`）
+ * 上时,循环顶部的 `signal.aborted` 检查永远轮不到 —— 客户端早走了,本函数
+ * 还堵在 `next()`。心跳/注释字节（sensenova 原生心跳、trae 排队保活）不产
+ * chunk,生成器既不吐块也不抛错 ⇒ 请求处理函数挂死、`finally` 收尾闸跑不到
+ * ⇒ 并发租约卡到 600s TTL 才被 purge（「依旧租约泄漏」的真因）。
+ *
+ * 命中 abort 立即以断连语义收尾,不等 `next()`;生成器本体由
+ * {@link closeIterator} 的 `.return()` 收尾 —— 断开信号已接到
+ * `req.clientSignal`（见下）,上游 fetch 会真的被 abort,内层 await 随之
+ * 落地,生成器很快走完 finally。
+ */
+async function nextOrAbort(
+  iterator: AsyncIterator<ChatCompletionChunk>,
+  signal: AbortSignal,
+): Promise<IteratorResult<ChatCompletionChunk>> {
+  let onAbort: (() => void) | undefined;
+  const racing = new Promise<IteratorResult<ChatCompletionChunk>>((resolve, reject) => {
+    onAbort = () => reject(new Error("client disconnected"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    void iterator.next().then(resolve, reject);
+  });
+  try {
+    return await Promise.race([racing, abortRace(signal)]);
+  } finally {
+    if (onAbort !== undefined) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+/**
+ * OpenAI chat 语义的编码器：逐块 `data: {json}\n\n`，收尾 `[DONE]`。
+ */
 export function chatSseCodec(): SseStreamCodec {
   return {
     open: () => [],

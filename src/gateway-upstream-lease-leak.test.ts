@@ -39,6 +39,7 @@ import { Scheduler } from "@as-one/core/src/scheduler/engine.js";
 import { CredentialVault } from "@as-one/core/src/config/credentials.js";
 import { buildResolveUpstream, type UpstreamRuntime } from "./gateway-upstream.js";
 import { toRouterChain } from "./gateway-upstream-body.js";
+import { forwardSseStream, chatSseCodec } from "./components/api-interface/stream.js";
 
 const DEAD_HOST = "http://127.0.0.1:9";
 /** 与生产常量 `STREAM_FIRST_BYTE_TIMEOUT_MS` 同值(90 秒)。 */
@@ -151,6 +152,35 @@ function stubCompleteFetch(): void {
         controller.enqueue(encoder.encode(frame("hi")));
         controller.enqueue(encoder.encode("data: [DONE]\n\n"));
         controller.close();
+      },
+    });
+    return new Response(stream, {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    });
+  }));
+}
+
+/**
+ * 假 fetch:200 + **心跳注释帧**(`: hb\n\n`)后挂住 —— sensenova 原生行为:
+ * 字节持续到达、chunk 一个不产(`sseDataPayload` 丢注释行)。只有 fetch 被
+ * abort 才 reject。2026-12-19 task-18 真因形态:断开信号没递给上游(routes.ts
+ * 漏接 clientSignal)时,生成器悬在内层 read 上,next() 永不 settle。
+ */
+function stubHeartbeatFetch(): void {
+  vi.stubGlobal("fetch", vi.fn(async (_url: unknown, init?: RequestInit) => {
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(": hb\n\n"));
+        controller.enqueue(encoder.encode(": hb\n\n"));
+      },
+      pull() {
+        return new Promise<void>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(new Error("aborted by client disconnect"));
+          }, { once: true });
+        });
       },
     });
     return new Response(stream, {
@@ -323,5 +353,96 @@ describe("客户端断开(.return() 绕过 catch)的租约泄漏", () => {
     expect(infos.filter((i) => i.kind === "timeout").length).toBe(1);
     expect(infos.filter((i) => i.kind === "client_disconnected").length).toBe(0);
     expect(infos.filter((i) => i.ok === true).length).toBe(1);
+  });
+});
+
+/**
+ * 2026-12-19 task-18 真因回归:断开信号**没递给上游**(对外网关端口 routes.ts
+ * 此前漏接 `upstreamReq.clientSignal`)时,上游 fetch 永不被 abort —— 生成器
+ * 悬在内层 `reader.read()` 上(sensenova 原生心跳字节不产 chunk,既不吐块也
+ * 不抛错),`next()` 永不 settle,请求处理函数挂死,`finally` 收尾闸跑不到,
+ * 租约卡到 600s TTL 才 purge(「依旧租约泄漏」)。修法:forwardSseStream 把
+ * 断开信号接到 `req.clientSignal` + `next()` 与 abort 赛跑。
+ */
+describe("断开信号递给上游 + next() 赛跑(task-18 真因)", () => {
+  const fakeRes = () =>
+    ({ write: () => true, end: () => {}, writeHead: () => {} }) as unknown as Parameters<
+      typeof forwardSseStream
+    >[0];
+
+  it("用例 D:心跳字节不产 chunk + 断开 ⇒ 租约当场归还(fetch 被 abort)", async () => {
+    vi.useFakeTimers();
+    const { runtime, router, scheduler } = makeRuntime();
+    const finishSpy = vi.spyOn(router, "finish");
+    stubHeartbeatFetch();
+    const probeChain = () => toRouterChain(scheduler.chain("logical-model"));
+
+    const upstream = buildResolveUpstream(runtime)("logical-model")!;
+    // 与 forwardSseStream 的入参同形:不手工接 clientSignal —— 修法就是
+    // forwardSseStream 自己接(routes.ts 那条路此前漏接)。
+    const req = {
+      messages: [{ role: "user", content: "hi" }],
+      model: "logical-model",
+      stream: true,
+    };
+    const ac = new AbortController();
+    const pending = forwardSseStream(fakeRes(), upstream, req as never, ac.signal, chatSseCodec());
+
+    // ① fetch 起步、生成器悬在内层 read(心跳字节不产 chunk):槽位占着。
+    for (let i = 0; i < 10; i += 1) await vi.advanceTimersByTimeAsync(1);
+    expect(router.snapshot().inflightTotal).toBe(1);
+    expect(
+      router.plan({ chain: probeChain(), sessionId: "probe-while-busy" }).reason,
+    ).toBe("all_busy");
+
+    // ② 客户端断开:信号经 req.clientSignal 打断上游 fetch,生成器 catch 的
+    //    clientGone 分支 finish 归还租约(旧实现:next() 永不 settle,挂死)。
+    ac.abort();
+    await pending;
+
+    expect(router.snapshot().inflightTotal).toBe(0);
+    expect(finishSpy).toHaveBeenCalledTimes(1);
+    const info = finishSpy.mock.calls[0]![1] as {
+      ok?: boolean;
+      kind?: string;
+      status?: number;
+      error?: string;
+    };
+    expect(info.ok).toBe(false);
+    expect(info.kind).toBe("client_disconnected");
+    expect(info.status).toBe(0);
+    expect(info.error).toBe("客户端断开");
+    // 槽位归还后同链再 plan 不再 all_busy。
+    expect(router.plan({ chain: probeChain(), sessionId: "probe-after" }).item).not.toBeNull();
+  });
+
+  it("用例 E:上游收不到断开信号(旧调用方形态)⇒ next() 赛跑兜底,租约照样归还", async () => {
+    vi.useFakeTimers();
+    const { runtime, router } = makeRuntime();
+    const finishSpy = vi.spyOn(router, "finish");
+    stubHeartbeatFetch();
+    const upstream = buildResolveUpstream(runtime)("logical-model")!;
+    const req = {
+      messages: [{ role: "user", content: "hi" }],
+      model: "logical-model",
+      stream: true,
+      // ⚠️ 故意不接 clientSignal:模拟「上游生成器不响应断开」的病态上游 ——
+      // next() 赛跑保证请求处理函数不挂死,.return() 收尾闸补 finish。
+      clientSignal: undefined,
+    } as never;
+    const ac = new AbortController();
+    const pending = forwardSseStream(fakeRes(), upstream, req, ac.signal, chatSseCodec());
+    for (let i = 0; i < 10; i += 1) await vi.advanceTimersByTimeAsync(1);
+    expect(router.snapshot().inflightTotal).toBe(1);
+
+    ac.abort();
+    await pending;
+
+    expect(router.snapshot().inflightTotal).toBe(0);
+    // 收尾闸补的一次:clientGone 分支没跑(上游没收到信号),由 finally 的闸补。
+    expect(finishSpy).toHaveBeenCalledTimes(1);
+    const info = finishSpy.mock.calls[0]![1] as { kind?: string; error?: string };
+    expect(info.kind).toBe("client_disconnected");
+    expect(info.error).toBe("客户端断开");
   });
 });

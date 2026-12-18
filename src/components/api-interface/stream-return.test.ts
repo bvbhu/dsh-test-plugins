@@ -102,4 +102,73 @@ describe("forwardSseStream 断开时关闭上游生成器（§6）", () => {
       ),
     ).resolves.toBeUndefined();
   });
+
+  it("断开信号递给上游(req.clientSignal = signal)—— routes.ts 漏接的修法", async () => {
+    let seenSignal: AbortSignal | undefined;
+    const upstream: Upstream = {
+      async *stream(req) {
+        seenSignal = req.clientSignal;
+        yield chunk("a");
+      },
+      async complete() {
+        throw new Error("unused");
+      },
+      hasModel: () => undefined,
+    };
+    const ac = new AbortController();
+    const res = fakeRes();
+    await forwardSseStream(
+      res as never,
+      upstream,
+      { model: "m", messages: [], stream: true },
+      ac.signal,
+      CODEC,
+    );
+    // 对外网关端口(routes.ts)此前不接这根线:上游 fetch 收不到 abort,
+    // 生成器悬在内层 read 上,finally 收尾闸永远跑不到(2026-12-19 task-18)。
+    expect(seenSignal).toBe(ac.signal);
+  });
+
+  it("上游悬在内层 await(心跳字节不产块)时断开:不挂死 + 生成器 finally 跑", async () => {
+    let released = false;
+    const upstream: Upstream = {
+      // 模拟 gateway-upstream stream() 的形态:断开信号一到就抛错
+      // (fetch 被 abort ⇒ reader.read() reject ⇒ catch ⇒ clientGone ⇒ finish)。
+      async *stream(req) {
+        const signal = req.clientSignal;
+        try {
+          await new Promise<void>((_resolve, reject) => {
+            if (signal?.aborted) {
+              reject(new Error("upstream aborted"));
+              return;
+            }
+            signal?.addEventListener("abort", () => reject(new Error("upstream aborted")), {
+              once: true,
+            });
+          });
+          yield chunk("never");
+        } finally {
+          released = true;
+        }
+      },
+      async complete() {
+        throw new Error("unused");
+      },
+      hasModel: () => undefined,
+    };
+    const ac = new AbortController();
+    const res = fakeRes();
+    // 生成器起步并悬在内层 await 后(下一 tick)再断开 —— 旧实现裸等 next(),
+    // 这一用例会挂死到超时。
+    const pending = forwardSseStream(
+      res as never,
+      upstream,
+      { model: "m", messages: [], stream: true },
+      ac.signal,
+      CODEC,
+    );
+    setTimeout(() => ac.abort(), 10);
+    await pending;
+    expect(released).toBe(true);
+  });
 });
