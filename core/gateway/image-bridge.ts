@@ -312,16 +312,22 @@ const MIN_INLINE_BASE64_LEN = 64;
  * 工具输出/源码里的 `data:image/...` 字面量一律不当图。
  */
 function isCompleteBase64Image(payload: string, header: string): boolean {
-  if (payload.length === 0 || payload.length % 4 !== 0) return false;
+  // ⚠️ 先剔空白再校验（2026-12-18 sensenova 400 修复的一半）：
+  // bill 的摘要 lane 把 data URL 以**换行包裹**（MIME 76 列）塞进 content，
+  // payload 里夹 \n。`Buffer.from` 对非法字符**静默丢弃**，于是重编码比对
+  // 必然不等 → 换行 URL 永远判「不完整」被当文本跳过，图根本没发出去。
+  // base64 语义上空白无意义，剔除无损。
+  const compact = payload.replace(/\s+/g, "");
+  if (compact.length === 0 || compact.length % 4 !== 0) return false;
   let bytes: Buffer;
   try {
-    bytes = Buffer.from(payload, "base64");
+    bytes = Buffer.from(compact, "base64");
   } catch {
     return false;
   }
   if (bytes.length < 32) return false;
   // `Buffer.from` 会静默丢弃非法字符，所以必须重新编码比对。
-  if (bytes.toString("base64").replace(/=+$/, "") !== payload.replace(/=+$/, "")) return false;
+  if (bytes.toString("base64").replace(/=+$/, "") !== compact.replace(/=+$/, "")) return false;
   const mime = /^data:image\/([a-z0-9.+-]+)/i.exec(header)?.[1]?.toLowerCase() ?? "";
   const ascii = (start: number, end: number): string => bytes.subarray(start, end).toString("ascii");
   const startsWithBytes = (...arr: number[]): boolean => arr.every((v, i) => bytes[i] === v);
@@ -407,6 +413,17 @@ export function splitInlineImageDataUrls(
     code === 0x2b || // +
     code === 0x2f || // /
     code === 0x3d; // =
+  // 行断空白（\n / \r / \v / \f）：bill 摘要 lane 的 76 列折行就是它。
+  // ⚠️ **只跳行断，不跳空格/制表符**（2026-12-18 sensenova 400 修复）：
+  // 若连空格也跳，`A data:…;base64,<128> B data:…;base64,<128> C` 里中间那个
+  // ` B ` 会被吞进前一张图的 payload（跨图粘合，既有单测 inline-image.test.ts
+  // 的「多张图 + 多段文字」当场变两张图三段文字）。空格是 payload 与正文之间
+  // 的明显终止符，保持旧行为；行断才是「payload 内部换行」的信号。
+  const isLineBreak = (code: number): boolean =>
+    code === 0x0a || // \n
+    code === 0x0d || // \r
+    code === 0x0b || // \v
+    code === 0x0c; // \f
   const parts: ContentPart[] = [];
   let last = 0;
   let hit = false;
@@ -415,7 +432,24 @@ export function splitInlineImageDataUrls(
     if (m === null) break;
     const start = m.index;
     let end = m.index + m[0].length;
-    while (end < content.length && isB64(content.charCodeAt(end))) end += 1;
+    // 手动扫 base64：遇行断**跳过**（换行包裹的 data URL 是一张图），遇空格/
+    // 非 base64 字符即停。跳过行断时只当「空白后仍是 base64」才继续 —— 空白后
+    // 是下一个 `data:` 头、非 base64 字符或结尾时，行断就是终止符，绝不跨过去
+    // 吃下一张图的头。
+    while (end < content.length) {
+      const code = content.charCodeAt(end);
+      if (isB64(code)) {
+        end += 1;
+        continue;
+      }
+      if (!isLineBreak(code)) break;
+      let j = end;
+      while (j < content.length && isLineBreak(content.charCodeAt(j))) j += 1;
+      if (j >= content.length) break; // 行断后到结尾 → 终止
+      if (content.startsWith("data:", j)) break; // 行断后是下一个 data: 头 → 图间分隔
+      if (!isB64(content.charCodeAt(j))) break; // 行断后不是 base64 → 终止
+      end = j;
+    }
     // ⚠️ **长度校验**:base64 字母表与英文单词重叠,`...AAAA nextword` 里
     // `nextword` 也是合法 base64 字符,扫到尾会把它一起吞进来。
     //

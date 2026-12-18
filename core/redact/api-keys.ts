@@ -263,12 +263,21 @@ export function findApiKeys(
   const candidates: Array<ApiKeyHit & { priority: number }> = [];
   const allow = compileAllowlist(opts.allowlist ?? []);
   // data URL 区间：base64 图本身就是高熵串，绝不能当成 key（误伤比漏判更糟）。
+  //
+  // ⚠️ payload 字符类必须含 `\s`（2026-12-18 端到端复现的 sensenova 400）：
+  // bill 的摘要 lane 把 PNG data URL 以**纯文本**塞进 content，且 base64 按
+  // MIME 76 列**带换行**。旧正则遇换行即止 → dataUrlRanges 只保护第一行，
+  // 后续 base64 行被高熵兜底当成 key 打成 {{API_KEY_xxx}} 空洞 → 上游收残缺
+  // PNG 回 `image decode error: png: invalid format: too much pixel data`。
+  // `_` 保留在字符类里：URL-safe base64 偶尔出现，去掉反而缩小保护区。
   const dataUrlRanges: Array<{ start: number; end: number }> = [];
-  const dataUrlRe = /data:[A-Za-z0-9.+-]+\/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=_-]+/g;
+  const dataUrlRe = /data:[A-Za-z0-9.+-]+\/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/_\\s=-]+/g;
   let dm: RegExpExecArray | null;
   while ((dm = dataUrlRe.exec(text)) !== null) {
     dataUrlRanges.push({ start: dm.index, end: dm.index + dm[0].length });
   }
+  // insideDataUrl 直接消费上面同一份 dataUrlRanges（同一 regex 扫出的区间），
+  // 没有独立的第二份 range 计算 —— 改 dataUrlRe 即两处一致。
   const insideDataUrl = (start: number, end: number): boolean =>
     dataUrlRanges.some((r) => start < r.end && end > r.start);
 

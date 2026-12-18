@@ -131,6 +131,26 @@ describe("识别：误伤防护（宁可少替换）", () => {
     expect(findApiKeys(`看图：${dataUrl}`)).toEqual([]);
   });
 
+  it("换行包裹的 data URL 整段免脱敏（bill 摘要 lane 76 列风格）", () => {
+    // 2026-12-18 端到端复现的 sensenova 400：bill 把 PNG data URL 以纯文本塞进
+    // 摘要 content 且 base64 按 76 列折行。旧 dataUrlRe 遇换行即止 → 只保护第一行，
+    // 后续 base64 行被高熵兜底打成 {{API_KEY_xxx}} 空洞 → 上游收残缺 PNG。
+    // 真实 1×1 PNG 的 base64（92 字符），76 列折行 = 76 + 16 两行。
+    const raw =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8AAAwAB/wD/6Z1kAAAAAElFTkSuQmCC";
+    const lines: string[] = [];
+    for (let i = 0; i < raw.length; i += 76) lines.push(raw.slice(i, i + 76));
+    const wrapped = `data:image/png;base64,\n${lines.join("\n")}`;
+    // 逐字节不变：整条换行 URL（首行 + 全部折行）都落在 dataUrlRange 内。
+    expect(redactApiKeys(wrapped).text).toBe(wrapped);
+    expect(findApiKeys(wrapped)).toEqual([]);
+    // 嵌在正文里也一样：脱敏只该动 key，不该动图。
+    const prose = `看这张图：\n${wrapped}\n然后描述它`;
+    expect(redactApiKeys(prose).text).toBe(prose);
+    // 单行形态行为不变（0 命中），与上面的换行形态同一张图。
+    expect(redactApiKeys(`data:image/png;base64,${raw}`).text).toBe(`data:image/png;base64,${raw}`);
+  });
+
   it("高熵兜底只兜混合随机串：路径片段/纯 hex 摘要一律不命中", () => {
     // 期望串一律在代码里拼出来：源码里写明文随机串会被本模块自身当成 key，
     // 也会让「同值稳定映射」的测试互相污染。

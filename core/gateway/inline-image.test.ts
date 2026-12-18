@@ -88,6 +88,37 @@ describe("splitInlineImageDataUrls", () => {
     const tail = parts!.filter((p) => p.type === "text").map((p) => p.text).join("");
     expect(tail).toContain("这是后续正文");
   });
+
+  it("76 列换行 data URL 认成一张图,且 payload 完整(2026-12-18 sensenova 400 回归)", () => {
+    // bill 摘要 lane 把 PNG data URL 以纯文本塞进 content 且 base64 带换行。
+    // 修复前:手工扫描遇空白即停 → 只切出第一行;isCompleteBase64Image 的重编码
+    // 比对也过不了 → 换行 URL 被当文本跳过,图根本没发出去。
+    const lines: string[] = [];
+    for (let i = 0; i < PNG_1PX.length; i += 76) lines.push(PNG_1PX.slice(i, i + 76));
+    const wrapped = `data:image/png;base64,\n${lines.join("\n")}`;
+    const parts = splitInlineImageDataUrls(wrapped, { requireComplete: true });
+    expect(parts).not.toBeNull();
+    const images = parts!.filter((p) => p.type === "image_url");
+    expect(images).toHaveLength(1); // 一张图,不是每行一张
+    const url = String(images[0]!.image_url?.url ?? "");
+    // 拼回去(去空白)等于原 base64 —— payload 完整。
+    expect(url.replace(/\s/g, "")).toBe(`data:image/png;base64,${PNG_1PX}`);
+  });
+
+  it("两张换行图之间夹文字时不粘成一张(行断只跳 payload 内部)", () => {
+    // 空格不跳(跨图粘合的防线):图与图之间的文字保持独立 text 段。
+    const linesOf = (): string[] => {
+      const ls: string[] = [];
+      for (let i = 0; i < PNG_1PX.length; i += 76) ls.push(PNG_1PX.slice(i, i + 76));
+      return ls;
+    };
+    const text = `第一张:data:image/png;base64,\n${linesOf().join("\n")}\n中间文字\ndata:image/png;base64,\n${linesOf().join("\n")}`;
+    const parts = splitInlineImageDataUrls(text, { requireComplete: true });
+    expect(parts).not.toBeNull();
+    expect(parts!.filter((p) => p.type === "image_url")).toHaveLength(2);
+    const middle = parts!.filter((p) => p.type === "text").map((p) => p.text).join("");
+    expect(middle).toContain("中间文字");
+  });
 });
 
 describe("normalizeInlineImages", () => {
@@ -149,5 +180,23 @@ describe("normalizeInlineImages", () => {
     const msg: BridgeMessage[] = [{ role: "user", content: `图:data:image/png;base64,${truncated}` }];
     expect(normalizeInlineImages(msg)).toBe(msg);
     expect(imagePartIndices(msg)).toHaveLength(0);
+  });
+
+  it("换行包裹的 data URL 走 normalizeInlineImages 也认成一张图（生产路径）", () => {
+    // 生产路径（normalizeInlineImages → requireComplete）必须也认 76 列换行 URL，
+    // 否则图仍以纯文本留在 content 里 → 按字符估 token、不走图像桥。
+    const lines: string[] = [];
+    for (let i = 0; i < PNG_1PX.length; i += 76) lines.push(PNG_1PX.slice(i, i + 76));
+    const msg: BridgeMessage[] = [
+      { role: "user", content: `看这张:data:image/png;base64,\n${lines.join("\n")}` },
+    ];
+    const after = normalizeInlineImages(msg);
+    expect(imagePartIndices(after)).toHaveLength(1);
+    const part = (after[0]!.content as { type: string; image_url?: { url: string } }[]).find(
+      (p) => p.type === "image_url",
+    );
+    expect(String(part?.image_url?.url ?? "").replace(/\s/g, "")).toBe(
+      `data:image/png;base64,${PNG_1PX}`,
+    );
   });
 });
