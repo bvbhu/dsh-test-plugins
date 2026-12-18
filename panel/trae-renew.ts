@@ -224,7 +224,24 @@ export async function renewTraeAccount(deps: TraeRenewDeps): Promise<TraeRenewRe
       });
     } catch (err) {
       noteFailure(key, Date.now());
-      throw new CheckinError(describeFailure(err instanceof Error ? err.message : String(err)));
+      const detail = err instanceof Error ? err.message : String(err);
+      // task-21(2026-12-19,用户「不想反复登录」):上游**确定**拒绝(DEFINITIVE_FAILURE_RE
+      // 命中,invalid_grant 等)⇒ 把结论写进凭据 raw(`raw.signIn = "expired"`),调度
+      // (src/repo.ts:223 的 isExpiredCredentialRaw)读到标记后**跳过该行** —— 不再
+      // 只靠 15 分钟冷却 + 5 分钟退避把死号反复拉出来撞 401。链路复用 minimax
+      // (panel/minimax-renew.ts:88-99)。用户从 Trae 客户端重新登录重导凭据时
+      // `vault.put` 整体替换 raw,标记随之清掉,账号自然回池。
+      // ⚠️ **只在确定失败时写**:瞬时网络错误没有证据说 refresh_token 作废,
+      // 标死会让活号被调度踢出候选池。写库失败不挡报错(报错优先),下次续期
+      // 失败还会再试写。
+      if (DEFINITIVE_FAILURE_RE.test(detail)) {
+        await deps.vault
+          .rotate(deps.provider, deps.username, { rawPatch: { signIn: "expired" } })
+          .catch(() => {
+            /* 写标记失败不影响本次如实报错 */
+          });
+      }
+      throw new CheckinError(describeFailure(detail));
     }
 
     // expiresAtMs 是**毫秒**;vault 契约是**秒**(见 CredentialVault.rotate)。

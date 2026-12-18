@@ -1,14 +1,18 @@
 /**
  * trae 凭据自动续期的单测(2026-12-06 用户定案「trae 由你确定方案」)。
  *
- * 覆盖这五件容易出错的事:
+ * 覆盖这七件容易出错的事:
  *   1. **无 refresh_token 时不重试** —— 返回 null,让调用方按原 401 报错,不发网络;
  *   2. **写回库的形状** —— secret 换新、refreshSecret 只在轮换时换、
  *      expiresAt 是**秒**而不是毫秒;
  *   3. **并发单飞** —— 同一个账号的两个并发 401 只能打一次上游(上游会轮换
  *      refresh_token,用两次可能被判重放);
  *   4. **确定失败** —— refresh_token 作废必须抛「重新登录」指引,而不是静默吞掉;
- *   5. **失败退避** —— 窗口内第二次调用不打上游。
+ *      且把结论写进凭据 raw(`signIn:"expired"`)让调度跳过该行(task-21);
+ *   5. **失败退避** —— 窗口内第二次调用不打上游;
+ *   6. **瞬时网络错误不写死号标记** —— 没有证据说 refresh_token 作废,不能标死活号;
+ *   7. **重导覆盖清标记** —— 用户重新登录重导凭据(`vault.put` 整体替换 raw)后,
+ *      标记清掉、账号回到可调度状态。
  *
  * ⚠️ 不发真实网络:上游 `refreshTraeToken` 用 vi.mock 替身;凭据库是
  * `MemoryCredentialBackend`(内存后端),库里那条 base host 写 `http://127.0.0.1:9`
@@ -19,6 +23,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   CredentialVault,
   MemoryCredentialBackend,
+  isExpiredCredentialRaw,
 } from "@as-one/core/src/config/credentials.js";
 
 const refreshMock = vi.hoisted(() => vi.fn());
@@ -44,6 +49,8 @@ interface RotatePayload {
   secret?: string | null;
   refreshSecret?: string | null;
   expiresAt?: number | null;
+  /** task-21:确定失败时写的死号标记(浅合并进 raw)。 */
+  rawPatch?: Record<string, unknown>;
 }
 
 /** 建一个真凭据库(内存后端),凭据行 = 库里 `trae/bvbhu` 的形态。 */
@@ -169,7 +176,7 @@ describe("renewTraeAccount", () => {
     expect(rotateSpy).toHaveBeenCalledTimes(1);
   });
 
-  it("上游回 invalid_grant → 抛错并带「重新登录」指引,不写库", async () => {
+  it("上游回 invalid_grant → 抛错并带「重新登录」指引,同时写死号标记", async () => {
     resetTraeRenewState();
     refreshMock.mockReset();
     refreshMock.mockRejectedValue(
@@ -177,10 +184,70 @@ describe("renewTraeAccount", () => {
     );
     const { vault, rotateSpy } = makeVault();
     await expect(renewTraeAccount(DEPS(vault))).rejects.toThrow(/invalid_grant[\s\S]*重新登录/s);
-    await expect(renewTraeAccount(DEPS(vault))).rejects.toThrow(/重新导入凭据/);
-    expect(rotateSpy).not.toHaveBeenCalled();
+    // task-21(2026-12-19):确定失败 ⇒ 唯一一次写库是**死号标记**
+    // (`rawPatch.signIn="expired"`),让调度(src/repo.ts:223)读到后跳过该行 ——
+    // 不是「不写库」,但也没有任何 token 覆盖(secret/refreshSecret 不动)。
+    expect(rotateSpy).toHaveBeenCalledTimes(1);
+    const [provider, username, payload] = rotateSpy.mock.calls[0] as [
+      string,
+      string,
+      RotatePayload,
+    ];
+    expect(provider).toBe("trae");
+    expect(username).toBe("bvbhu");
+    expect(payload).toEqual({ rawPatch: { signIn: "expired" } });
+    // 真的落库了:raw.signIn=expired,调度判据据此跳过该行。
+    const stored = await vault.get("trae", "bvbhu");
+    expect(stored?.raw?.signIn).toBe("expired");
+    expect(isExpiredCredentialRaw(JSON.stringify(stored?.raw ?? {}))).toBe(true);
+    // 凭据本体没被动:旧 secret/refreshSecret 原样保留。
+    expect(stored?.secret).toBe("old-token");
+    expect(stored?.refreshSecret).toBe("old-refresh");
     // 失败已被记忆:第二次调用根本不打上游(退避)。
     expect(refreshMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("瞬时网络错误(ECONNREFUSED)→ 抛「暂时失败」,不写死号标记", async () => {
+    resetTraeRenewState();
+    refreshMock.mockReset();
+    // 网络类错误:没有证据说 refresh_token 作废,标死会让活号被调度踢出候选池。
+    refreshMock.mockRejectedValue(new Error("fetch failed: ECONNREFUSED 127.0.0.1:9"));
+    const { vault, rotateSpy } = makeVault();
+    await expect(renewTraeAccount(DEPS(vault))).rejects.toThrow(/暂时失败/);
+    expect(rotateSpy).not.toHaveBeenCalled();
+    const stored = await vault.get("trae", "bvbhu");
+    expect(stored?.raw?.signIn).toBeUndefined();
+    expect(isExpiredCredentialRaw(JSON.stringify(stored?.raw ?? {}))).toBe(false);
+  });
+
+  it("重导覆盖清标记:写标记后再 vault.put 重导,raw 整体替换,账号回池", async () => {
+    resetTraeRenewState();
+    refreshMock.mockReset();
+    refreshMock.mockRejectedValue(
+      new Error("刷新端点返回 HTTP 400: {\"error\":\"invalid_grant\"}"),
+    );
+    const { vault } = makeVault();
+    // ① 确定失败 ⇒ 标记落库,调度判据认它是死号。
+    await expect(renewTraeAccount(DEPS(vault))).rejects.toThrow();
+    let stored = await vault.get("trae", "bvbhu");
+    expect(stored?.raw?.signIn).toBe("expired");
+    expect(isExpiredCredentialRaw(JSON.stringify(stored?.raw ?? {}))).toBe(true);
+
+    // ② 用户从 Trae 客户端重新登录重导凭据:`vault.put` 的 raw 是**整体替换**
+    //    (credentials.ts put:给了 raw 就覆盖,不是浅合并)⇒ 标记随之清掉。
+    await vault.put({
+      provider: "trae",
+      username: "bvbhu",
+      secret: "reimported-token",
+      refreshSecret: "reimported-refresh",
+      raw: { edition: "cn", uid: "u-2", host: DEAD_HOST },
+    });
+    stored = await vault.get("trae", "bvbhu");
+    expect(stored?.raw?.signIn).toBeUndefined();
+    expect(isExpiredCredentialRaw(JSON.stringify(stored?.raw ?? {}))).toBe(false);
+    // 重导的凭据真的生效了(旧死 token 已被覆盖)。
+    expect(stored?.secret).toBe("reimported-token");
+    expect(stored?.refreshSecret).toBe("reimported-refresh");
   });
 
   it("refresh_token 与 edition 不匹配(上游 040004)→ 也算确定失败", async () => {
