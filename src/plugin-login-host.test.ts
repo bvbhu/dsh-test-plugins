@@ -1070,3 +1070,60 @@ describe("面板侧多账号（task-24）", () => {
     void f;
   });
 });
+
+// ── task-19（2026-12-19 用户痛点「不想反复登录」）：插件路径续期令牌落库 ──────
+//
+// 事故：sensenova 插件路径 usageOf 续期/重登拿到的 console JWT / refresh_token
+// 只在内存用、不写回 vault ⇒ 上轮换发 refresh_token 后库里旧值失效，每轮探针
+// 重打 refresh → 回落密码重登 → 「反复登录」。宿主半落库后：续期令牌 store
+// 一次即不再 refresh。
+describe("pluginUsage：续期令牌落库（task-19）", () => {
+  /** 带 auth.usage 的假钩子：usage 回什么由 respond 决定。 */
+  function usageHooks(respond: () => Record<string, unknown>): PluginBridgeHooks {
+    return {
+      auth: {
+        loader: async () => ({ baseURL: "http://127.0.0.1:9/v1" }),
+        usage: async () => respond(),
+      },
+    } as unknown as PluginBridgeHooks;
+  }
+
+  it("插件回 signIn:renewed + 新令牌 → vault 里 console_jwt / console_refresh_token 更新（task-19）", async () => {
+    const f = makeFixture("sensenova", {
+      hooks: usageHooks(() => ({
+        windows: [{ name: "额度", used: 10, amount: 31501, limit: 120000 }],
+        signIn: "renewed",
+        renewed: { consoleJwt: "jwt-new", consoleRefreshToken: "rt-new" },
+      })),
+    });
+    await seedCredential(f.vault, {
+      provider: "sensenova", username: "buhhuv", secret: "sk-sensenova",
+      raw: { console_jwt: "jwt-old", console_refresh_token: "rt-old" },
+    });
+
+    const res = await f.host.pluginUsage("sensenova", "buhhuv");
+    expect(res.ok).toBe(true);
+    expect(res.signIn).toBe("renewed");
+
+    // ⚠️ 关键验收：新令牌**落库**（store 一次，下次探针直接用库里的新值，
+    // 不再重打 refresh —— 反复登录的根治点）。
+    const row = await f.vault.get("sensenova", "buhhuv");
+    expect(row?.raw?.console_jwt).toBe("jwt-new");
+    expect(row?.raw?.console_refresh_token).toBe("rt-new");
+    // 其余 raw 字段不被抹掉（rawPatch 是浅合并，不是整行替换）。
+    expect(row?.secret).toBe("sk-sensenova");
+  });
+
+  it("插件回 signIn:renewed 但没带 renewed 载荷 → 不动库（防御：空载荷不写）", async () => {
+    const f = makeFixture("sensenova", {
+      hooks: usageHooks(() => ({ windows: [], signIn: "renewed" })),
+    });
+    await seedCredential(f.vault, {
+      provider: "sensenova", username: "buhhuv", secret: "sk-sensenova",
+      raw: { console_jwt: "jwt-old" },
+    });
+    await f.host.pluginUsage("sensenova", "buhhuv");
+    const row = await f.vault.get("sensenova", "buhhuv");
+    expect(row?.raw?.console_jwt).toBe("jwt-old");
+  });
+});

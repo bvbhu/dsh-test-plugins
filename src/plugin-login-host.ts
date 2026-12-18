@@ -1108,7 +1108,14 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
       );
       if (!outcome.ok) return { ok: false, providerId, error: outcome.error };
       const raw = outcome.value as
-        | { windows?: unknown; actions?: unknown; error?: unknown; signIn?: unknown }
+        | {
+            windows?: unknown;
+            actions?: unknown;
+            error?: unknown;
+            signIn?: unknown;
+            /** 插件本轮续期/重登拿到的令牌（宿主据此落库，见下）。 */
+            renewed?: unknown;
+          }
         | null
         | undefined;
       // 归一化：used 越界/name 空 的脏条目整项剔除（core 的 normalizeUsageWindows）。
@@ -1127,6 +1134,38 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
         raw?.signIn === "expired" || raw?.signIn === "kept" || raw?.signIn === "renewed"
           ? raw.signIn
           : undefined;
+      // ── 续期令牌落库（task-19，2026-12-19）────────────────────────────────
+      // sensenova 插件路径的 usageOf 在 JWT 过期时先试 refresh_token 换新、
+      // 失败回落密码重登；旧实现新令牌只在内存用、不写回 vault ⇒ 上轮换发
+      // refresh_token 后库里旧值失效，每轮额度探测都重打 refresh → 回落密码
+      // 重登 → 「反复登录」。现在插件把新令牌随 usage 回给宿主，宿主用现成
+      // vault.rotate rawPatch 写回（与原生 panel/sensenova.ts 的
+      // snStoreConsoleJwt / snStoreConsoleRefreshToken 同口径）。
+      if (signIn === "renewed") {
+        const renewed = (raw?.renewed ?? null) as
+          | { consoleJwt?: unknown; consoleRefreshToken?: unknown }
+          | null;
+        const renewedJwt =
+          renewed && typeof renewed.consoleJwt === "string" && renewed.consoleJwt !== ""
+            ? renewed.consoleJwt
+            : "";
+        if (renewedJwt !== "") {
+          const patch: Record<string, unknown> = { console_jwt: renewedJwt };
+          const renewedRefresh =
+            renewed &&
+            typeof renewed.consoleRefreshToken === "string" &&
+            renewed.consoleRefreshToken !== ""
+              ? renewed.consoleRefreshToken
+              : "";
+          if (renewedRefresh !== "") patch.console_refresh_token = renewedRefresh;
+          const target = typeof snapshot?.username === "string" ? snapshot.username : "";
+          if (target !== "") {
+            // 落库失败不阻断读数：这一轮的额度照样如实回给面板（下次探针
+            // 再试一次写回，重试成本与旧实现同级）。
+            await deps.vault.rotate(providerId, target, { rawPatch: patch }).catch(() => undefined);
+          }
+        }
+      }
       // ⚠️ ok 只表示「调用本身成功」；插件自报的失败原因走 error/signIn，
       // 窗口照样带回来 —— 前端要能同时显示「读到了什么」和「为什么读不全」。
       return {

@@ -209,6 +209,82 @@ describe("插件：sensenova", () => {
     expect(w.resetsAt).toBe(1797335140);
   });
 
+  // ── task-19（2026-12-19 用户痛点「不想反复登录」）：插件路径续期不落库 ──────
+  // 事故链：usageOf 拿到新 console JWT / 新 refresh_token 只在内存用、不回给
+  // 宿主写库 ⇒ 上轮换发 refresh_token 后库里旧值失效，每轮额度探测都重打
+  // refresh → 回落密码重登 → 死循环「反复登录」。修法（宿主半落库，插件只报）：
+  // 续期成功时回 signIn:"renewed" + 新令牌，宿主据此 vault.rotate rawPatch。
+  // ──────────────────────────────────────────────────────────────────────────
+  it("usageOf：JWT 过期 → refresh_token 续期成功 → 回 signIn:renewed + 新令牌（供宿主落库）", async () => {
+    const fetch = makeRecorder();
+    const plugin = await loadPlugin();
+    const hooks = (await plugin.server({} as never, { fetch })) as Record<string, unknown>;
+    const authHooks = hooks.auth as {
+      usage: (getAuth: () => Promise<Record<string, unknown>>) => Promise<Record<string, unknown>>;
+    };
+    const nowSec = Math.floor(Date.now() / 1000);
+    const W5 = { limit: "120000", used: "88499", remaining: "31501", reset_at: "1797335140" };
+    fetch.setRespond((req) => {
+      // ① OIDC token 端点：refresh_token 换新 JWT（上游顺带轮换 refresh_token）。
+      if (req.url.includes("/oauth2/token")) {
+        return new Response(
+          JSON.stringify({ access_token: `jwt-new-${nowSec + 3600}`, refresh_token: "rt-rotated-new" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      // ② pool-usage：用**新 JWT** 打（拿额度窗口）。
+      return new Response(
+        JSON.stringify({
+          plan: { name: "Free Plan" },
+          pools: [{ name: "通用积分池", pool_type: "default", grant_balance: "0", window_5h: W5 }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+    const res = (await authHooks.usage(async () => ({
+      type: "api", key: TEST_API_KEY, username: "buhhuv",
+      console_jwt: `x.${Buffer.from(JSON.stringify({ exp: nowSec - 10 })).toString("base64url")}.y`,
+      console_refresh_token: "rt-old",
+    }))) as {
+      signIn?: string;
+      renewed?: { consoleJwt?: string; consoleRefreshToken?: string };
+      windows: Array<{ amount?: number }>;
+    };
+
+    // ⚠️ 续期成功必须回 renewed 标记 + **新**令牌（宿主据此写回 vault，下次
+    // 探针直接用库里的新值，不再重打 refresh）。
+    expect(res.signIn).toBe("renewed");
+    expect(res.renewed?.consoleJwt).toBe(`jwt-new-${nowSec + 3600}`);
+    expect(res.renewed?.consoleRefreshToken).toBe("rt-rotated-new");
+    // 额度照常读（续期只是前置步骤，读数口径不变）。
+    expect(res.windows[0]?.amount).toBe(31501);
+    // 两次出站：一次 token 续期、一次 pool-usage。
+    expect(fetch.calls).toHaveLength(2);
+  });
+
+  it("usageOf：JWT 仍有效 → 不回 renewed（无需落库），signIn:kept", async () => {
+    const fetch = makeRecorder();
+    const plugin = await loadPlugin();
+    const hooks = (await plugin.server({} as never, { fetch })) as Record<string, unknown>;
+    const authHooks = hooks.auth as {
+      usage: (getAuth: () => Promise<Record<string, unknown>>) => Promise<Record<string, unknown>>;
+    };
+    fetch.setRespond(() =>
+      new Response(
+        JSON.stringify({
+          pools: [{ pool_type: "default", window_5h: { limit: "120000", used: "0", remaining: "120000", reset_at: "1797335140" } }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    const res = (await authHooks.usage(async () => ({
+      type: "api", key: TEST_API_KEY, username: "buhhuv",
+      console_jwt: `x.${Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600 })).toString("base64url")}.y`,
+    }))) as { signIn?: string; renewed?: unknown };
+    expect(res.signIn).toBe("kept");
+    expect(res.renewed).toBeUndefined();
+  });
+
   it("fetch 头里 content-type 不重复（防大小写并存合并）", async () => {
     const fetch = makeRecorder();
     const plugin = await loadPlugin();

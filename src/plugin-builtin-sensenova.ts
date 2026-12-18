@@ -156,6 +156,8 @@ async function usageOf(
   /** 本轮是否因退避而没发起登录（决定被拒文案的口径）。 */
   let backoffActive = false;
   let jwt = consoleJwt;
+  /** 本轮续期/重登拿到的**新**控制台 JWT（回给宿主落库，见尾部返回注释）。 */
+  let renewedConsoleJwt = "";
   if (!jwt || expired) {
     let renewed = "";
     if (refreshToken) {
@@ -193,6 +195,7 @@ async function usageOf(
     // ⚠️ 换新失败就**空着**：绝不用过期 JWT 冒充有效去打 pool-usage ——
     // 那只会多打一次上游 401，把「令牌不可用」藏成「接口失败」。
     jwt = renewed;
+    if (jwt !== "") renewedConsoleJwt = jwt;
   }
   if (!jwt) {
     // 如实报「读不到」：不伪造额度数字，也不给假到期时间。
@@ -245,6 +248,12 @@ async function usageOf(
   // 成功」、due-first 排序键全并列。口径：到期时刻 = 选中窗口自己的 reset_at
   // （用户 2026-12-14 定案：显示「较小值 + 该值对应重置时间」）。
   const resetsAt = resetsAtOf({ expires_at: window?.reset_at ?? null });
+  // 本轮续期/重登若拿到**新** refresh_token（上游轮换时会下发），一并回给宿主
+  // 落库 —— 与原生 panel/sensenova.ts 的 snStoreFlowRefreshToken 同口径。
+  // flow 是本轮新建的实例，refreshTokenFor 只会拿到本轮登录/续期缓存的那把，
+  // 不会把库里的旧值原样回写。
+  const renewedRefreshToken =
+    renewedConsoleJwt !== "" ? flow.refreshTokenFor(account) : "";
   return {
     windows: [
       {
@@ -255,7 +264,19 @@ async function usageOf(
         ...(resetsAt !== undefined ? { resetsAt } : {}),
       },
     ],
-    signIn: "kept",
+    // ⚠️ 本轮真的换到了新 JWT 才回 "renewed"（不是 kept）的用意：宿主据此把
+    // 新令牌写回 vault。旧实现新令牌只在内存用 ⇒ 上轮换发 refresh_token 后
+    // 库里旧值失效，每轮额度探测都重打 refresh → 回落密码重登 → 「反复登录」
+    // （task-19，2026-12-19 用户痛点「不想反复登录」）。
+    signIn: renewedConsoleJwt !== "" ? "renewed" : "kept",
+    ...(renewedConsoleJwt !== ""
+      ? {
+          renewed: {
+            consoleJwt: renewedConsoleJwt,
+            ...(renewedRefreshToken !== "" ? { consoleRefreshToken: renewedRefreshToken } : {}),
+          },
+        }
+      : {}),
   };
 }
 
