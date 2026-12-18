@@ -122,6 +122,152 @@ describe("自带 workbuddy 插件", () => {
     expect(models).toEqual({ models: [] });
   });
 
+  it("auth.usage：计费 401 + 会话接口也 401 → 回 signIn:expired + 可操作文案；且绝不调用 refresh 端点", async () => {
+    const p = loadPlugin();
+    let refreshCalled = false;
+    let accountCalled = false;
+    const fakeHostFetch = async (url: string | URL | Request): Promise<Response> => {
+      const u = String(url);
+      // 回归护栏：refresh 端点是**单次轮换**的，探测它会把库里存的令牌作废。
+      if (u.includes("/v2/plugin/auth/token/refresh")) {
+        refreshCalled = true;
+        return new Response("{}", { status: 200 });
+      }
+      if (u.includes("/v2/billing/meter/get-user-resource")) {
+        return new Response("<html><head><title>401 Authorization Required</title></head></html>", { status: 401 });
+      }
+      if (u.includes("/v2/plugin/account")) {
+        accountCalled = true;
+        return new Response("<html><head><title>401 Authorization Required</title></head></html>", { status: 401 });
+      }
+      return new Response("{}", { status: 404 });
+    };
+    const hooks = p.server({}, { fetch: fakeHostFetch }) as Record<string, unknown>;
+    const auth = hooks["auth"] as Record<string, unknown>;
+    const usage = auth["usage"] as (g: () => Promise<Record<string, unknown>>) => Promise<Record<string, unknown>>;
+    const out = await usage(async () => ({
+      access: "a.b.c",
+      username: "石英的石英块",
+      refresh: "r.r.r",
+      uid: "u-1",
+      domain: "www.codebuddy.cn",
+      region: "cn",
+    }));
+    expect(accountCalled).toBe(true);
+    expect(refreshCalled).toBe(false);
+    expect(out["signIn"]).toBe("expired");
+    expect(String(out["error"])).toContain("登录已失效");
+    expect(String(out["error"])).toContain("重新扫码登录");
+    // 绝不能再把 openresty 的 HTML 当文案回给面板
+    expect(String(out["error"])).not.toContain("<html");
+  });
+
+  it("auth.usage：计费 401 但会话接口 200（计费接口单独 401）→ 不误标 expired，原样抛出", async () => {
+    const p = loadPlugin();
+    const fakeHostFetch = async (url: string | URL | Request): Promise<Response> => {
+      const u = String(url);
+      if (u.includes("/v2/billing/meter/get-user-resource")) {
+        return new Response("<html>401</html>", { status: 401 });
+      }
+      if (u.includes("/v2/plugin/account")) return new Response('{"code":0,"data":{"uid":"u-2"}}', { status: 200 });
+      return new Response("{}", { status: 404 });
+    };
+    const hooks = p.server({}, { fetch: fakeHostFetch }) as Record<string, unknown>;
+    const auth = hooks["auth"] as Record<string, unknown>;
+    const usage = auth["usage"] as (g: () => Promise<Record<string, unknown>>) => Promise<Record<string, unknown>>;
+    await expect(
+      usage(async () => ({
+        access: "a.b.c",
+        username: "1118",
+        refresh: "r.r.r",
+        uid: "u-2",
+        domain: "www.codebuddy.cn",
+        region: "cn",
+      })),
+    ).rejects.toThrow(/计费接口 HTTP 401/);
+  });
+
+  it("auth.usage：计费 401 但会话接口探测网络异常/非 401 → fail-open，原样抛出", async () => {
+    const p = loadPlugin();
+    let quotaCalled = false;
+    const fakeHostFetch = async (url: string | URL | Request): Promise<Response> => {
+      const u = String(url);
+      if (u.includes("/v2/billing/meter/get-user-resource")) {
+        quotaCalled = true;
+        return new Response("<html>401</html>", { status: 401 });
+      }
+      if (u.includes("/v2/plugin/account")) throw new Error("network down");
+      return new Response("{}", { status: 404 });
+    };
+    const hooks = p.server({}, { fetch: fakeHostFetch }) as Record<string, unknown>;
+    const auth = hooks["auth"] as Record<string, unknown>;
+    const usage = auth["usage"] as (g: () => Promise<Record<string, unknown>>) => Promise<Record<string, unknown>>;
+    await expect(
+      usage(async () => ({
+        access: "a.b.c",
+        username: "1118",
+        refresh: "r.r.r",
+        uid: "u-3",
+        domain: "www.codebuddy.cn",
+        region: "cn",
+      })),
+    ).rejects.toThrow(/计费接口 HTTP 401/);
+    expect(quotaCalled).toBe(true);
+  });
+
+  it("auth.usage：计费成功 → 正常返回额度窗口（limit null ⇒ used null，只报余量）", async () => {
+    const p = loadPlugin();
+    let quotaCalled = false;
+    const fakeHostFetch = async (url: string | URL | Request): Promise<Response> => {
+      const u = String(url);
+      if (u.includes("/v2/billing/meter/get-user-resource")) {
+        quotaCalled = true;
+        // 计费应答的形状:data.Response.Data.Accounts（一次性包，CapacityType ≠ 4）
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              Response: {
+                Data: {
+                  Accounts: [
+                    {
+                      PackageName: "free",
+                      CapacityType: 1,
+                      CapacityRemainPrecise: 7,
+                      CapacitySizePrecise: 30,
+                      ExpiredTime: "2030-01-01 00:00:00",
+                    },
+                  ],
+                },
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    };
+    const hooks = p.server({}, { fetch: fakeHostFetch }) as Record<string, unknown>;
+    const auth = hooks["auth"] as Record<string, unknown>;
+    const usage = auth["usage"] as (g: () => Promise<Record<string, unknown>>) => Promise<Record<string, unknown>>;
+    const out = await usage(async () => ({
+      access: "a.b.c",
+      username: "1118",
+      refresh: "r.r.r",
+      uid: "u-2",
+      domain: "www.codebuddy.cn",
+      region: "cn",
+    }));
+    expect(quotaCalled).toBe(true);
+    expect(out["signIn"]).toBe("kept");
+    expect(out["error"]).toBeUndefined();
+    const windows = out["windows"] as Array<{ name: string; used: number | null; amount?: number }>;
+    expect(windows[0]?.name).toBe("额度");
+    // 跨周期总额无意义 ⇒ limit 为 null ⇒ used 保持 null（不虚报百分比），只报余量
+    expect(windows[0]?.amount).toBe(7);
+    expect(windows[0]?.used).toBeNull();
+  });
+
   it("auth.methods 提供 oauth+auto 扫码登录（keyless），不改桌面端认证文件", async () => {
     resetWorkbuddyLoginsForTest();
     vi.useFakeTimers();

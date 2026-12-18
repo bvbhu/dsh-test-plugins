@@ -31,8 +31,51 @@ import {
   startWorkbuddyLogin,
   WORKBUDDY_LOGIN_TIMEOUT_MS,
 } from "@as-one/core/src/connectors/workbuddy-login.js";
-
 const PLUGIN_ID = "workbuddy";
+/**
+ * 账号会话是否已被上游拒绝（**只读**判别，2026-12-18 workbuddy 401 排查）。
+ *
+ * 为什么需要它：计费探针 401 时面板只会显示一条 openresty HTML，用户看成
+ * 「额度接口坏了」；真实原因是这个账号的会话被上游吊销了（模型接口同样 401）。
+ * 需要在**不消耗任何令牌**的前提下区分「计费接口单独 401」与「整个会话已死」。
+ *
+ * ⚠️ 绝不能拿 refresh 端点当探测：上游的 refresh token 是**单次轮换**的，
+ * 调一次就把库里存的 refresh_token 作废（本次诊断实测：调一次后 12153
+ * refresh token revoked，且旧 access token 随即失效）。所以这里只打
+ * `GET /v2/plugin/account` —— 纯读会话资料。网关鉴权在路由之前，所以
+ * 会话活着时返回 200（或路由结果），会话死了返回 401。
+ */
+async function probeSessionDead(
+  fetchFn: typeof fetch,
+  access: string,
+  extra: Record<string, unknown>,
+): Promise<"dead" | "alive" | "unknown"> {
+  const region = normalize_region(String(extra["region"] ?? "cn"));
+  const base = (REGION_BASES[region] ?? "https://copilot.tencent.com").replace(/\/+$/, "");
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${access}`,
+    Accept: "application/json",
+  };
+  if (typeof extra["domain"] === "string" && extra["domain"] !== "") {
+    headers["X-Domain"] = extra["domain"];
+  }
+  if (typeof extra["uid"] === "string" && extra["uid"] !== "") {
+    headers["X-User-Id"] = extra["uid"];
+  }
+  let resp: Response;
+  try {
+    resp = await fetchFn(`${base}/v2/plugin/account`, {
+      method: "GET",
+      headers,
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch {
+    return "unknown";
+  }
+  // 401 = 网关鉴权层拒绝了这张令牌（与模型接口同一个鉴权层）。
+  if (resp.status === 401) return "dead";
+  return "alive";
+}
 
 /**
  * 扫码登录的轮询间隔(2026-12-14)。
@@ -248,20 +291,39 @@ const plugin: BuiltinPlugin = {
         ): Promise<Record<string, unknown>> {
           const { access, extra } = await accountOf(getAuth);
           const username = typeof extra["username"] === "string" ? extra["username"] : "";
-          const snapshot = await probe_workbuddy_quota(
-            {
-              credentialKey: `${PLUGIN_ID}/${username}`,
-              provider: PLUGIN_ID,
-              username,
-              token: access,
-              region: typeof extra["region"] === "string" ? extra["region"] : null,
-              uid: typeof extra["uid"] === "string" ? extra["uid"] : null,
-              enterprise_id:
-                typeof extra["enterprise_id"] === "string" ? extra["enterprise_id"] : null,
-              extras: extra,
-            },
-            { fetchFn: hostFetch },
-          );
+          let snapshot;
+          try {
+            snapshot = await probe_workbuddy_quota(
+              {
+                credentialKey: `${PLUGIN_ID}/${username}`,
+                provider: PLUGIN_ID,
+                username,
+                token: access,
+                region: typeof extra["region"] === "string" ? extra["region"] : null,
+                uid: typeof extra["uid"] === "string" ? extra["uid"] : null,
+                enterprise_id:
+                  typeof extra["enterprise_id"] === "string" ? extra["enterprise_id"] : null,
+                extras: extra,
+              },
+              { fetchFn: hostFetch },
+            );
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            // ⚠️ 只有计费接口 **HTTP 401** 才值得怀疑「会话已死」：那通常是
+            // openresty/APISIX 在鉴权层拒了这张令牌（不是业务错误）。
+            // 再用只读的 /v2/plugin/account 二次确认；确认后回可操作文案 +
+            // `signIn:"expired"`，面板显示「登录已失效，请重新接入账号」而不是
+            // 一条看不懂的 HTML 401。其它失败（5xx/超时/解析）原样抛出，不猜。
+            if (/计费接口 HTTP 401\b/.test(detail) && (await probeSessionDead(hostFetch, access, extra)) === "dead") {
+              return {
+                error:
+                  "登录已失效：上游已拒绝该账号的会话（模型与计费接口均 401）。" +
+                  "请在渠道页重新扫码登录该账号，登录后会就地覆盖当前座位，不会新建账号。",
+                signIn: "expired",
+              };
+            }
+            throw err;
+          }
           const limit = snapshot.limit;
           const remaining = snapshot.remaining;
           const used =
