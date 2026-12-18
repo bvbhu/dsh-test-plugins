@@ -21,6 +21,7 @@ import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 
 import { openDatabase, type AsOneDatabase } from "@as-one/core/src/db/database.js";
+import { SENSENOVA_LOGIN_STATE } from "@as-one/core/src/config/credentials.js";
 import type { PanelContext } from "./context.js";
 import { createSensenovaDomain, type SensenovaDomainDeps } from "./sensenova.js";
 
@@ -481,6 +482,67 @@ describe("JWT 续期失败退避（5 分钟）", () => {
       expect(calls.n).toBeGreaterThan(afterRenew);
     } finally {
       vi.useRealTimers();
+    }
+  });
+});
+
+/**
+ * 登录冻结闸（2026-12-18 用户定案「至少不再尝试登录」）。
+ *
+ * 背景：`core/config/credentials.ts` 的 `SENSENOVA_LOGIN_STATE` 注释早就声明
+ * 「插件 usageOf 与原生 snQuotaFetch 的回落分支」都不再发起密码登录，但原生
+ * 侧三处 `flow.login()` 一直没接线 —— 探针每轮照样打 `/nova/login`，而上游
+ * 风控看的正是频率（用户原话「我在网页端也无法登录」）。这组用例钉死：
+ * 冻结期间**一个 `/nova/login` 都不许发**。
+ */
+describe("登录冻结闸:sensenova 原生侧不再打 /nova/login", () => {
+  it("冻结中:手动登录入口直接返回失败文案,零上游请求", async () => {
+    const prevFrozen = SENSENOVA_LOGIN_STATE.frozen;
+    SENSENOVA_LOGIN_STATE.frozen = true;
+    const calls = { n: 0 };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        calls.n += 1;
+        return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+      }),
+    );
+    try {
+      const username = "frozen-login";
+      const domain = createSensenovaDomain(makeCtx(username, {}, true), makeDeps());
+      const res = await domain.methods.sensenovaLogin("sensenova/" + username, username, "pw-1");
+      expect(res.ok).toBe(false);
+      expect(res.message).toContain("已冻结");
+      // 关键断言:冻结 = 一次上游都不打(不是「打了才失败」)。
+      expect(calls.n).toBe(0);
+    } finally {
+      SENSENOVA_LOGIN_STATE.frozen = prevFrozen;
+    }
+  });
+
+  it("解冻后:同一入口恢复发起登录(证明闸不是永久死路)", async () => {
+    const prevFrozen = SENSENOVA_LOGIN_STATE.frozen;
+    SENSENOVA_LOGIN_STATE.frozen = false;
+    const calls = { n: 0 };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        calls.n += 1;
+        return new Response(JSON.stringify({ code: 500, message: "stub denial" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }),
+    );
+    try {
+      const username = "unfrozen-login";
+      const domain = createSensenovaDomain(makeCtx(username, {}, true), makeDeps());
+      const res = await domain.methods.sensenovaLogin("sensenova/" + username, username, "pw-1");
+      // 解冻后允许真的去打(即使被上游拒),与冻结的「零请求」形成对照。
+      expect(calls.n).toBeGreaterThan(0);
+      expect(res.ok).toBe(false);
+    } finally {
+      SENSENOVA_LOGIN_STATE.frozen = prevFrozen;
     }
   });
 });

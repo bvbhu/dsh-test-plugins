@@ -11,6 +11,11 @@
 
 import { quotaHub } from "@as-one/core/src/datahub/index.js";
 import type { CredentialVault } from "@as-one/core/src/config/credentials.js";
+// ⚠️ 2026-12-18 用户定案「至少不再尝试登录」：原生侧三处打 `/nova/login` 的
+// 入口必须和插件侧共用同一个冻结闸。`core/config/credentials.ts` 的注释早就
+// 写了「原生 snQuotaFetch 的回落分支」也在冻结范围内 —— 但代码里一直没接线，
+// 原生路径照打，风控因此一直在被我们自己加重。这里补上。
+import { SENSENOVA_LOGIN_STATE } from "@as-one/core/src/config/credentials.js";
 import type { AsOneDatabase } from "@as-one/core/src/db/database.js";
 import type { ProviderRegistry } from "@as-one/core/src/config/providers.js";
 import type { InflightLedger as RouterLedger } from "@as-one/core/src/router/inflight-ledger.js";
@@ -422,6 +427,16 @@ const snAuthFlow = async (username: string): Promise<SensenovaAuthFlow> => {
       401,
     );
   }
+  // ⚠️ 2026-12-18 用户定案「至少不再尝试登录」:冻结期间**一次都不打** `/nova/login`。
+  // 风控看频率,每轮探针回落重登正是加重风控的来源。
+  if (SENSENOVA_LOGIN_STATE.frozen) {
+    throw new UpstreamError(
+      "auth",
+      "sensenova 登录已冻结:上游风控中,暂不自动登录 —— 等网页端能正常登录后解冻(SENSENOVA_LOGIN_STATE.frozen = false)",
+      false,
+      401,
+    );
+  }
   const f = await snSerialized(async () => {
     const nf = new SensenovaAuthFlow();
     await nf.login(account, username, pwd);
@@ -776,6 +791,16 @@ const snQuotaFetch = async (username: string): Promise<SensenovaQuota | null> =>
             ",且没有可用的续期凭证或已保存密码 —— 请「登录并抓 key」或「只保存密码」",
         );
       }
+      // ⚠️ 2026-12-18 用户定案「至少不再尝试登录」:冻结期间不回落密码重登。
+      // `core/config/credentials.ts` 里这段注释早已声明原生侧也在冻结范围内,
+      // 但代码从未接线 —— 每轮探针回落重登正是加重风控的来源(用户原话:
+      // 「我在网页端也无法登录」,说明我们自己在持续打登录接口)。
+      if (SENSENOVA_LOGIN_STATE.frozen) {
+        return bail(
+          "sensenova 登录已冻结:上游风控中,暂不自动登录 —— 等网页端能正常登录后解冻" +
+            "(把 SENSENOVA_LOGIN_STATE.frozen 改回 false 并知会)",
+        );
+      }
       try {
         flow = await snSerialized(async () => {
           const f = new SensenovaAuthFlow();
@@ -1007,6 +1032,14 @@ const snLogin = async (
     snLedger.lastError = ok ? null : message;
     snLedger.result = result;
   };
+  // ⚠️ 2026-12-18 用户定案「至少不再尝试登录」:冻结期间**手动**入口也不打
+  // `/nova/login` —— 「以为只冻了自动、手动照打」正是风控加深的来源。解冻 =
+  // 把 SENSENOVA_LOGIN_STATE.frozen 改回 false。
+  if (SENSENOVA_LOGIN_STATE.frozen) {
+    const frozenMsg = "sensenova 登录已冻结(上游风控中),暂不发起登录尝试";
+    record(false, "login:frozen", frozenMsg);
+    return { ok: false, message: frozenMsg };
+  }
   try {
     const flow = await snSerialized(async () => {
       const f = new SensenovaAuthFlow();
