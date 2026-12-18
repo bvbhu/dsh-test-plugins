@@ -894,6 +894,16 @@ async function seedCredential(
   });
 }
 
+/** 带 auth.usage 的假钩子：usage 回什么由 respond 决定（task-19/20 用例共用）。 */
+function usageHooks(respond: () => Record<string, unknown>): PluginBridgeHooks {
+  return {
+    auth: {
+      loader: async () => ({ baseURL: "http://127.0.0.1:9/v1" }),
+      usage: async () => respond(),
+    },
+  } as unknown as PluginBridgeHooks;
+}
+
 describe("面板侧多账号（task-24）", () => {
   it("双账号：传 secret A 命中 A、传 secret B 命中 B、不传返回第一条", async () => {
     // 事故形态：rows[0]（demo）是死号，活的在 demo#2。网关按 secret 精确匹配
@@ -1078,16 +1088,6 @@ describe("面板侧多账号（task-24）", () => {
 // 重打 refresh → 回落密码重登 → 「反复登录」。宿主半落库后：续期令牌 store
 // 一次即不再 refresh。
 describe("pluginUsage：续期令牌落库（task-19）", () => {
-  /** 带 auth.usage 的假钩子：usage 回什么由 respond 决定。 */
-  function usageHooks(respond: () => Record<string, unknown>): PluginBridgeHooks {
-    return {
-      auth: {
-        loader: async () => ({ baseURL: "http://127.0.0.1:9/v1" }),
-        usage: async () => respond(),
-      },
-    } as unknown as PluginBridgeHooks;
-  }
-
   it("插件回 signIn:renewed + 新令牌 → vault 里 console_jwt / console_refresh_token 更新（task-19）", async () => {
     const f = makeFixture("sensenova", {
       hooks: usageHooks(() => ({
@@ -1125,5 +1125,79 @@ describe("pluginUsage：续期令牌落库（task-19）", () => {
     await f.host.pluginUsage("sensenova", "buhhuv");
     const row = await f.vault.get("sensenova", "buhhuv");
     expect(row?.raw?.console_jwt).toBe("jwt-old");
+  });
+});
+
+// ── task-20（2026-12-19）：workbuddy 死号结论落库 ─────────────────────────────
+//
+// 事故：usage 探测确认会话被拒（计费 401 + 只读 account 二次确认）后只回
+// signIn:"expired" 文案、不写库 ⇒ repo.ts 的 isExpiredCredentialRaw 永不命中
+// ⇒ 死号每请求撞 401、面板 pluginAccounts 也看不见标记。结论落库后调度跳过
+// 该行；重新扫码登录（persistSuccess 整行覆盖 raw）自然清标记（复用 minimax
+// 结论链路）。注意：探针鉴权的是**账号自己的凭据**的渠道才落标记 ——
+// sensenova 的探针鉴权控制台 JWT，不可用只代表「额度读不到」，不标死号。
+// ──────────────────────────────────────────────────────────────────────────────
+describe("pluginUsage：死号结论落库（task-20）", () => {
+  it("插件回 signIn:expired → 死号渠道（workbuddy）raw.signIn=expired 落库；探针只读渠道不落库", async () => {
+    // workbuddy：usage 探针拿账号自己的 access token 鉴权，401 + 二次确认 =
+    // 会话真死 ⇒ 结论必须落库。
+    const wb = makeFixture("workbuddy", {
+      hooks: usageHooks(() => ({
+        error: "登录已失效：上游已拒绝该账号的会话（模型与计费接口均 401）。",
+        signIn: "expired",
+      })),
+    });
+    await seedCredential(wb.vault, {
+      provider: "workbuddy", username: "wb-1", secret: "wb-access",
+      raw: { region: "cn", uid: "uid-wb" },
+    });
+    const wbRes = await wb.host.pluginUsage("workbuddy", "wb-1");
+    expect(wbRes.ok).toBe(true);
+    expect(wbRes.signIn).toBe("expired");
+    const wbRow = await wb.vault.get("workbuddy", "wb-1");
+    expect(wbRow?.raw?.signIn).toBe("expired");
+    // 其余 raw 字段保留（rawPatch 浅合并，不是整行替换）。
+    expect(wbRow?.raw?.region).toBe("cn");
+
+    // sensenova：探针鉴权的是 raw.console_jwt（控制台 JWT），不可用只代表
+    // 「额度读不到」，推理走的 secret（api_key）可能照样活着 —— **不落库**
+    // （宁可不标，标错会把活号整行移出候选池）。
+    const sn = makeFixture("sensenova", {
+      hooks: usageHooks(() => ({
+        error: "该账号未保存密码，无法自动重登",
+        signIn: "expired",
+      })),
+    });
+    await seedCredential(sn.vault, {
+      provider: "sensenova", username: "buhhuv", secret: "sk-sensenova",
+      raw: { console_jwt: "jwt-old" },
+    });
+    await sn.host.pluginUsage("sensenova", "buhhuv");
+    const snRow = await sn.vault.get("sensenova", "buhhuv");
+    expect(snRow?.raw?.signIn).toBeUndefined();
+  });
+
+  it("重新登录（persistSuccess 整行覆盖 raw）→ 清掉 expired 标记，账号回池", async () => {
+    const f = makeFixture("workbuddy");
+    // 死号已落标记（上一条用例的产物形态）。
+    await seedCredential(f.vault, {
+      provider: "workbuddy", username: "wb-1", secret: "wb-old",
+      refreshSecret: "wb-refresh-old",
+      raw: { region: "cn", uid: "uid-wb", signIn: "expired" },
+    });
+
+    // 重新扫码登录（api 型方法，fakeHooks 第 0 条）**点名同一座位**就地覆盖
+    // （面板「重新授权某个已有账号」走 __seat 保留键，宿主剥离后插件看不到）。
+    const res = await f.host.pluginLogin("workbuddy", 0, { key: "wb-new", __seat: "wb-1" });
+    expect(res.ok).toBe(true);
+    expect(res.session?.username).toBe("wb-1"); // 就地覆盖，不新建座位
+
+    const row = await f.vault.get("workbuddy", "wb-1");
+    expect(row?.secret).toBe("wb-new");
+    // ⚠️ 标记被清：raw 整行换成登录结果（uid 用本次登录的，signIn 不复存在）⇒
+    // repo.ts 的 isExpiredCredentialRaw 不再命中，账号自然回池。
+    expect(row?.raw?.signIn).toBeUndefined();
+    expect(row?.raw?.uid).toBe("u-wb-new");
+    expect(row?.raw?.region).toBeUndefined();
   });
 });

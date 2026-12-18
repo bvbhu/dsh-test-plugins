@@ -134,6 +134,22 @@ const USAGE_TIMEOUT_MS = 30_000;
 /** 动作（L3）：可能导出账号文件，给 60s。 */
 const ACTION_TIMEOUT_MS = 60_000;
 
+/**
+ * usage 探针回 `signIn:"expired"` ⇒ **账号凭据已死** 的渠道集合（结论落库用）。
+ *
+ * ⚠️ 为什么要有这个集合而不是「见 expired 就写库」：只有「探针拿**账号自己
+ * 的凭据**鉴权」的渠道，expired 才等价于死号。
+ * - workbuddy：探针拿 secret（access token）打计费站，401 + 只读 account 二次
+ *   确认 ⇒ 会话真死，需重新扫码 —— 结论必须落库（调度据此跳过该行，
+ *   `src/repo.ts` 的 `isExpiredCredentialRaw` 才命中），否则每请求撞 401。
+ * - sensenova（**故意不在集合里**）：探针鉴权的是 `raw.console_jwt`（控制台
+ *   JWT，只服务额度查询），它不可用只代表「额度读不到」，推理走的 secret
+ *   （api_key）可能照样活着 —— 标成死号会把活号整行移出候选池，宁可不标。
+ *
+ * 将来新插件接入时按同一判据（探针鉴权的是不是账号自己的凭据）决定加不加。
+ */
+const DEAD_CREDENTIAL_PROVIDERS = new Set(["workbuddy"]);
+
 /** 超时注入（全部可选，缺省用上面的默认值）。 */
 export interface PluginLoginTimeouts {
   authorizeMs?: number;
@@ -1164,6 +1180,20 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
             // 再试一次写回，重试成本与旧实现同级）。
             await deps.vault.rotate(providerId, target, { rawPatch: patch }).catch(() => undefined);
           }
+        }
+      }
+      // ── 死号结论落库（task-20，2026-12-19）────────────────────────────────
+      // workbuddy usage 探针确认会话被拒（计费 401 + 只读 account 二次确认）后
+      // 回 signIn:"expired"，旧实现只把文案带回面板、不写库 ⇒ repo.ts 的
+      // isExpiredCredentialRaw 永不命中 ⇒ 死号不进「跳过」、每请求撞 401，
+      // 面板 pluginAccounts 也看不见标记。结论落库后调度跳过该行；重新扫码
+      // 登录（persistSuccess 整行覆盖 raw）自然清标记（复用 minimax 链路）。
+      // 判据见 DEAD_CREDENTIAL_PROVIDERS 注释（探针鉴权的是不是账号自己的凭据）。
+      if (signIn === "expired" && DEAD_CREDENTIAL_PROVIDERS.has(providerId)) {
+        const target = typeof snapshot?.username === "string" ? snapshot.username : "";
+        if (target !== "") {
+          await deps.vault.rotate(providerId, target, { rawPatch: { signIn: "expired" } })
+            .catch(() => undefined);
         }
       }
       // ⚠️ ok 只表示「调用本身成功」；插件自报的失败原因走 error/signIn，
