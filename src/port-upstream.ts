@@ -29,7 +29,14 @@ export interface LocalPortUpstreamOptions {
   getKey?: () => string | undefined | null;
   /** 测试注入点：假 fetch（不把请求发到真实端口）。 */
   fetchImpl?: typeof fetch;
- fetchTimeoutMs?: number;
+  /**
+   * 「本地端口没起来」的快速回落不再靠这个超时实现 —— TCP 连接失败
+   * （ECONNREFUSED/ECONNRESET）本来就会立即 reject。真正需要限时的是
+   * 「连上了但上游首字慢」，而那恰恰**不该**掐断（模型首字常 30–42s，
+   * 网关自己的首字节/空闲超时才是兜底）。0 = 不限时（默认）；
+   * 测试显式传值时仍生效。
+   */
+  fetchTimeoutMs?: number;
   logger?: { warn?(message: string): void };
 }
 
@@ -77,9 +84,18 @@ export function localPortBodyOf(req: UpstreamRequest): Record<string, unknown> {
   return body;
 }
 
-function headersOf(key: string | undefined, req: UpstreamRequest): Record<string, string> {
+export function headersOf(key: string | undefined, req: UpstreamRequest): Record<string, string> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (key) headers.Authorization = `Bearer ${key}`;
+  // 本地 4000 端口这一跳必须**显式传会话号**：`localPortBodyOf` 走 bodyFor
+  // 白名单，session_id 会被摘掉，服务端 deriveSessionId 只能按内容哈希
+  // 派生 `lnx-*` 派生会话（面板「-」分组、请求不归入会话）。extra 里带着
+  // 的会话号在这里透传回去。
+  const sessionId = req.extra?.session_id;
+  if (typeof sessionId === "string") {
+    const trimmed = sessionId.trim();
+    if (trimmed.length > 0) headers["x-as-one-session-id"] = trimmed;
+  }
   // bili/bill 的来源归因：网关 chat handler 用 x-bili-* 头判 origin/purpose。
   // 本地端口转发时把 adapter 已知的来源字段带到网关，避免 bill 统计丢归因。
   const source = req.requestSource;
@@ -176,11 +192,20 @@ export function createLocalPortUpstream(opts: LocalPortUpstreamOptions): Upstrea
   const host = opts.host ?? "127.0.0.1";
   const base = `http://${host}:${opts.port}/v1/chat/completions`;
   const fetchFn = opts.fetchImpl ?? globalThis.fetch;
-  const timeoutMs = opts.fetchTimeoutMs ?? 5000;
 
  function request(req: UpstreamRequest): Promise<Response> {
+    // 不再用「N 秒 abort」掐慢模型（2026-12-19 修复）：as-one 网关是惰性
+    // 响应头，fetch() 要等首块才 resolve，模型首字 30–42s 时 5s 定时器会
+    // abort 一个**健康**的连接，网关侧记成「客户端断开」，withLocalPortFallback
+    // 又回落直连 ⇒ 同一次对话两条在途。「本地端口没起来」仍能快速回落：
+    // 那走的是 TCP 层立即 reject（ECONNREFUSED），不依赖这个定时器。
+    // 兜底交给网关自己的首字节(90s)/空闲(300s)超时；客户端真断开由
+    // req.clientSignal 表达。显式传 fetchTimeoutMs（仅测试）时才限时。
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const timer =
+      opts.fetchTimeoutMs && opts.fetchTimeoutMs > 0
+        ? setTimeout(() => controller.abort(), opts.fetchTimeoutMs)
+        : undefined;
     const signal = req.clientSignal
       ? AbortSignal.any([req.clientSignal, controller.signal])
       : controller.signal;
@@ -189,7 +214,9 @@ export function createLocalPortUpstream(opts: LocalPortUpstreamOptions): Upstrea
       headers: headersOf(opts.getKey?.() ?? undefined, req),
       body: JSON.stringify(localPortBodyOf(req)),
       signal,
-    }).finally(() => clearTimeout(timer));
+    }).finally(() => {
+      if (timer !== undefined) clearTimeout(timer);
+    });
   }
 
  function toUpstreamError(err: unknown): UpstreamError {

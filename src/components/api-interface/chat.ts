@@ -108,6 +108,27 @@ export function logFieldReport(
 // ---------------------------------------------------------------------------
 
 /**
+ * 读「本地端口这一跳」显式带来的会话号头（`x-as-one-session-id`）。
+ *
+ * 为什么要有这个头：DSH 的请求经 adapter 走本地 4000 端口时，出站 body 由
+ * `localPortBodyOf` 按白名单构造，会**摘掉 session_id**；adapter 侧又拿不到
+ * 会话上下文，只能按内容哈希派生 `lnx-*` 派生会话（面板「-」分组、请求不
+ * 归入会话）。port-upstream 的 `headersOf` 因此把 `extra.session_id` 显式
+ * 写成这个头，网关侧优先采用它，读不到再回落 deriveSessionId。
+ */
+export function sessionIdHeaderOf(
+  headers: NodeJS.Dict<string | string[]>,
+): string | undefined {
+  const wanted = "x-as-one-session-id";
+  const key = Object.keys(headers).find((k) => k.toLowerCase() === wanted);
+  const value = key === undefined ? undefined : headers[key];
+  if (value === undefined || value === null) return undefined;
+  const raw = Array.isArray(value) ? (value[0] ?? "") : value;
+  const trimmed = String(raw).trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/**
  * 请求来源标记(2026-12-10 用户定案):bill/billion-context 会给请求加
  * `x-bili-plugin-*` 头,purpose=compaction 的就是压缩摘要请求 —— 必须能在
  * 明细日志/面板里单独认出来。header 缺失时按最后一条 system/user 文本里的
@@ -282,7 +303,11 @@ export async function handleChatCompletions(
 
   // 会话 id:上游适配器读 req.extra.session_id 做会话亲和(gateway-upstream
   // sessionOf 同款),bodyFor 会摘除该键 → 必不透传给上游。
-  const sessionId = deps.deriveSessionId?.(body);
+  // 本地 4000 端口这一跳必须**显式传会话号**：出站 body 走 bodyFor 白名单会
+  // 摘掉 session_id，adapter 侧只能按内容哈希派生 `lnx-*` 派生会话（面板「-」
+  // 分组、请求不归入会话）。所以这里优先读 `x-as-one-session-id` 头（port
+  // 这一跳由 headersOf 带上），读不到再回落 deriveSessionId。
+  const sessionId = sessionIdHeaderOf(req.headers) ?? deps.deriveSessionId?.(body);
   if (sessionId !== undefined) (upstreamReq.extra ??= {}).session_id = sessionId;
 
   // 客户端断开信号交给上游:让它 abort 自己的 fetch,流生成器因此抛错退出,

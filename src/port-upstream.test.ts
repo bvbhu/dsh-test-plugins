@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import type { ChatCompletionChunk, Upstream, UpstreamRequest } from "@as-one/core/src/gateway/types.js";
 import {
   createLocalPortUpstream,
- LocalPortAuthError,
+  headersOf,
+  LocalPortAuthError,
   localPortBodyOf,
   parseChatSse,
   resetLocalPortFallbackWarning,
@@ -78,6 +79,100 @@ describe("createLocalPortUpstream", () => {
     expect(headers["x-bili-plugin-agent"]).toBe("a");
     expect(JSON.parse(String(seenInit?.body))).toMatchObject({ stream_options: { include_usage: true } });
     expect(chunks[0]?.choices[0]?.delta?.content).toBe("ok");
+  });
+
+  it("headersOf 带 x-as-one-session-id（本地端口这一跳必须显式传会话号）", () => {
+    expect(headersOf(undefined, REQ)["x-as-one-session-id"]).toBe("sid-1");
+    // 无会话号时不加头（HTTP 直连入口没有这个头，别凭空造一个）。
+    expect(headersOf(undefined, { ...REQ, extra: undefined })["x-as-one-session-id"]).toBeUndefined();
+    // 空白会话号同样不加（服务端 deriveSessionId 会自己派生，别传空串）。
+    expect(
+      headersOf(undefined, { ...REQ, extra: { session_id: "  " } })["x-as-one-session-id"],
+    ).toBeUndefined();
+  });
+
+  it("响应迟迟不来（超过旧 5s 默认值）⇒ 不 abort、最终拿到 body（2026-12-19 修复）", async () => {
+    // 网关是惰性响应头：fetch 要等首块才 resolve。模型首字 30–42s 时旧版
+    // 5s 定时器会 abort 一个健康连接 → 网关记「客户端断开」+ 回落直连。
+    // 假 fetch 挂 6.2s（> 旧默认 5s）：修复后不得 abort，且 body 照样拿到。
+    // 用真实定时器（微任务语义与生产一致），测试超时放到 15s。
+    let seenSignal: AbortSignal | undefined;
+    const upstream = createLocalPortUpstream({
+      port: 4000,
+      fetchImpl: (_input, init) => {
+        seenSignal = init?.signal as AbortSignal | undefined;
+        return new Promise<Response>((resolve) => {
+          setTimeout(() => {
+            resolve(
+              new Response(sse([{ id: "c1", choices: [{ index: 0, delta: { content: "slow" } }] }]), {
+                status: 200,
+                headers: { "content-type": "text/event-stream" },
+              }),
+            );
+          }, 6200);
+        });
+      },
+    });
+    const gen = upstream.stream(REQ);
+    const pending = collect(gen);
+    // fetch 是同步发起的（generator 体在首次 next() 里同步跑到 await），signal 立刻可见。
+    expect(seenSignal).toBeDefined();
+    // 旧版 5s 定时器早该 abort 了；修复后没有定时器，signal 仍干净。
+    expect(seenSignal?.aborted).toBe(false);
+    const chunks = await pending;
+    expect(chunks[0]?.choices[0]?.delta?.content).toBe("slow");
+    expect(seenSignal?.aborted).toBe(false);
+  }, 15000);
+
+  it("连接失败（fetch reject）⇒ 立即 reject，withLocalPortFallback 快速回落直连", async () => {
+    resetLocalPortFallbackWarning();
+    const directStream = vi.fn(async function* () {
+      yield { id: "direct", choices: [] } as unknown as ChatCompletionChunk;
+    });
+    const direct: Upstream = {
+      stream: () => directStream(),
+      complete: async () => ({ id: "direct", choices: [] }) as never,
+    };
+    const local = createLocalPortUpstream({
+      port: 1,
+      fetchImpl: async () => {
+        throw new TypeError("fetch failed");
+      },
+    });
+    const upstream = withLocalPortFallback({ local, direct: () => direct, logger: { warn: vi.fn() } });
+    const started = Date.now();
+    const chunks = await collect(upstream.stream(REQ));
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(chunks.map((c) => c.id)).toEqual(["direct"]);
+    expect(directStream).toHaveBeenCalledTimes(1);
+  });
+
+  it("显式传 fetchTimeoutMs ⇒ 仍限时（测试注入的口子保留）", async () => {
+    vi.useFakeTimers();
+    try {
+      const upstream = createLocalPortUpstream({
+        port: 4000,
+        fetchTimeoutMs: 50,
+        // 假 fetch 尊重 signal：超时 abort 后必须 reject（真实 fetch 同样如此）。
+        fetchImpl: (_input, init) =>
+          new Promise<Response>((_resolve, reject) => {
+            const signal = init?.signal as AbortSignal | undefined;
+            signal?.addEventListener("abort", () => {
+              reject(new Error("aborted (fake fetch)"));
+            });
+          }),
+      });
+      const gen = upstream.stream(REQ);
+      const pending = collect(gen).then(
+        () => { throw new Error("不应成功：超时后必须抛错"); },
+        (err: unknown) => err,
+      );
+      for (let i = 0; i < 40; i += 1) await vi.advanceTimersByTimeAsync(25);
+      const err = await pending;
+      expect(err).toBeInstanceOf(Error);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("complete() 把 SSE 聚合回完整 chat.completion", async () => {

@@ -58,7 +58,15 @@ import type {
 import { cacheRoutingKeyOf } from "@as-one/core/src/gateway/request-fields.js";
 import { inboundReasoningEffort } from "@as-one/core/src/gateway/thinking-control.js";
 
-import { doneFromError, fireRequestDone, requestSourceOf, runFailureHook, toUpstreamRequest, usageToTokens } from "./chat.js";
+import {
+  doneFromError,
+  fireRequestDone,
+  requestSourceOf,
+  runFailureHook,
+  sessionIdHeaderOf,
+  toUpstreamRequest,
+  usageToTokens,
+} from "./chat.js";
 import { forwardSseStream, sseEventFrame, type SseStreamCodec } from "./stream.js";
 import { wrapRedactedUpstream } from "../../wire.js";
 import type { ApiHttpRequest, ApiHttpResponse, ApiInterfaceDeps } from "./types.js";
@@ -803,7 +811,10 @@ export async function handleMessages(
 
   const signal = clientDisconnectSignal(req, res);
   const upstreamReq = toMessagesUpstreamRequest(inbound, stream);
-  const sessionId = deps.deriveSessionId?.(inbound.chat);
+  // 会话号优先级与 chat 侧一致：本地 4000 端口这一跳由 headersOf 显式带
+  // `x-as-one-session-id`（出站 body 白名单会摘掉 session_id），优先采用；
+  // 读不到再回落 deriveSessionId。
+  const sessionId = sessionIdHeaderOf(req.headers) ?? deps.deriveSessionId?.(inbound.chat);
   if (sessionId !== undefined) (upstreamReq.extra ??= {}).session_id = sessionId;
   upstreamReq.clientSignal = signal;
   upstreamReq.requestSource = source;
