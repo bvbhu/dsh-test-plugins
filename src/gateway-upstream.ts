@@ -1896,9 +1896,12 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             // 不自造错误」:原样交出 lastError(不再结论化)。
             throw lastError ?? gerr;
           }
+          const sameEndpoint429 =
+            directRequest && gerr.kind === UpstreamErrorKind.RateLimit;
           const canRetryEndpoint =
             decision.allowed &&
-            (routerChain.some(
+            ((sameEndpoint429 && endpointAttempt < maxAttempts) ||
+              routerChain.some(
               (it) =>
                 !tried.has(it.endpoint.endpointId) &&
                 !preemptedEndpoints.has(it.endpoint.endpointId) &&
@@ -1931,8 +1934,6 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               purpose_source: req.requestSource?.purposeSource ?? null,
             });
             const delayS = decision.delayS;
-            const sameEndpoint429 =
-              directRequest && gerr.kind === UpstreamErrorKind.RateLimit;
             console.warn(
               `[as-one] failover ${attempt}/${maxAttempts} model=${model} ` +
                 `endpoint=${item.endpoint.endpointId} kind=${gerr.kind} ` +
@@ -2562,9 +2563,12 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             // 🧹 2026-12-17:原样交出 lastError(不自造结论式文案)。
             throw lastError ?? gerr;
           }
+            const sameEndpoint429 =
+              directRequest && gerr.kind === UpstreamErrorKind.RateLimit;
             const canRetryEndpoint =
               decision.allowed &&
-              (routerChain.some(
+              ((sameEndpoint429 && endpointAttempt < maxAttempts) ||
+                routerChain.some(
                 (it) =>
                   !tried.has(it.endpoint.endpointId) &&
                   !preemptedEndpoints.has(it.endpoint.endpointId) &&
@@ -2597,8 +2601,6 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                 purpose_source: req.requestSource?.purposeSource ?? null,
               });
               const delayS = decision.delayS;
-              const sameEndpoint429 =
-                directRequest && gerr.kind === UpstreamErrorKind.RateLimit;
               console.warn(
                 `[as-one] failover ${attempt}/${maxAttempts} model=${model} ` +
                   `endpoint=${item.endpoint.endpointId} kind=${gerr.kind} ` +
