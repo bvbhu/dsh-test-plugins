@@ -125,7 +125,11 @@ describe("逻辑模型换挡:不重复打同一台端点", () => {
     let calls = 0;
     vi.stubGlobal("fetch", vi.fn(async () => {
       calls += 1;
-      if (calls <= 5) throw new TypeError("socket closed");
+      if (calls <= 5) {
+        const err = new TypeError("fetch failed") as TypeError & { code?: string };
+        err.code = "ECONNREFUSED";
+        throw err;
+      }
       return new Response(OK_JSON, { status: 200, headers: { "content-type": "application/json" } });
     }));
 
@@ -184,7 +188,9 @@ describe("逻辑模型换挡:不重复打同一台端点", () => {
     const seen: string[] = [];
     const fetchMock = vi.fn(async () => {
       seen.push("call");
-      return rateLimited();
+      const err = new TypeError("fetch failed") as TypeError & { code?: string };
+      err.code = "ECONNREFUSED";
+      throw err;
     });
     vi.stubGlobal("fetch", fetchMock);
 

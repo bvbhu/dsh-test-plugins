@@ -1866,11 +1866,18 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
           }
           const canRetryEndpoint =
             decision.allowed &&
-            routerChain.some(
+            (routerChain.some(
               (it) =>
+                !tried.has(it.endpoint.endpointId) &&
                 !preemptedEndpoints.has(it.endpoint.endpointId) &&
                 (triedAttempts.get(it.endpoint.endpointId) ?? 0) < maxAttempts,
-            );
+            ) ||
+              (gerr.kind === UpstreamErrorKind.Connection &&
+                routerChain.some(
+                  (it) =>
+                    !preemptedEndpoints.has(it.endpoint.endpointId) &&
+                    (triedAttempts.get(it.endpoint.endpointId) ?? 0) < maxAttempts,
+                )));
           if (canRetryEndpoint) {
             const delayS = decision.delayS;
             const sameEndpoint429 =
@@ -2506,11 +2513,18 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
           }
             const canRetryEndpoint =
               decision.allowed &&
-              routerChain.some(
+              (routerChain.some(
                 (it) =>
+                  !tried.has(it.endpoint.endpointId) &&
                   !preemptedEndpoints.has(it.endpoint.endpointId) &&
                   (triedAttempts.get(it.endpoint.endpointId) ?? 0) < maxAttempts,
-              );
+              ) ||
+                (gerr.kind === UpstreamErrorKind.Connection &&
+                  routerChain.some(
+                    (it) =>
+                      !preemptedEndpoints.has(it.endpoint.endpointId) &&
+                      (triedAttempts.get(it.endpoint.endpointId) ?? 0) < maxAttempts,
+                  )));
             if (canRetryEndpoint) {
               const delayS = decision.delayS;
               const sameEndpoint429 =
