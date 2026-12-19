@@ -44,6 +44,16 @@ import type {
 } from "./types.js";
 import type { PanelContext } from "./context.js";
 
+/**
+ * 「兼容供应商」页收录的 endpoint 协议集合。
+ *
+ * 以前这里只收 `openai`，导致用户手工接入（或已落库）的 Anthropic Messages /
+ * OpenAI Responses 供应商明明协议已在 KNOWN_PROTOCOLS 里、却被这一页漏掉。
+ * 2026-12-19 定案：这三种都是「base URL + key 的自建兼容端点」，
+ * 同属该页口径；渠道类（workbuddy/trae/sensenova/...）与 plugin 仍不在此列。
+ */
+const COMPATIBLE_ENDPOINT_PROTOCOLS: ReadonlySet<string> = new Set(["openai", "anthropic", "responses"]);
+
 /** createPanel 传给模型域的闭包(都被别的域共用,所以留在 createPanel)。 */
 export interface ModelsDomainDeps {
   /** 注册表投影(provider → Map<"provider/model", ModelView>)。 */
@@ -721,7 +731,8 @@ export function createModelsDomain(ctx: PanelContext, deps: ModelsDomainDeps): M
     },
     async getModelProviders(): Promise<ModelProvider[]> {
       const provIds = new Set<string>();
-      // ⚠️ 只列 `openai` 协议（手工/半自动接入的兼容供应商）。
+      // ⚠️ 只列「自建兼容端点」协议（手工/半自动接入的兼容供应商）：
+      // openai / anthropic / responses。
       //
       // 为什么**排除** `plugin`（2026-12-13 用户定案「provider 应由插件本身管理」）：
       // 插件渠道的 provider 由插件自己的 `config` 钩子声明（`cfg.provider[id]`），
@@ -729,10 +740,10 @@ export function createModelsDomain(ctx: PanelContext, deps: ModelsDomainDeps): M
       // 否则用户会在那里看到自己从没建过的 `duckai` 并以为数据脏了。
       // 插件渠道的模型登记走 `pluginModels` + `setChannelModels`，不走这一页。
       for (const p of ctx.registry.listProviders()) {
-        if (p.protocol === "openai") provIds.add(p.id);
+        if (COMPATIBLE_ENDPOINT_PROTOCOLS.has(p.protocol)) provIds.add(p.id);
       }
       for (const row of ctx.db.provider.list()) {
-        if (row.protocol === "openai") provIds.add(row.id);
+        if (COMPATIBLE_ENDPOINT_PROTOCOLS.has(row.protocol)) provIds.add(row.id);
       }
       const out: ModelProvider[] = [];
       for (const id of [...provIds].sort()) {
