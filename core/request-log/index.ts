@@ -308,6 +308,39 @@ export function detail(
   mode: ContentMode,
   fullLimit: number = MAX_PAYLOAD_BYTES,
 ): Record<string, unknown> {
+  // errors 档作为精简模式：成功与失败都保留可诊断的白名单元数据，绝不带入
+  // request/payload、字段结构、缓存路由键、来源标记或账号凭据。
+  if (mode === "errors") {
+    return {
+      ts: Math.round(item.ts * 1_000_000) / 1_000_000,
+      day: item.day,
+      logical_model: item.logical_model,
+      endpoint_id: item.endpoint_id,
+      session_id: item.session_id ?? null,
+      status: item.status ?? null,
+      ok: item.ok,
+      ...(item.ok ? {} : {
+        provider: item.provider,
+        model: item.model,
+        error: safeErrorDetail(item.error, item.error_kind, mode),
+        error_kind: item.error_kind,
+        error_status: item.error_status,
+        request_id: item.request_id,
+      }),
+      latency_ms: Math.round(item.latency_ms),
+      ttft_ms: item.ttft_ms === null ? null : Math.round(item.ttft_ms),
+      first_byte_ms: item.first_byte_ms === null ? null : Math.round(item.first_byte_ms),
+      first_content_ms: item.first_content_ms === null ? null : Math.round(item.first_content_ms),
+      first_reasoning_ms: item.first_reasoning_ms === null ? null : Math.round(item.first_reasoning_ms),
+      dispatch_ms: item.dispatch_ms === null ? null : Math.round(item.dispatch_ms),
+      usage: {
+        prompt_tokens: item.prompt_tokens,
+        cached_tokens: item.cached_tokens,
+        completion_tokens: item.completion_tokens,
+      },
+      content_mode: mode,
+    };
+  }
   const record: Record<string, unknown> = {
     ts: Math.round(item.ts * 1_000_000) / 1_000_000, // 6 位小数(repo.py round 语义)
     day: item.day,
@@ -354,7 +387,7 @@ export function detail(
   // metadata 沿用旧语义，error 是上游自由文本，仍可能含上游自行回显内容；
   // 需要严格避免错误原文落盘时请用 errors 档。
   // 成功响应正文本就不进 request-log,见 writer.ts CONTENT_MODES 注释。
-  if (mode === "metadata" || mode === "errors") {
+  if (mode === "metadata") {
     // 仅元数据:不写 payload / payload_edges / structure。
   } else if (mode === "full") {
     record.payload = trim(item.payload, fullLimit);
@@ -476,7 +509,7 @@ export interface RequestLogDeps {
 
 /**
  * 注册一批完成的请求行:先写 stats_daily 聚合,再按 content_mode(≠off)逐天写
- * JSONL 明细。errors 档只写失败行，且不写任何请求正文字段。
+ * JSONL 明细。errors 档写精简白名单元数据，且不写请求正文字段。
  * 返回注册行数(同款 return len(items))。
  */
 export function logRequests(rows: readonly RequestLogRow[], deps: RequestLogDeps): number {
@@ -495,7 +528,6 @@ export function logRequests(rows: readonly RequestLogRow[], deps: RequestLogDeps
         : MAX_PAYLOAD_BYTES;
     const byDay = new Map<string, unknown[]>();
     for (const it of items) {
-      if (mode === "errors" && it.ok) continue;
       const list = byDay.get(it.day) ?? [];
       list.push(detail(it, mode, fullLimit));
       byDay.set(it.day, list);

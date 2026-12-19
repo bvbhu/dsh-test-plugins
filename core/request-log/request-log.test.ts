@@ -707,7 +707,7 @@ describe("logRequests(log_requests) 集成", () => {
     w.close();
   });
 
-  it("errors 档仅落失败元数据；成功不写 JSONL，且正文完全缺席", () => {
+  it("errors 档成功与失败都写精简白名单元数据，正文和敏感字段完全缺席", () => {
     const w = new RequestLogWriter(dir);
     const stats: unknown[] = [];
     const rows: RequestLogRow[] = [
@@ -717,11 +717,14 @@ describe("logRequests(log_requests) 集成", () => {
     logRequests(rows, { record: (delta) => stats.push(delta), writer: w, getSetting: () => "1", getContentMode: withMode("errors") });
     const raw = readFileSync(join(dir, "requests-20261015.jsonl"), "utf8");
     const lines = raw.trim().split("\n").map((s) => JSON.parse(s) as Record<string, unknown>);
-    expect(lines).toHaveLength(1);
-    expect(lines[0]).toMatchObject({ ok: false, status: 502, error: "upstream", error_kind: "upstream", error_status: 502, request_id: "upstream-req-7", content_mode: "errors" });
-    expect(lines[0]).not.toHaveProperty("payload");
-    expect(lines[0]).not.toHaveProperty("payload_edges");
-    expect(lines[0]).not.toHaveProperty("structure");
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatchObject({ ok: true, status: 200, logical_model: null, endpoint_id: "p/m@p/", content_mode: "errors", usage: { prompt_tokens: 0, cached_tokens: 0, completion_tokens: 0 } });
+    expect(lines[1]).toMatchObject({ ok: false, status: 502, error: "upstream", error_kind: "upstream", error_status: 502, request_id: "upstream-req-7", content_mode: "errors" });
+    for (const line of lines) {
+      for (const forbidden of ["payload", "payload_edges", "structure", "discarded_fields", "prompt_cache_key", "origin", "purpose", "agent", "conversation", "username"]) {
+        expect(line).not.toHaveProperty(forbidden);
+      }
+    }
     expect(raw).not.toContain("正文");
     expect(stats).toHaveLength(1); // 成功请求仍正常计入 stats_daily
     w.close();

@@ -30,7 +30,7 @@ export const REQUEST_LOG_CONTENT_MODES: Array<{
   label: string;
 }> = [
   { value: "metadata", label: "仅元数据（不记正文）" },
-  { value: "errors", label: "仅失败请求（不记正文）" },
+  { value: "errors", label: "精简（不记正文）" },
   { value: "structure", label: "记录结构" },
   { value: "off", label: "不记录日志" },
   { value: "full", label: "记录完整正文" },
