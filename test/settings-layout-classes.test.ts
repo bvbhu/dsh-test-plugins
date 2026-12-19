@@ -1073,6 +1073,33 @@ describe("设置页长标签卡片布局类", () => {
     expect(css).toContain(".ov-logTbl .ov-copyBtn {");
   });
 
+  it("总览轮询：运行中/实时日志 1s，网关状态 5s，且两路各自防重入（2026-12-19 用户定案）", () => {
+    // 背景：原实现把 getStatus（重：部署/健康/冷却统计）和 getRuntime（轻：账本 +
+    // 最近请求）绑在同一个 5s load() 上。用户要「运行中」卡片与「实时日志」每秒刷新，
+    // 不能把重路径也提到 1s，也不能让慢响应叠加成并发轮询。
+    expect(overviewPageTs).toContain("const STATUS_REFRESH_MS = 5_000;");
+    expect(overviewPageTs).toContain("const RUNTIME_REFRESH_MS = 1_000;");
+    // 两个独立定时器，各自只跑对应的轻/重路径。
+    expect(overviewPageTs).toContain(
+      'window.setInterval(() => poll("status"), STATUS_REFRESH_MS)',
+    );
+    expect(overviewPageTs).toContain(
+      'window.setInterval(() => poll("runtime"), RUNTIME_REFRESH_MS)',
+    );
+    expect(overviewPageTs).not.toContain("}, 5000);");
+    // 防重入：同一路已有在途请求时跳过该拍，卸载时清两个 timer。
+    expect(overviewPageTs).toContain("const statusInFlight = React.useRef(false);");
+    expect(overviewPageTs).toContain("const runtimeInFlight = React.useRef(false);");
+    expect(overviewPageTs).toContain("if (inFlight.current) return;");
+    expect(overviewPageTs).toContain("pollOne(statusInFlight, loadStatus)");
+    expect(overviewPageTs).toContain("pollOne(runtimeInFlight, loadRuntime)");
+    expect(overviewPageTs).toContain("window.clearInterval(statusTimer);");
+    expect(overviewPageTs).toContain("window.clearInterval(runtimeTimer);");
+    // 段头注释也跟着改，不再写「5s 刷新」误导读者。
+    expect(overviewPageTs).not.toContain("运行中:每个在途租约一条(5s 刷新)");
+    expect(overviewPageTs).not.toContain("实时日志(已结束的请求,固定条数可配置,5s 刷新)");
+  });
+
   it("签到设备号开关（2026-12-16 落地；2026-12-19 用户定案「放到 trae 渠道页」）：不在设置页，在 Trae 渠道卡", () => {
     // 背景：trae.checkin.derived_device_id 由 trae-checkin-device 登记进
     // SETTING_FIELDS（原 section 单列 "checkin"）。2026-12-19 用户定案把它

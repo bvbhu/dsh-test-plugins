@@ -9,7 +9,8 @@
  *
  * 数据契约(见 panel/types.ts):rendererApi.getStatus() → GatewayStatus;
  * rendererApi.getRuntime() → RuntimeSnapshot(含 in_flight_total / leases /
- * recent / recent_limit)。轮询沿用固定 5s 间隔。
+ * recent / recent_limit)。轮询拆两路:运行时明细(运行中 + 实时日志)1s,
+ * 网关状态/健康统计(重)仍 5s;两路各自防重入。
  *
  * ⚠️ conv 是后端直出的 string | null(装配层 String(convNo),"0" = 无会话 id)。
  * 来源相关字段(origin/purpose/conversation…)由 compact-fix 追加为可选字段,
@@ -38,6 +39,12 @@ import {
 
 /** 实时日志条数设置的兜底默认值(与后端 Router._recent_limit 默认一致)。 */
 const DEFAULT_LIMIT = 50;
+
+/** 顶部网关状态/健康统计的刷新周期(重查询,保持原 5s)。 */
+const STATUS_REFRESH_MS = 5_000;
+
+/** 运行中卡片与实时日志的刷新周期(轻查询,2026-12-19 用户定案约 1s)。 */
+const RUNTIME_REFRESH_MS = 1_000;
 
 
 /** 毫秒 → 「2.6s」(一位小数);空值给「—」。 */
@@ -71,7 +78,7 @@ function fmtRate(prompt: number | null | undefined, cached: number | null | unde
 /**
  * 距结束秒数 → 结束时刻 hh:mm:ss(本机时区)。
  * 契约只给 finished_s_ago、没有绝对时间戳,这里用「当前时间 - 距结束秒数」反推;
- * 5s 轮询下误差不超过一个轮询周期,日志列表够用。空值给「—」。
+ * 1s 轮询下误差不超过一个轮询周期,日志列表够用。空值给「—」。
  */
 function fmtFinishedClock(sAgo: number | null | undefined): string {
   if (sAgo == null || !Number.isFinite(sAgo)) return "—";
@@ -139,20 +146,60 @@ export default function OverviewPage(): React.JSX.Element {
   /** 刚复制成功/失败的那一行 key(临时态,1.2s 后自动清空)。 */
   const [copiedKey, setCopiedKey] = React.useState("");
 
-  const load = React.useCallback(async () => {
-    //: 独立 try/catch:在途明细失败不该把网关状态一起刷掉。
+  /** 两路轮询共用的防重入标记(避免慢响应叠加,让 5s/1s 都是「至少」间隔)。 */
+  const statusInFlight = React.useRef(false);
+  const runtimeInFlight = React.useRef(false);
+
+  /** 单路轮询:已有在途请求就跳过该拍,避免慢响应叠加成并发调用。 */
+  const pollOne = React.useCallback(
+    async (
+      inFlight: React.MutableRefObject<boolean>,
+      loadOne: () => Promise<void>,
+    ): Promise<void> => {
+      if (inFlight.current) return;
+      inFlight.current = true;
+      try {
+        await loadOne();
+      } finally {
+        inFlight.current = false;
+      }
+    },
+    [],
+  );
+
+  /** 顶部网关状态:重路径(getStatus 要算部署/健康/冷却),仍按 5s 轮询。 */
+  const loadStatus = React.useCallback(async () => {
     try {
       setStatus(await rendererApi.getStatus());
       setError("");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
+  }, []);
+
+  /** 运行中 + 实时日志:轻路径(getRuntime 读账本/最近请求),1s 轮询。 */
+  const loadRuntime = React.useCallback(async () => {
     try {
       setInflight(await rendererApi.getRuntime());
     } catch {
       setInflight(null);
     }
   }, []);
+
+  /** 手动动作后要两路一起重拉;同一路已有在途请求就跳过,避免并发打后端。 */
+  const load = React.useCallback(async () => {
+    const statusTask = pollOne(statusInFlight, loadStatus);
+    const runtimeTask = pollOne(runtimeInFlight, loadRuntime);
+    await Promise.all([statusTask, runtimeTask]);
+  }, [pollOne, loadStatus, loadRuntime]);
+
+  const poll = React.useCallback(
+    (which: "status" | "runtime") => {
+      if (which === "status") void pollOne(statusInFlight, loadStatus);
+      else void pollOne(runtimeInFlight, loadRuntime);
+    },
+    [pollOne, loadStatus, loadRuntime],
+  );
 
   /** 条数设置的初值只拉一次(它不会自己变;改了也是本页写回去的)。 */
   const loadRecentLimit = React.useCallback(async () => {
@@ -172,14 +219,19 @@ export default function OverviewPage(): React.JSX.Element {
   }, []);
 
   React.useEffect(() => {
-    void load();
     void loadRecentLimit();
-    //: 沿用固定 5s 轮询。
-    const timer = window.setInterval(() => {
-      void load();
-    }, 5000);
-    return () => window.clearInterval(timer);
-  }, [load, loadRecentLimit]);
+    //: 2026-12-19 用户定案「运行中卡片 + 实时日志每秒刷新」——只把轻路径
+    //  提到 1s;重路径 getStatus 不动,仍是 5s。两路独立 timer + 独立防重入,
+    //  所以某次慢响应不会让同路的下一拍叠加,也不会拖慢另一路。
+    poll("status");
+    poll("runtime");
+    const statusTimer = window.setInterval(() => poll("status"), STATUS_REFRESH_MS);
+    const runtimeTimer = window.setInterval(() => poll("runtime"), RUNTIME_REFRESH_MS);
+    return () => {
+      window.clearInterval(statusTimer);
+      window.clearInterval(runtimeTimer);
+    };
+  }, [loadRecentLimit, poll]);
 
   /**
    * 保存条数 —— 时机是失焦 / 回车(React 的 onChange 是每键击,与 Vue 的
@@ -360,7 +412,7 @@ export default function OverviewPage(): React.JSX.Element {
           于 2026-12-12 整体移除。 */}
 
       {inflight && inflight.in_flight_total > 0 ? (
-        <>{/* ── 运行中:每个在途租约一条(5s 刷新) ── */}
+        <>{/* ── 运行中:每个在途租约一条(1s 刷新) ── */}
           <div className="ov-inflight">
             <div className="ov-inflightHead">
               <h2>运行中</h2>
@@ -413,7 +465,7 @@ export default function OverviewPage(): React.JSX.Element {
       ) : null}
 
       {inflight ? (
-        <>{/* ── 实时日志(已结束的请求,固定条数可配置,5s 刷新) ── */}
+        <>{/* ── 实时日志(已结束的请求,固定条数可配置,1s 刷新) ── */}
           <div className="ov-recentBlock">
             {/* 条数上限放回标题行(用户 2026-12-11:回退到重做之前的样式 ——
                 之前被塞进独立控制区行,现在与「实时日志 N 条」同一行右对齐)。 */}
