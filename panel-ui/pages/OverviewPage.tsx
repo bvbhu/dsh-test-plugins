@@ -11,6 +11,8 @@
  * rendererApi.getRuntime() → RuntimeSnapshot(含 in_flight_total / leases /
  * recent / recent_limit)。轮询拆两路:运行时明细(运行中 + 实时日志)1s,
  * 网关状态/健康统计(重)仍 5s;两路各自防重入。
+ * 顶部运行时长不用 5s 快照原地等待:以最近一次 `uptime_s` 为基线,每秒本地推进,
+ * 下次快照到来时再校准(2026-12-19 用户定案)。
  *
  * ⚠️ conv 是后端直出的 string | null(装配层 String(convNo),"0" = 无会话 id)。
  * 来源相关字段(origin/purpose/conversation…)由 compact-fix 追加为可选字段,
@@ -94,6 +96,22 @@ function fmtRange(p50: number | null, max: number | null): string {
 }
 
 /**
+ * 由最新 `uptime_s` 快照和本地秒表算展示值。
+ *
+ * 为什么要 localElapsedMs:运行时长每 5s 才从后端拿一次,直接用快照值会看到
+ * 「5s 一跳」。这里用「快照值 + 快照之后流逝的本地时间」填补空档;后端新快照
+ * 一到就重新校准,不会累积漂移。非有限/负值不参与,回退到原快照值。
+ */
+export function uptimeFromSnapshot(
+  uptimeS: number | null | undefined,
+  localElapsedMs: number,
+): number | null | undefined {
+  if (uptimeS == null || !Number.isFinite(uptimeS) || uptimeS < 0) return uptimeS;
+  const advance = Number.isFinite(localElapsedMs) ? Math.max(0, localElapsedMs) / 1000 : 0;
+  return uptimeS + advance;
+}
+
+/**
  * 复制文本到剪贴板(用户 2026-12-11:错误串太长不该占宽度,改成短截断 + 一键复制)。
  * 非安全上下文 / 旧内核没有 clipboard 时退化为 textarea + execCommand。
  */
@@ -149,6 +167,12 @@ export default function OverviewPage(): React.JSX.Element {
   /** 两路轮询共用的防重入标记(避免慢响应叠加,让 5s/1s 都是「至少」间隔)。 */
   const statusInFlight = React.useRef(false);
   const runtimeInFlight = React.useRef(false);
+  /**
+   * 运行时长基线:`uptime_s` 快照时间(ms)与快照值。只由 getStatus 回包校准,
+   * 1s 的本地秒表只改 nowMs、绝不重拉后端,因此不会把重查询拉成 1s。
+   */
+  const uptimeBaseRef = React.useRef<{ atMs: number; valueS: number } | null>(null);
+  const [nowMs, setNowMs] = React.useState<number>(() => Date.now());
 
   /** 单路轮询:已有在途请求就跳过该拍,避免慢响应叠加成并发调用。 */
   const pollOne = React.useCallback(
@@ -170,7 +194,14 @@ export default function OverviewPage(): React.JSX.Element {
   /** 顶部网关状态:重路径(getStatus 要算部署/健康/冷却),仍按 5s 轮询。 */
   const loadStatus = React.useCallback(async () => {
     try {
-      setStatus(await rendererApi.getStatus());
+      const next = await rendererApi.getStatus();
+      setStatus(next);
+      // 每次快照都重置基线,避免本地秒表与后端时钟长期漂移。
+      if (typeof next.uptime_s === "number" && Number.isFinite(next.uptime_s) && next.uptime_s >= 0) {
+        uptimeBaseRef.current = { atMs: Date.now(), valueS: next.uptime_s };
+      } else {
+        uptimeBaseRef.current = null;
+      }
       setError("");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -227,9 +258,12 @@ export default function OverviewPage(): React.JSX.Element {
     poll("runtime");
     const statusTimer = window.setInterval(() => poll("status"), STATUS_REFRESH_MS);
     const runtimeTimer = window.setInterval(() => poll("runtime"), RUNTIME_REFRESH_MS);
+    // 仅推进本地秒表:运行时长显示每秒前进,status 仍按 5s 拉。
+    const clockTimer = window.setInterval(() => setNowMs(Date.now()), RUNTIME_REFRESH_MS);
     return () => {
       window.clearInterval(statusTimer);
       window.clearInterval(runtimeTimer);
+      window.clearInterval(clockTimer);
     };
   }, [loadRecentLimit, poll]);
 
@@ -368,11 +402,16 @@ export default function OverviewPage(): React.JSX.Element {
   const inflightRowList = inflightRows(inflight?.leases);
 
   /** 网关健康摘要:就绪 / 运行秒数 / 健康与冷却模型数。 */
+  const uptimeBase = uptimeBaseRef.current;
+  const uptimeS = uptimeFromSnapshot(
+    status?.uptime_s,
+    uptimeBase ? nowMs - uptimeBase.atMs : 0,
+  );
   const summary = status
     ? {
         ready: status.ready,
         reason: status.reason,
-        uptime_s: status.uptime_s,
+        uptime_s: uptimeS,
         healthy: status.healthy_count,
         cooldown: status.cooldown_count,
       }
