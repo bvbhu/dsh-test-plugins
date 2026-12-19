@@ -1276,14 +1276,13 @@ function validateSettingWrites(
       // 同一行里的 `cache_miss = prompt - cached` 自相矛盾。
       const tokensOf = (row: UsageStatRow): number => row.prompt + row.completion;
 
-      // ⚠️ **group=logical 时 `logical_model` 为空的行整行跳过**(S9 定案,
-      // 2026-10-14):直连真实模型的用量没有逻辑名,落进「按逻辑模型」视图会把
-      // 一个 `provider/model` 伪键塞进榜/趋势/供应商环/KPI。既定口径是
-      // **没有「其他」桶、直接跳过**(直连 ≠ 逻辑模型)。
-      // 只对**网关行**跳过没有逻辑名的行(S9 定案)。外部表本来就没有逻辑模型,
-      // 对它们也跳过的话,「仅网关外 + 按逻辑模型」会整页空白。
+      // ⚠️ **group=logical 只计入网关里有逻辑名的行**(S9 定案 2026-10-14 +
+      // 2026-12-19 用户定案「网关外不计入逻辑模型」):外部表本来就没有逻辑
+      // 模型,落进「按逻辑模型」会把 `provider/model` 伪键塞进榜/趋势/供应商环/KPI。
+      // 既定口径是**没有「其他」桶、直接跳过**;网关直连真实模型(无逻辑名)同样
+      // 跳过。group=model 与 source=external 的模型统计不受影响。
       const skipRow = (row: UsageStatRow): boolean =>
-        grp === "logical" && row.gateway && !(row.logical_model ?? "").trim();
+        grp === "logical" && (!row.gateway || !(row.logical_model ?? "").trim());
 
       const seriesKeyOf = (row: UsageStatRow): string =>
         grp === "model"

@@ -5,7 +5,8 @@
  * 1. `tokens = prompt + completion`(cached 是 prompt 子集,**不双计**);
  * 2. `all` = 两张表**直接相加**(2026-11-14 用户定案),不是二选一;
  * 3. `gateway` 不含外部行、`external` 不含网关行;
- * 4. 外部行没有逻辑模型,按逻辑模型分组时**不能**整页跳过;
+ * 4. 外部行没有逻辑模型,按逻辑模型分组时**整行排除**(2026-12-19 用户定案
+ *    「网关外不计入逻辑模型」);group=model 与 source=external 不受影响;
  * 5. 外部行 provider 在读取侧套归并表(`core/usage/rename.ts`,与写入侧同表):
  *    `yn` 显示为 `hyperai`(2026-12-19 起读取侧归并治历史行)。
  */
@@ -121,21 +122,40 @@ describe("getUsageHistory 按来源聚合", () => {
 		expect(out.series[0]).toMatchObject({ key: "trae/m", tokens: 30, requests: 5 });
 	});
 
-	it("按逻辑模型分组时,外部行不被跳过(否则「仅网关外」整页空白)", async () => {
+	it("按逻辑模型分组时,外部行全部排除(网关外不计入逻辑模型)", async () => {
 		const d = domainOf([], [ext({})]);
-		const out = await d.methods.getUsageHistory("all", "day", "logical", "external");
-		expect(out.totals.tokens).toBe(110);
-		expect(out.series.map((s) => s.key)).toEqual(["hyperai/deepseek-v4.1-flash"]);
+		for (const scope of ["all", "external"] as const) {
+			const out = await d.methods.getUsageHistory("all", "day", "logical", scope);
+			expect(out.scope).toBe(scope);
+			expect(out.totals.tokens).toBe(0);
+			expect(out.totals.requests).toBe(0);
+			expect(out.series).toEqual([]);
+			expect(out.providers).toEqual([]);
+		}
 	});
 
-	it("按逻辑模型分组时,没有逻辑名的**网关行**照旧跳过", async () => {
+	it("按逻辑模型分组时,有逻辑名的网关行保留;无逻辑名的网关行照旧跳过", async () => {
 		const d = domainOf(
-			[gw({ logical_model: null, provider: "trae", model: "x" })],
+			[
+				gw({ logical_model: "flash", provider: "sensenova", model: "deepseek-flash", prompt_tokens: 100, completion_tokens: 10 }),
+				gw({ logical_model: null, provider: "trae", model: "x", prompt_tokens: 50, completion_tokens: 5 }),
+			],
 			[],
 		);
 		const out = await d.methods.getUsageHistory("all", "day", "logical", "gateway");
-		expect(out.totals.tokens).toBe(0);
-		expect(out.series).toEqual([]);
+		expect(out.totals.tokens).toBe(110);
+		expect(out.series.map((s) => s.key)).toEqual(["flash"]);
+		expect(out.series[0]).toMatchObject({ tokens: 110, requests: 1 });
+	});
+
+	it("按真实模型分组 / 仅网关外来源:外部行不受逻辑模型规则影响", async () => {
+		const d = domainOf([], [ext({})]);
+		for (const [group, scope] of [["model", "external"], ["model", "all"]] as const) {
+			const out = await d.methods.getUsageHistory("all", "day", group, scope);
+			expect(out.totals.tokens).toBe(110);
+			expect(out.totals.requests).toBe(1);
+			expect(out.series.map((s) => s.key)).toEqual(["hyperai/deepseek-v4.1-flash"]);
+		}
 	});
 
 	it("空表 → 全零;「全部」不画区间", async () => {
