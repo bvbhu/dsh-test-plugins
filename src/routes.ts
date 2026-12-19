@@ -44,6 +44,7 @@ import {
   writeJson,
 } from "./wire.js";
 import { applyApiInterface } from "./components/api-interface/index.js";
+import { sessionIdHeaderOf } from "./components/api-interface/chat.js";
 import type { AsOneRuntime } from "./setup.js";
 import {
   isWorkbuddyBanMessage,
@@ -286,9 +287,14 @@ export function buildGatewayRoutes(
           if (!model) throw new GatewayHttpError(400, { detail: "缺少 model" });
           stream = Boolean(body.stream);
 
-          // 会话号/缓存路由键:与 electron 同口径(DSH 一个会话标识都不发,
-          // 只能从 body 或首条 user 消息派生;派生值按逻辑模型隔离)。
-          sessionId = sessionIdOf(body, model) ?? null;
+          // 会话号:本地 4000 端口这一跳由 port-upstream 的 `headersOf` 显式带
+          // `x-as-one-session-id`(出站 body 走 bodyFor 白名单会摘掉 session_id),
+          // 必须优先采用 —— 否则只能按内容哈希派生 `lnx-*`,而 DSH 的会话标题
+          // 文件按真实会话号命名,派生串查不到标题(用户 2026-12-19 报
+          // 「会话标题没识别」)。读不到再回落 sessionIdOf(body, model)
+          // (HTTP 直连入口行为不变)。判据与 chat.ts/message.ts 共用同一个
+          // helper(sessionIdHeaderOf),不在这里另写一份。
+          sessionId = sessionIdHeaderOf(nreq.headers) ?? sessionIdOf(body, model) ?? null;
           cacheKey = cacheRoutingKeyOf(body) ?? null;
           const fields = classifyRequestFields(body);
           discarded = fields.discarded.length > 0 ? fields.discarded : null;
