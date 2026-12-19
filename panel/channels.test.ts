@@ -5,11 +5,13 @@
  * 硬编码 callable: true，把 trae 的 Kuka-T（远程目录里有、chat 端点不认）显示成
  * 可点，点下去打不通。这里只做纯数据装配测试，不发真实网络。
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, afterEach } from "vitest";
 import type { CatalogEntry } from "@as-one/core/src/collector/catalog.js";
+import { credentialKey } from "@as-one/core/src/config/credentials.js";
+import { quotaHub } from "@as-one/core/src/datahub/index.js";
 import type { ModelView } from "./modelview.js";
 import type { PanelContext } from "./context.js";
-import { createChannelsDomain } from "./channels.js";
+import { createChannelsDomain, invalidateQuotaCacheOf } from "./channels.js";
 
 const BASE_URL = "http://127.0.0.1:9";
 
@@ -119,5 +121,60 @@ describe("mergedChannelModels:callable 取采集层真值", () => {
     // 目录里的 K2 与已登记的 K2 合并去重 → 1 行,callable 取采集层真值。
     expect(domain.mergedChannelModels("trae")).toHaveLength(1);
     expect(domain.mergedChannelModels("trae")[0]!.callable).toBe(true);
+  });
+});
+
+// ===========================================================================
+// 2026-12-19：invalidateQuotaCacheOf —— 登录成功后失效额度缓存的落点
+//
+// 用户报「登录成功后没有自动更新页面上的剩余积分」：登录换了凭据，缓存里还是
+// 登录前的旧 QuotaSnapshot（含旧 error），冷却闸还挡住重探 ⇒ 页面/调度读旧值。
+// 凭据是唯一真源，缓存是派生状态 —— 凭据一变必须跟着失效。
+// ===========================================================================
+
+describe("invalidateQuotaCacheOf：凭据变更后失效该账号的额度缓存", () => {
+  const P = "invalidate-cache-test";
+  const keys = [`${P}/u1`, `${P}/u2`];
+
+  /** 造一条「登录前旧快照」（含旧 error —— 用户报的那条文案）。 */
+  function seedStale(key: string): void {
+    quotaHub.set(key, {
+      fetchedAtMs: 1,
+      snapshot: {
+        credentialKey: key,
+        remaining: null,
+        limit: null,
+        expires_at: null,
+        fetched_at: 1,
+        packs: [],
+        error: "该账号的 refresh_token 已被上游作废，需重新授权",
+      },
+    });
+  }
+
+  afterEach(() => {
+    // quotaHub 是进程级单例：用过的键必须清掉，不给别的用例留残影。
+    for (const k of keys) quotaHub.delete(k);
+  });
+
+  it("该账号的缓存被删（读者立刻不再看到旧 error/旧值）", () => {
+    seedStale(keys[0]!);
+    expect(quotaHub.get(keys[0]!)).toBeDefined();
+    invalidateQuotaCacheOf(P, "u1");
+    expect(quotaHub.get(keys[0]!)).toBeUndefined();
+  });
+
+  it("同渠道其它账号的快照不受影响（重登只换了一个号）", () => {
+    seedStale(keys[0]!);
+    seedStale(keys[1]!);
+    invalidateQuotaCacheOf(P, "u1");
+    expect(quotaHub.get(keys[0]!)).toBeUndefined();
+    expect(quotaHub.get(keys[1]!)).toBeDefined();
+  });
+
+  it("幂等：重复失效、键不存在都不抛", () => {
+    expect(() => invalidateQuotaCacheOf(P, "u1")).not.toThrow();
+    invalidateQuotaCacheOf(P, "u1");
+    invalidateQuotaCacheOf(P, "不存在");
   });
 });

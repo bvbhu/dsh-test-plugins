@@ -80,6 +80,18 @@ export interface PluginLoginHostDeps {
   /** 该 provider 已知账号名（registry.listAccounts 的窄投影，重探测在场表用）。 */
   listAccounts: (provider: string) => string[];
   /**
+   * 凭据落库成功后的通知（2026-12-19，用户报「登录成功后页面剩余积分不更新」）。
+   *
+   * 为什么需要：额度缓存（quotaHub）是**派生状态**，凭据是唯一真源 —— 登录换了
+   * 新凭据，缓存里还是登录前的旧 QuotaSnapshot（含旧 error 如「refresh_token
+   * 已被上游作废」），冷却闸还会挡住随后 interval_hours 内的重探 ⇒ 页面/调度
+   * 一直读旧值。落库成功后必须有人「失效缓存 + 触发一次探测」。
+   *
+   * 为什么走 deps 而不是直接 import panel：分层（宿主半不依赖面板半）。
+   * 未注入（老装配点 / 纯登录测试）→ 静默跳过，行为逐字不变。
+   */
+  onCredentialChanged?: (provider: string, username: string) => void;
+  /**
    * 确保 provider 行存在（2026-12-13）。
    *
    * 为什么必须有：`credential.provider` 是指向 `provider.id` 的外键，插件登录
@@ -410,6 +422,42 @@ export function modelIdsOfPluginModels(unwrapped: unknown): string[] {
 }
 
 /**
+ * 「凭据已变更」晚绑定注册表（2026-12-19）。
+ *
+ * 为什么 deps 之外还要一张注册表：登录宿主在 setup 里造，面板（缓存失效 +
+ * 强制重探的实现）在 createPanelHost 里才造 —— 构造 deps 时面板闭包还不存在，
+ * 只能事后注册（与 setup.ts 的 `setSensenovaKeyRepair` 可变槽同款手法）。
+ *
+ * 监听抛错被逐个吞掉：通知是尽力而为的旁路，绝不能让额度失效失败把登录
+ * 结果带坏（登录本身已经落库成功）。
+ */
+const credentialChangedListeners = new Set<(provider: string, username: string) => void>();
+
+/** 注册「凭据已变更」监听（返回注销函数；面板构造与宿主同生命周期，一般不注销）。 */
+export function onCredentialChanged(
+  fn: (provider: string, username: string) => void,
+): () => void {
+  credentialChangedListeners.add(fn);
+  return () => credentialChangedListeners.delete(fn);
+}
+
+/**
+ * 触发一次「凭据已变更」通知（deps 回调 + 晚绑定注册表都走这里）。
+ *
+ * 导出是给宿主半的测试/未来其它触发点用的正式入口 —— 生产路径只有
+ * `finishSuccess` 调它。
+ */
+export function notifyCredentialChanged(provider: string, username: string): void {
+  for (const fn of credentialChangedListeners) {
+    try {
+      fn(provider, username);
+    } catch {
+      /* 单个监听失败不阻断其它通知 */
+    }
+  }
+}
+
+/**
  * 创建登录宿主。deps 由 panel-host 接线（hooksOf/bunHostOf 来自 createPluginHost，
  * vault/syncRegistry/secretPresence/listAccounts 来自 PanelContext）。
  */
@@ -669,6 +717,16 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
       session.error = persisted.error;
     } else {
       record.username = persisted.username;
+      // 凭据已换新 ⇒ 运行期派生状态（额度缓存/冷却闸）必须失效并重新探测，
+      // 否则页面/调度读到的还是登录前的旧快照（含旧 error），冷却闸还会挡住
+      // 随后 interval_hours 内的重探（用户报「登录成功后剩余积分不更新」）。
+      // 通知失败不影响登录结果：额度读页/自动刷新会自愈。
+      try {
+        deps.onCredentialChanged?.(session.providerId, persisted.username);
+        notifyCredentialChanged(session.providerId, persisted.username);
+      } catch {
+        /* 通知失败不影响登录结果：额度下次读页/自动刷新会自愈 */
+      }
     }
   };
 

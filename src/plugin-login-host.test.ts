@@ -20,6 +20,8 @@ import type { PluginBridgeHooks } from "@as-one/core/src/connectors/plugin-bridg
 import {
   createPluginLoginHost,
   modelIdsOfPluginModels,
+  notifyCredentialChanged,
+  onCredentialChanged,
   pluginModelCapabilitiesOf,
   unwrapPluginModels,
   type PluginLoginHost,
@@ -130,7 +132,13 @@ interface Fixture {
 /** 每个用例独立宿主 + 独立 vault —— provider 用例间互不串味。 */
 function makeFixture(
   providerId = "demo",
-  overrides: { hooks?: PluginBridgeHooks; bunHostOf?: (pid: string) => BunPluginRpcPort | undefined; timeouts?: PluginLoginTimeouts } = {},
+  overrides: {
+    hooks?: PluginBridgeHooks;
+    bunHostOf?: (pid: string) => BunPluginRpcPort | undefined;
+    timeouts?: PluginLoginTimeouts;
+    /** 凭据变更通知替身（2026-12-19 额度缓存失效触发点的断言口）。 */
+    onCredentialChanged?: (provider: string, username: string) => void;
+  } = {},
 ): Fixture {
   const vault = new CredentialVault(new MemoryCredentialBackend());
   const secretPresence = new Map<string, boolean>();
@@ -163,6 +171,7 @@ function makeFixture(
     ensureProvider: (pid) => {
       if (pid === providerId) ensureProviderCalls.push(pid);
     },
+    ...(overrides.onCredentialChanged ? { onCredentialChanged: overrides.onCredentialChanged } : {}),
     timeouts: overrides.timeouts ?? { authorizeMs: 60, callbackMs: 60, modelsMs: 500, authMethodsMs: 500 },
   });
   return {
@@ -564,6 +573,117 @@ describe("createPluginLoginHost（假插件钩子，零网络）", () => {
     const missing = await f.host.pluginLogin("demo", 0, {});
     expect(missing.ok).toBe(false);
     expect(missing.error).toContain("输入 API Key");
+  });
+});
+
+// ===========================================================================
+// 2026-12-19：登录成功 → onCredentialChanged 通知（额度缓存失效的触发点）
+//
+// 用户报「和 wb 的问题是登录成功后没有自动更新页面上的剩余积分」：登录落库
+// 成功后没人清 chQuotaCache（还是登录前的旧快照，含旧 error）、也没人重探
+// （冷却闸还挡着）⇒ 页面/调度一直读旧值。这里钉住「落库成功 ⇒ 通知带
+// (provider, username)；落库失败 ⇒ 不通知」。
+// ===========================================================================
+
+describe("登录成功 → onCredentialChanged（额度缓存失效触发点）", () => {
+  it("api 型登录成功 → deps 回调带 (provider, 落库后的 username)", async () => {
+    const calls: Array<[string, string]> = [];
+    const f = makeFixture("demo", {
+      onCredentialChanged: (p, u) => calls.push([p, u]),
+    });
+    const res = await f.host.pluginLogin("demo", 0, { key: "sk-1" });
+    expect(res.ok).toBe(true);
+    expect(calls).toEqual([["demo", "demo"]]);
+  });
+
+  it("oauth+code 粘码成功 → 回调带最终 username（座位复用/覆盖口径一致）", async () => {
+    const calls: Array<[string, string]> = [];
+    const f = makeFixture("demo", {
+      onCredentialChanged: (p, u) => calls.push([p, u]),
+    });
+    const started = await f.host.pluginLogin("demo", 1, { phone: "13800000000" });
+    const done = await f.host.pluginLoginCallback(started.session!.sessionId, "654321");
+    expect(done.ok).toBe(true);
+    expect(done.session?.username).toBe("demo");
+    expect(calls).toEqual([["demo", "demo"]]);
+  });
+
+  it("显式座位覆盖成功 → 回调带被覆盖的座位名（重授权场景）", async () => {
+    const calls: Array<[string, string]> = [];
+    const f = makeFixture("demo", {
+      hooks: {
+        auth: {
+          methods: [
+            {
+              type: "api",
+              label: "设备码登录",
+              prompts: [],
+              authorize: async () => ({
+                type: "success",
+                key: "mmoat-anon",
+                metadata: { kind: "oauth", region: "cn" },
+              }),
+            },
+          ],
+          loader: async () => ({ baseURL: "http://127.0.0.1:9/v1" }),
+        },
+        provider: { id: "demo", models: async () => ({}) },
+      } as PluginBridgeHooks,
+      onCredentialChanged: (p, u) => calls.push([p, u]),
+    });
+    await seedCredential(f.vault, {
+      provider: "demo", username: "demo#2", secret: "sk-old", raw: { region: "cn" },
+    });
+    const res = await f.host.pluginLogin("demo", 0, { __seat: "demo#2" });
+    expect(res.ok).toBe(true);
+    expect(res.session?.username).toBe("demo#2");
+    expect(calls).toEqual([["demo", "demo#2"]]);
+  });
+
+  it("落库失败（目标座位不存在）→ 会话 failed 且**不**通知（没有凭据变更）", async () => {
+    const calls: Array<[string, string]> = [];
+    const f = makeFixture("demo", {
+      hooks: {
+        auth: {
+          methods: [
+            {
+              type: "api",
+              label: "设备码登录",
+              prompts: [],
+              authorize: async () => ({ type: "success", key: "k", metadata: { region: "cn" } }),
+            },
+          ],
+          loader: async () => ({ baseURL: "http://127.0.0.1:9/v1" }),
+        },
+        provider: { id: "demo", models: async () => ({}) },
+      } as PluginBridgeHooks,
+      onCredentialChanged: (p, u) => calls.push([p, u]),
+    });
+    const res = await f.host.pluginLogin("demo", 0, { __seat: "demo#9" });
+    expect(res.ok).toBe(false);
+    expect(res.session?.error).toContain("demo#9");
+    expect(calls).toEqual([]);
+  });
+
+  it("晚绑定注册表：注册/注销后 notifyCredentialChanged 的分发口径", () => {
+    const seen: Array<[string, string]> = [];
+    const unregister = onCredentialChanged((p, u) => seen.push([p, u]));
+    notifyCredentialChanged("demo", "demo#2");
+    expect(seen).toEqual([["demo", "demo#2"]]);
+    unregister();
+    notifyCredentialChanged("demo", "demo#2");
+    expect(seen).toHaveLength(1); // 注销后不再收到
+  });
+
+  it("监听抛错被吞：不阻断其它监听与登录流程", () => {
+    const seen: Array<[string, string]> = [];
+    const unregister = onCredentialChanged(() => {
+      throw new Error("监听炸了");
+    });
+    onCredentialChanged((p, u) => seen.push([p, u]));
+    expect(() => notifyCredentialChanged("demo", "demo")).not.toThrow();
+    expect(seen).toEqual([["demo", "demo"]]);
+    unregister();
   });
 });
 

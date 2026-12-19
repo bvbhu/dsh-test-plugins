@@ -257,6 +257,32 @@ const chQuotaInflight = new Map<string, Promise<QuotaSnapshot | null>>();
 export const chQuotaCache: QuotaHub = quotaHub;
 
 /**
+ * 凭据变更后失效某账号的额度缓存 + 冷却闸门（登录成功通知的落点，2026-12-19）。
+ *
+ * 为什么必须有：登录成功后凭据已换新，`chQuotaCache` 里还是登录前的旧
+ * QuotaSnapshot（含旧 error，例如「该账号的 refresh_token 已被上游作废」），
+ * 而 `chMaybeFetchQuota` 的冷却闸（`external_refresh.interval_hours`，默认 24h）
+ * 会挡住随后的自动重探 ⇒ 页面/调度一直读旧值（用户报「登录成功后剩余积分
+ * 不更新」，实测 `channelOverview` 的 fetchedAtMs 停在登录前的老快照）。
+ * 凭据是唯一真源，缓存是派生状态 —— 凭据一变，派生状态必须跟着失效。
+ *
+ * 三个 Map 一起清，各自的理由：
+ * - `chQuotaCache`（quotaHub）：读者（卡头/内嵌页/调度）立刻不再看到旧值；
+ * - `chQuotaGate`：随后 interval_hours 内的自动刷新不再被旧时刻挡住；
+ * - `chQuotaInflight`：若旧凭据的探测还在途，不清的话随后的非 force 读会
+ *   await 一份用旧凭据探来的结果。
+ *
+ * ⚠️ 只删这一账号的键 —— 同渠道其它账号的快照不受影响（重登只换了一个号）。
+ * 失效后由调用方（宿主半）触发一次 force 重探回写新快照。
+ */
+export function invalidateQuotaCacheOf(provider: string, username: string): void {
+  const key = credentialKey(provider, username);
+  chQuotaCache.delete(key);
+  chQuotaGate.delete(key);
+  chQuotaInflight.delete(key);
+}
+
+/**
  * 运行期额度快照表(按 `provider/username` 索引)→ 调度器 due-first 的 T3 排序键。
  *
  * ⚠️ 为什么要有这一步:due-first 的 T3 消耗档按**到期时间**升序排,

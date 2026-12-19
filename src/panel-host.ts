@@ -21,11 +21,13 @@
 import type { PanelContext } from "@as-one/panel/src/context.js";
 import { createPanel, dispatchPanel } from "@as-one/panel/src/panel.js";
 import type { Panel, PanelBundle } from "@as-one/panel/src/panel.js";
+import { invalidateQuotaCacheOf } from "@as-one/panel/src/channels.js";
 import { projectGatewayMenu, projectGatewayPanels, type RawGatewayMenuRead } from "@as-one/panel/src/menu-read.js";
 import type { CommandPanelReadOk } from "@as-one/panel/src/types.js";
 
 import { syncSensenovaPool, setSnPoolResetHint, setSnPoolAvailable } from "./setup.js";
 import type { AsOneRuntime } from "./setup.js";
+import { onCredentialChanged } from "./plugin-login-host.js";
 import {
   BINDINGS_TEMPLATE,
   asOneHome,
@@ -563,6 +565,20 @@ export function createPanelHost(rt: AsOneRuntime, options: PanelHostOptions = {}
   // 而网关注入点在那之前就构造好了 —— 用这个注册口搭桥,与 electron
   // `assembly.ts` 的模块级 `sensenovaKeyRepair` 同一手法。
   rt.setSensenovaKeyRepair(bundle.snRepairKey);
+  /**
+   * 插件登录成功 → 失效额度缓存 + 强制重探（2026-12-19，用户报「登录成功后
+   * 页面剩余积分不更新」）。登录宿主（setup 里造）经 onCredentialChanged 通知，
+   * 这里在面板构造完后注册实现 —— 与 setSensenovaKeyRepair 同款晚绑定手法。
+   *
+   * 两步：① `invalidateQuotaCacheOf` 删旧快照 + 清冷却闸（在途旧凭据探测），
+   * 读者立刻不再看到登录前的旧 error；② `syncChannelQuota(force=true)`
+   * 绕过冷却闸对每个账号重探并回写新快照（force 语义与「全部刷新」一致）。
+   * 全程 fire-and-forget：登录结果不因额度刷新失败而变（下次读页自愈）。
+   */
+  onCredentialChanged((provider, username) => {
+    invalidateQuotaCacheOf(provider, username);
+    void bundle.panel.syncChannelQuota(provider, true).catch(() => undefined);
+  });
   return {
     panel: bundle.panel,
     dispatch: (method, args) => dispatchPanel(bundle.panel, method, args),

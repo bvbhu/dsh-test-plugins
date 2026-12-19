@@ -76,6 +76,23 @@ export default function PluginAccountAccess({
     void loadMethods();
   }, [loadMethods]);
 
+  /**
+   * 登录成功 → 强制刷一次额度，再通知父页重读（2026-12-19）。
+   *
+   * 为什么前端也要做：宿主侧「失效缓存 + 强制重探」是异步 fire-and-forget，
+   * 父页若在登录成功的同一刻重读，仍可能读到旧快照（探测还没回来）。这里
+   * await 完 syncChannelQuota(force=true) 再回调，页面才**立即**反映新额度。
+   * 额度刷新失败不推翻登录成功（登录本身已落库）—— 静默忽略，父页照旧重读。
+   */
+  const refreshQuotaThenNotify = React.useCallback(async () => {
+    try {
+      await rendererApi.syncChannelQuota(providerId, true);
+    } catch {
+      /* 额度刷不到不打扰：登录已成功，父页重读照旧 */
+    }
+    onChanged?.();
+  }, [providerId, onChanged]);
+
   /** 发起登录。 */
   const begin = React.useCallback(
     async (method: PluginAuthMethod) => {
@@ -93,15 +110,15 @@ export default function PluginAccountAccess({
         }
         setSession(r.session ?? null);
         setCode("");
-        // 一次就成功（api 型登录常见）→ 直接刷新账号列表。
-        if (r.session?.state === "success") onChanged?.();
+        // 一次就成功（api 型登录常见）→ 刷额度后刷新账号列表。
+        if (r.session?.state === "success") void refreshQuotaThenNotify();
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
       } finally {
         setBusy(false);
       }
     },
-    [providerId, values, onChanged],
+    [providerId, values, onChanged, refreshQuotaThenNotify],
   );
 
   /** 提交授权码（oauth+code 流程）。 */
@@ -116,13 +133,13 @@ export default function PluginAccountAccess({
         return;
       }
       setSession(r.session ?? null);
-      if (r.session?.state === "success") onChanged?.();
+      if (r.session?.state === "success") void refreshQuotaThenNotify();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
     }
-  }, [session, code, onChanged]);
+  }, [session, code, onChanged, refreshQuotaThenNotify]);
 
   /** 取消登录会话。 */
   const cancel = React.useCallback(async () => {
@@ -163,7 +180,7 @@ export default function PluginAccountAccess({
           failures = 0;
           if (r.session && r.session.state !== "polling") {
             setSession(r.session);
-            if (r.session.state === "success") onChanged?.();
+            if (r.session.state === "success") void refreshQuotaThenNotify();
             return;
           }
           // ok:false 且没有会话（被取消 / 终态过期被清扫）→ 停止轮询并显示原因，
@@ -186,7 +203,7 @@ export default function PluginAccountAccess({
       stop = true;
       clearInterval(timer);
     };
-  }, [session?.sessionId, session?.state, onChanged]);
+  }, [session?.sessionId, session?.state, onChanged, refreshQuotaThenNotify]);
 
   // ── 自动打开授权页（2026-12-15）──────────────────────────────────────────
   // DSH 主窗口的 `setWindowOpenHandler` 把 http(s) 的 window.open 转给

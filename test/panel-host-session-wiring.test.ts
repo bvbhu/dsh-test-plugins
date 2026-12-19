@@ -6,11 +6,13 @@
  * - 宿主 createBotSession 返回的 warning（标题设置失败）必须原样透传给 UI，
  *   真实 sessionId 不丢。
  */
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { quotaHub } from "@as-one/core/src/datahub/index.js";
 import { BINDINGS_ENV, invalidateBindingsCache } from "../src/bot-bindings.js";
+import { notifyCredentialChanged } from "../src/plugin-login-host.js";
 import { createPanelHost } from "../src/panel-host.js";
 import type { PanelHostOptions } from "../src/panel-host.js";
 import { setupAsOne } from "../src/setup.js";
@@ -95,6 +97,53 @@ describe("panel-host 一键建会话接线（m03784 复核 / m25000 删档位）
 			expect(result.ok).toBe(true);
 			expect(result.sessionId).toBe("session-warn");
 			expect(result.warning).toContain("标题设置失败");
+		} finally {
+			f.dispose();
+		}
+	});
+});
+
+/**
+ * 2026-12-19：登录成功 → 额度缓存失效 + 强制重探的接线。
+ *
+ * 用户报「和 wb 的问题是登录成功后没有自动更新页面上的剩余积分」：登录落库
+ * 成功后 chQuotaCache 还是登录前的旧快照（channelOverview 的 fetchedAtMs
+ * 停在登录前），冷却闸还挡住重探。修法：登录宿主 finishSuccess 经
+ * onCredentialChanged 通知 → panel-host 注册的实现（invalidateQuotaCacheOf
+ * 删旧快照 + syncChannelQuota(force=true) 强制重探）。
+ *
+ * 这里钉住接线本身：通知一到，旧快照**立刻**消失、重探**以 force 发起**。
+ */
+describe("panel-host 登录成功 → 额度缓存失效 + 强制重探接线（2026-12-19）", () => {
+	it("onCredentialChanged → 删该账号额度快照 + 调 syncChannelQuota(force=true)", async () => {
+		const f = await fixture({});
+		try {
+			const key = "workbuddy/u-wiring";
+			quotaHub.set(key, {
+				fetchedAtMs: 1,
+				snapshot: {
+					credentialKey: key,
+					remaining: null,
+					limit: null,
+					expires_at: null,
+					fetched_at: 1,
+					packs: [],
+					error: "该账号的 refresh_token 已被上游作废，需重新授权",
+				},
+			});
+			// 打桩 syncChannelQuota：断言「重探以 force 发起」而不真打上游
+			//（纪律：单元测试不发真实网络）。
+			const spy = vi.spyOn(f.host.panel, "syncChannelQuota");
+			try {
+				notifyCredentialChanged("workbuddy", "u-wiring");
+				// ① 旧快照已被面板实现的 invalidateQuotaCacheOf 删掉。
+				expect(quotaHub.get(key)).toBeUndefined();
+				// ② 重探以 force=true 发起（绕过冷却闸）。
+				expect(spy).toHaveBeenCalledWith("workbuddy", true);
+			} finally {
+				spy.mockRestore();
+				quotaHub.delete(key);
+			}
 		} finally {
 			f.dispose();
 		}
