@@ -57,6 +57,8 @@ export interface LogicalModelEditorProps {
   displayName?: string;
   strategy: string;
   members: LogicalMember[];
+  /** 运行时档位提示,只读且不参与拖拽/保存。 */
+  tierPosition?: (member: LogicalMember) => string | undefined;
   onChangeName?: (name: string) => void;
   onChangeDisplayName?: (displayName: string) => void;
   onChangeStrategy?: (strategy: string) => void;
@@ -81,6 +83,7 @@ export function LogicalModelEditor({
   displayName = "",
   strategy,
   members,
+  tierPosition,
   onChangeName,
   onChangeDisplayName,
   onChangeStrategy,
@@ -320,6 +323,7 @@ export function LogicalModelEditor({
                   </option>
                 ))}
               </select>
+              {tierPosition?.(m) ? <span className="pill info" title="调度运行顺序中的档位及档内位次">{tierPosition(m)}</span> : null}
             </div>
           </React.Fragment>
         ))}

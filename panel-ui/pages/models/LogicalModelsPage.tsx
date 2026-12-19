@@ -13,22 +13,24 @@
  *   button.addButton「＋ 添加逻辑模型」(creating 时隐藏)
  *
  * ⚠️ 契约降级说明(panel-types.ts 冻结;原页面的运行时数据本页无法完整照搬):
- * 1. 原页面的「冷却中 / 可用」pill 与「未在运行 Router」取 status.deployments 运行时行
- *    (按 model_name 索引,配合 fmtDuration 冷却提示)。As One 契约没有 Status 的
- *    逐模型运行时数据 —— GatewayStatus 只有聚合 cooldown_count,RuntimeSnapshot 无任何
- *    冷却字段 → 本页**不渲染** 冷却中/可用 pill,也不渲染「未在运行 Router」(无法判定
- *    运行态,渲染即编造);原页面对这些数据的空态即「不显示」,此处语义一致。
+ * 1. 冷却/可用提示复用 `LogicalModelGroup.deployments[].accounts[]` 的账号冷却字段:
+ *    仅当某档至少有一个账号、且所有档的全部账号都冷却时显示「冷却中」;文案取各档
+ *    最长剩余时间。逻辑模型删除/保存成功后刷新一次,不做轮询(用户 2026-12-19 定案)。
  * 2. 原页面的视觉徽章(全视觉/有视觉)取自运行行 info.supports_vision / all_members_vision;
  *    As One 用 LogicalModelGroup.deployments[].supports_vision 目录字段做同一判定
  *    (some=有视觉 / every=全视觉,语义与 tooltip 完全一致),仅在组有视觉成员时显示。
- * 3. 保存/删除的 !r.ok 分支:既有 api 层在 !ok 时抛错进 catch;As One 契约直接返回
+ * 3. due-first 的运行档位/档内位次只读提示由 `getSchedulerPlan` 排序结果拼接;仅在
+ *    due-first 策略显示,其他策略保持不显示。原因模板按 core 的 due-first 语义映射,
+ *    未知原因静默跳过(2026-12-19 定案)。
+ * 4. 保存/删除的 !r.ok 分支:既有 api 层在 !ok 时抛错进 catch;As One 契约直接返回
  *    {ok, message},故这里显式把 !ok 落进 error(等价语义)。
- * 4. members 契约是 "provider/model" 串数组(原页面是 {provider,model} 对象数组),
+ * 5. members 契约是 "provider/model" 串数组(原页面是 {provider,model} 对象数组),
  *    回填/提交按首个斜杠拆/拼(裸模型名可能带斜杠,indexOf 取第一个,与
  *    编辑器「不做字符串拆分拿 model 字段配对」在 UI 行为上等价)。
  */
 import React from "react";
 import { rendererApi } from "../../api";
+import { fmtDuration } from "../../format";
 import type { LogicalModelGroup } from "../../api";
 import {
   LogicalModelEditor,
@@ -50,12 +52,63 @@ function splitMember(s: string): LogicalMember {
   return i < 0 ? { provider: s, model: "" } : { provider: s.slice(0, i), model: s.slice(i + 1) };
 }
 
+/**
+ * 排序原因 → 档位；只接受 due-first 的稳定原因模板,未知原因不显示徽章。
+ * 2026-12-19 定案:least-busy/balanced/random/ordered-fallback 不显示运行档位。
+ */
+function tierOfReason(reason: string): string | null {
+  if (reason.startsWith("T1 免费档(名单第 ")) return "T1";
+  if (reason.startsWith("T2 到期档 ")) return "T2";
+  if (reason.startsWith("T3 无到期档 ")) return "T3";
+  if (reason === "命中降级规则(P4 或时段),降至最末") return "T4";
+  return null;
+}
+
+/**
+ * due-first 排序结果 → `provider/model` → “T<n> <档位内位次>”。
+ * 档位位次按调度返回顺序计数,不是配置行号;原因模板由 core/scheduler
+ * 的 due-first 分支稳定生成,未知原因静默跳过。
+ */
+export function buildTierPositions(
+  logicalName: string,
+  members: Array<{ provider: string; model: string; reason: string }>,
+): Map<string, string> {
+  const positions = new Map<string, string>();
+  const tierCounts = new Map<string, number>();
+  for (const member of members) {
+    const tier = tierOfReason(member.reason);
+    if (!tier) continue;
+    const rank = (tierCounts.get(tier) ?? 0) + 1;
+    tierCounts.set(tier, rank);
+    positions.set(`${logicalName}\0${member.provider}/${member.model}`, `${tier} ${rank}`);
+  }
+  return positions;
+}
+
+/** 某档的成员是否全部冷却;空账号列表视为未冷却。 */
+function allAccountsCooling(group: LogicalModelGroup): boolean {
+  const accountGroups = (group.deployments ?? [])
+    .map((d) => d.accounts ?? [])
+    .filter((accounts) => accounts.length > 0);
+  return accountGroups.length > 0 && accountGroups.every((accounts) => accounts.every((a) => a.in_cooldown));
+}
+
+function coolingSeconds(group: LogicalModelGroup): number {
+  return Math.max(
+    0,
+    ...(group.deployments ?? []).flatMap((d) =>
+      (d.accounts ?? []).filter((a) => a.in_cooldown).map((a) => a.cooldown_remaining_s ?? 0),
+    ),
+  );
+}
+
 function msg(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
 export function LogicalModelsPage(): React.JSX.Element {
   const [groups, setGroups] = React.useState<LogicalModelGroup[]>([]);
+  const [tierPositions, setTierPositions] = React.useState<Map<string, string>>(new Map());
   /** 编辑器档位候选(部署行:provider/model —— 原页面的 deployments 目录)。 */
   const [catalog, setCatalog] = React.useState<Array<{ provider: string; model: string }>>([]);
   const [error, setError] = React.useState("");
@@ -74,10 +127,27 @@ export function LogicalModelsPage(): React.JSX.Element {
   /** ⭐ 有序成员数组 —— 数组下标就是 priority,提交时原样发送。 */
   const [formMembers, setFormMembers] = React.useState<LogicalMember[]>([]);
 
-  async function load(): Promise<void> {
+  async function load(refreshPlans = true): Promise<void> {
     try {
       const [lm, dep] = await Promise.all([rendererApi.getLogicalModels(), rendererApi.getDeployments()]);
+      const plans = refreshPlans
+        ? await Promise.all(lm
+            .filter((g) => (g.routing_strategy ?? "random") === "due-first")
+            .map(async (g) => {
+              try {
+                return [g.model, await rendererApi.getSchedulerPlan(g.model)] as const;
+              } catch {
+                return [g.model, null] as const; // 单模型诊断不可用时不阻塞逻辑模型列表
+              }
+            }))
+        : null;
       setGroups(lm);
+      if (plans) {
+        const positions = new Map<string, string>(
+          plans.flatMap(([name, plan]) => (plan ? [...buildTierPositions(name, plan.members)] : [])),
+        );
+        setTierPositions(positions);
+      }
       setCatalog(
         (dep.deployments ?? []).map((d) => ({ provider: d.provider, model: d.model })),
       );
@@ -165,6 +235,9 @@ export function LogicalModelsPage(): React.JSX.Element {
     setNotice("");
     setError("");
     try {
+      const oldMembers = groups.find((g) => g.model === editingName.trim())?.members ?? [];
+      const newMembers = formMembers.filter((m) => m.provider && m.model).map((m) => `${m.provider}/${m.model}`);
+      const membersChanged = oldMembers.length !== newMembers.length || oldMembers.some((m, i) => m !== newMembers[i]);
       const r = await rendererApi.writeLogicalModel({
         model_name: editingName.trim(),
         // 显示名:空串 = 后端清成 NULL(回退用 model_name)。这里总是带上表单值,
@@ -172,9 +245,7 @@ export function LogicalModelsPage(): React.JSX.Element {
         display_name: formDisplayName.trim(),
         routing_strategy: formStrategy,
         // ⚠️ 数组顺序就是 priority:原样提交,不做任何排序
-        members: formMembers
-          .filter((m) => m.provider && m.model)
-          .map((m) => `${m.provider}/${m.model}`),
+        members: newMembers,
       });
       if (!r.ok) {
         setError(r.message || "保存失败");
@@ -182,7 +253,8 @@ export function LogicalModelsPage(): React.JSX.Element {
       }
       setNotice(r.message ?? "已保存");
       closeCard();
-      await load();
+      // 成员有变动才重读调度快照;显示名/策略等其他保存只刷新逻辑模型与冷却信息。
+      await load(membersChanged);
     } catch (e) {
       setError(msg(e));
     } finally {
@@ -221,6 +293,8 @@ export function LogicalModelsPage(): React.JSX.Element {
       <ul className="rows">
         {groups.map((g) => {
           const vision = visionOf(g);
+          const cooling = allAccountsCooling(g);
+          const cooldownSecondsValue = coolingSeconds(g);
           return (
             <li key={g.model} className="rowCard">
               <div className="rowHead">
@@ -234,6 +308,7 @@ export function LogicalModelsPage(): React.JSX.Element {
                   <span className="rowTag">{labelOf(g.routing_strategy ?? "random")}</span>
                 </span>
                 <span className="rowRuntime">
+                  {cooling ? <span className="pill alert" title={`所有账号均冷却中，最长剩余 ${fmtDuration(cooldownSecondsValue)}`}>冷却中</span> : null}
                   {vision ? (
                     <span
                       className="pill info"
@@ -277,6 +352,11 @@ export function LogicalModelsPage(): React.JSX.Element {
                   displayName={formDisplayName}
                   strategy={formStrategy}
                   members={formMembers}
+                  tierPosition={
+                    formStrategy === "due-first"
+                      ? (m) => tierPositions.get(`${g.model}\0${m.provider}/${m.model}`)
+                      : undefined
+                  }
                   onChangeName={setEditingName}
                   onChangeDisplayName={setFormDisplayName}
                   onChangeStrategy={(s) => setFormStrategy(s as StrategyKey)}
@@ -304,6 +384,7 @@ export function LogicalModelsPage(): React.JSX.Element {
               displayName={formDisplayName}
               strategy={formStrategy}
               members={formMembers}
+              tierPosition={undefined}
               onChangeName={setEditingName}
               onChangeDisplayName={setFormDisplayName}
               onChangeStrategy={(s) => setFormStrategy(s as StrategyKey)}
