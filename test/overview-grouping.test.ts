@@ -302,7 +302,7 @@ describe("在途区 + 展开记忆", () => {
     expect(inflightRows(undefined)).toEqual([]);
   });
 
-  it("同一真实模型 2 条在途租约 → 2 行：key 不同、来源区分会话、各自耗时（2026-12-19 定案）", () => {
+  it("同一真实模型 2 条在途租约 → 2 行：key 不同、来源同显「—」、各自耗时（2026-12-19 定案）", () => {
     // 用户定案：面板必须反映真实请求情况 —— 2 条在途就显示 2 条，不能按真实
     // 模型折叠成「deepseek-flash ×2」一行。key = lease:<seq>:<endpoint_id>。
     const rows = inflightRows([
@@ -325,23 +325,25 @@ describe("在途区 + 展开记忆", () => {
     expect(rows[0].key).toBe("lease:11:ep1");
     expect(rows[1].key).toBe("lease:12:ep1");
     expect(rows[0].key).not.toBe(rows[1].key);
-    // 来源标签区分不同会话（shortSessionId 露 hash 前 8 位，不再截成 auto:lnx）。
-    expect(rows[0].origin).toBe("auto:218fe417");
-    expect(rows[1].origin).toBe("auto:9a2bc3d4");
-    expect(rows[0].origin).not.toBe(rows[1].origin);
+    // 来源标签：两条都无标题 → 按 2026-12-19 口径统一「—」（不再用短 id 冒充信息）；
+    // 行与行的区分靠 key / 耗时，来源列如实反映「读不到」。
+    expect(rows[0].origin).toBe("—");
+    expect(rows[1].origin).toBe("—");
+    expect(rows[0].origin).toBe(rows[1].origin);
     // 各自耗时独立。
     expect(rows[0].time).toBe("3s");
     expect(rows[1].time).toBe("8s");
   });
 
-  it("在途行来源：有 title 用 title，无 title 退 shortSessionId，都没有 → 空", () => {
+  it("在途行来源：有 title 用 title，无 title → —（与日志组头同口径），都没有 → 空", () => {
     const rows = inflightRows([
       lease({ seq: 1, session_title: "清理回收站", session_id: "auto:lnx-218fe4179aeca7c1" }),
       lease({ seq: 2, session_title: null, session_id: "65051dc6-090b-4ace-9f2e-1a2b3c4d5e6f" }),
       lease({ seq: 3, session_title: null, session_id: null }),
     ]);
     expect(rows[0].origin).toBe("清理回收站");
-    expect(rows[1].origin).toBe("3c4d5e6f");
+    // 无标题且有 sid → 「—」，不再回退 shortSessionId 短 id。
+    expect(rows[1].origin).toBe("—");
     expect(rows[2].origin).toBe("");
   });
 
@@ -356,9 +358,11 @@ describe("在途区 + 展开记忆", () => {
 
 /**
  * 在途租约来源标签（2026-12-18 修复：`session_id.slice(0,8)` 把
- * `auto:lnx-<hash>` 全截成 `auto:lnx`，同屏 7 条在途租约无法区分）。
+ * `auto:lnx-<hash>` 全截成 `auto:lnx`，同屏 7 条在途租约无法区分；
+ * 2026-12-19 用户新定案：来源列与实时日志组头同口径 —— bill 压缩 / 标题 /
+ * 读不到标题显「—」，不再回退短 id）。
  */
-describe("在途租约来源标签（2026-12-18）", () => {
+describe("在途租约来源标签（2026-12-18 / 2026-12-19 口径）", () => {
   it("shortSessionId:auto:lnx-<hash> 露 hash 前 8 位，两个不同 hash 得到不同标签", () => {
     // 根因场景：as-one 派生的会话号形如 auto:lnx-218fe4179aeca7c1，
     // slice(0,8) 正好被 auto:lnx 吃光（旧实现的 bug）。
@@ -392,12 +396,39 @@ describe("在途租约来源标签（2026-12-18）", () => {
     expect(leaseOriginLabel({ session_title: null, session_id: null })).toBe("");
   });
 
-  it("leaseOriginLabel:无 title 退 session_id 短名（修复后不再截成 auto:lnx）", () => {
+  it("leaseOriginLabel:无 title → 「—」（2026-12-19 定案：不再用短 id 冒充信息）", () => {
     expect(leaseOriginLabel({ session_title: null, session_id: "auto:lnx-218fe4179aeca7c1" })).toBe(
-      "auto:218fe417",
+      "—",
     );
     expect(leaseOriginLabel({ session_title: null, session_id: "65051dc6-090b-4ace-9f2e-1a2b3c4d5e6f" })).toBe(
-      "3c4d5e6f",
+      "—",
+    );
+    // 换挡前缀同样不是 bill：无标题一律「—」。
+    expect(leaseOriginLabel({ session_title: null, session_id: "maas/spark-x2.6-4b:lnx-79bbd4e3" })).toBe(
+      "—",
+    );
+  });
+
+  it("leaseOriginLabel:bill 压缩（free* 前缀）→ 「bill 压缩」，与日志组头同口径", () => {
+    expect(leaseOriginLabel({ session_title: null, session_id: "free:lnx-6761ca" })).toBe("bill 压缩");
+    expect(leaseOriginLabel({ session_title: null, session_id: "free-200k:lnx-6761ca" })).toBe(
+      "bill 压缩",
+    );
+    expect(leaseOriginLabel({ session_title: null, session_id: "free-1m:lnx-af7b742e" })).toBe(
+      "bill 压缩",
+    );
+    // 换挡重试拼的前缀不是 bill → 仍走「无标题 → —」。
+    expect(leaseOriginLabel({ session_title: null, session_id: "maas/spark-x2.6-4b:lnx-79bbd4e3" })).toBe(
+      "—",
+    );
+    expect(leaseOriginLabel({ session_title: null, session_id: "openrouter/openrouter/free:lnx-765e" })).toBe(
+      "—",
+    );
+  });
+
+  it("leaseOriginLabel:bill 优先于标题（bill 是后台噪声，组头口径同此）", () => {
+    expect(leaseOriginLabel({ session_title: "清理回收站", session_id: "free:lnx-6761ca" })).toBe(
+      "bill 压缩",
     );
   });
 

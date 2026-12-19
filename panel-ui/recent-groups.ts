@@ -157,18 +157,30 @@ export function shortSessionId(sid: string): string {
  * 在途租约 → 会话来源标签（2026-12-13 用户定案「运行中的请求也标注来源」；
  * 2026-12-18 修复 sid 回退被前缀吃掉的 bug 后从 OverviewPage 抽成纯函数导出）。
  *
- * 优先级 = 会话标题（prettySessionTitle 规整）→ session_id 短名（shortSessionId，
- * 保证不同会话截出不同字符串）→ 空串（调用方不渲染）。
+ * 判据链与「实时日志」组头（groupLabel 的 session 分支）**同一口径**：
+ * bill 压缩 → 「bill 压缩」→ 有标题 → prettySessionTitle 规整标题 →
+ * 读不到标题 → 「—」→ 空串（调用方不渲染该 span）。
+ *
+ * ⚠️ 历史定案（两次口径的关系）：2026-12-18 曾把 `slice(0,8)` 换成 `shortSessionId`，
+ * 为解决 `auto:lnx` 前缀吃光 hash、同屏多条分不清的问题 —— 当时拿不到标题时
+ * 宁可显示不可读短 id 也要「区分」。2026-12-19 用户新定案推翻该口径：多数场景
+ * 标题已能拿到，拿不到时如实「—」，不再用不可读短 id 冒充信息（与下方日志一致）。
+ * `shortSessionId` 仍保留给日志组头的 sid 回退链与同名消歧用，只是不再进这条链。
  *
  * ⚠️ 标题规整复用 `prettySessionTitle`：subagent 的 DSH 标题就是提示词首行
  * （`六项交接包：①**任务文件**`），不规整的话「运行中」卡片会被这类噪声撑爆
  * —— 与组头共用同一个纯函数才能保证两处显示一致。
  */
 export function leaseOriginLabel(l: Pick<InflightLease, "session_title" | "session_id">): string {
+  const sid = typeof l.session_id === "string" ? l.session_id.trim() : "";
+  // bill 压缩优先（与组头同口径）：bill 调 free* 逻辑模型做外部摘要，session_id
+  // 形如 free-200k:lnx-… / free:lnx-…，origin/purpose 五字段全空，只能靠前缀判。
+  if (sid !== "" && BILL_SESSION_RE.test(sid)) return "bill 压缩";
   const title = typeof l.session_title === "string" ? l.session_title.trim() : "";
   if (title !== "") return prettySessionTitle(title);
-  const sid = typeof l.session_id === "string" ? l.session_id.trim() : "";
-  return sid !== "" ? shortSessionId(sid) : "";
+  // 读不到标题 → 「—」（与日志组头一致，不再回退 shortSessionId）；
+  // 空 session_id（直连/探针）→ 空串，调用方据此不渲染该 span。
+  return sid !== "" ? "—" : "";
 }
 
 /**
@@ -513,7 +525,7 @@ export interface InflightRow {
   status: string;
   stream: boolean;
   elapsedS: number;
-  /** 会话来源标签（leaseOriginLabel：title 优先 / shortSessionId 兜底；空 = 直连/探针）。 */
+  /** 会话来源标签（leaseOriginLabel：bill 压缩 / 标题 / 「—」；空 = 直连/探针）。 */
   origin: string;
 }
 
