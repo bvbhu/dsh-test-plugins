@@ -650,6 +650,8 @@ export interface RequestDoneInfo {
   /** 失败详情原文;成功/未知时为 null。 */
   error?: string | null;
   error_kind?: string | null;
+  /** 上游提供的请求追踪编号；不包含请求正文或凭据。 */
+  request_id?: string | null;
   /** 请求总耗时 ms(网关侧计时,含排队到发完)。 */
   latency_ms: number;
   /** 到首块耗时 ms;非流式(无首块概念)为 null ⇒ ttft_requests 不计数。

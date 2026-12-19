@@ -193,6 +193,7 @@ export function toLlmError(err: unknown, fallbackMessage: string): AsOneLlmError
     const message = err.raw?.text?.trim() || err.detail || err.kind;
     return new AsOneLlmError(message, code, {
       status,
+      requestId: requestIdFromUpstream(err),
       providerRetryAfterMs:
         typeof err.retryAfter === "number" ? Math.round(err.retryAfter * 1000) : undefined,
     });
@@ -1643,6 +1644,26 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
 
   /** 唯一的抽象:产出**语法合法**的块流。 */
   async *stream(options: DshGenerateOptions): AsyncGenerator<DshStreamChunk> {
+    const startedAt = Date.now();
+    let recorded = false;
+    try {
+      yield* this.streamInner(options, () => { recorded = true; });
+    } catch (err) {
+      if (!recorded) {
+        const failure = err instanceof AsOneLlmError
+          ? err
+          : toLlmError(err, `As One 调用失败(${options.model})`);
+        this.record(options.model, false, failure, options.signal?.aborted === true, startedAt, undefined, undefined, undefined);
+      }
+      throw err;
+    }
+  }
+
+  /** stream 公共包装器保证 warmup/解析/请求构造等前置失败也进入完成日志。 */
+  private async *streamInner(
+    options: DshGenerateOptions,
+    onRecorded: () => void,
+  ): AsyncGenerator<DshStreamChunk> {
     // ⚠️ **先更新到期时间，再调度**（用户 2026-11-16 定案）。
     // 必须在 `rt.resolveUpstream()` 之前：那是 scheduler.chain() 的入口，
     // due-first 的到期排序就在里面算。DSH 的请求走的是这条进程内路径，
@@ -1788,6 +1809,7 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
       // 与 /v1 路由同一口径记一条明细:面板「实时日志」要能看到 DSH 的调用。
       const aborted = options.signal?.aborted === true;
       this.record(model, ok, failure, aborted, t0, firstChunkMs, seen, request);
+      onRecorded();
     }
   }
 
@@ -1800,7 +1822,7 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
     t0: number,
     firstChunkMs: number | undefined,
     usage: DshUsage | undefined,
-    request: UpstreamRequest,
+    request: UpstreamRequest | undefined,
   ): void {
     try {
       this.rt.onRequestDone({
@@ -1810,6 +1832,7 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
         status: ok ? 200 : aborted ? 0 : (failure?.failure.status ?? 500),
         error: ok ? null : (failure?.message ?? "调用失败"),
         error_kind: ok ? null : aborted ? "connection" : (kindOfFailure(failure) ?? "upstream"),
+        request_id: ok ? null : upstreamRequestId(failure),
         latency_ms: Math.round(Date.now() - t0),
         ttft_ms: firstChunkMs === undefined ? null : Math.round(firstChunkMs),
         usage: usage
@@ -1822,11 +1845,11 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
               completion_tokens: usage.outputTokens,
             }
           : null,
-        session_id: typeof request.extra?.session_id === "string" ? request.extra.session_id : null,
-        prompt_cache_key: request.prompt_cache_key ?? null,
+        session_id: typeof request?.extra?.session_id === "string" ? request.extra.session_id : null,
+        prompt_cache_key: request?.prompt_cache_key ?? null,
         discarded_fields: null,
         // DSH 路径的请求日志同样绝不落盘原 key（用户 2026-12-17 定案）。
-        request: redactRequestForLog(
+        request: request === undefined ? undefined : redactRequestForLog(
           { model: request.model, messages: request.messages, stream: true },
           (key) => this.rt.getSetting?.(key) ?? null,
         ),
@@ -1835,6 +1858,34 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
       /* 统计失败不影响调用 */
     }
   }
+}
+
+/** 只从已分类错误的原始 JSON 错误信封读取 request id；不扫描请求/prompt。 */
+function upstreamRequestId(failure: AsOneLlmError | undefined): string | null {
+  if (!failure) return null;
+  const raw = failure.failure.requestId;
+  return typeof raw === "string" && raw.length > 0 ? raw : null;
+}
+
+function requestIdFromUpstream(err: UpstreamError): string | undefined {
+  const text = err.raw?.text;
+  if (typeof text !== "string") return undefined;
+  try {
+    const envelope: unknown = JSON.parse(text);
+    if (envelope !== null && typeof envelope === "object") {
+      const obj = envelope as Record<string, unknown>;
+      const payloadError = obj.error;
+      const nested =
+        payloadError !== null && typeof payloadError === "object"
+          ? (payloadError as Record<string, unknown>)
+          : null;
+      const id = obj.request_id ?? obj.requestId ?? nested?.request_id ?? nested?.requestId;
+      return typeof id === "string" && id.length > 0 ? id : undefined;
+    }
+  } catch {
+    /* 非 JSON 错误不尝试猜测 */
+  }
+  return undefined;
 }
 
 /** 宿主码 → RequestDoneInfo.error_kind(面板按 kind 分类显示)。 */

@@ -982,6 +982,13 @@ describe("toLlmError", () => {
     expect(out.failure.status).toBe(403);
   });
 
+  it("从上游错误信封保留 request_id 到宿主 failure", () => {
+    const err = new UpstreamError("upstream", "失败", {
+      raw: { text: '{"error":{"message":"bad","request_id":"rid-123"}}', status: 502 },
+    });
+    expect(toLlmError(err, "fallback").failure.requestId).toBe("rid-123");
+  });
+
   it("kind → 宿主码;非法字段被丢掉而不是整份 failure 作废", () => {
     expect(toLlmError(new UpstreamError("auth", "x"), "f").code).toBe("AUTH");
     expect(toLlmError(new UpstreamError("timeout", "x"), "f").code).toBe("TIMEOUT");
@@ -1262,6 +1269,22 @@ describe("AsOneLlmAdapter", () => {
       })(),
     ).rejects.toMatchObject({ code: "RATE_LIMIT" });
     expect(captured.done).toMatchObject({ ok: false, status: 429, error_kind: "rate_limit" });
+  });
+
+  it("resolveUpstream 前置失败也只记一次完成行", async () => {
+    const captured: RequestDoneInfo[] = [];
+    const rt = {
+      listModels: async () => [entry({ id: "auto" })],
+      resolveModelEntry: (id: string) => (id === "auto" ? entry({ id: "auto" }) : undefined),
+      resolveUpstream: () => { throw new Error("resolver failed"); },
+      getSetting: (key: string) => (key === "gateway.dsh_via_port" ? "0" : null),
+      onRequestDone: (info: RequestDoneInfo) => captured.push(info),
+    } as unknown as AsOneRuntime;
+    const adapter = new AsOneLlmAdapter(rt);
+    await expect((async () => { for await (const _c of adapter.stream(emptyOptions)) { /* drain */ } })())
+      .rejects.toThrow("resolver failed");
+    expect(captured).toHaveLength(1);
+    expect(captured[0]).toMatchObject({ ok: false, model: "auto", status: 500 });
   });
 
   it("选路全忙(网关 allBusyError)→ CAPACITY:宿主不会再自动重试,明细仍记 503", async () => {

@@ -26,10 +26,11 @@ export const KNOWN_PROTOCOLS = ["openai", "anthropic", "workbuddy", "trae", "sen
  * error 字段可能带失败摘要(排障要看),保留它不等于记正文。
  */
 export const REQUEST_LOG_CONTENT_MODES: Array<{
-  value: "metadata" | "off" | "structure" | "full" | "edges";
+  value: "metadata" | "errors" | "off" | "structure" | "full" | "edges";
   label: string;
 }> = [
   { value: "metadata", label: "仅元数据（不记正文）" },
+  { value: "errors", label: "仅失败请求（不记正文）" },
   { value: "structure", label: "记录结构" },
   { value: "off", label: "不记录日志" },
   { value: "full", label: "记录完整正文" },

@@ -1055,6 +1055,8 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
       ok: info.ok,
       error: info.error ?? undefined,
       error_kind: info.error_kind ?? undefined,
+      request_id: info.request_id ?? undefined,
+      error_status: info.ok ? undefined : info.status,
       latency_ms: info.latency_ms,
       ttft_ms: info.ttft_ms,
       // 三段计时（用户 2026-12-09 定案，任务卡 O）：只进 request-log(JSONL)，

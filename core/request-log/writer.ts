@@ -38,7 +38,7 @@ export const EDGE_CHARS = 100;
  * 用户 2026-12-19 定案:payload 只是入站请求体,成功响应正文根本不进 request-log;
  * error 字段可能带失败摘要,保留它便于排障,所以「不记正文」不等于「不记失败原因」。
  */
-export const CONTENT_MODES = ["metadata", "off", "structure", "full", "edges"] as const;
+export const CONTENT_MODES = ["metadata", "errors", "off", "structure", "full", "edges"] as const;
 
 export type ContentMode = (typeof CONTENT_MODES)[number];
 

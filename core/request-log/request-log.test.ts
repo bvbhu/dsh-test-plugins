@@ -322,6 +322,7 @@ describe("content_mode 解析(_content_mode)", () => {
     // metadata 档(用户 2026-12-19 定案):白名单新增值,必须能被解析出来
     expect(parseContentMode(" METADATA ", "structure")).toBe("metadata");
     expect(parseContentMode("metadata", "off")).toBe("metadata");
+    expect(parseContentMode("errors", "off")).toBe("errors");
   });
 
   it("resolveContentMode:无设置默认 structure;enabled 关(0/false/off/no)→ off", () => {
@@ -703,6 +704,38 @@ describe("logRequests(log_requests) 集成", () => {
     expect(stats[0].prompt_tokens).toBe(10);
     expect(stats[0].ttft_requests).toBe(1);
     w.close();
+  });
+
+  it("errors 档仅落失败元数据；成功不写 JSONL，且正文完全缺席", () => {
+    const w = new RequestLogWriter(dir);
+    const stats: unknown[] = [];
+    const rows: RequestLogRow[] = [
+      { ts: new Date(2026, 9, 15, 12).getTime() / 1000, real_model_id: "p/m", ok: true, status: 200, request: "成功正文" },
+      { ts: new Date(2026, 9, 15, 12, 1).getTime() / 1000, real_model_id: "p/m", ok: false, status: 502, error: "fail", error_kind: "upstream", error_status: 502, request_id: "upstream-req-7", request: "失败正文" },
+    ];
+    logRequests(rows, { record: (delta) => stats.push(delta), writer: w, getSetting: () => "1", getContentMode: withMode("errors") });
+    const raw = readFileSync(join(dir, "requests-20261015.jsonl"), "utf8");
+    const lines = raw.trim().split("\n").map((s) => JSON.parse(s) as Record<string, unknown>);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({ ok: false, status: 502, error: "upstream", error_kind: "upstream", error_status: 502, request_id: "upstream-req-7", content_mode: "errors" });
+    expect(lines[0]).not.toHaveProperty("payload");
+    expect(lines[0]).not.toHaveProperty("payload_edges");
+    expect(lines[0]).not.toHaveProperty("structure");
+    expect(raw).not.toContain("正文");
+    expect(stats).toHaveLength(1); // 成功请求仍正常计入 stats_daily
+    w.close();
+  });
+
+  it("errors 档的 JSON 错误只保留安全分类字段，嵌套正文/凭据字段被排除", () => {
+    const item = prepareRow({
+      ok: false,
+      error: JSON.stringify({ error: { message: "invalid request", code: "BAD", prompt: "secret prompt", request: { authorization: "Bearer secret" } }, request_id: "rid-safe" }),
+      error_kind: "bad_request",
+    });
+    const result = detail(item, "errors");
+    expect(result.error).toEqual({ code: "BAD", request_id: "rid-safe" });
+    expect(JSON.stringify(result)).not.toContain("secret");
+    expect(JSON.stringify(result.error)).not.toContain("prompt");
   });
 
   it("失败的请求:不进统计,但明细照写(m11736)", () => {

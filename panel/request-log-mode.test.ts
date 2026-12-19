@@ -51,10 +51,11 @@ function ctxWith(setting: RepoFake, dataDir: string): PanelContext {
 
 const deps = { realModelMap: () => new Map() };
 
-describe("请求日志档位(metadata 仅元数据档)", () => {
-  it("content_modes 顺序:metadata 第一、structure 第二,然后 off/full/edges", async () => {
+describe("请求日志档位(metadata/errors 仅元数据档)", () => {
+  it("content_modes 顺序:metadata/errors 在结构与正文档位前", async () => {
     expect(REQUEST_LOG_CONTENT_MODES.map((m) => m.value)).toEqual([
       "metadata",
+      "errors",
       "structure",
       "off",
       "full",
@@ -70,6 +71,7 @@ describe("请求日志档位(metadata 仅元数据档)", () => {
       const status = await dom.methods.getRequestLog();
       expect(status.content_modes.map((m) => m.value)).toEqual([
         "metadata",
+        "errors",
         "structure",
         "off",
         "full",
@@ -92,8 +94,8 @@ describe("请求日志档位(metadata 仅元数据档)", () => {
       // 回显经 parseContentMode(白名单必须认得 metadata,否则会退回 off)
       expect((await dom.methods.getRequestLog()).content_mode).toBe("metadata");
 
-      // 五档全部接受
-      for (const mode of ["metadata", "off", "structure", "full", "edges"] as const) {
+      // 六档全部接受
+      for (const mode of ["metadata", "errors", "off", "structure", "full", "edges"] as const) {
         expect((await dom.methods.setRequestLog({ content_mode: mode })).ok).toBe(true);
       }
     } finally {

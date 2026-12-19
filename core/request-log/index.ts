@@ -69,6 +69,7 @@ export interface RequestLogRow {
   error?: unknown;
   error_kind?: unknown;
   error_status?: unknown;
+  request_id?: unknown;
   latency_ms?: unknown;
   /** 到首块耗时 ms;None 时 ttft_requests 不计数。
    *  ⚠️ = 现有首块口径（保持不变）；新分析请用 first_content_ms。 */
@@ -116,6 +117,7 @@ export interface PreparedRequestLogRow {
   error: unknown;
   error_kind: unknown;
   error_status: unknown;
+  request_id: unknown;
   latency_ms: number;
   ttft_ms: number | null;
   first_byte_ms: number | null;
@@ -194,6 +196,7 @@ export function prepareRow(row: RequestLogRow): PreparedRequestLogRow {
     error,
     error_kind: row.error_kind ?? null,
     error_status: row.error_status ?? null,
+    request_id: row.request_id ?? null,
     latency_ms: parseMs(row.latency_ms, 0),
     ttft_ms: ttft,
     first_byte_ms: parseOptional(row.first_byte_ms),
@@ -316,9 +319,12 @@ export function detail(
     session_id: item.session_id ?? null,
     status: item.status ?? null,
     ok: item.ok,
-    error: item.error,
+    // raw upstream error JSON 有时会回显 messages/凭据；errors 档只保留错误分类，
+    // 不把未经脱敏的上游响应正文写入磁盘。
+    error: safeErrorDetail(item.error, item.error_kind, mode),
     error_kind: item.error_kind,
     error_status: item.error_status,
+    request_id: item.request_id,
     latency_ms: Math.round(item.latency_ms),
     ttft_ms: item.ttft_ms === null ? null : Math.round(item.ttft_ms),
     // 三段计时（任务卡 O）：integer ms 或 null；ttft_ms 语义不变。
@@ -344,9 +350,11 @@ export function detail(
     conversation: item.conversation ?? null,
     purpose_source: item.purpose_source ?? null,
   };
-  // metadata 档:正文三字段一律不写 —— 失败摘要走 error 保留(便于排障),
+  // metadata 档:正文三字段一律不写 —— 失败摘要走 error 保留(便于排障)。
+  // metadata 沿用旧语义，error 是上游自由文本，仍可能含上游自行回显内容；
+  // 需要严格避免错误原文落盘时请用 errors 档。
   // 成功响应正文本就不进 request-log,见 writer.ts CONTENT_MODES 注释。
-  if (mode === "metadata") {
+  if (mode === "metadata" || mode === "errors") {
     // 仅元数据:不写 payload / payload_edges / structure。
   } else if (mode === "full") {
     record.payload = trim(item.payload, fullLimit);
@@ -356,6 +364,47 @@ export function detail(
     record.structure = skeleton(item.payload);
   }
   return record;
+}
+
+/** errors 档不落自由文本；仅提取 JSON 信封里的安全错误元数据。 */
+function safeErrorDetail(error: unknown, errorKind: unknown, mode: ContentMode): unknown {
+  if (mode !== "errors" || error === null || error === undefined) return error;
+  let value: unknown = error;
+  if (typeof value === "string") {
+    try { value = JSON.parse(value) as unknown; }
+    catch { return typeof errorKind === "string" && errorKind ? errorKind : "失败详情已省略"; }
+  }
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return typeof errorKind === "string" && errorKind ? errorKind : "失败详情已省略";
+  }
+  const envelope = value as Record<string, unknown>;
+  const nested = envelope.error !== null && typeof envelope.error === "object" && !Array.isArray(envelope.error)
+    ? envelope.error as Record<string, unknown>
+    : envelope;
+  const obj = nested;
+  const out: Record<string, unknown> = {};
+  const unsafeKeys = /prompt|messages|body|request|response|authorization|api[_-]?key|token|secret|credential|content/i;
+  const hasUnsafeNestedData = (node: unknown, depth = 0): boolean => {
+    if (depth > 8 || node === null || typeof node !== "object") return false;
+    if (Array.isArray(node)) return node.some((entry) => hasUnsafeNestedData(entry, depth + 1));
+    return Object.entries(node as Record<string, unknown>).some(
+      ([key, child]) => unsafeKeys.test(key) || hasUnsafeNestedData(child, depth + 1),
+    );
+  };
+  const omitMessage = hasUnsafeNestedData(envelope);
+  for (const key of ["message", "code", "type", "request_id", "requestId", "status"]) {
+    if (key === "message" && (omitMessage || (typeof obj[key] === "string" && unsafeKeys.test(obj[key] as string)))) continue;
+    const field = obj[key];
+    if (typeof field === "number" || typeof field === "boolean") out[key] = field;
+    else if (typeof field === "string" && !/[\r\n]/.test(field)) out[key] = field.slice(0, 512);
+  }
+  // IDs commonly live alongside the nested error object.
+  for (const key of ["request_id", "requestId"]) {
+    const id = envelope[key];
+    if (typeof id === "string" && id.length <= 512) out[key] = id;
+  }
+  if (!out.code && typeof errorKind === "string" && errorKind) out.code = errorKind;
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -427,7 +476,8 @@ export interface RequestLogDeps {
 
 /**
  * 注册一批完成的请求行:先写 stats_daily 聚合,再按 content_mode(≠off)逐天写
- * JSONL 明细。返回注册行数(同款 return len(items))。
+ * JSONL 明细。errors 档只写失败行，且不写任何请求正文字段。
+ * 返回注册行数(同款 return len(items))。
  */
 export function logRequests(rows: readonly RequestLogRow[], deps: RequestLogDeps): number {
   const items = (rows ?? []).map((r) => prepareRow(r));
@@ -445,6 +495,7 @@ export function logRequests(rows: readonly RequestLogRow[], deps: RequestLogDeps
         : MAX_PAYLOAD_BYTES;
     const byDay = new Map<string, unknown[]>();
     for (const it of items) {
+      if (mode === "errors" && it.ok) continue;
       const list = byDay.get(it.day) ?? [];
       list.push(detail(it, mode, fullLimit));
       byDay.set(it.day, list);
