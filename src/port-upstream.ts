@@ -18,8 +18,9 @@ import type {
   ChatCompletionChunk,
   Upstream,
   UpstreamRequest,
+  UpstreamRawResponse,
 } from "@as-one/core/src/gateway/types.js";
-import { UpstreamError } from "@as-one/core/src/gateway/types.js";
+import { RAW_BODY_MAX, UpstreamError } from "@as-one/core/src/gateway/types.js";
 import { bodyFor } from "./gateway-upstream-body.js";
 
 export interface LocalPortUpstreamOptions {
@@ -49,8 +50,8 @@ export interface LocalPortUpstreamOptions {
  * 鉴权失败原样抛给宿主，让它显示错误（与「本地网关不可用 → 落回直连」区分开）。
  */
 export class LocalPortAuthError extends UpstreamError {
-  constructor(statusCode: number, message: string) {
-    super("auth", message, { statusCode });
+  constructor(statusCode: number, message: string, raw?: UpstreamRawResponse) {
+    super("auth", message, { statusCode, ...(raw ? { raw } : {}) });
   }
 }
 
@@ -66,10 +67,13 @@ export class LocalPortAuthError extends UpstreamError {
  * 才是「端口这跳没走通」，才允许回落。判据靠这个类型，不靠「首块产出前」。
  */
 export class LocalPortUpstreamError extends UpstreamError {
-  constructor(message: string, statusCode?: number) {
+  constructor(message: string, statusCode?: number, raw?: UpstreamRawResponse) {
     // kind 固定 "upstream"：这类失败的 HTTP 出口本来就该是 5xx（请求已发出、
     // 网关/解析给了坏结论），具体状态码由 statusCode 携带。
-    super("upstream", message, statusCode !== undefined ? { statusCode } : undefined);
+    super("upstream", message, {
+      ...(statusCode !== undefined ? { statusCode } : {}),
+      ...(raw ? { raw } : {}),
+    });
   }
 }
 
@@ -243,16 +247,34 @@ export function createLocalPortUpstream(opts: LocalPortUpstreamOptions): Upstrea
     return new UpstreamError("connection", message, { statusCode: 502 });
   }
 
- function checkResponse(res: Response): void {
+  async function checkResponse(res: Response): Promise<void> {
     if (res.ok) return;
-    const message = `本地网关 ${base} 返回 ${res.status}`;
+    // 错误体只进异常 raw，供宿主展示原文并提取 request_id；request-log 的
+    // errors 档会按错误分类落盘，避免把上游可能回显的 prompt/凭据写入日志。
+    let text = "";
+    try {
+      text = (await res.text()).slice(0, RAW_BODY_MAX);
+    } catch {
+      // 错误响应可能没有 body 或读取失败；保留状态码即可。
+    }
+    const raw: UpstreamRawResponse = {
+      text,
+      status: res.status,
+      ...(res.headers.get("content-type") ? { contentType: res.headers.get("content-type")! } : {}),
+    };
+    try {
+      raw.json = JSON.parse(text) as unknown;
+    } catch {
+      // 上游错误体不一定是 JSON。
+    }
+    const message = text || `本地网关 ${base} 返回 ${res.status}`;
     // 401/403 = 本机网关鉴权拒（adapter 没带对 key）：不回落直连，避免同一请求打两遍。
     if (res.status === 401 || res.status === 403) {
-      throw new LocalPortAuthError(res.status, message);
+      throw new LocalPortAuthError(res.status, message, raw);
     }
     // 其余非 2xx = 网关**已经回了结论**（把上游真实说法带回来了）：请求已发出，
     // 绝不回落重发 —— 原样抛给消费者（用户定案「上游原文必须原样返回」）。
-    throw new LocalPortUpstreamError(message, res.status);
+    throw new LocalPortUpstreamError(message, res.status, raw);
   }
 
   return {
@@ -263,7 +285,7 @@ export function createLocalPortUpstream(opts: LocalPortUpstreamOptions): Upstrea
         let res: Response;
         try {
           res = await request({ ...req, stream: true });
-          checkResponse(res);
+          await checkResponse(res);
         } catch (err) {
           // 鉴权拒是配置错，不是「本地端口不可用」：原样抛出，不告警回落。
           if (err instanceof LocalPortAuthError) throw err;
@@ -289,7 +311,7 @@ export function createLocalPortUpstream(opts: LocalPortUpstreamOptions): Upstrea
       let res: Response;
       try {
         res = await request({ ...req, stream: false });
-        checkResponse(res);
+        await checkResponse(res);
       } catch (err) {
         if (err instanceof LocalPortAuthError) throw err;
         // checkResponse 的非 2xx ＝网关已回结论：原样抛出（不裹成连接错误回落）。

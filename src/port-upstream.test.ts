@@ -291,13 +291,46 @@ describe("withLocalPortFallback 一次请求只发一次（2026-12-19 修复：�
     const upstream = withLocalPortFallback({ local, direct: () => direct, logger: { warn: vi.fn() } });
     await expect(collect(upstream.stream(REQ))).rejects.toMatchObject({
       statusCode: 500,
-      message: "本地网关 http://127.0.0.1:4000/v1/chat/completions 返回 500",
+      message: JSON.stringify({ error: { message: "上游原文" } }),
+      raw: { text: JSON.stringify({ error: { message: "上游原文" } }), status: 500 },
     });
     expect(calls()).toBe(1);
     expect(directStream).not.toHaveBeenCalled();
     // complete() 同样不回落
     await expect(upstream.complete(REQ)).rejects.toMatchObject({ statusCode: 500 });
     expect(calls()).toBe(2); // stream 一次 + complete 一次，各自只发一次
+    expect(directStream).not.toHaveBeenCalled();
+  });
+
+  it.each([413, 429])("本地端口 %i 保留上游错误正文和 request_id，且不回落", async (status) => {
+    resetLocalPortFallbackWarning();
+    const body = JSON.stringify({ error: { message: "provider rejected", request_id: `req-${status}` } });
+    const fetchImpl = async () => new Response(body, { status, headers: { "content-type": "application/json" } });
+    const directStream = vi.fn();
+    const direct: Upstream = { stream: directStream, complete: async () => ({}) as never };
+    const local = createLocalPortUpstream({ port: 4000, fetchImpl });
+    const upstream = withLocalPortFallback({ local, direct: () => direct });
+    await expect(collect(upstream.stream(REQ))).rejects.toMatchObject({
+      statusCode: status,
+      message: body,
+      raw: { text: body, status },
+    });
+    expect(directStream).not.toHaveBeenCalled();
+  });
+
+  it("本地端口空错误正文不崩溃，并保留 401 不回落行为", async () => {
+    resetLocalPortFallbackWarning();
+    const directStream = vi.fn();
+    const direct: Upstream = { stream: directStream, complete: async () => ({}) as never };
+    const local = createLocalPortUpstream({ port: 4000, fetchImpl: async () => new Response(null, { status: 401 }) });
+    const upstream = withLocalPortFallback({ local, direct: () => direct });
+    await expect(collect(upstream.stream(REQ))).rejects.toMatchObject({
+      name: "UpstreamError",
+      kind: "auth",
+      statusCode: 401,
+      message: "本地网关 http://127.0.0.1:4000/v1/chat/completions 返回 401",
+      raw: { text: "", status: 401 },
+    });
     expect(directStream).not.toHaveBeenCalled();
   });
 
