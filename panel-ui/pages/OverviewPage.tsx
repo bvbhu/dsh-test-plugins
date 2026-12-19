@@ -30,7 +30,6 @@ import {
   groupRecentRequests,
   inflightRows,
   isBillCompaction,
-  leaseOriginLabels,
   parseExpandedGroups,
   repeatCountOf,
   repeatTotal,
@@ -114,46 +113,6 @@ async function copyText(text: string): Promise<boolean> {
     return false;
   }
 }
-
-/** 「运行中」卡片里的真实模型 → 在途条数行(条数自同卡 leases 前端计数)。 */
-/**
- * 在途卡片里每个真实模型一行：`→ real_model ×n`，并附**会话来源**（2026-12-13）。
- *
- * 同一真实模型可能被多个会话并发占用，所以来源是**列表**（去重、保序）；
- * 全部读不到来源时 `origins` 为空数组，调用方不渲染来源位。
- *
- * 去重交给 `leaseOriginLabels`：它保证「不同会话不被合并成一条」——
- * 两个会话标签撞车时按会话号追加 `·<短会话号>`（2026-12-18）。
- */
-function realModelRows(
-  lm: InflightLogicalGroup,
-): Array<{ real_model: string; n: number; origins: string[] }> {
-  const counts = new Map<string, number>();
-  const leasesByModel = new Map<string, typeof lm.leases>();
-  for (const l of lm.leases) {
-    counts.set(l.real_model_id, (counts.get(l.real_model_id) ?? 0) + 1);
-    const list = leasesByModel.get(l.real_model_id) ?? [];
-    list.push(l);
-    leasesByModel.set(l.real_model_id, list);
-  }
-  return [...counts.entries()]
-    .map(([real_model, n]) => ({
-      real_model,
-      n,
-      origins: leaseOriginLabels(leasesByModel.get(real_model) ?? []),
-    }))
-    .sort((a, b) => b.n - a.n || a.real_model.localeCompare(b.real_model));
-}
-
-/**
- * 在途租约 → 会话来源标签已抽到 `recent-groups.ts` 的 `leaseOriginLabel`
- * / `leaseOriginLabels`（2026-12-18）：那是纯函数、可单测，且与「实时日志」
- * 组头共用同一套 session_id 短名规则（`shortSessionId`）。
- *
- * ⚠️ 曾经的实现用 `session_id.slice(0, 8)`，而 as-one 派生的会话号形如
- * `auto:lnx-218fe4179aeca7c1` —— 前 8 位正好被 `auto:lnx` 吃光，同屏所有
- * 在途租约都显示成 `auto:lnx`，用户完全无法区分来源（2026-12-18 修复）。
- */
 
 /** 供应商/真实模型拆列:provider 淡色 + 模型名;title 保留全名。 */
 function RealModelCell({ id }: { id: string }): React.JSX.Element {
@@ -401,7 +360,7 @@ export default function OverviewPage(): React.JSX.Element {
           于 2026-12-12 整体移除。 */}
 
       {inflight && inflight.in_flight_total > 0 ? (
-        <>{/* ── 运行中:此刻哪些逻辑模型在用哪些真实模型(5s 刷新) ── */}
+        <>{/* ── 运行中:每个在途租约一条(5s 刷新) ── */}
           <div className="ov-inflight">
             <div className="ov-inflightHead">
               <h2>运行中</h2>
@@ -425,24 +384,23 @@ export default function OverviewPage(): React.JSX.Element {
                       <span className="count">{lm.in_flight}</span>
                     </div>
                     <ul className="ov-inflightMap">
-                      {realModelRows(lm).map((rm) => (
-                        <li key={rm.real_model}>
-                          <span className="ov-mono">→ {rm.real_model}</span>
-                          <span className="ov-inflightRmN ov-mono">×{rm.n}</span>
+                      {/* 逐条渲染每个在途租约（用户 2026-12-19 定案「面板必须反映真实
+                          请求情况，2 条在途就显示 2 条」）：一行 = 一条 lease，不再按真实
+                          模型折叠；同模型多条就多行，来源与耗时各行独立。 */}
+                      {inflightRows(lm.leases).map((l) => (
+                        <li key={l.key}>
+                          <span className="ov-mono">→ <RealModelCell id={l.realModel} /></span>
                           {/* 会话来源（2026-12-13 用户定案「运行中的请求也标注来源」）：
-                              与「实时日志」组头同一套标题规整，读不到来源时整行不渲染。 */}
-                          {rm.origins.length > 0 ? (
-                            <span
-                              className="ov-inflightOrigin"
-                              title={
-                                rm.origins.length > 1
-                                  ? `来源会话：${rm.origins.join("、")}`
-                                  : `来源会话：${rm.origins[0]}`
-                              }
-                            >
-                              {rm.origins.join("、")}
+                              leaseOriginLabel：title 优先 / shortSessionId 兜底，
+                              读不到来源（直连/探针）时整行不渲染。 */}
+                          {l.origin ? (
+                            <span className="ov-inflightOrigin" title={`来源会话：${l.origin}`}>
+                              {l.origin}
                             </span>
                           ) : null}
+                          <span className="ov-inflightRmN ov-mono" title="已耗时（秒）">
+                            {l.time}
+                          </span>
                         </li>
                       ))}
                     </ul>

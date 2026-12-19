@@ -172,39 +172,6 @@ export function leaseOriginLabel(l: Pick<InflightLease, "session_title" | "sessi
 }
 
 /**
- * 一组在途租约 → 去重后的来源标签列表（同一真实模型下展示用）。
- *
- * 去重按**标签**，但要保证「不同会话不被合并成一条」：
- * 两个不同会话可能撞出同一个标签（标题相同，或短名撞车）—— 这时按会话号消歧，
- * 追加 `·<短会话号>`，与「实时日志」同名组消歧（disambiguateSessionLabels）同一套做法。
- * 没有 session_id 的那一档（直连/探针）不追加后缀。
- */
-export function leaseOriginLabels(leases: readonly Pick<InflightLease, "session_title" | "session_id">[]): string[] {
-  // 标签 → 出现过的不同 session_id（保序）。
-  const groups = new Map<string, string[]>();
-  for (const l of leases) {
-    const label = leaseOriginLabel(l);
-    if (label === "") continue;
-    const sid = typeof l.session_id === "string" ? l.session_id.trim() : "";
-    const sids = groups.get(label) ?? [];
-    if (!sids.includes(sid)) sids.push(sid);
-    groups.set(label, sids);
-  }
-  const out: string[] = [];
-  for (const [label, sids] of groups) {
-    // 只有一个会话（或拿不到会话号）→ 标签本身够区分，不加后缀。
-    if (sids.length <= 1) {
-      out.push(label);
-      continue;
-    }
-    for (const sid of sids) {
-      out.push(sid === "" ? label : `${label} ·${shortSessionId(sid)}`);
-    }
-  }
-  return out;
-}
-
-/**
  * 「读不到标题」归并组的 id（2026-12-13 用户定案）。
  *
  * 这类行的组头只能显示 sid 前 8 位 / #conv / 真实模型 —— 全是无信息量的 id。
@@ -527,8 +494,13 @@ export function sortRecentGroups(groups: RecentGroup[]): RecentGroup[] {
 }
 
 /**
- * 在途行（用户 2026-12-10 定案）：固定顶部、不可折叠，只用现有 InflightLease 字段。
- * 状态只显示「进行中」；TTFT/首字节/派单/缓存/tok/s 等后端尚无的字段留 —。
+ * 在途行（用户 2026-12-10 定案）：**一条租约一行**，固定顶部、不可折叠，
+ * 只用现有 InflightLease 字段。状态只显示「进行中」；TTFT/首字节/派单/缓存/
+ * tok/s 等后端尚无的字段留 —。
+ *
+ * 「运行中」卡片与「实时日志」顶部共用本函数（2026-12-19 用户定案「面板必须
+ * 反映真实请求情况，2 条在途就显示 2 条」）：绝不按真实模型折叠计数，同模型
+ * 多条就渲染多行，各行的来源（origin）与耗时（time）独立展示。
  */
 export interface InflightRow {
   key: string;
@@ -541,6 +513,8 @@ export interface InflightRow {
   status: string;
   stream: boolean;
   elapsedS: number;
+  /** 会话来源标签（leaseOriginLabel：title 优先 / shortSessionId 兜底；空 = 直连/探针）。 */
+  origin: string;
 }
 
 export function inflightRows(leases: InflightLease[] | undefined): InflightRow[] {
@@ -554,6 +528,7 @@ export function inflightRows(leases: InflightLease[] | undefined): InflightRow[]
     status: "进行中",
     stream: l.stream,
     elapsedS: l.elapsed_s,
+    origin: leaseOriginLabel(l),
   }));
 }
 

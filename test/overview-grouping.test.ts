@@ -9,7 +9,6 @@ import {
   isBillCompaction,
   isCompaction,
   leaseOriginLabel,
-  leaseOriginLabels,
   sessionGroupKey,
   shortSessionId,
   inflightRows,
@@ -298,7 +297,52 @@ describe("在途区 + 展开记忆", () => {
     expect(rows[1].logicalModel).toBe(DIRECT_LABEL);
     expect(rows[1].time).toBe("12s");
     expect(rows[1].stream).toBe(false);
+    // 无 title 无 sid（直连/探针）→ 来源为空，调用方不渲染来源位。
+    expect(rows[0].origin).toBe("");
     expect(inflightRows(undefined)).toEqual([]);
+  });
+
+  it("同一真实模型 2 条在途租约 → 2 行：key 不同、来源区分会话、各自耗时（2026-12-19 定案）", () => {
+    // 用户定案：面板必须反映真实请求情况 —— 2 条在途就显示 2 条，不能按真实
+    // 模型折叠成「deepseek-flash ×2」一行。key = lease:<seq>:<endpoint_id>。
+    const rows = inflightRows([
+      lease({
+        seq: 11,
+        real_model_id: "amdtokenfactory/DeepSeek-V4.1-Flash",
+        session_id: "auto:lnx-218fe4179aeca7c1",
+        elapsed_s: 3,
+      }),
+      lease({
+        seq: 12,
+        real_model_id: "amdtokenfactory/DeepSeek-V4.1-Flash",
+        session_id: "auto:lnx-9a2bc3d4e5f60718",
+        elapsed_s: 8,
+      }),
+    ]);
+    expect(rows.length).toBe(2);
+    expect(rows[0].realModel).toBe("amdtokenfactory/DeepSeek-V4.1-Flash");
+    expect(rows[1].realModel).toBe("amdtokenfactory/DeepSeek-V4.1-Flash");
+    expect(rows[0].key).toBe("lease:11:ep1");
+    expect(rows[1].key).toBe("lease:12:ep1");
+    expect(rows[0].key).not.toBe(rows[1].key);
+    // 来源标签区分不同会话（shortSessionId 露 hash 前 8 位，不再截成 auto:lnx）。
+    expect(rows[0].origin).toBe("auto:218fe417");
+    expect(rows[1].origin).toBe("auto:9a2bc3d4");
+    expect(rows[0].origin).not.toBe(rows[1].origin);
+    // 各自耗时独立。
+    expect(rows[0].time).toBe("3s");
+    expect(rows[1].time).toBe("8s");
+  });
+
+  it("在途行来源：有 title 用 title，无 title 退 shortSessionId，都没有 → 空", () => {
+    const rows = inflightRows([
+      lease({ seq: 1, session_title: "清理回收站", session_id: "auto:lnx-218fe4179aeca7c1" }),
+      lease({ seq: 2, session_title: null, session_id: "65051dc6-090b-4ace-9f2e-1a2b3c4d5e6f" }),
+      lease({ seq: 3, session_title: null, session_id: null }),
+    ]);
+    expect(rows[0].origin).toBe("清理回收站");
+    expect(rows[1].origin).toBe("3c4d5e6f");
+    expect(rows[2].origin).toBe("");
   });
 
   it("展开态 localStorage:默认空(全折叠);可记忆多个组;坏数据回退空", () => {
@@ -357,28 +401,6 @@ describe("在途租约来源标签（2026-12-18）", () => {
     );
   });
 
-  it("leaseOriginLabels:同一真实模型下不同会话不合并成一条来源", () => {
-    // 两个不同 hash、同一前缀 auto → 两条不同标签（修复前会合并成一条 auto:lnx）
-    const labels = leaseOriginLabels([
-      { session_title: null, session_id: "auto:lnx-218fe4179aeca7c1" },
-      { session_title: null, session_id: "auto:lnx-9a2bc3d4e5f60718" },
-      { session_title: null, session_id: null }, // 直连，无来源
-    ]);
-    expect(labels).toEqual(["auto:218fe417", "auto:9a2bc3d4"]);
-
-    // 两个会话撞出同一标签（标题相同）→ 按会话号消歧
-    const dup = leaseOriginLabels([
-      { session_title: "任务文件", session_id: "auto:lnx-218fe4179aeca7c1" },
-      { session_title: "任务文件", session_id: "auto:lnx-9a2bc3d4e5f60718" },
-    ]);
-    expect(dup).toEqual(["任务文件 ·auto:218fe417", "任务文件 ·auto:9a2bc3d4"]);
-    expect(dup[0]).not.toBe(dup[1]);
-
-    // 单个会话不追加后缀
-    expect(leaseOriginLabels([{ session_title: null, session_id: "auto:lnx-218fe4179aeca7c1" }])).toEqual([
-      "auto:218fe417",
-    ]);
-  });
 });
 
 /**
