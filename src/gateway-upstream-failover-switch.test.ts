@@ -86,6 +86,15 @@ function makeRuntime(rows: unknown[]) {
     router,
     vault: memoryVault(),
     registry: {} as UpstreamRuntime["registry"],
+    retryPolicy: () => ({
+      maxAttempts: 3,
+      cooldownFloorS: 0,
+      baseS: 0,
+      factor: 2,
+      capS: 0,
+      jitterRatio: 0,
+      codes: new Set(["429"]),
+    } as never),
   };
   return runtime;
 }
@@ -108,6 +117,29 @@ const OK_JSON = JSON.stringify({
 });
 
 describe("逻辑模型换挡:不重复打同一台端点", () => {
+  it("每个凭据独立享有首次+3次重试预算", async () => {
+    const runtime = makeRuntime([
+      endpointRow("workbuddy", "hy4flash-free", "acc-a"),
+      endpointRow("workbuddy", "hy4flash-free", "acc-b"),
+    ]);
+    let calls = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      calls += 1;
+      if (calls <= 5) throw new TypeError("socket closed");
+      return new Response(OK_JSON, { status: 200, headers: { "content-type": "application/json" } });
+    }));
+
+    const data = await buildResolveUpstream(runtime)("logical-model")!.complete({
+      messages: [{ role: "user", content: "hi" }],
+      model: "logical-model",
+      stream: false,
+    });
+
+    expect(data.choices[0].message.content).toBe("ok");
+    // 两个凭据各3次（共6次失败）后仍未耗尽任何一方的4次预算，第7次成功。
+    expect(calls).toBe(6);
+  });
+
   it("同成员的两个凭据都 429 时,换挡走到第三个端点(不把错误交回 DSH)", async () => {
     const rows = [
       endpointRow("workbuddy", "hy4flash-free", "acc-a"),
@@ -164,7 +196,7 @@ describe("逻辑模型换挡:不重复打同一台端点", () => {
         stream: false,
       }),
     ).rejects.toBeTruthy();
-    // 每台只试一次(两台 = 两次)。
-    expect(seen.length).toBe(2);
+    // 每个凭据最多首次+3次重试(两台 = 八次)；第7次失败后最后一台的预算耗尽。
+    expect(seen.length).toBe(7);
   });
 });

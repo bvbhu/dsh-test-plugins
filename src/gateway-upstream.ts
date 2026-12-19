@@ -824,6 +824,14 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
     // 永远返回「无可用上游:all_cooldown」,连上游自己说的 30 秒都不给试。
     const directRequest =
       routerChain.length > 0 && routerChain.every((i) => i.direct === true);
+    // 请求开始时已在冷却中的端点（可能来自其它并发请求）—— 本请求内始终排除。
+    // 这样重试时可用 `ignoreCooldown` 忽略**本请求自己**落下的冷却，却不会误选
+    // 请求开始前就冷却的端点，也不改共享 health 账本。
+    const initiallyCooledIds = new Set(
+      routerChain
+        .filter((it) => it.endpoint.inCooldown(Date.now() / 1000))
+        .map((it) => it.endpoint.endpointId),
+    );
 
     /**
      * 解析单张图 —— 发一次「单图解析」请求,成功返回转写文字,失败返回 `null`。
@@ -1037,7 +1045,12 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
         // 直连的换档硬顶(`retry.max_failover_attempts`)、429 同端点重试上限
         // (`retry.rate_limit_max_retries`)均已随当日精简重试策略一并删除 ——
         // 不再按链长/硬顶夹小。
-        const maxAttempts = Math.max(1, Math.max(policy.maxAttempts, routerChain.length));
+        // 逻辑模型的 retry.logical_max 是每个凭据的额外重试次数，不是请求全局预算。
+        // 总尝试数 = 首次 + 配置重试次数；端点通过 triedAttempts 独立计数。
+        const maxAttempts = directRequest
+          ? Math.max(1, Math.max(policy.maxAttempts, routerChain.length))
+          : 4;
+        const triedAttempts = new Map<string, number>();
         // 最后一次上游错误:换档耗尽后要把它原样交出去(all_cooldown 出口
         // 保留上游原始状态码,而不是压成 502)。
         let lastError: UpstreamError | null = null;
@@ -1087,7 +1100,32 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
           // 这里把 `tried` 显式从链里剔掉(与 `preemptedEndpoints` 同款),
           // 保证每一次尝试都是**一台没试过的端点**;链上真的没有未试端点时
           // plan 返回 null → 走 all_cooldown 出口(交出最后一次上游错误)。
-          const excluded = new Set<string>([...preemptedEndpoints, ...tried]);
+          // 逻辑模型:每个端点独立预算 maxAttempts(4),按轮次轮换 —— 本轮试过的
+          // 端点先排除,等所有还有预算的端点都试过一轮后清空 tried 再轮回来。
+          // 直连:沿用 tried 永久排除(全局换档上限)。
+          const exhaustedEndpoints = new Set(
+            [...triedAttempts]
+              .filter(([, n]) => n >= maxAttempts)
+              .map(([id]) => id),
+          );
+          const available = routerChain.filter(
+            (it) =>
+              !preemptedEndpoints.has(it.endpoint.endpointId) &&
+              !exhaustedEndpoints.has(it.endpoint.endpointId),
+          );
+          if (
+            !directRequest &&
+            available.length > 0 &&
+            available.every((it) => tried.has(it.endpoint.endpointId))
+          ) {
+            tried.clear(); // 全部还有预算的端点都试过一轮 → 开新一轮
+          }
+          const excluded = new Set<string>([
+            ...preemptedEndpoints,
+            ...(directRequest ? tried : exhaustedEndpoints),
+            ...tried,
+            ...(!directRequest ? initiallyCooledIds : []),
+          ]);
           const plan = router.plan({
             // ⚠️ **被抢占过的端点不再选**(m02240):抢占是「直连要这个位置」,
             // 选回它只会被再抢一次 —— 反复抢、反复换,直到预算耗尽。
@@ -1100,14 +1138,16 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             // ⚠️ 桥接后消息里已无图 → needs_vision 自然为 false,
             // 选路走普通的非视觉池(同一口径)。
             needsVision: hasVision(bridged.messages),
-            ignoreCooldown: directRequest,
+            ignoreCooldown: true,
             // 压缩分块会填:块大小按真实模型窗口算,选路就不许挑装不下它的端点。
             minInputTokens: req.minInputTokens,
           });
           const item = plan.item;
           if (!item) throw planErrorOf(plan.reason ?? "", lastError);
-          const alreadyTried = tried.has(item.endpoint.endpointId);
-          tried.add(item.endpoint.endpointId);
+          const endpointId = item.endpoint.endpointId;
+          const endpointAttempt = (triedAttempts.get(endpointId) ?? 0) + 1;
+          triedAttempts.set(endpointId, endpointAttempt);
+          tried.add(endpointId);
           // ⚠️ **抢占通知**(m02240):本请求的租约若被直连请求挤掉,靠这个
           // 回调打断自己的上游调用。**必须真的中断** —— 只释放账本槽位的话,
           // 受害方的连接还在真实上游占着,直连请求照样被上游限流。
@@ -1538,7 +1578,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                 `[as-one] preempted by direct request (${model}) ` +
                   `endpoint=${item.endpoint.endpointId}: ${preemptedBy} → 换档`,
               );
-              if (attempt < maxAttempts) {
+              if (endpointAttempt < maxAttempts) {
                 continue;
               }
               throw new UpstreamError(
@@ -1694,7 +1734,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               console.warn(
                 `[as-one] reasoning_effort rejected (${model}, ${item.endpoint.endpointId}) → 丢参重试: ${gerr.detail}`,
               );
-              if (attempt < maxAttempts) {
+              if (endpointAttempt < maxAttempts) {
                 continue;
               }
             }
@@ -1802,7 +1842,11 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             direct: directRequest,
             policy,
             attempt,
-            alternativeChannel: hasAlternativeChannel(routerChain, tried, item.endpoint.provider),
+            alternativeChannel: hasAlternativeChannel(
+              routerChain,
+              new Set([...tried].filter((id) => id !== endpointId)),
+              item.endpoint.provider,
+            ),
             // 🔌 引擎裁决进换挡判定(§6.1:规则显式 retry 终审;网关自造错误硬闸)。
             engineDecision: ed,
             // ⏱️ 429 的退避等待受剩余总预算约束(§2.7):等不起一次「到 p50」
@@ -1819,7 +1863,14 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             // 不自造错误」:原样交出 lastError(不再结论化)。
             throw lastError ?? gerr;
           }
-          if (decision.allowed && !alreadyTried && attempt < maxAttempts) {
+          const canRetryEndpoint =
+            decision.allowed &&
+            routerChain.some(
+              (it) =>
+                !preemptedEndpoints.has(it.endpoint.endpointId) &&
+                (triedAttempts.get(it.endpoint.endpointId) ?? 0) < maxAttempts,
+            );
+          if (canRetryEndpoint) {
             const delayS = decision.delayS;
             const sameEndpoint429 =
               directRequest && gerr.kind === UpstreamErrorKind.RateLimit;
@@ -1910,7 +1961,11 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
         const retryPolicies = runtime.providerRetryPolicies?.() ?? [];
         // 🧹 2026-12-17 用户定案:maxAttempts 直连与逻辑模型统一为
         // `max(策略上限, 链长)`(同 stream() 口径;直连硬顶与 429 专用上限已删)。
-        const maxAttempts = Math.max(1, Math.max(policy.maxAttempts, routerChain.length));
+        // 逻辑模型按每个凭据独立预算；直连仍兼容既有的全局换档上限。
+        const maxAttempts = directRequest
+          ? Math.max(1, Math.max(policy.maxAttempts, routerChain.length))
+          : 4;
+        const triedAttempts = new Map<string, number>();
         // 最后一次上游错误:换档耗尽后原样交出去(all_cooldown 保留原始状态码)。
         let lastError: UpstreamError | null = null;
         let sentPromptTokens = 0;
@@ -1939,7 +1994,29 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
           // 这里把 `tried` 显式从链里剔掉(与 `preemptedEndpoints` 同款),
           // 保证每一次尝试都是**一台没试过的端点**;链上真的没有未试端点时
           // plan 返回 null → 走 all_cooldown 出口(交出最后一次上游错误)。
-          const excluded = new Set<string>([...preemptedEndpoints, ...tried]);
+          const exhaustedEndpoints = new Set(
+            [...triedAttempts]
+              .filter(([, n]) => n >= maxAttempts)
+              .map(([id]) => id),
+          );
+          const available = routerChain.filter(
+            (it) =>
+              !preemptedEndpoints.has(it.endpoint.endpointId) &&
+              !exhaustedEndpoints.has(it.endpoint.endpointId),
+          );
+          if (
+            !directRequest &&
+            available.length > 0 &&
+            available.every((it) => tried.has(it.endpoint.endpointId))
+          ) {
+            tried.clear(); // 全部还有预算的端点都试过一轮 → 开新一轮
+          }
+          const excluded = new Set<string>([
+            ...preemptedEndpoints,
+            ...(directRequest ? tried : exhaustedEndpoints),
+            ...tried,
+            ...(!directRequest ? initiallyCooledIds : []),
+          ]);
           const plan = router.plan({
             // ⚠️ **被抢占过的端点不再选**(m02240):同 stream() 口径。
             chain: excluded.size === 0
@@ -1949,14 +2026,16 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             // ⚠️ 桥接后消息里已无图 → needs_vision 自然为 false,
             // 选路走普通的非视觉池(同一口径)。
             needsVision: hasVision(bridged.messages),
-            ignoreCooldown: directRequest,
+            ignoreCooldown: true,
             // 压缩分块会填:块大小按真实模型窗口算,选路就不许挑装不下它的端点。
             minInputTokens: req.minInputTokens,
           });
           const item = plan.item;
           if (!item) throw planErrorOf(plan.reason ?? "", lastError);
-          const alreadyTried = tried.has(item.endpoint.endpointId);
-          tried.add(item.endpoint.endpointId);
+          const endpointId = item.endpoint.endpointId;
+          const endpointAttempt = (triedAttempts.get(endpointId) ?? 0) + 1;
+          triedAttempts.set(endpointId, endpointAttempt);
+          tried.add(endpointId);
           // ⚠️ **抢占通知**(m02240):同 stream() 口径 —— 被直连请求挤掉时
           // 打断自己的上游调用,并在收尾时按「抢占」而非「上游失败」记账。
           let preemptedBy: string | null = null;
@@ -2254,7 +2333,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                 `[as-one] preempted by direct request (${model}) ` +
                   `endpoint=${item.endpoint.endpointId}: ${preemptedBy} → 换档`,
               );
-              if (attempt < maxAttempts) {
+              if (endpointAttempt < maxAttempts) {
                 continue;
               }
               throw new UpstreamError(
@@ -2339,7 +2418,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               console.warn(
                 `[as-one] reasoning_effort rejected (${model}, ${item.endpoint.endpointId}) → 丢参重试: ${gerr.detail}`,
               );
-              if (attempt < maxAttempts) {
+              if (endpointAttempt < maxAttempts) {
                 continue;
               }
             }
@@ -2407,7 +2486,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               attempt,
               alternativeChannel: hasAlternativeChannel(
                 routerChain,
-                tried,
+                new Set([...tried].filter((id) => id !== endpointId || (triedAttempts.get(id) ?? 0) < maxAttempts)),
                 item.endpoint.provider,
               ),
               // 🔌 引擎裁决进换挡判定(§6.1:规则显式 retry 终审;网关自造错误硬闸)。
@@ -2423,7 +2502,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             // 🧹 2026-12-17:原样交出 lastError(不自造结论式文案)。
             throw lastError ?? gerr;
           }
-            if (decision.allowed && !alreadyTried && attempt < maxAttempts) {
+            if (decision.allowed && endpointAttempt < maxAttempts) {
               const delayS = decision.delayS;
               const sameEndpoint429 =
                 directRequest && gerr.kind === UpstreamErrorKind.RateLimit;
