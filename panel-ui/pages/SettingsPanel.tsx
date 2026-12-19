@@ -1334,22 +1334,22 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
    * 挂载只取两个轻读（getSettings / getBotSettings，DB 查询，供底部保存栏即时算改动数）。
    * 重读取推迟到各自 tab 首次激活再取：getRequestLog 是同步文件 I/O（30 个 jsonl
    * 逐行计数）、getDeployments / getLogicalModels 是 DB 查询、getBotBindings 读
-   * bot-bindings.json——都不该在打开页面时就并发发出。每个数据集只取一次，
-   * 重新切回该 tab 不重取（设置页数据在会话内不会自己变，保存后各自会重读）。 */
+   * bot-bindings.json——都不该在打开页面时就并发发出。日志和 Bot 文件仍按 tab
+   * 只取一次；模型部署/逻辑模型则必须在每次切回时重读，因为模型页的“纳入模型列表”
+   * 可能在另一个页面或另一个窗口修改，旧的只取一次会让下拉和设置项长期显示旧值。 */
   const tabLoadedRef = React.useRef<Record<string, boolean>>({});
   React.useEffect(() => {
     if (activeTab === "scheduler") {
-      if (!tabLoadedRef.current.scheduler) {
-        tabLoadedRef.current.scheduler = true;
-        void loadDeployments();
-        void loadLogicalModels();
-      }
+      // 模型暴露状态可在模型页实时修改；切回调度页必须重新投影，不能沿用旧快照。
+      void loadDeployments();
+      void loadLogicalModels();
     } else if (activeTab === "misc") {
       if (!tabLoadedRef.current.misc) {
         tabLoadedRef.current.misc = true;
         void loadReqLog();
-        void loadLogicalModels();
       }
+      // misc 页也使用逻辑模型候选，不能因首次进入时的快照而不同步。
+      void loadLogicalModels();
     } else if (activeTab === "bot") {
       if (!tabLoadedRef.current.bot) {
         tabLoadedRef.current.bot = true;
