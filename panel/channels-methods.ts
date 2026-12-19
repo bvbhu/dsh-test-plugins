@@ -449,7 +449,11 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
         ctxWin === undefined ? (row?.max_input_tokens ?? fallbackCtx) : ctxWin,
       max_output_tokens:
         maxOut === undefined ? (row?.max_output_tokens ?? fallbackOut) : maxOut,
-      hidden: 0,
+      // 已存在行保留原 hidden:渠道页保存(整批/单行)只动「登记态 + 声明字段」,
+      // 不该重置部署页设的 hidden=1(不列入 /v1/models)。否则改个名字/窗口就把
+      // 隐藏模型重新推回模型列表(2026-12-19 用户实测)。新行才默认 0。
+      // 真正的 hidden 翻转走 setModelExposure 那条明确动作,这里不碰。
+      hidden: row?.hidden ?? 0,
       // ⚠️ 2026-11-08:并发是**每凭据**的;老行保留原值,新行按供应商缺省
       // (workbuddy=2,其余 1),别一律写 1。
       concurrency: row && row.concurrency > 0 ? row.concurrency : defaultConcurrencyOf(pid),
