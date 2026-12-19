@@ -30,8 +30,15 @@ export const MAX_PAYLOAD_BYTES = 256 * 1024;
 /** `edges` 档正文首尾各保留的字符数(repo.py `_EDGE_CHARS`)。 */
 export const EDGE_CHARS = 100;
 
-/** 正文记录档位(顺序与面板一致;见 api_pages.py `content_modes`)。 */
-export const CONTENT_MODES = ["off", "structure", "full", "edges"] as const;
+/**
+ * 正文记录档位(解析白名单;展示顺序由面板 `REQUEST_LOG_CONTENT_MODES` 决定)。
+ *
+ * `metadata` = 仅元数据档:保留 status/error/latency/usage/来源等既有元数据,
+ * **彻底不写** payload / payload_edges / structure 三个正文相关字段。
+ * 用户 2026-12-19 定案:payload 只是入站请求体,成功响应正文根本不进 request-log;
+ * error 字段可能带失败摘要,保留它便于排障,所以「不记正文」不等于「不记失败原因」。
+ */
+export const CONTENT_MODES = ["metadata", "off", "structure", "full", "edges"] as const;
 
 export type ContentMode = (typeof CONTENT_MODES)[number];
 

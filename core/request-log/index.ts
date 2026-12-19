@@ -344,7 +344,11 @@ export function detail(
     conversation: item.conversation ?? null,
     purpose_source: item.purpose_source ?? null,
   };
-  if (mode === "full") {
+  // metadata 档:正文三字段一律不写 —— 失败摘要走 error 保留(便于排障),
+  // 成功响应正文本就不进 request-log,见 writer.ts CONTENT_MODES 注释。
+  if (mode === "metadata") {
+    // 仅元数据:不写 payload / payload_edges / structure。
+  } else if (mode === "full") {
     record.payload = trim(item.payload, fullLimit);
   } else if (mode === "edges") {
     record.payload_edges = edges(item.payload);

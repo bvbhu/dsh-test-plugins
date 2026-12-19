@@ -15,17 +15,23 @@ export const DEFAULT_GATEWAY_PORT = 4000;
 export const KNOWN_PROTOCOLS = ["openai", "anthropic", "workbuddy", "trae", "sensenova", "minimax", "codearts", "astudio", "responses", "plugin"] as const;
 
 /**
- * 请求日志记录档位 —— 逐字对齐既有中文说明。
+ * 请求日志记录档位 —— 顺序即 UI 下拉展示顺序(后端原样回传,不重排)。
  *
- * ⚠️ label 是**中文说明**,不是机器值:下拉框里摆 `off` / `structure` 等于把
- * 这一层信息丢掉(用户能看到的只有四个英文单词)。
+ * 用户 2026-12-19 定案「精简选项排上面」:metadata 第一、structure 第二,
+ * 然后才是不记录/完整正文/首尾。label 是**中文说明**,不是机器值:
+ * 下拉框里摆 `off` / `structure` 等于把这一层信息丢掉。
+ *
+ * `metadata` 档保留全部既有元数据(status/error/latency/usage/来源等),
+ * 但彻底不写 payload / payload_edges / structure —— label 明说「不记正文」。
+ * error 字段可能带失败摘要(排障要看),保留它不等于记正文。
  */
 export const REQUEST_LOG_CONTENT_MODES: Array<{
-  value: "off" | "structure" | "full" | "edges";
+  value: "metadata" | "off" | "structure" | "full" | "edges";
   label: string;
 }> = [
-  { value: "off", label: "不记录日志" },
+  { value: "metadata", label: "仅元数据（不记正文）" },
   { value: "structure", label: "记录结构" },
+  { value: "off", label: "不记录日志" },
   { value: "full", label: "记录完整正文" },
   { value: "edges", label: "记录正文首尾" },
 ];

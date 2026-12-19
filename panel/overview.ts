@@ -43,7 +43,7 @@ import { compileMessageRegex } from "@as-one/core/src/scheduler/retry-policy.js"
 // action.cooldown 时间点形态的判定复用引擎(2026-12-15 (A)),与引擎同一口径。
 import { parseCooldownOverride } from "@as-one/core/src/scheduler/cooldown-target.js";
 import { getAllConnectors } from "@as-one/core/src/connectors/index.js";
-import { dayKey, parseContentMode } from "@as-one/core/src/request-log/index.js";
+import { CONTENT_MODES, dayKey, parseContentMode } from "@as-one/core/src/request-log/index.js";
 import { beijingDayKey } from "@as-one/core/src/scheduler/daily-quota.js";
 import { computeTps } from "@as-one/core/src/request-log/tps.js";
 import { providerDisplayName } from "@as-one/core/src/config/provider-labels.js";
@@ -2319,16 +2319,18 @@ function validateSettingWrites(
       };
     },
 
-    async setRequestLog(patch: { enabled?: boolean; content_mode?: import("./types.js").RequestLogContentMode }): Promise<ApiResult> {
+    async setRequestLog(patch: { enabled?: boolean; content_mode?: RequestLogContentMode }): Promise<ApiResult> {
       // 请求日志设置(`_request_log_set`)对齐:
-      // 非法 content_mode 报错文案逐字对齐(400);enabled bool → "1"/"0"。
+      // 白名单与 core 的 CONTENT_MODES 同源(新增 metadata 档后不再在面板另抄一份,
+      // 否则两处漂移会出现「面板放行、引擎回退 structure」的假成功)。
+      // enabled bool → "1"/"0"。
       const mode = patch?.content_mode;
       if (mode !== undefined) {
         const text = String(mode);
-        if (!["off", "structure", "full", "edges"].includes(text)) {
+        if (!CONTENT_MODES.includes(text as (typeof CONTENT_MODES)[number])) {
           return {
             ok: false,
-            message: `content_mode 只能是 off/structure/full/edges,收到:'${text.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`,
+            message: `content_mode 只能是 ${CONTENT_MODES.join("/")},收到:'${text.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`,
           };
         }
         ctx.db.setting.set("request_log.content_mode", text);

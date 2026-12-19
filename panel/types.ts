@@ -1168,7 +1168,8 @@ export interface SensenovaCatalogRow {
 
 // ─────────────────────────── 请求日志 ───────────────────────────
 
-export type RequestLogContentMode = "off" | "structure" | "full" | "edges";
+/** `metadata` = 仅元数据档(不记正文),其余四档沿用既有语义。 */
+export type RequestLogContentMode = "metadata" | "off" | "structure" | "full" | "edges";
 
 /**
  * 记录档位的一个选项。

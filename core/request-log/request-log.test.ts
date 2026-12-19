@@ -319,6 +319,9 @@ describe("content_mode 解析(_content_mode)", () => {
     expect(parseContentMode(" FULL ", "structure")).toBe("full");
     expect(parseContentMode("weird", "structure")).toBe("structure");
     expect(parseContentMode(null, "off")).toBe("off");
+    // metadata 档(用户 2026-12-19 定案):白名单新增值,必须能被解析出来
+    expect(parseContentMode(" METADATA ", "structure")).toBe("metadata");
+    expect(parseContentMode("metadata", "off")).toBe("metadata");
   });
 
   it("resolveContentMode:无设置默认 structure;enabled 关(0/false/off/no)→ off", () => {
@@ -332,6 +335,8 @@ describe("content_mode 解析(_content_mode)", () => {
   it("enabled 未命中关闭值时尊重存储的档位;非法档位回退 structure", () => {
     settings.set("request_log.content_mode", "full");
     expect(resolveContentMode(getSetting)).toBe("full");
+    settings.set("request_log.content_mode", "metadata");
+    expect(resolveContentMode(getSetting)).toBe("metadata");
     settings.set("request_log.content_mode", "banana");
     expect(resolveContentMode(getSetting)).toBe("structure");
   });
@@ -492,6 +497,74 @@ describe("detail(_detail)", () => {
     expect(rec.usage).toEqual({ prompt_tokens: 3, cached_tokens: 1, completion_tokens: 2 });
     expect(rec.content_mode).toBe("structure");
   });
+
+  it("metadata 档:保留全部元数据,绝不出现 payload/payload_edges/structure 三字段", () => {
+    const payload = { messages: [{ role: "user", content: "绝密正文" }], secret: "绝密" };
+    const item = prepareRow({
+      ts: 1234.5678912,
+      day: "2026-10-15",
+      real_model_id: "p/m",
+      logical_model: "flash",
+      username: "u",
+      session_id: "s",
+      status: 502,
+      ok: false,
+      error: "上游失败摘要（排障要看）",
+      error_kind: "upstream",
+      error_status: 502,
+      latency_ms: 12.6,
+      ttft_ms: 3.25,
+      first_byte_ms: 1.6,
+      first_content_ms: 3.7,
+      first_reasoning_ms: 2.5,
+      usage: { prompt_tokens: 3, cached_tokens: 1, completion_tokens: 2 },
+      origin: "bill",
+      purpose: "compaction",
+      agent: "agi",
+      conversation: "conv-1",
+      purpose_source: "header",
+      discarded_fields: ["x-y"],
+      prompt_cache_key: "cache-key",
+      request: payload,
+    });
+    const rec = detail(item, "metadata");
+
+    // 三字段一律不写(即使 payload 存在,且不论 JSON.stringify 后是否出现)
+    expect(Object.keys(rec)).not.toContain("payload");
+    expect(Object.keys(rec)).not.toContain("payload_edges");
+    expect(Object.keys(rec)).not.toContain("structure");
+    expect(JSON.stringify(rec)).not.toContain("绝密正文");
+    expect(JSON.stringify(rec)).not.toContain("绝密");
+
+    // 既有元数据完整保留
+    expect(rec.content_mode).toBe("metadata");
+    expect(rec.ts).toBe(1234.567891);
+    expect(rec.day).toBe("2026-10-15");
+    expect(rec.logical_model).toBe("flash");
+    expect(rec.provider).toBe("p");
+    expect(rec.model).toBe("m");
+    expect(rec.endpoint_id).toBe("p/m@p/u");
+    expect(rec.username).toBe("u");
+    expect(rec.session_id).toBe("s");
+    expect(rec.status).toBe(502);
+    expect(rec.ok).toBe(false);
+    expect(rec.error).toBe("上游失败摘要（排障要看）");
+    expect(rec.error_kind).toBe("upstream");
+    expect(rec.error_status).toBe(502);
+    expect(rec.latency_ms).toBe(13);
+    expect(rec.ttft_ms).toBe(3);
+    expect(rec.first_byte_ms).toBe(2);
+    expect(rec.first_content_ms).toBe(4);
+    expect(rec.first_reasoning_ms).toBe(3);
+    expect(rec.usage).toEqual({ prompt_tokens: 3, cached_tokens: 1, completion_tokens: 2 });
+    expect(rec.discarded_fields).toEqual(["x-y"]);
+    expect(rec.prompt_cache_key).toBe("cache-key");
+    expect(rec.origin).toBe("bill");
+    expect(rec.purpose).toBe("compaction");
+    expect(rec.agent).toBe("agi");
+    expect(rec.conversation).toBe("conv-1");
+    expect(rec.purpose_source).toBe("header");
+  });
 });
 
 describe("logRequests(log_requests) 集成", () => {
@@ -567,6 +640,69 @@ describe("logRequests(log_requests) 集成", () => {
       rmSync(dir, { recursive: true, force: true });
       mkdtempDir();
     }
+  });
+
+  it("metadata 档:JSONL 照写 + stats 照入账,但三字段一个都不落盘(含失败摘要保留)", () => {
+    const w = new RequestLogWriter(dir);
+    const rows: RequestLogRow[] = [
+      {
+        ts: new Date(2026, 9, 15, 12).getTime() / 1000,
+        real_model_id: "p/m",
+        logical_model: "flash",
+        ok: true,
+        status: 200,
+        latency_ms: 20,
+        ttft_ms: 4,
+        usage: { prompt_tokens: 10, cached_tokens: 2, completion_tokens: 8 },
+        origin: "direct",
+        request: { messages: [{ role: "user", content: "绝密正文" }] },
+      },
+      {
+        ts: new Date(2026, 9, 15, 12, 1).getTime() / 1000,
+        real_model_id: "p/m",
+        logical_model: "flash",
+        ok: false,
+        status: 502,
+        error: "上游失败摘要",
+        latency_ms: 12,
+        request: { messages: [{ role: "user", content: "失败请求的正文" }] },
+      },
+    ];
+    const n = logRequests(rows, {
+      record: (d) => db.statsDaily.record({ ...d, logical_model: d.logical_model }),
+      writer: w,
+      getSetting: () => "1",
+      getContentMode: withMode("metadata"),
+    });
+    expect(n).toBe(2);
+
+    // JSONL 两条都落盘(失败行也照写,排障要看)
+    expect(readdirSync(dir)).toEqual(["requests-20261015.jsonl"]);
+    const file = join(dir, "requests-20261015.jsonl");
+    const raw = readFileSync(file, "utf8");
+    const lines = raw.trim().split("\n").map((s) => JSON.parse(s) as Record<string, unknown>);
+    expect(lines).toHaveLength(2);
+    for (const line of lines) {
+      expect(line.content_mode).toBe("metadata");
+      expect(line).not.toHaveProperty("payload");
+      expect(line).not.toHaveProperty("payload_edges");
+      expect(line).not.toHaveProperty("structure");
+    }
+    expect(raw).not.toContain("绝密正文");
+    expect(raw).not.toContain("失败请求的正文");
+    // 元数据齐全,失败摘要保留
+    expect(lines[0].usage).toEqual({ prompt_tokens: 10, cached_tokens: 2, completion_tokens: 8 });
+    expect(lines[0].origin).toBe("direct");
+    expect(lines[1].status).toBe(502);
+    expect(lines[1].error).toBe("上游失败摘要");
+
+    // stats 照常入账(失败行不进统计,m11736)
+    const stats = db.statsDaily.range("2026-10-15", "2026-10-15");
+    expect(stats).toHaveLength(1);
+    expect(stats[0].requests).toBe(1);
+    expect(stats[0].prompt_tokens).toBe(10);
+    expect(stats[0].ttft_requests).toBe(1);
+    w.close();
   });
 
   it("失败的请求:不进统计,但明细照写(m11736)", () => {
