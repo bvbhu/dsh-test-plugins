@@ -81,6 +81,26 @@ import { offWireValue } from "@as-one/core/src/gateway/reasoning-wire.js";
 export interface UpstreamRuntime {
   scheduler: Scheduler;
   router: Router;
+  /** 仅确实会继续换档/重试的失败 attempt 通知；不参与路由统计或冷却。 */
+  onRequestAttemptFailure?(info: {
+    model: string;
+    real_model_id: string;
+    username: string;
+    stream: boolean;
+    status: number;
+    error: unknown;
+    error_kind: string;
+    error_status: number;
+    request_id?: string | null;
+    latency_ms: number;
+    session_id?: string | null;
+    prompt_cache_key?: string | null;
+    origin?: "bill" | "direct" | null;
+    purpose?: string | null;
+    agent?: string | null;
+    conversation?: string | null;
+    purpose_source?: "header" | "heuristic" | null;
+  }): void;
   /**
    * **额度就绪门**(2026-12-12 修):`router.plan()` 之前先等一次额度刷新。
    *
@@ -290,6 +310,18 @@ export interface UpstreamRuntime {
    * 缺省 → 不节流(插件测试/无装配环境保持原有行为)。
    */
   workbuddyThrottle?: (username: string, signal?: AbortSignal) => Promise<void>;
+}
+
+/** 从上游错误 envelope 中提取 request id；不扫描错误文案或请求正文。 */
+function requestIdOf(err: UpstreamError): string | null {
+  const envelope = err.raw?.json;
+  if (envelope === null || typeof envelope !== "object" || Array.isArray(envelope)) return null;
+  const root = envelope as Record<string, unknown>;
+  const nested = root.error !== null && typeof root.error === "object" && !Array.isArray(root.error)
+    ? root.error as Record<string, unknown>
+    : null;
+  const value = root.request_id ?? root.requestId ?? nested?.request_id ?? nested?.requestId;
+  return typeof value === "string" && value.length <= 512 ? value : null;
 }
 
 /**
@@ -1879,6 +1911,25 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                     (triedAttempts.get(it.endpoint.endpointId) ?? 0) < maxAttempts,
                 )));
           if (canRetryEndpoint) {
+            runtime.onRequestAttemptFailure?.({
+              model,
+              real_model_id: `${item.endpoint.provider}/${item.endpoint.model}`,
+              username: item.endpoint.credentialKey[1],
+              stream: true,
+              status: httpStatusOf(gerr),
+              error_status: gerr.statusCode ?? httpStatusOf(gerr),
+              error: gerr.raw?.json ?? gerr.detail,
+              error_kind: gerr.kind,
+              request_id: requestIdOf(gerr),
+              latency_ms: Math.round(performance.now() - t0),
+              session_id: typeof req.extra?.session_id === "string" ? req.extra.session_id : null,
+              prompt_cache_key: req.prompt_cache_key ?? null,
+              origin: req.requestSource?.origin ?? null,
+              purpose: req.requestSource?.purpose ?? null,
+              agent: req.requestSource?.agent ?? null,
+              conversation: req.requestSource?.conversation ?? null,
+              purpose_source: req.requestSource?.purposeSource ?? null,
+            });
             const delayS = decision.delayS;
             const sameEndpoint429 =
               directRequest && gerr.kind === UpstreamErrorKind.RateLimit;
@@ -2526,6 +2577,25 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                       (triedAttempts.get(it.endpoint.endpointId) ?? 0) < maxAttempts,
                   )));
             if (canRetryEndpoint) {
+              runtime.onRequestAttemptFailure?.({
+                model,
+                real_model_id: `${item.endpoint.provider}/${item.endpoint.model}`,
+                username: item.endpoint.credentialKey[1],
+                stream: false,
+                status: httpStatusOf(gerr),
+                error_status: gerr.statusCode ?? httpStatusOf(gerr),
+                error: gerr.raw?.json ?? gerr.detail,
+                error_kind: gerr.kind,
+                request_id: requestIdOf(gerr),
+                latency_ms: Math.round(performance.now() - t0),
+                session_id: typeof req.extra?.session_id === "string" ? req.extra.session_id : null,
+                prompt_cache_key: req.prompt_cache_key ?? null,
+                origin: req.requestSource?.origin ?? null,
+                purpose: req.requestSource?.purpose ?? null,
+                agent: req.requestSource?.agent ?? null,
+                conversation: req.requestSource?.conversation ?? null,
+                purpose_source: req.requestSource?.purposeSource ?? null,
+              });
               const delayS = decision.delayS;
               const sameEndpoint429 =
                 directRequest && gerr.kind === UpstreamErrorKind.RateLimit;

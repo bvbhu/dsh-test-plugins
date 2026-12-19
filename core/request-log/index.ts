@@ -504,3 +504,13 @@ export function logRequests(rows: readonly RequestLogRow[], deps: RequestLogDeps
   }
   return items.length;
 }
+
+/** 只写单条失败尝试；不更新成功请求聚合，且仅 errors 档启用。 */
+export function logRequestAttemptFailure(row: RequestLogRow, deps: RequestLogDeps): boolean {
+  const mode = deps.getContentMode ? deps.getContentMode() : computeMode(deps.getSetting);
+  if (mode !== "errors") return false;
+  const item = prepareRow({ ...row, ok: false });
+  const fullLimit = MAX_PAYLOAD_BYTES;
+  deps.writer.write(item.day, [detail(item, "errors", fullLimit)]);
+  return true;
+}

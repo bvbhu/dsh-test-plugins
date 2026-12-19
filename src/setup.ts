@@ -49,6 +49,7 @@ import { SensenovaAdapter } from "@as-one/core/src/connectors/sensenova.js";
 import type { SensenovaAccount } from "@as-one/core/src/connectors/sensenova.js";
 import {
   createContentModeResolver,
+  logRequestAttemptFailure,
   logRequests,
   type ContentMode,
   type RequestLogRow,
@@ -194,6 +195,13 @@ export interface AsOneRuntime {
    * ⚠️ 面板的「用量统计」只读 `stats_daily`;不调这里,统计页永远是空的。
    */
   onRequestDone(info: RequestDoneInfo): void;
+  /** gateway-upstream 仅在决定继续换档/重试时调用；当前 errors 档追加安全 attempt 行。 */
+  onRequestAttemptFailure?(info: {
+    model: string; stream: boolean; status: number; error?: unknown; error_kind?: string | null; error_status?: number; request_id?: string | null;
+    latency_ms: number; real_model_id?: string | null; username?: string | null; session_id?: string | null;
+    prompt_cache_key?: string | null; ttft_ms?: number | null; origin?: "bill" | "direct" | null; purpose?: string | null;
+    agent?: string | null; conversation?: string | null; purpose_source?: "header" | "heuristic" | null;
+  }): void;
   /** 密钥在场表:repo 的 hasSecret 需同步读,装配时一次性探测(不碰明文)。 */
   secretPresence: Map<string, boolean>;
   /** 把库里的最新状态重新投影进注册表(面板写库之后调用,索引即时对齐)。 */
@@ -1087,6 +1095,41 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
     }
   };
 
+  const onRequestAttemptFailure = (
+    info: NonNullable<AsOneRuntime["onRequestAttemptFailure"]> extends (value: infer T) => void ? T : never,
+  ): void => {
+    try {
+      logRequestAttemptFailure({
+        ts: Date.now() / 1000,
+        real_model_id: info.real_model_id ?? undefined,
+        logical_model: repo.logicalModelRow(info.model) !== null ? info.model : null,
+        username: info.username ?? undefined,
+        session_id: info.session_id ?? null,
+        prompt_cache_key: info.prompt_cache_key ?? null,
+        status: info.status,
+        ok: false,
+        error: info.error ?? undefined,
+        error_kind: info.error_kind ?? undefined,
+        error_status: info.error_status ?? info.status,
+        request_id: info.request_id ?? undefined,
+        latency_ms: info.latency_ms,
+        ttft_ms: info.ttft_ms,
+        origin: info.origin ?? null,
+        purpose: info.purpose ?? null,
+        agent: info.agent ?? null,
+        conversation: info.conversation ?? null,
+        purpose_source: info.purpose_source ?? null,
+      }, {
+        record: (delta) => db.statsDaily.record(delta),
+        writer: requestLogWriter,
+        getSetting: (key) => settingOf(db, key),
+        getContentMode: requestLogMode,
+      });
+    } catch {
+      /* attempt 记录失败不得影响 failover 请求 */
+    }
+  };
+
   // 9. 网关注入(与 electron 逐项对齐;缺一项就是行为漂移)。
   //
   // sensenova key 自愈的实现由面板后挂(见 setSensenovaKeyRepair 的 docstring):
@@ -1499,6 +1542,7 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
      */
     resolveModelEntry: (id: string) => resolveModelEntry(registry, db, id),
     onRequestDone,
+    onRequestAttemptFailure,
     startedAtMs,
     setSensenovaKeyRepair(fn) {
       sensenovaKeyRepair = fn;

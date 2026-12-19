@@ -8,12 +8,17 @@
  * 全部用注入的假 fetch,不发真实网络(AGENTS.md 测试纪律)。
  */
 
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { UpstreamErrorKind } from "@as-one/core/src/gateway/types.js";
+import { UpstreamError, UpstreamErrorKind } from "@as-one/core/src/gateway/types.js";
 import { chainItemFrom, type ChainItem } from "@as-one/core/src/router/types.js";
 import { InMemoryRouterDeps, Router, seededRandom } from "@as-one/core/src/router/router.js";
 import { Scheduler } from "@as-one/core/src/scheduler/engine.js";
 import { CredentialVault } from "@as-one/core/src/config/credentials.js";
+import { logRequestAttemptFailure } from "@as-one/core/src/request-log/index.js";
+import { RequestLogWriter } from "@as-one/core/src/request-log/writer.js";
 import { buildResolveUpstream, type UpstreamRuntime } from "./gateway-upstream.js";
 
 /** 假凭据后端:内存表。 */
@@ -83,6 +88,8 @@ describe("上游 200 但零内容 → 换档 + 冷却(2026-12-01)", () => {
     const fetchMock = vi.fn(async () => new Response(SSE_EMPTY, { status: 200, headers: { "content-type": "text/event-stream" } }));
     vi.stubGlobal("fetch", fetchMock);
     const finishSpy = vi.spyOn(router, "finish");
+    const attempts: unknown[] = [];
+    runtime.onRequestAttemptFailure = (info) => attempts.push(info);
 
     const gen = resolve("logical-model")!.stream({ messages: [{ role: "user", content: "hi" }], model: "logical-model", stream: true });
     const chunks: unknown[] = [];
@@ -94,6 +101,9 @@ describe("上游 200 但零内容 → 换档 + 冷却(2026-12-01)", () => {
     expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(2);
     const failed = finishSpy.mock.calls.filter(([_, info]) => (info as { ok: boolean }).ok === false);
     expect(failed.length).toBeGreaterThanOrEqual(1);
+    expect(attempts).toHaveLength(1);
+    expect(attempts[0]).toMatchObject({ status: 502, real_model_id: "fake/fake-model" });
+    expect(JSON.stringify(attempts[0])).not.toContain("hi");
     vi.unstubAllGlobals();
   });
 
@@ -139,6 +149,60 @@ describe("上游 200 但零内容 → 换档 + 冷却(2026-12-01)", () => {
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({ id: "x", object: "chat.completion", choices: [] }), { status: 200, headers: { "content-type": "application/json" } }));
     vi.stubGlobal("fetch", fetchMock);
     await expect(resolve("logical-model")!.complete({ messages: [{ role: "user", content: "hi" }], model: "logical-model", stream: false })).rejects.toMatchObject({ kind: UpstreamErrorKind.Upstream, statusCode: 502 });
+    vi.unstubAllGlobals();
+  });
+
+  it("complete():中间失败后重试成功仅记录失败attempt", async () => {
+    const { runtime } = makeRuntime([
+      { endpoint: ENDPOINT },
+      { endpoint: { ...ENDPOINT, provider: "backup", model: "backup-model" } },
+    ]);
+    const attempts: unknown[] = [];
+    runtime.onRequestAttemptFailure = (info) => attempts.push(info);
+    const resolve = buildResolveUpstream(runtime);
+    let calls = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) throw new UpstreamError("rate_limit", "limit", {
+        statusCode: 429,
+        raw: { text: '{"error":{"message":"limit","code":"RATE_LIMIT","prompt":"secret"},"request_id":"rid1"}', json: { error: { message: "limit", code: "RATE_LIMIT", prompt: "secret" }, request_id: "rid1" }, status: 429 },
+      });
+      return new Response(JSON.stringify({ id: "ok", object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }] }), { status: 200 });
+    }));
+    await resolve("logical-model")!.complete({ messages: [{ role: "user", content: "do not log" }], model: "logical-model", stream: false });
+    expect(attempts).toHaveLength(1);
+    expect(attempts[0]).toMatchObject({ status: 429, error_status: 429, request_id: "rid1" });
+    const dir = mkdtempSync(join(tmpdir(), "as-one-attempt-log-"));
+    const writer = new RequestLogWriter(dir);
+    try {
+      logRequestAttemptFailure({
+        ...attempts[0] as Parameters<typeof logRequestAttemptFailure>[0],
+        ts: new Date(2026, 9, 15, 12).getTime() / 1000,
+      }, { record: () => {}, writer, getSetting: () => "1", getContentMode: () => "errors" });
+      const saved = readFileSync(join(dir, "requests-20261015.jsonl"), "utf8");
+      expect(saved).not.toContain("secret");
+      expect(saved).not.toContain("secret prompt");
+      expect(saved).not.toContain("do not log");
+      expect(saved).toContain("RATE_LIMIT");
+      expect(saved).toContain("rid1");
+    } finally {
+      writer.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+    vi.unstubAllGlobals();
+  });
+
+  it("complete():终态失败不触发 attempt callback（由 completion 记录）", async () => {
+    const { runtime } = makeRuntime([{ endpoint: ENDPOINT }]);
+    const attempts: unknown[] = [];
+    runtime.onRequestAttemptFailure = (info) => attempts.push(info);
+    const resolve = buildResolveUpstream(runtime);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(
+      '{"error":{"message":"bad","code":"BAD"}}', { status: 400 },
+    )));
+    await expect(resolve("logical-model")!.complete({ messages: [{ role: "user", content: "x" }], model: "logical-model", stream: false }))
+      .rejects.toMatchObject({ statusCode: 400 });
+    expect(attempts).toHaveLength(0);
     vi.unstubAllGlobals();
   });
 

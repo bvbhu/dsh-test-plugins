@@ -16,6 +16,7 @@ import { openDatabase } from "../db/database.js";
 import {
   createContentModeResolver,
   detail,
+  logRequestAttemptFailure,
   logRequests,
   parseContentMode,
   prepareRow,
@@ -736,6 +737,25 @@ describe("logRequests(log_requests) 集成", () => {
     expect(result.error).toEqual({ code: "BAD", request_id: "rid-safe" });
     expect(JSON.stringify(result)).not.toContain("secret");
     expect(JSON.stringify(result.error)).not.toContain("prompt");
+  });
+
+  it("attempt failure 仅在 errors 档写安全元数据，不触碰 stats", () => {
+    const w = new RequestLogWriter(dir);
+    const stats: unknown[] = [];
+    const deps = { record: (d: unknown) => stats.push(d), writer: w, getSetting: () => "1", getContentMode: withMode("errors") };
+    expect(logRequestAttemptFailure({
+      ts: new Date(2026, 9, 15, 12).getTime() / 1000,
+      real_model_id: "p/m", ok: false, status: 429, error_status: 429,
+      error_kind: "rate_limit", error: '{"error":{"message":"limit","code":"RATE_LIMIT","prompt":"do not store"},"request_id":"rid-attempt"}',
+      request_id: "rid-attempt", request: "private prompt",
+    }, deps)).toBe(true);
+    const raw = readFileSync(join(dir, "requests-20261015.jsonl"), "utf8");
+    const line = JSON.parse(raw) as Record<string, unknown>;
+    expect(line).toMatchObject({ ok: false, status: 429, request_id: "rid-attempt", content_mode: "errors" });
+    expect(line.error).toEqual({ code: "RATE_LIMIT", request_id: "rid-attempt" });
+    expect(raw).not.toContain("private prompt");
+    expect(stats).toHaveLength(0);
+    w.close();
   });
 
   it("失败的请求:不进统计,但明细照写(m11736)", () => {
