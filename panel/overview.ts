@@ -47,6 +47,14 @@ import { dayKey, parseContentMode } from "@as-one/core/src/request-log/index.js"
 import { beijingDayKey } from "@as-one/core/src/scheduler/daily-quota.js";
 import { computeTps } from "@as-one/core/src/request-log/tps.js";
 import { providerDisplayName } from "@as-one/core/src/config/provider-labels.js";
+// 供应商归并表在 core/(写入侧 src/usage-external.ts 与本读取侧共用同一张表,
+// 分层要求表放 core/):历史外部行的 provider 在页面并入前再归并一次。
+import {
+	EXTERNAL_PROVIDER_RENAMES,
+	mergeRenames,
+	parseRenameTable,
+	renameProviderWith,
+} from "@as-one/core/src/usage/rename.js";
 // bot_identity 昵称投影（用户 2026-12-02 23:24 定案）：界面所有 openid 位置显示
 // 昵称；纯函数读本地缓存，零网络。
 import { targetLabelOf, type IdentityKind, type IdentityRowLike } from "@as-one/core/src/bot-identity.js";
@@ -1226,6 +1234,15 @@ function validateSettingWrites(
         gateway,
       });
 
+      // 读取侧归并：与写入侧**同一张表**(内置 `EXTERNAL_PROVIDER_RENAMES` +
+      // `external_usage.provider_renames` 设置覆盖)。写入侧归并只治新数据；
+      // 库里历史外部行(归并生效前落库的 `trae-cn` 之类)在这里归并后与 `trae`
+      // 并成一行 —— 不 UPDATE 库，历史数据不动(2026-12-19 用户定案)。
+      const providerTable = mergeRenames(
+        EXTERNAL_PROVIDER_RENAMES,
+        parseRenameTable(ctx.db.setting.get("external_usage.provider_renames")?.v ?? null),
+      );
+
       const gatewayRows: UsageStatRow[] =
         src === "external"
           ? []
@@ -1237,7 +1254,15 @@ function validateSettingWrites(
           ? []
           : ctx.db.statsExternalDaily
               .range("0000-01-01", "9999-12-31")
-              .map((r) => statRow(r, r.calls, 0, false));
+              .map((r) =>
+                statRow(
+                  // 归并后再并入 allRows:外部 `trae-cn` 与 `trae` 合成同一行。
+                  { ...r, provider: renameProviderWith(r.provider, providerTable) },
+                  r.calls,
+                  0,
+                  false,
+                ),
+              );
       const allRows: UsageStatRow[] = [...gatewayRows, ...externalRows];
 
       const sortedDays = [...new Set(allRows.map((r) => r.day))].sort();

@@ -347,6 +347,14 @@ describe("归并映射工具", () => {
 		expect(renameExternalProvider("unknown-provider")).toBe("unknown-provider");
 	});
 
+	it("trae-cn 归并到 trae(同一上游的两种命名,2026-12-19 用户定案)", () => {
+		// 写入侧:落库前 trae-cn 归并成 trae,新数据不再产生 trae-cn 行。
+		expect(renameExternalProvider("trae-cn")).toBe("trae");
+		expect(EXTERNAL_PROVIDER_RENAMES["trae-cn"]).toBe("trae");
+		// 读取侧(panel/overview.ts getUsageHistory)用同一张表归并历史行,
+		// 见 panel/usage-provider-rename.test.ts。
+	});
+
 	it("renameProviderWith 用传入表,完全相等匹配 + trim,空串返回空", () => {
 		// 表键在 parseRenameTable 阶段已 trim;函数只 trim 输入值、按原样键查找。
 		const table = { foo: "bar", exact: "merged" };

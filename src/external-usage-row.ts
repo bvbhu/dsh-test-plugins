@@ -17,9 +17,10 @@
 import { AS_ONE_PROVIDER } from "./llm-adapter.js";
 import {
 	createExternalUsageCollector,
-	parseRenameTable,
 	sessionIdOf,
 } from "./usage-external.js";
+// 归并表在 core/(panel/ 读取侧也要用同一张表),设置 JSON 洗表函数直接从 core 取。
+import { parseRenameTable } from "@as-one/core/src/usage/rename.js";
 import type { Context } from "./context-types.js";
 import type { AsOneCoreService } from "./core-service.js";
 

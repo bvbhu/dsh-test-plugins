@@ -23,6 +23,12 @@
  */
 
 import { dayKey } from "@as-one/core/src/request-log/index.js";
+// 供应商归并表与函数来自 core(读取侧 panel/ 也要用同一张表,分层要求表在 core/)。
+import {
+	EXTERNAL_PROVIDER_RENAMES,
+	mergeRenames,
+	renameProviderWith,
+} from "@as-one/core/src/usage/rename.js";
 
 /**
  * 网关自己用过的 DSH provider 名 —— 这些名字下的调用**属于网关**,不是网关外。
@@ -55,40 +61,6 @@ export function sessionIdOf(value: unknown): string {
 }
 
 /**
- * 会话里的账号级 provider 名 → 厂商名。
- *
- * 为什么需要:DSH 里同一家厂商开多把 key 时,用户会起 `sensenova-1` / `sensenova-2`
- * 这种名字(不同 key、不同额度)。`stats_external_daily` 没有账号维度,保留序号会让
- * 排名里同一家厂商散成好几行,跨期也没法对比(8 月的历史行是 `sensenova`)。
- *
- * **逐条核对,不做任何模糊匹配** —— 键必须完全相等。加条目之前先确认是同厂商:
- * 只看名字像不像会把两家不同的渠道并成一家,那是错账,比少记严重得多。
- * 依据来自 `~/.dsh/sessions` 的事件(`source.provider` + `source.model`):
- * - `sensenova-1/-2/-3`、`sensenova-token-plans`、`sensenova-vision` 跑的都是
- *   `deepseek-v4-flash` / `sensenova-6.8-flash-lite` / `glm-5.2` 这一套;
- * - `minmax` 是建 provider 时的笔误,与 `minimax2` 跑同一个 `minimax-m3.1-flash`;
- * - `yn` / `yn-deepseek` / `hyperai-deepseek` 的 baseURL 都是 `ai.hyperai.icu`,
- *   与已核对的 `hyperai` 同一个上游(见 `stats_daily` 里历史行的证据);
- * - `deepseek-official` 与 `deepseek-account` 是同一把 DeepSeek 官方 key 的两个叫法,
- *   统一取 `deepseek-account`(2026-11-14 用户定案,方向与最初那版相反)。
- */
-export const EXTERNAL_PROVIDER_RENAMES: Readonly<Record<string, string>> = {
-	"sensenova-1": "sensenova",
-	"sensenova-2": "sensenova",
-	"sensenova-3": "sensenova",
-	"sensenova-token-plans": "sensenova",
-	"sensenova-vision": "sensenova",
-	"tokenrhythm-1": "tokenrhythm",
-	"tokenrhythm-2": "tokenrhythm",
-	minmax: "minimax",
-	minimax2: "minimax",
-	yn: "hyperai",
-	"yn-deepseek": "hyperai",
-	"hyperai-deepseek": "hyperai",
-	"deepseek-official": "deepseek-account",
-};
-
-/**
  * DSH 的 subagent 委派标记,不是真实上游调用。
  *
  * 委派这一步的 `provider` 与 `model` **都叫 `agent`**,且从不带 usage ——
@@ -99,80 +71,35 @@ export function isDelegationMarker(provider: string, model: string): boolean {
 	return provider === "agent" && model === "agent";
 }
 
-/** 把账号级 provider 名归到厂商名;没登记的原样返回(含空串)。 */
+/**
+ * 供应商归并表 + 归并函数已下沉到 `core/usage/rename.ts` —— 写入侧(本文件)
+ * 与读取侧(`panel/overview.ts` 的 `getUsageHistory`)都要用同一张表,而
+ * panel/ 不能 import src/,所以表只能放 core/。这里 re-export 保持既有
+ * 导入路径不变(external-usage-row 与测试仍从本文件取),**不要**在这里复制表。
+ */
+export {
+	EXTERNAL_PROVIDER_RENAMES,
+	mergeRenames,
+	parseRenameTable,
+	renameProviderWith,
+} from "@as-one/core/src/usage/rename.js";
+
+/** 把账号级 provider 名归到厂商名(内置表);没登记的原样返回(含空串)。 */
 export function renameExternalProvider(raw: string): string {
 	return renameProviderWith(raw, EXTERNAL_PROVIDER_RENAMES);
-}
-
-/**
- * 用指定归并表把账号级 provider 名归到厂商名;没登记的原样返回(含空串)。
- * 与 {@link renameExternalProvider} 同语义，只是表可换（collector 用合成后的表）；
- * **逐条核对、不做模糊匹配** —— 键必须完全相等，这条纪律对设置表同样适用。
- */
-export function renameProviderWith(
-	raw: string,
-	table: Readonly<Record<string, string>>,
-): string {
-	const name = typeof raw === "string" ? raw.trim() : "";
-	if (name === "") return "";
-	return table[name] ?? name;
 }
 
 /**
  * 把「原始模型名」归到归并名;没登记的原样返回(含空串)。
  * 用户 m01373 定案：模型名也要归并（同一模型的不同名字合并到一行）。
  * 与 provider 同纪律：完全相等匹配，不做前缀/模糊匹配。
+ * 模型表只有写入侧用(内置为空,设置项 `external_usage.model_renames`),
+ * 读取侧暂不套 —— 见任务评估,别顺手扩。
  */
 export function renameExternalModel(raw: string, table: Readonly<Record<string, string>>): string {
 	const name = typeof raw === "string" ? raw.trim() : "";
 	if (name === "") return "";
 	return table[name] ?? name;
-}
-
-/**
- * 合成最终归并表：内置表打底，设置表覆盖同名键并可新增键。
- *
- * 设置项语义：空 `{}` = 完全用内置表（provider 侧的历史核对成果不丢）；
- * 用户 m01373 定案后，provider 与 model 两张表都走这里合成。
- * 设置 JSON 解析失败/非对象 → 回退内置表并 warn（坏 JSON 不让采集崩掉）。
- */
-export function mergeRenames(
-	builtin: Readonly<Record<string, string>>,
-	override: Readonly<Record<string, string>> | undefined,
-): Readonly<Record<string, string>> {
-	if (!override) return builtin;
-	return { ...builtin, ...override };
-}
-
-/**
- * 把设置项里的 JSON 字符串洗成归并表。
- * 空串/null = 空对象（用户没配）；非对象、数组、值非字符串一律 warn 并回退空对象，
- * 让调用方拿空表去走内置表兜底，坏 JSON 不拖垮采集。
- */
-export function parseRenameTable(
-	raw: string | null | undefined,
-	logger?: { warn?(message: string, error?: unknown): void },
-): Readonly<Record<string, string>> {
-	if (raw === null || raw === undefined || raw.trim() === "") return {};
-	try {
-		const parsed: unknown = JSON.parse(raw);
-		if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-			logger?.warn?.("[as-one] 统计归并映射不是 JSON 对象，忽略:", raw);
-			return {};
-		}
-		const out: Record<string, string> = {};
-		for (const [key, value] of Object.entries(parsed)) {
-			if (typeof value !== "string") {
-				logger?.warn?.(`[as-one] 统计归并映射 ${key} 的值不是字符串，忽略该项`);
-				continue;
-			}
-			out[key.trim()] = value.trim();
-		}
-		return out;
-	} catch (err) {
-		logger?.warn?.("[as-one] 统计归并映射 JSON 解析失败，忽略:", err);
-		return {};
-	}
 }
 
 /** 一条要落库的外部用量增量。 */

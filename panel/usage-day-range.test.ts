@@ -31,6 +31,8 @@ function ctxWith(gateway: StatsDailyRow[], external: StatsExternalRow[]): PanelC
 				range: (from: string, to: string) => external.filter((r) => r.day >= from && r.day <= to),
 			},
 			logicalModel: { get: () => undefined },
+			// getUsageHistory 读取侧归并要读 external_usage.provider_renames(缺键 = 用内置表)。
+			setting: { get: () => undefined },
 		},
 	};
 	return fake as unknown as PanelContext;

@@ -5,7 +5,9 @@
  * 1. `tokens = prompt + completion`(cached 是 prompt 子集,**不双计**);
  * 2. `all` = 两张表**直接相加**(2026-11-14 用户定案),不是二选一;
  * 3. `gateway` 不含外部行、`external` 不含网关行;
- * 4. 外部行没有逻辑模型,按逻辑模型分组时**不能**整页跳过。
+ * 4. 外部行没有逻辑模型,按逻辑模型分组时**不能**整页跳过;
+ * 5. 外部行 provider 在读取侧套归并表(`core/usage/rename.ts`,与写入侧同表):
+ *    `yn` 显示为 `hyperai`(2026-12-19 起读取侧归并治历史行)。
  */
 
 import { describe, expect, it } from "vitest";
@@ -23,6 +25,8 @@ function ctxWith(gateway: StatsDailyRow[], external: StatsExternalRow[]): PanelC
 				range: (from: string, to: string) => external.filter((r) => r.day >= from && r.day <= to),
 			},
 			logicalModel: { get: () => undefined },
+			// getUsageHistory 读取侧归并要读 external_usage.provider_renames(缺键 = 用内置表)。
+			setting: { get: () => undefined },
 		},
 	};
 	return fake as unknown as PanelContext;
@@ -78,7 +82,7 @@ describe("getUsageHistory 按来源聚合", () => {
 			cache_hit_rate: 0.8,
 			active_days: 1,
 		});
-		expect(out.series.map((s) => s.key)).toEqual(["yn/deepseek-v4.1-flash"]);
+		expect(out.series.map((s) => s.key)).toEqual(["hyperai/deepseek-v4.1-flash"]);
 	});
 
 	it("仅网关:外部行一条都不进来", async () => {
@@ -100,25 +104,28 @@ describe("getUsageHistory 按来源聚合", () => {
 		expect(out.totals.requests).toBe(10); // 3 次客户端请求 + 7 次上游调用
 		expect(out.totals.prompt_tokens).toBe(150);
 		expect(out.totals.active_days).toBe(1);
-		// 两个 provider 各成一条
-		expect(out.series.map((s) => s.key).sort()).toEqual(["sensenova/deepseek-flash", "yn/deepseek-v4.1-flash"]);
+		// 两个 provider 各成一条(外部 yn 按读取侧归并表显示为 hyperai)
+		expect(out.series.map((s) => s.key).sort()).toEqual([
+			"hyperai/deepseek-v4.1-flash",
+			"sensenova/deepseek-flash",
+		]);
 	});
 
 	it("同一 provider/model 在两张表里 → 合成一条", async () => {
 		const d = domainOf(
-			[gw({ provider: "yn", model: "m", requests: 2, prompt_tokens: 10, completion_tokens: 0 })],
-			[ext({ provider: "yn", model: "m", calls: 3, prompt_tokens: 20, completion_tokens: 0 })],
+			[gw({ provider: "trae", model: "m", requests: 2, prompt_tokens: 10, completion_tokens: 0 })],
+			[ext({ provider: "trae", model: "m", calls: 3, prompt_tokens: 20, completion_tokens: 0 })],
 		);
 		const out = await d.methods.getUsageHistory("all", "day", "model", "all");
 		expect(out.series).toHaveLength(1);
-		expect(out.series[0]).toMatchObject({ key: "yn/m", tokens: 30, requests: 5 });
+		expect(out.series[0]).toMatchObject({ key: "trae/m", tokens: 30, requests: 5 });
 	});
 
 	it("按逻辑模型分组时,外部行不被跳过(否则「仅网关外」整页空白)", async () => {
 		const d = domainOf([], [ext({})]);
 		const out = await d.methods.getUsageHistory("all", "day", "logical", "external");
 		expect(out.totals.tokens).toBe(110);
-		expect(out.series.map((s) => s.key)).toEqual(["yn/deepseek-v4.1-flash"]);
+		expect(out.series.map((s) => s.key)).toEqual(["hyperai/deepseek-v4.1-flash"]);
 	});
 
 	it("按逻辑模型分组时,没有逻辑名的**网关行**照旧跳过", async () => {
