@@ -352,7 +352,20 @@ export function createOverviewDomain(ctx: PanelContext, deps: OverviewDomainDeps
     const out: ProviderState[] = [];
     for (const id of knownIds) {
       const pdef = ctx.registry.getProvider(id);
-      const accounts = ctx.registry.listAccounts(id);
+      // ⚠️ ghost 行修复(2026-12-19,与 panel.ts 的 accountsOfProvider 同源):
+      // `registry.listAccounts` 读的是静态快照,凭据行被外部删除(脚本/手工)后
+      // 没人触发 syncRegistry,总览页会继续列出已不存在的账号。这里以
+      // `vault.list` 的当前真实凭据行过滤;vault 读失败时 live 保持 null、
+      // 退化为原行为(宁可留旧行,也不把总览页搞空)。
+      let live: Set<string> | null = null;
+      try {
+        live = new Set((await ctx.vault.list(id)).map((c) => c.username));
+      } catch {
+        live = null;
+      }
+      const accounts = ctx.registry.listAccounts(id).filter((a) =>
+        live === null || live.has(splitRef(a.credentialRef)[1]),
+      );
       const envPrefix = pdef?.envPrefix ?? `ONE_${id.toUpperCase()}`;
       const accountInfos: AccountInfo[] = await Promise.all(
         accounts.map(async (account, index) => {

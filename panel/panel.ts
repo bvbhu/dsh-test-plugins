@@ -878,8 +878,20 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
 
     const accountsOfProvider = async (pid: string): Promise<ChannelOverviewAccount[]> => {
       const out: ChannelOverviewAccount[] = [];
+      // ⚠️ 2026-12-19 ghost 行修复:`registry.listAccounts` 读的是**静态快照**
+      // (core/config/providers.ts 的 snapshot.accounts,只在 syncRegistry() 时重投影)。
+      // 凭据行被外部删除(脚本/手工)后没有任何代码触发 syncRegistry,面板会一直列出
+      // 已不存在的账号(用户以为没删掉)。这里以 `vault.list` 的**当前真实凭据行**做
+      // 交集;vault 读失败时 live 保持 null、退化为原行为 —— 宁可留旧行,也不把面板搞空。
+      let live: Set<string> | null = null;
+      try {
+        live = new Set((await ctx.vault.list(pid)).map((c) => c.username));
+      } catch {
+        live = null;
+      }
       for (const acc of ctx.registry.listAccounts(pid)) {
         const [, username] = splitRef(acc.credentialRef);
+        if (live !== null && !live.has(username)) continue;
         const cached = chd.chQuotaCache.get(`${pid}/${username}`);
         const snap = cached?.snapshot ?? null;
         out.push({
@@ -970,9 +982,18 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
       // 于是 3 个账号只拉到 2 个额度快照时,第三个账号在卡头直接消失。
       // 缓存里有、registry 没列出的账号也补上 —— 两个来源的 username 口径
       // 万一漂移,宁可多列也别把有数据的账号弄丢。
+      // ⚠️ 同 accountsOfProvider 的 ghost 行修复(2026-12-19):registry 是静态
+      // 快照,凭据被外部删除后仍会列出来;以 vault 的当前真实行过滤,读失败退化。
+      let sensenovaLive: Set<string> | null = null;
+      try {
+        sensenovaLive = new Set((await ctx.vault.list("sensenova")).map((c) => c.username));
+      } catch {
+        sensenovaLive = null;
+      }
       const names = ctx.registry
         .listAccounts("sensenova")
-        .map((acc) => splitRef(acc.credentialRef)[1]);
+        .map((acc) => splitRef(acc.credentialRef)[1])
+        .filter((u) => sensenovaLive === null || sensenovaLive.has(u));
       const known = new Set(names);
       const labels = [...names, ...[...cached.keys()].filter((u) => !known.has(u))];
       const accounts: ChannelOverviewAccount[] = labels.map((username) => {
