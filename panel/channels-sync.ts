@@ -547,6 +547,21 @@ export function createChannelsSyncDomain(
         error: err instanceof Error ? err.message : String(err),
       };
     }
+    // ── 上游账号身份回填（task-25，2026-12-19 用户实测「修了判重仍重复出座位」）──
+    // minimax 原生探测同样每轮打 membership，快照带回 op_group_id（账号级身份）。
+    // 判重链第 1 级（op_group_id 命中已有座位）**只认 raw.opGroupId** —— 历史座位
+    // raw 里没有这个字段 ⇒ 同账号重登每轮堆 #N。就地补写（值没变不写，避免每轮
+    // 探测都写库）；失败不影响额度展示（下一轮探测再试）。
+    if (pid === "minimax" && typeof snapshot.opGroupId === "string" && snapshot.opGroupId !== "") {
+      try {
+        const current = (await ctx.vault.get(pid, username))?.raw?.opGroupId;
+        if (typeof current !== "string" || current !== snapshot.opGroupId) {
+          await ctx.vault.rotate(pid, username, { rawPatch: { opGroupId: snapshot.opGroupId } });
+        }
+      } catch {
+        /* 回填失败不影响额度展示：下一轮探测再试 */
+      }
+    }
     chQuotaCache.set(key, { fetchedAtMs: Date.now(), snapshot });
     // ⚠️ 立即让调度缓存失效:engine 的 `_quotaMap()` 有 ttl(默认 300s)缓存,
     // 不清的话「刷新后到期时间已更新」要等 5 分钟才影响排序 —— 用户点了刷新

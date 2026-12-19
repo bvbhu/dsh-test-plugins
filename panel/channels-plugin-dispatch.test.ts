@@ -16,6 +16,8 @@ import { describe, expect, it, vi } from "vitest";
 const state = vi.hoisted(() => ({
   traeCalled: 0,
   workbuddyCalled: 0,
+  /** minimax 探针替身：本轮要抛的错（null = 回默认成功快照）。 */
+  minimaxQuotaError: null as Error | null,
 }));
 
 vi.mock("@as-one/core/src/collector/quota.js", async (importOriginal) => {
@@ -44,6 +46,22 @@ vi.mock("@as-one/core/src/collector/quota.js", async (importOriginal) => {
         fetched_at: 1_800_000_001,
         packs: [],
         error: null,
+      };
+    },
+    // minimax 原生探针（task-25）：每轮打 membership，快照带回 op_group_id ——
+    // chQuotaFetch 的原生分支据此把 raw.opGroupId 回填写进历史座位（判重链
+    // 第 1 级只认 raw.opGroupId，历史行没有它 ⇒ 同账号重登堆 #N）。
+    probe_minimax_quota: async () => {
+      if (state.minimaxQuotaError) throw state.minimaxQuotaError;
+      return {
+        credentialKey: "minimax/u",
+        remaining: 4736.295,
+        limit: null,
+        expires_at: null,
+        fetched_at: 1_800_000_000,
+        packs: [],
+        error: null,
+        opGroupId: "2113583107994030795",
       };
     },
   };
@@ -302,6 +320,75 @@ describe("① 插件渠道 chQuotaFetch → QuotaSnapshot", () => {
     // ⚠️ 两个号都在缓存里：失败的号不能被成功的号「覆盖掉」成缺席。
     expect(cache.get("minimax/1118")?.snapshot.remaining).toBeCloseTo(4635.19, 2);
     expect(cache.get("minimax/7565")?.snapshot.error).toContain("401");
+  });
+});
+
+// ── task-25（2026-12-19 用户实测「修了判重仍重复出座位」）：原生 minimax 探测回填 ──
+//
+// 判重链第 1 级（op_group_id 命中已有座位）只认 raw.opGroupId，而历史座位 raw 里
+// 没有这个字段（7d4b333 才开始写）⇒ 同账号重登每轮堆 #N。minimax 原生探测每轮都打
+// membership，快照带回 op_group_id —— chQuotaFetch 据此把 raw.opGroupId 补写进
+// 历史座位（值没变不写，避免每轮探测都写库）。
+describe("原生 minimax 探测回填 opGroupId（task-25）", () => {
+  /** 极简内存 vault：get 回凭据行、rotate 浅合并 rawPatch（本分支只用到这两个）。 */
+  function memoryVault(rows: Map<string, { raw: Record<string, unknown> }>) {
+    return {
+      get: async (_pid: string, username: string) => ({
+        provider: "minimax",
+        username,
+        secret: "mmoat-x",
+        raw: rows.get(username)?.raw ?? {},
+      }),
+      rotate: async (
+        _pid: string,
+        username: string,
+        update: { rawPatch?: Record<string, unknown> },
+      ) => {
+        const row = rows.get(username) ?? { raw: {} };
+        row.raw = { ...row.raw, ...(update.rawPatch ?? {}) };
+        rows.set(username, row);
+      },
+    };
+  }
+
+  it("探测带回 op_group_id → 回填写进历史座位 raw（值没变不写）", async () => {
+    const rows = new Map<string, { raw: Record<string, unknown> }>();
+    const vault = memoryVault(rows);
+    const ctx = makeCtx({});
+    (ctx as { vault: unknown }).vault = vault;
+    const sync = makeSync(ctx);
+    // 历史座位（7d4b333 之前落的行）：raw 里没有 opGroupId。
+    rows.set("1118", { raw: { region: "cn", kind: "oauth", uuid: "uuid-1", device_id: "dev-1" } });
+
+    const snap = await sync.chQuotaFetch("minimax", "1118");
+    expect(snap?.remaining).toBeCloseTo(4736.295, 2);
+    expect(snap?.error).toBeNull();
+    // ⚠️ 关键验收：opGroupId 补写进 raw —— 判重链第 1 级从此能命中已有座位。
+    expect(rows.get("1118")?.raw?.opGroupId).toBe("2113583107994030795");
+    // 其余 raw 字段不被抹掉（rawPatch 浅合并）。
+    expect(rows.get("1118")?.raw?.region).toBe("cn");
+
+    // 值没变 → 不再写库（每轮探测都 rotate 是纯浪费）。
+    const before = JSON.stringify(rows.get("1118")?.raw);
+    await sync.chQuotaFetch("minimax", "1118");
+    expect(JSON.stringify(rows.get("1118")?.raw)).toBe(before);
+  });
+
+  it("探测失败（快照无 opGroupId）→ 不动库", async () => {
+    const rows = new Map<string, { raw: Record<string, unknown> }>();
+    const vault = memoryVault(rows);
+    const ctx = makeCtx({});
+    (ctx as { vault: unknown }).vault = vault;
+    rows.set("7565", { raw: { region: "cn" } });
+    // 探测抛错 → 失败快照（error 带原因），opGroupId 缺省 ⇒ 不回填。
+    state.minimaxQuotaError = new Error("minimax credit HTTP 401");
+    const sync = makeSync(ctx);
+    const snap = await sync.chQuotaFetch("minimax", "7565");
+    state.minimaxQuotaError = null;
+    expect(snap?.error).toContain("401");
+    // ⚠️ 关键验收：身份没读到就不写库（失败快照不带 opGroupId）。
+    expect(rows.get("7565")?.raw?.opGroupId).toBeUndefined();
+    expect(rows.get("7565")?.raw?.region).toBe("cn");
   });
 });
 

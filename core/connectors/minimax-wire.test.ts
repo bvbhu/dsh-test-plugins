@@ -233,6 +233,28 @@ describe("minimax 响应解析", () => {
     ).toEqual({ planName: "Max", planType: 2, total: 800.269, free: 800.269, purchased: 0 });
   });
 
+  it("余额:同应答里的 op_group_id 一并带出(上游账号身份,task-25 回填源)", () => {
+    // 判重链第 1 级只认 raw.opGroupId;额度探测每轮打 membership,这是把身份
+    // 回填进历史座位的唯一时机 —— parseCredit 必须把它解析出来。
+    expect(
+      parseCredit({
+        plan_name: "Max",
+        plan_type: 2,
+        op_group_id: "2113583107994030795",
+        op_credit_summary: {
+          total_remaining_amount: "800.269",
+          free_remaining_amount: "800.269",
+          purchased_remaining_amount: "0.0",
+        },
+      }),
+    ).toMatchObject({ opGroupId: "2113583107994030795" });
+    // 字段缺失/空串 → 不给键(可选字段语义,别把空串当身份)。
+    expect(parseCredit({ plan_name: "Max", op_credit_summary: {} })).not.toHaveProperty("opGroupId");
+    expect(
+      parseCredit({ plan_name: "Max", op_group_id: "", op_credit_summary: {} }),
+    ).not.toHaveProperty("opGroupId");
+  });
+
   it("发放明细 → 最早到期(只算仍有余额的)", () => {
     const grants = parseCreditGrants({
       details: [

@@ -530,6 +530,99 @@ describe("createPluginLoginHost（假插件钩子，零网络）", () => {
     expect((await f.vault.get("demo", "demo#2"))?.raw?.opGroupId).toBe("grp-new");
   });
 
+  // ── task-25（2026-12-19 用户实测「修了 7d4b333 仍重复出座位」）────────────────
+  //
+  // 根因：判重链第 1 级（op_group_id 命中已有座位）只认 raw.opGroupId，而**历史
+  // 座位 raw 里没有这个字段**（7d4b333 才开始写）⇒ 同账号重登每轮都判「真新账号」
+  // ⇒ 堆 minimax/#2/#3/#4。修法两件事：①额度探测回填 opGroupId（见 pluginUsage
+  // 用例）；②persistSuccess 兜底 —— op_group_id 在场但库里**没有任何座位携带
+  // 它**（历史行）时退化为 uid/region 命中，命中即覆盖并补写 opGroupId。
+
+  it("兜底①：历史座位(raw 无 opGroupId)+新登录 opGroupId=X 且 region 命中唯一 → 覆盖并补写（不新建）", async () => {
+    const f = makeFixture("demo", { hooks: opGroupHooks(() => "2113583107994030795") });
+    // 历史座位：7d4b333 之前落的行，raw 里没有 opGroupId（用户实测形态）。
+    await seedCredential(f.vault, {
+      provider: "demo", username: "demo", secret: "sk-old",
+      raw: { kind: "oauth", region: "cn", uuid: "uuid-old", device_id: "12345678" },
+    });
+    const res = await f.host.pluginLogin("demo", 0, {});
+    expect(res.ok).toBe(true);
+    expect(res.session?.username).toBe("demo"); // 覆盖历史座位，不开 #2
+    expect(res.session?.seatNotice).toContain("已覆盖座位 demo");
+    const row = await f.vault.get("demo", "demo");
+    expect(row?.secret).toBe("mmoat-anon");
+    expect(row?.raw?.opGroupId).toBe("2113583107994030795"); // 补写判重键
+    expect(row?.raw?.region).toBe("cn"); // 其余 raw 字段保留
+    expect((await f.vault.list("demo")).length).toBe(1);
+  });
+
+  it("兜底①(uid 形态)：登录带 uid 且命中历史座位 → 覆盖并补写 opGroupId（不新建）", async () => {
+    const hooks: PluginBridgeHooks = {
+      auth: {
+        methods: [
+          {
+            type: "api",
+            label: "带 uid 的登录",
+            prompts: [],
+            authorize: async () => ({
+              type: "success",
+              key: "sk-new",
+              uid: "u-1",
+              metadata: { kind: "oauth", region: "cn", opGroupId: "grp-X" },
+            }),
+          },
+        ],
+        loader: async () => ({ baseURL: "http://127.0.0.1:9/v1" }),
+      },
+      provider: { id: "demo", models: async () => ({ "m-1": { name: "模型一" } }) },
+    };
+    const f = makeFixture("demo", { hooks });
+    await seedCredential(f.vault, {
+      provider: "demo", username: "demo", secret: "sk-old",
+      raw: { kind: "oauth", uid: "u-1", region: "cn" },
+    });
+    const res = await f.host.pluginLogin("demo", 0, {});
+    expect(res.ok).toBe(true);
+    expect(res.session?.username).toBe("demo"); // uid 命中 ⇒ 覆盖历史座位
+    const row = await f.vault.get("demo", "demo");
+    expect(row?.raw?.opGroupId).toBe("grp-X"); // 补写
+    expect(row?.raw?.uid).toBe("u-1");
+    expect((await f.vault.list("demo")).length).toBe(1);
+  });
+
+  it("兜底不猜：两张历史座位同 region（minimax/minimax#4 形态）+ 新登录 opGroupId 不命中 → 开新座位", async () => {
+    // 事故现场还原：minimax(A) 与 minimax#4(B) 两张历史座位，raw 都没有
+    // opGroupId（回填还没跑过）。此时登第三个号（或 B 重登）——region 命中
+    // **两张**，分不清登的是哪一号 ⇒ 不猜，宁可开新座位（猜错会把另一个
+    // 账号的凭据整行覆盖）。回填跑过一次后（任一座位带上 opGroupId）本兜底
+    // 失效，回到「没命中 = 真新账号」。
+    const f = makeFixture("demo", { hooks: opGroupHooks(() => "grp-new") });
+    await seedCredential(f.vault, {
+      provider: "demo", username: "demo", secret: "sk-a", raw: { region: "cn" },
+    });
+    await seedCredential(f.vault, {
+      provider: "demo", username: "demo#2", secret: "sk-b", raw: { region: "cn" },
+    });
+    const res = await f.host.pluginLogin("demo", 0, {});
+    expect(res.ok).toBe(true);
+    expect(res.session?.username).toBe("demo#3"); // region 命中两张 ⇒ 开新座位
+    expect((await f.vault.get("demo", "demo"))?.secret).toBe("sk-a"); // 旧座位原样
+    expect((await f.vault.get("demo", "demo#2"))?.secret).toBe("sk-b");
+    expect((await f.vault.get("demo", "demo#3"))?.raw?.opGroupId).toBe("grp-new");
+  });
+
+  it("兜底不跨级：库里已有座位携带 opGroupId（回填已生效）+ 新登录没命中 → 仍开新座位", async () => {
+    // 回填生效后 legacySeat 自动失效 —— 否则「回填了却还按 region 兜底」
+    // 会把另一个账号的同 region 座位误覆盖（正是 7d4b333 修掉的形态）。
+    const f = makeFixture("demo", { hooks: opGroupHooks(() => "grp-new") });
+    await seedCredential(f.vault, {
+      provider: "demo", username: "demo", secret: "sk-old", raw: { region: "cn", opGroupId: "grp-old" },
+    });
+    const res = await f.host.pluginLogin("demo", 0, {});
+    expect(res.session?.username).toBe("demo#2");
+    expect((await f.vault.get("demo", "demo"))?.secret).toBe("sk-old");
+  });
+
   it("pluginMethods：元数据可渲染（prompts 保留、函数剥离）", async () => {
     const f = makeFixture();
     const res = await f.host.pluginMethods("demo");
@@ -1419,5 +1512,87 @@ describe("pluginUsage：死号结论落库（task-20）", () => {
     expect(row?.raw?.signIn).toBeUndefined();
     expect(row?.raw?.uid).toBe("u-wb-new");
     expect(row?.raw?.region).toBeUndefined();
+  });
+});
+
+// ── task-25（2026-12-19 用户实测「修了判重仍重复出座位」）：pluginUsage 回填 ──────
+//
+// 根因：判重链第 1 级（op_group_id 命中已有座位）只认 raw.opGroupId，而历史座位
+// raw 里没有这个字段（7d4b333 才开始写）⇒ 同账号重登每轮堆 #N。修法：minimax 的
+// membership 应答里有 op_group_id（账号级身份），probe 每轮探测都打 membership 并
+// 随 usage 带回 —— 宿主收到后把 opGroupId 回填写进 raw（值没变不写，避免每轮探测
+// 都写库）。历史座位从此带上判重键，persistSuccess 的兜底也只在回填前过渡。
+describe("pluginUsage：上游账号身份回填（task-25）", () => {
+  const usageWithIdentity = () => ({
+    windows: [{ name: "额度", used: null, amount: 4736.295 }],
+    opGroupId: "2113583107994030795",
+  });
+
+  it("usage 带回 opGroupId → raw.opGroupId 落库（历史座位补上判重键）", async () => {
+    const f = makeFixture("minimax", {
+      hooks: usageHooks(usageWithIdentity),
+    });
+    await seedCredential(f.vault, {
+      provider: "minimax", username: "1118", secret: "mmoat-old",
+      raw: { region: "cn", kind: "oauth", uuid: "uuid-1", device_id: "dev-1" },
+    });
+
+    const res = await f.host.pluginUsage("minimax", "1118");
+    expect(res.ok).toBe(true);
+
+    const row = await f.vault.get("minimax", "1118");
+    expect(row?.raw?.opGroupId).toBe("2113583107994030795");
+    // 其余 raw 字段不被抹掉（rawPatch 浅合并）。
+    expect(row?.raw?.region).toBe("cn");
+    expect(row?.raw?.uuid).toBe("uuid-1");
+    expect(row?.secret).toBe("mmoat-old");
+  });
+
+  it("值没变 → 不写库（每轮探测都 rotate 是纯浪费）", async () => {
+    const f = makeFixture("minimax", {
+      hooks: usageHooks(usageWithIdentity),
+    });
+    await seedCredential(f.vault, {
+      provider: "minimax", username: "1118", secret: "mmoat-old",
+      raw: { region: "cn", opGroupId: "2113583107994030795" },
+    });
+    let rotates = 0;
+    f.vault.onChange((events) => {
+      for (const e of events) if (e.type === "rotate") rotates += 1;
+    });
+
+    await f.host.pluginUsage("minimax", "1118");
+    await f.host.pluginUsage("minimax", "1118");
+    await f.host.pluginUsage("minimax", "1118");
+
+    expect(rotates).toBe(0); // 值没变 ⇒ 三次探测一次都不写
+    expect((await f.vault.get("minimax", "1118"))?.raw?.opGroupId).toBe("2113583107994030795");
+  });
+
+  it("值变了（换账号/首次回填）→ 写库；usage 不带 opGroupId → 不动库", async () => {
+    const f = makeFixture("minimax", {
+      hooks: usageHooks(() => ({
+        windows: [{ name: "额度", used: null, amount: 8546.109 }],
+        opGroupId: "2111526348794110470",
+      })),
+    });
+    // 历史座位：minimax#4（账号 B），opGroupId 还没回填过。
+    await seedCredential(f.vault, {
+      provider: "minimax", username: "minimax#4", secret: "mmoat-b",
+      raw: { region: "cn", kind: "oauth" },
+    });
+    const res = await f.host.pluginUsage("minimax", "minimax#4");
+    expect(res.ok).toBe(true);
+    expect((await f.vault.get("minimax", "minimax#4"))?.raw?.opGroupId).toBe("2111526348794110470");
+
+    // 别的渠道/探测失败（usage 不带 opGroupId）→ 不动库。
+    const g = makeFixture("demo", {
+      hooks: usageHooks(() => ({ windows: [{ name: "额度", used: null, amount: 1 }] })),
+    });
+    await seedCredential(g.vault, {
+      provider: "demo", username: "demo", secret: "sk-x", raw: { region: "cn" },
+    });
+    await g.host.pluginUsage("demo", "demo");
+    expect((await g.vault.get("demo", "demo"))?.raw?.opGroupId).toBeUndefined();
   });
 });

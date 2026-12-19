@@ -151,6 +151,11 @@ async function usageOf(
       },
     ],
     signIn: "kept",
+    // 上游账号身份（task-25，2026-12-19 用户实测「修了判重仍重复出座位」）：
+    // probe 每轮打 membership，快照带回 op_group_id；宿主 pluginUsage 收到后
+    // 回填写进 raw —— 判重链第 1 级（op_group_id 命中已有座位）只认 raw.opGroupId，
+    // 历史座位没有它 ⇒ 同账号重登每轮堆 #N。值没变宿主不写库。
+    ...(result.opGroupId ? { opGroupId: result.opGroupId } : {}),
   };
 }
 

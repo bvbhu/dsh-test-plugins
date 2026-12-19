@@ -599,8 +599,14 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
    *    身份 —— 同一账号的两个设备会话也相同（实测 `minimax` 与 `minimax#3`
    *    逐字相同），同账号重登（含跨设备/跨会话）据此**就地覆盖那一行**，不再
    *    开新座位。拿不到 op_group_id（探测失败 / 老插件）时本级自动跳过。
-   *    ⚠️ op_group_id 在场但**没命中**任何座位 = 真新账号 ⇒ 直接开新座位，
-   *    **不**再回落 region（否则会把另一个账号的同 region 座位误覆盖）。
+   * 1b. **历史行兜底**（task-25）：op_group_id 在场但没命中、且**库里没有任何
+   *    座位携带它**（这些行是回填生效前的历史行）⇒ 退化为 uid/accountId 命中；
+   *    匿名身份再退化为 region 命中（**必须唯一** —— 多座位同 region 时分不清
+   *    登的是哪一号，不猜，宁可开新座位：猜错会把另一个账号的凭据整行覆盖）。
+   *    命中即覆盖该座位并**补写 opGroupId**（下一轮起第 1 级直接命中）。回填
+   *    一旦生效（任一座位带上 opGroupId）本兜底自动失效。
+   *    ⚠️ op_group_id 在场、库里已有座位携带它、却没命中 = 真新账号 ⇒ 直接开新
+   *    座位，**不**回落 region（会把另一个账号的同 region 座位误覆盖）。
    * 2. **匿名身份 + 声明 region**：minimax 设备码登录拿不到真实身份（uid/accountId
    *    全空），metadata 里有 region（设备码的地区作用域）。此时复用**同 region
    *    的已有座位**就地覆盖 —— 不然每次重登都开新座位（minimax#2/#3…），旧行被
@@ -644,11 +650,40 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
       loginOpGroupId !== undefined
         ? existing.find((a) => a.opGroupId === loginOpGroupId)
         : undefined;
-    // ⚠️ op_group_id 在场（探测成功）但没命中任何座位 = **真新账号** ⇒ 直接开新
-    // 座位，**不**再回落 region 判据 —— region 太粗，会把另一个账号的同 region
-    // 座位误覆盖（正是本任务要消灭的形态）。uid/accountId 命中不受影响：那条走
-    // accountKeyOf，与 op_group_id 同级的真实身份判据。
-    const seat = explicitSeat ?? opGroupIdSeat ?? (loginOpGroupId !== undefined ? undefined : anonymousSeat);
+    // 历史行兜底（task-25，2026-12-19 用户实测「修了 7d4b333 仍重复出座位」）：
+    // op_group_id 在场但没命中、且**库里没有任何座位携带它**（这些行是回填生效
+    // 前的历史行）⇒ 退化为 uid/accountId 命中；匿名身份再退化为 region 命中。
+    // region 命中**必须唯一**：多座位同 region 时分不清登的是哪一号，不猜 ——
+    // 宁可开新座位，猜错会把另一个账号的凭据整行覆盖（用户实测 minimax 与
+    // minimax#4 正是「两张历史座位、同 region」的形态）。命中即覆盖并补写
+    // opGroupId（见下面 raw 合并）。回填一旦生效（hasAnyOpGroupId 为真）本
+    // 兜底自动失效，回到「没命中 = 真新账号」。
+    const hasAnyOpGroupId = existing.some((a) => a.opGroupId !== null);
+    // 历史行兜底命中（task-25）：uid/accountId 命中 → 该座位；匿名身份再退化为
+    // region 命中（**必须唯一**）。命中即覆盖并补写 opGroupId（见下面 raw 合并）。
+    const legacySeatOf = (): ExistingSeat | undefined => {
+      if (loginOpGroupId === undefined || opGroupIdSeat !== undefined || hasAnyOpGroupId) {
+        return undefined; // 回填已生效（hasAnyOpGroupId）⇒ 兜底失效，回到「没命中 = 真新账号」
+      }
+      if (hasIdentity) {
+        return existing.find(
+          (a) =>
+            (typeof result.uid === "string" && result.uid !== "" && a.uid === result.uid) ||
+            (typeof result.accountId === "string" && result.accountId !== "" && a.accountId === result.accountId),
+        );
+      }
+      if (loginRegion === undefined) return undefined;
+      const regionHits = existing.filter((a) => a.region == null || a.region === loginRegion);
+      return regionHits.length === 1 ? regionHits[0] : undefined;
+    };
+    const legacySeat = legacySeatOf();
+    // ⚠️ op_group_id 在场（探测成功）但没命中、且库里已有座位携带它（回填已
+    // 生效）= **真新账号** ⇒ 直接开新座位，**不**回落 region 判据 —— region
+    // 太粗，会把另一个账号的同 region 座位误覆盖（正是本任务要消灭的形态）。
+    // 回填未生效（历史行）时走 legacySeat 兜底；uid/accountId 命中不受影响：
+    // 那条走 accountKeyOf，与 op_group_id 同级的真实身份判据。
+    const seat =
+      explicitSeat ?? opGroupIdSeat ?? legacySeat ?? (loginOpGroupId !== undefined ? undefined : anonymousSeat);
     const username =
       seat !== undefined ? seat.username : accountKeyOf(providerId, result, existing).username;
     // 先补建 provider 行（credential.provider 是外键）——否则首次登录必撞
@@ -681,10 +716,12 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
             : typeof seat?.accountId === "string" && seat.accountId !== ""
               ? { accountId: seat.accountId }
               : {}),
-          // op_group_id（task-24）：metadata 带了（探测成功）就用它；没带（探测
-          // 失败）但被覆盖的座位有 → 继承座位原有的 —— 判重键不因一次探测失败丢失。
+          // op_group_id（task-24/task-25）：metadata 带了（探测成功）就用它；
+          // 没带（探测失败）但被覆盖的座位有 → 继承座位原有的 —— 判重键不因一次
+          // 探测失败丢失。兜底并座（legacySeat）时同样把本次拿到的写进该行：
+          // 历史座位从此带上 opGroupId，下一轮起第 1 级直接命中、不再堆 #N。
           ...(loginOpGroupId !== undefined
-            ? {}
+            ? { opGroupId: loginOpGroupId }
             : typeof seat?.opGroupId === "string" && seat.opGroupId !== ""
               ? { opGroupId: seat.opGroupId }
               : {}),
@@ -1248,6 +1285,11 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
             signIn?: unknown;
             /** 插件本轮续期/重登拿到的令牌（宿主据此落库，见下）。 */
             renewed?: unknown;
+            /**
+             * 上游账号身份（task-25）：minimax 的 membership 应答里的
+             * `op_group_id`，probe 随 usage 带回（可选字段，别的渠道不给）。
+             */
+            opGroupId?: unknown;
           }
         | null
         | undefined;
@@ -1311,6 +1353,29 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
         if (target !== "") {
           await deps.vault.rotate(providerId, target, { rawPatch: { signIn: "expired" } })
             .catch(() => undefined);
+        }
+      }
+      // ── 上游账号身份回填（task-25，2026-12-19 用户实测「修了判重仍重复出座位」）──
+      // minimax 的 membership 应答里有 op_group_id（**账号**级身份：同账号两个设备
+      // 会话也相同），probe 已随 usage 带回。判重链第 1 级（op_group_id 命中已有
+      // 座位）**只认 raw.opGroupId** —— 历史座位 raw 里没有这个字段（7d4b333 才
+      // 开始写）⇒ 同账号重登每轮都判「真新账号」⇒ 堆 minimax/#2/#3/#4。
+      // 探测每轮都打 membership，这里把身份就地补写进 raw；**值没变就不写**
+      // （rotate 会发事件 + 触发下游重探，每轮探测都写是纯浪费）。
+      const loginIdentity = raw?.opGroupId;
+      if (typeof loginIdentity === "string" && loginIdentity.trim() !== "") {
+        const target = typeof snapshot?.username === "string" ? snapshot.username : "";
+        if (target !== "") {
+          try {
+            const current = await deps.vault.get(providerId, target);
+            const existingId =
+              current && typeof current.raw?.opGroupId === "string" ? current.raw.opGroupId : "";
+            if (existingId !== loginIdentity) {
+              await deps.vault.rotate(providerId, target, { rawPatch: { opGroupId: loginIdentity } });
+            }
+          } catch {
+            /* 回填失败不阻断读数：下一轮探测再试（与续期落库同口径） */
+          }
         }
       }
       // ⚠️ ok 只表示「调用本身成功」；插件自报的失败原因走 error/signIn，

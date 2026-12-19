@@ -427,28 +427,45 @@ export interface MinimaxCredit {
   total: number;
   free: number;
   purchased: number;
+  /**
+   * 上游账号身份(membership 应答的 `op_group_id`,账号组 id)。
+   *
+   * 为什么在这里解析(2026-12-19,task-25):`op_group_id` 与余额同在
+   * `get_membership_info` 应答里 —— 额度探测**每轮**都打这个接口,是把
+   * opGroupId 回填进历史凭据 raw 的最佳时机(判重链第 1 级只认
+   * `raw.opGroupId`,历史行没有它 ⇒ 同账号重登每轮堆 #N)。字段缺失/空串
+   * 时不给键(可选字段语义,别把空串当身份)。
+   */
+  opGroupId?: string;
 }
 
 export function parseCredit(core: Record<string, unknown>): MinimaxCredit {
   const summary = core["op_credit_summary"];
+  let credit: MinimaxCredit;
   if (typeof summary === "object" && summary !== null && !Array.isArray(summary)) {
     const s = summary as Record<string, unknown>;
-    return {
+    credit = {
       planName: str(core["plan_name"]),
       planType: num(core["plan_type"]),
       total: num(s["total_remaining_amount"]),
       free: num(s["free_remaining_amount"]),
       purchased: num(s["purchased_remaining_amount"]),
     };
+  } else {
+    // 迁移前的老字段(几乎恒为 0),只作兜底。
+    credit = {
+      planName: str(core["plan_name"]),
+      planType: num(core["plan_type"]),
+      total: num(core["opcredit_balance"]) || num(core["total_remains_credit"]),
+      free: 0,
+      purchased: 0,
+    };
   }
-  // 迁移前的老字段(几乎恒为 0),只作兜底。
-  return {
-    planName: str(core["plan_name"]),
-    planType: num(core["plan_type"]),
-    total: num(core["opcredit_balance"]) || num(core["total_remains_credit"]),
-    free: 0,
-    purchased: 0,
-  };
+  // 上游账号身份(task-25):与余额同在 get_membership_info 应答;字段缺失/空串
+  // 时不给键(可选字段语义,别把空串当身份)。
+  const opGroupId = str(core["op_group_id"]);
+  if (opGroupId !== "") credit.opGroupId = opGroupId;
+  return credit;
 }
 
 /**

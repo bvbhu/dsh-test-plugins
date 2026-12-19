@@ -177,6 +177,14 @@ export interface QuotaSnapshot {
   w5_reset_at?: number | null;
   /** sensenova 通用池周(7d)窗口的**重置时刻**(epoch 秒);语义同 {@link w5_reset_at}。 */
   w7_reset_at?: number | null;
+  /**
+   * minimax 上游账号身份(membership 应答的 `op_group_id`,2026-12-19 task-25):
+   * 额度探测每轮都打 membership,快照顺带带回 —— 宿主/面板据此把 opGroupId
+   * 回填写进凭据 raw。判重链第 1 级(op_group_id 命中已有座位)**只认
+   * raw.opGroupId**,历史座位没有它 ⇒ 同账号重登每轮堆 #N。
+   * 其他渠道不写;缺省/null = 没读到(不是「身份为空」)。
+   */
+  opGroupId?: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -633,7 +641,9 @@ export interface MinimaxQuotaOptions {
  *
  * - `remaining` = `op_credit_summary.total_remaining_amount`(余额真源);
  * - `expires_at` = **仍有余额的发放**里最早的 `expires_at`,`packs` 为逐笔发放;
- * - 发放明细读失败不影响余额展示:只把 `expires_at` 留 null(未知),不虚报。
+ * - 发放明细读失败不影响余额展示:只把 `expires_at` 留 null(未知),不虚报;
+ * - `opGroupId` = membership 应答里的 `op_group_id`(上游**账号**级身份,
+ *   2026-12-19 task-25):每轮探测都打 membership,顺带回填写进 raw。
  *
  * 「最早到期」与 trae/workbuddy 同一业务口径:已用光的不参与,一个都不剩 → null。
  */
@@ -698,6 +708,10 @@ export async function probe_minimax_quota(
     fetched_at: fetchedAt,
     packs,
     error: grantError,
+    // 上游账号身份(task-25):membership 应答里带回的 op_group_id,宿主据此
+    // 回填写进 raw(判重链第 1 级只认 raw.opGroupId —— 历史座位没有它,
+    // 同账号重登每轮堆 #N)。没读到就不给键。
+    ...(credit.opGroupId !== undefined ? { opGroupId: credit.opGroupId } : {}),
   };
 }
 

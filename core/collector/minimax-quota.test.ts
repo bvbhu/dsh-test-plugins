@@ -99,4 +99,25 @@ describe("probe_minimax_quota", () => {
     acc.extras = {};
     await expect(probe_minimax_quota(acc, { fetchFn: fakeFetch([]) })).rejects.toThrow(/uuid/);
   });
+
+  it("membership 应答的 op_group_id 随快照带回(上游账号身份,task-25 回填源)", async () => {
+    // 判重链第 1 级只认 raw.opGroupId —— 额度探测每轮都打 membership,
+    // 快照带回 op_group_id,宿主据此回填写进历史座位(用户实测同账号重登堆 #N)。
+    const fetchFn = fakeFetch([
+      {
+        match: /get_membership_info/,
+        body: { data: { ...CREDIT_BODY.data, op_group_id: "2113583107994030795" } },
+      },
+      { match: /credit\/details/, body: GRANTS_BODY },
+    ]);
+    const snap = await probe_minimax_quota(account(), { fetchFn });
+    expect(snap.remaining).toBe(800.269);
+    expect(snap.opGroupId).toBe("2113583107994030795");
+
+    // 应答没带 op_group_id → 不给键(调用方按「没读到」处理,不是「身份为空」)。
+    const bare = await probe_minimax_quota(account(), {
+      fetchFn: fakeFetch([{ match: /get_membership_info/, body: CREDIT_BODY }]),
+    });
+    expect(bare.opGroupId).toBeUndefined();
+  });
 });

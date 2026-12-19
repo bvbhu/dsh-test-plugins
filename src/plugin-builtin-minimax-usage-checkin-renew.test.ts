@@ -136,4 +136,36 @@ describe("minimax usage/checkin 的 401 续期（工厂 ctx.renewCredential）",
     expect(called).toBe(0);
     expect(up.authHeaders.every((h) => h === "Bearer mmoat_old")).toBe(true);
   });
+
+  it("usage：membership 应答带 op_group_id → 随返回带回（宿主据此回填 raw，task-25）", async () => {
+    // 判重链第 1 级只认 raw.opGroupId —— probe 每轮打 membership，这里把
+    // op_group_id 随 usage 回给宿主，宿主回填写进历史座位（用户实测同账号
+    // 重登堆 #N 的根因就是历史行没这个字段）。
+    const fetchFn = vi.fn(async (url: string | URL | Request) => {
+      const text = String(url);
+      const json = (body: unknown) =>
+        new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      if (text.includes("get_membership_info")) {
+        return json({
+          data: {
+            plan_name: "Max",
+            op_credit_summary: { total_remaining_amount: "4736.295" },
+            op_group_id: "2113583107994030795",
+          },
+        });
+      }
+      if (text.includes("credit/details")) return json({ data: { details: [] } });
+      return json({});
+    }) as unknown as typeof fetch;
+    const hooks = await hooksOf(fetchFn);
+    const result = (await hooks.auth.usage(async () => ACCOUNT)) as {
+      opGroupId?: string;
+      windows: unknown[];
+    };
+    expect(result.opGroupId).toBe("2113583107994030795");
+    expect(result.windows).toHaveLength(1);
+  });
 });
