@@ -15,15 +15,35 @@ import { describe, expect, it, vi } from "vitest";
 
 import { MemoryCredentialBackend, CredentialVault } from "@as-one/core/src/config/credentials.js";
 import type { PluginBridgeHooks } from "@as-one/core/src/connectors/plugin-bridge.js";
-import { createPluginLoginHost } from "./plugin-login-host.js";
+import { createPluginLoginHost, type PluginLoginHost } from "./plugin-login-host.js";
 
 /** 假上游：device/code 一次 + token 轮询（默认首次 pending、第二次成功）。 */
-function deviceUpstream(opts: { interval?: number; expiresIn?: number; tokenResponse?: () => Response } = {}) {
+function deviceUpstream(opts: {
+  interval?: number;
+  expiresIn?: number;
+  tokenResponse?: () => Response;
+  /**
+   * membership 探测（get_membership_info）的 op_group_id 应答：按调用次数从
+   * sequence 里取（取完停在最后一个）—— 同一 sequence 值 = 同一账号两次登录。
+   */
+  membershipSequence?: string[];
+  /** membership 探测回非 200（模拟 401/上游故障）；身份探测必须失败但不阻断登录。 */
+  membershipStatus?: number;
+} = {}) {
   const calls: Array<{ url: string; body: string }> = [];
+  let membershipCalls = 0;
   const fetchFn = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
     const u = String(url);
     const body = typeof init?.body === "string" ? init.body : "";
     calls.push({ url: u, body });
+    if (u.includes("get_membership_info")) {
+      const seq = opts.membershipSequence ?? [];
+      const value = seq.length > 0 ? seq[Math.min(membershipCalls++, seq.length - 1)] : "grp-default";
+      return new Response(JSON.stringify({ data: { op_group_id: value } }), {
+        status: opts.membershipStatus ?? 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
     if (u.endsWith("/oauth2/device/code")) {
       return new Response(
         JSON.stringify({
@@ -167,5 +187,109 @@ describe("minimax 插件设备码登录（面板化，2026-12-16）", () => {
     }
     expect(final?.state).toBe("failed");
     expect(final?.error).toContain("未被授权");
+  });
+});
+
+/**
+ * task-24（2026-12-19 用户报「我今天早上登录的是两个不同的账号」）：座位判重改用
+ * 上游 `op_group_id`。
+ *
+ * 事故链：minimax 设备码登录拿不到稳定本地身份（uid 全空）⇒ 判重按 region ⇒
+ * 同一账号的两个设备会话被登成两个座位（实测 minimax 与 minimax#3 的
+ * op_group_id 逐字相同、额度与发放明细也逐字相同）。修法：callback 换到新 token
+ * 后**只读**打一次 membership 取 op_group_id 随 metadata 带回，宿主优先按它
+ * 判重（命中已有座位就地覆盖，不开新座位）；探测失败退化旧判据，登录不失败。
+ *
+ * 判据（任务卡）：①同 op_group_id 两次登录 → 只一张座位；②不同 op_group_id →
+ * 两张座位；③探测失败 → 退化旧判据且登录仍成功。
+ */
+describe("minimax 座位判重按上游 op_group_id（task-24，端到端）", () => {
+  /** 完整跑一次设备码登录（authorize → 后台 callback → 终态），返回终态视图。 */
+  async function loginToEnd(host: PluginLoginHost) {
+    const started = await host.pluginLogin("minimax", 0, {});
+    const sessionId = started.session!.sessionId;
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      const s = await host.pluginLoginStatus(sessionId);
+      if (s.session?.state === "success" || s.session?.state === "failed") return s;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    throw new Error("登录没有在 8s 内到终态");
+  }
+
+  it("①同一 op_group_id 两次登录 → 只一张座位（覆盖而非新建）", async () => {
+    const up = deviceUpstream({
+      membershipSequence: ["2113583107994030795", "2113583107994030795"],
+    });
+    const hooks = await loadPlugin(up.fetchFn);
+    const { host, vault } = makeHost(hooks);
+
+    const first = await loginToEnd(host);
+    expect(first.session?.username).toBe("minimax");
+    expect(first.session?.seatNotice).toBeUndefined(); // 首次登录：新建座位
+    expect((await vault.get("minimax", "minimax"))?.raw?.opGroupId).toBe(
+      "2113583107994030795",
+    );
+
+    // 第二次登录（同一账号、另一个设备会话）：op_group_id 相同 ⇒ 就地覆盖。
+    const second = await loginToEnd(host);
+    expect(second.ok).toBe(true);
+    expect(second.session?.username).toBe("minimax");
+    expect(second.session?.seatNotice).toContain("已覆盖座位 minimax");
+    expect((await vault.list("minimax")).length).toBe(1); // 仍只有一个座位
+    expect((await vault.get("minimax", "minimax"))?.raw?.opGroupId).toBe(
+      "2113583107994030795",
+    );
+  });
+
+  it("②不同 op_group_id → 两张座位（真新账号不并座）", async () => {
+    const up = deviceUpstream({
+      membershipSequence: ["grp-AAA", "grp-BBB"],
+      // token 不带身份 claim（uid 空）⇒ 唯一的判重信号就是 op_group_id。
+      tokenResponse: () =>
+        new Response(
+          JSON.stringify({ access_token: "mmoat_e2e_new", refresh_token: "mmort_e2e_new", expires_in: 43200 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+    const hooks = await loadPlugin(up.fetchFn);
+    const { host, vault } = makeHost(hooks);
+
+    const first = await loginToEnd(host);
+    expect(first.session?.username).toBe("minimax");
+    const second = await loginToEnd(host);
+    expect(second.session?.username).toBe("minimax#2"); // op_group_id 不同 ⇒ 新座位
+    expect(second.session?.seatNotice).toBeUndefined();
+    expect((await vault.list("minimax")).length).toBe(2);
+    expect((await vault.get("minimax", "minimax"))?.raw?.opGroupId).toBe("grp-AAA");
+    expect((await vault.get("minimax", "minimax#2"))?.raw?.opGroupId).toBe("grp-BBB");
+  });
+
+  it("③身份探测失败（membership 401）→ 退化旧判据、登录仍成功", async () => {
+    const up = deviceUpstream({
+      membershipStatus: 401,
+      // token 不带 phone claim ⇒ uid 空 ⇒ 退化到 region 判据（旧行为路径）。
+      tokenResponse: () =>
+        new Response(
+          JSON.stringify({ access_token: "mmoat_probe_fail", refresh_token: "mmort_pf", expires_in: 43200 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+    const hooks = await loadPlugin(up.fetchFn);
+    const { host, vault } = makeHost(hooks);
+
+    const first = await loginToEnd(host);
+    expect(first.ok).toBe(true); // 探测失败不阻断登录
+    expect(first.session?.username).toBe("minimax");
+    expect((await vault.get("minimax", "minimax"))?.raw?.opGroupId).toBeUndefined();
+
+    // 退化到 region 判据：同 region 已有座位被复用（不开新座位），登录成功。
+    const second = await loginToEnd(host);
+    expect(second.ok).toBe(true);
+    expect(second.session?.username).toBe("minimax");
+    expect(second.session?.seatNotice).toContain("已覆盖座位 minimax");
+    expect((await vault.list("minimax")).length).toBe(1);
+    // 身份探测只打一次/登录、绝不因 401 重试或续期（只读纪律）。
+    expect(up.calls.filter((c) => c.url.includes("get_membership_info"))).toHaveLength(2);
   });
 });

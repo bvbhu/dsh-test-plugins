@@ -268,6 +268,43 @@ export async function minimaxCreditGrants(
   return parseCreditGrants(coreOf(payload));
 }
 
+/** 身份探测的超时：登录链路里是**尽力而为**的动作，别拖住落库。 */
+export const MINIMAX_IDENTITY_TIMEOUT_MS = 15_000;
+
+/**
+ * 只读探测上游账号身份：membership 应答里的 `op_group_id`（账号组 id）。
+ *
+ * 为什么需要（用户 2026-12-19 定案，task-24）：minimax 设备码登录拿不到稳定的
+ * 本地身份（uid 全空、access_token 哈希每次登录都变）⇒ 判重只能退化到 region，
+ * 于是**同一账号的两个设备会话被登成两个座位**（实测 `minimax` 与 `minimax#3`
+ * 的 op_group_id 逐字相同，额度/发放明细也逐字相同）。`op_group_id` 是**账号**
+ * 级身份：同一账号无论从哪个设备会话登录都相同 —— 判重的正确判据。
+ *
+ * ⚠️ 纪律：**只读**接口（`POST get_membership_info`，与余额同路径同签名），
+ * 绝不触发续期 —— 这里**不透传** `onAuthExpired`（401 时不会去换 refresh_token），
+ * 任何失败（网络/超时/401/字段缺失）一律回 `null`，由调用方退化为旧判据 ——
+ * **探测失败不能让登录失败**。
+ */
+export async function minimaxMembershipIdentity(
+  account: MinimaxAccount,
+  opts: Pick<MinimaxHttpOptions, "fetchFn" | "timeoutMs"> = {},
+): Promise<{ opGroupId: string } | null> {
+  try {
+    requireDevice(account);
+    const payload = await callJson(account, MINIMAX_CREDIT_PATH, "membership identity", {
+      fetchFn: opts.fetchFn,
+      timeoutMs: opts.timeoutMs ?? MINIMAX_IDENTITY_TIMEOUT_MS,
+      method: "POST",
+      body: "{}",
+    });
+    const raw = coreOf(payload)["op_group_id"];
+    const opGroupId = typeof raw === "string" ? raw.trim() : "";
+    return opGroupId !== "" ? { opGroupId } : null;
+  } catch {
+    return null; // 探测失败 = 没拿到身份，不是登录失败
+  }
+}
+
 /** uuid 与 device_id 是签名的组成部分,缺了必然被上游认成另一台设备。 */
 function requireDevice(account: MinimaxAccount): void {
   if (!(account.uuid ?? "").trim() || !(account.deviceId ?? "").trim()) {

@@ -22,11 +22,12 @@ import type { BuiltinChannelSpec, BuiltinHookContext } from "@as-one/core/src/pl
 import {
   minimaxDeviceChallenge,
   minimaxDeviceToken,
+  minimaxMembershipIdentity,
   minimaxSigninClaim,
   minimaxSigninStatus,
   type MinimaxAccount,
 } from "@as-one/core/src/connectors/minimax-signin.js";
-import { minimaxAccountOf } from "@as-one/core/src/connectors/minimax-signin.js";
+import { minimaxAccountOf, MINIMAX_IDENTITY_TIMEOUT_MS } from "@as-one/core/src/connectors/minimax-signin.js";
 import {
   panelClaimedToday,
   panelTodayPoints,
@@ -233,9 +234,14 @@ const spec: BuiltinChannelSpec = {
    * 的 claims 取 phone/email/user_id。**全都没有时不写 uid**（task-9，2026-12-18）：
    * 早前的兜底是 access_token 哈希（`mm-<sha256前8>`）—— access_token 每次登录
    * 都变 ⇒ uid 每次都变 ⇒ accountKeyOf 判重永远失败 ⇒ 同一账号每次重登都开新
-   * 座位（minimax#2/#3…），旧行被上游作废 refresh_token 变死号。拿不到真身份就
-   * 不写 uid，由宿主 persistSuccess 对「匿名身份 + metadata.region」复用
-   * **同 region 已有座位**就地覆盖（座位原有的 uid 继承进新 raw，判重键仍稳定）。
+   * 座位（minimax#2/#3…），旧行被上游作废 refresh_token 变死号。
+   * ⚠️ 上游账号身份（task-24，2026-12-19 用户报「我今天早上登录的是两个不同的
+   * 账号」）：uid 全空时判重只能按 region，而 region 挡不住「同一账号的两个设备
+   * 会话」—— 实测 `minimax` 与 `minimax#3` 的 `op_group_id` 逐字相同（额度、发放
+   * 明细也逐字相同）。所以 callback 换到新 token 后**只读**打一次 membership，
+   * 取 `op_group_id` 随 metadata 带回，宿主据此优先按它判重（命中已有座位就地
+   * 覆盖，不开新座位）。探测失败（网络/401/字段缺失）就不写 opGroupId，宿主
+   * 退化到旧判据（region → uid → 新建），登录照常成功。
    * ⚠️ 区域：当前用户两个号都是国内版（account.minimax.cn）；国际版如需再扩。
    */
   authMethods: [
@@ -264,8 +270,34 @@ const spec: BuiltinChannelSpec = {
             // 身份优先级与脚本一致：phone > email > user_id。全都没有时**不写 uid**
             // （task-9：不再用 access_token 哈希兜底 —— 它每次登录都变，会让
             // accountKeyOf 判重永远失效、每次重登开新座位；座位复用由宿主按
-            // region 做，见 authMethods 的 docstring）。
+            // 上游 op_group_id → region 做，见 authMethods 的 docstring）。
             const uid = tok.phone || tok.email || tok.userId || "";
+            // metadata → raw_json（persistSuccess）：形状与脚本/既有行逐字对齐。
+            const metadata: Record<string, unknown> = {
+              kind: "oauth",
+              region: "cn",
+              uuid: randomUUID(),
+              device_id: String(Math.floor(10000000 + Math.random() * 89999999)),
+              user_id: tok.userId,
+              email: tok.email,
+              phone: tok.phone,
+              source: "device",
+            };
+            // 上游账号身份（task-24）：换到新 token 后**只读**打一次 membership，
+            // `op_group_id` 是账号级身份（同账号两个设备会话也相同）。写进 metadata
+            // ⇒ 随 result.metadata 落进 raw_json，供判重与面板展示。
+            // ⚠️ 探测失败（网络/401/超时/字段缺失）**不写** opGroupId —— 宿主退化到
+            // 旧判据（region → uid → 新建），登录照常成功；探测绝不触发续期。
+            let opGroupId: string | undefined;
+            try {
+              const identity = await minimaxMembershipIdentity(
+                minimaxAccountOf({ token: tok.accessToken, region: "cn", extra: metadata }),
+                { fetchFn: hostFetch, timeoutMs: MINIMAX_IDENTITY_TIMEOUT_MS },
+              );
+              if (identity !== null) opGroupId = identity.opGroupId;
+            } catch {
+              /* 身份探测失败不影响登录：宿主按旧判据判重 */
+            }
             return {
               type: "success" as const,
               access: tok.accessToken,
@@ -277,17 +309,7 @@ const spec: BuiltinChannelSpec = {
               // 空串时整个键都不给（persistSuccess 对「无 uid + metadata.region」
               // 走座位复用，不会把空串当身份）。
               ...(uid !== "" ? { uid } : {}),
-              // metadata → raw_json（persistSuccess）：形状与脚本/既有行逐字对齐。
-              metadata: {
-                kind: "oauth",
-                region: "cn",
-                uuid: randomUUID(),
-                device_id: String(Math.floor(10000000 + Math.random() * 89999999)),
-                user_id: tok.userId,
-                email: tok.email,
-                phone: tok.phone,
-                source: "device",
-              },
+              metadata: opGroupId !== undefined ? { ...metadata, opGroupId } : metadata,
             };
           },
         };

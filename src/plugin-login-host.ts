@@ -291,8 +291,26 @@ interface SessionRecord {
   targetUsername?: string;
   /** 成功落库后的 credential username（多账号展示用；不进会话状态本身）。 */
   username?: string;
+  /**
+   * 登录命中已有账号并就地覆盖座位时的说明（task-24，2026-12-19）；
+   * 新建座位时为 undefined。随会话视图回给面板 —— 让用户明白「这次不是加了新号」。
+   */
+  seatNotice?: string;
   /** 进入终态的时刻（ms）；undefined = 还在等用户/在途（不算过期）。 */
   retiredAtMs?: number;
+}
+
+/**
+ * 既有座位（判重链用）：`ExistingAccount` 的身份字段 + 上游账号身份。
+ *
+ * 比协议类型多一个 `opGroupId`（raw 里的上游账号身份，task-24）：minimax 登录
+ * 成功后由插件只读探测 membership 的 `op_group_id` —— 它是**账号**级身份（同一
+ * 账号的两个设备会话也相同），判重优先按它匹配。拿不到（老行没写过 / 探测失败）
+ * 的行该字段为 null，判重自动退化到旧判据。
+ */
+interface ExistingSeat extends ExistingAccount {
+  /** raw.opGroupId（上游账号身份）；该行没写过时为 null。 */
+  opGroupId: string | null;
 }
 
 /** 会话不存在/已结束时面板用的兜底视图（回显 id 便于前端关联）。 */
@@ -550,8 +568,8 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
     }
   };
 
-  /** 库里的既有账号（accountKeyOf 判重用；只取身份字段，不碰 secret）。 */
-  const existingAccountsOf = async (providerId: string): Promise<ExistingAccount[]> => {
+  /** 库里的既有座位（判重链用；只取身份字段，不碰 secret）。 */
+  const existingSeatsOf = async (providerId: string): Promise<ExistingSeat[]> => {
     try {
       const rows = await deps.vault.list(providerId);
       return rows.map((r) => ({
@@ -561,6 +579,8 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
         // region 也在 raw 里（task-9）：匿名身份（设备码拿不到 phone/email/user_id）
         // 的登录按 region 选座位，region 是凭据行自带的、不随 token 轮换。
         region: typeof r.raw?.region === "string" ? r.raw.region : null,
+        // op_group_id（task-24）：上游账号身份，判重链第 1 级。
+        opGroupId: typeof r.raw?.opGroupId === "string" ? r.raw.opGroupId : null,
       }));
     } catch {
       return [];
@@ -571,9 +591,16 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
    * 登录成功 → 凭据落库 + 密钥在场刷新（顺序照 adoptChannelAccount 2026-12-13 修复：
    * 先 syncRegistry 再 secretsFor 重探测，反了会读到空注册表）。
    *
-   * 座位判定（task-9，2026-12-18 三级）：
-   * 1. **显式座位**（`targetUsername` 命中库里已有行）：跳过 accountKeyOf 判重，
+   * 座位判定（task-24，2026-12-19 四级；前两级为 task-9 既有行为）：
+   * 0. **显式座位**（`targetUsername` 命中库里已有行）：跳过判重，
    *    直接覆盖那一行 —— 面板「重新授权某个账号」点名座位时的语义。
+   * 1. **上游账号身份**（`op_group_id` 命中已有行）：minimax 登录成功后由插件
+   *    只读探测 membership 带回（`result.metadata.opGroupId`）。它是**账号**级
+   *    身份 —— 同一账号的两个设备会话也相同（实测 `minimax` 与 `minimax#3`
+   *    逐字相同），同账号重登（含跨设备/跨会话）据此**就地覆盖那一行**，不再
+   *    开新座位。拿不到 op_group_id（探测失败 / 老插件）时本级自动跳过。
+   *    ⚠️ op_group_id 在场但**没命中**任何座位 = 真新账号 ⇒ 直接开新座位，
+   *    **不**再回落 region（否则会把另一个账号的同 region 座位误覆盖）。
    * 2. **匿名身份 + 声明 region**：minimax 设备码登录拿不到真实身份（uid/accountId
    *    全空），metadata 里有 region（设备码的地区作用域）。此时复用**同 region
    *    的已有座位**就地覆盖 —— 不然每次重登都开新座位（minimax#2/#3…），旧行被
@@ -586,8 +613,8 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
     providerId: string,
     result: LoginSuccess,
     targetUsername?: string,
-  ): Promise<{ username: string } | { error: string }> => {
-    const existing = await existingAccountsOf(providerId);
+  ): Promise<{ username: string; seatNotice?: string } | { error: string }> => {
+    const existing = await existingSeatsOf(providerId);
     const explicitSeat =
       targetUsername !== undefined
         ? existing.find((a) => a.username === targetUsername)
@@ -601,6 +628,10 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
     const regionOf = (v: unknown): string | undefined =>
       typeof v === "string" && v !== "" ? v : undefined;
     const loginRegion = regionOf((result.metadata ?? {})["region"]);
+    // 上游账号身份（task-24）：minimax 登录成功后由插件只读探测 membership 的
+    // op_group_id，随 metadata 带回。它是账号级身份（同账号两个设备会话也相同），
+    // 判重优先按它匹配；拿不到（探测失败）时为 undefined ⇒ 本级跳过、退化旧判据。
+    const loginOpGroupId = regionOf((result.metadata ?? {})["opGroupId"]);
     // 匿名身份 + 声明了 region ⇒ 同 region 座位就地覆盖（理由见 docstring 第 2 级）。
     // 旧行没写 region 的（早期设备码脚本产物）也算候选 —— 没有更准的信号时不猜，
     // 但也不让「字段缺失」把活座位判成不可复用。
@@ -608,7 +639,16 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
       !hasIdentity && loginRegion !== undefined
         ? existing.find((a) => a.region == null || a.region === loginRegion)
         : undefined;
-    const seat = explicitSeat ?? anonymousSeat;
+    // 上游身份命中已有座位 ⇒ 覆盖那一行（同账号重登不开新座位）。
+    const opGroupIdSeat =
+      loginOpGroupId !== undefined
+        ? existing.find((a) => a.opGroupId === loginOpGroupId)
+        : undefined;
+    // ⚠️ op_group_id 在场（探测成功）但没命中任何座位 = **真新账号** ⇒ 直接开新
+    // 座位，**不**再回落 region 判据 —— region 太粗，会把另一个账号的同 region
+    // 座位误覆盖（正是本任务要消灭的形态）。uid/accountId 命中不受影响：那条走
+    // accountKeyOf，与 op_group_id 同级的真实身份判据。
+    const seat = explicitSeat ?? opGroupIdSeat ?? (loginOpGroupId !== undefined ? undefined : anonymousSeat);
     const username =
       seat !== undefined ? seat.username : accountKeyOf(providerId, result, existing).username;
     // 先补建 provider 行（credential.provider 是外键）——否则首次登录必撞
@@ -641,6 +681,13 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
             : typeof seat?.accountId === "string" && seat.accountId !== ""
               ? { accountId: seat.accountId }
               : {}),
+          // op_group_id（task-24）：metadata 带了（探测成功）就用它；没带（探测
+          // 失败）但被覆盖的座位有 → 继承座位原有的 —— 判重键不因一次探测失败丢失。
+          ...(loginOpGroupId !== undefined
+            ? {}
+            : typeof seat?.opGroupId === "string" && seat.opGroupId !== ""
+              ? { opGroupId: seat.opGroupId }
+              : {}),
         },
       });
     } catch (err) {
@@ -655,7 +702,12 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
     } catch {
       /* 探测失败不改行为：下次启动/下次写库会重新探测 */
     }
-    return { username };
+    // 命中已有座位（覆盖而非新建）时带回说明：面板据此让用户明白「这次不是加了新号」
+    // （task-24：症状正是用户以为登进了第二个账号，实际覆盖的还是第一个）。
+    return {
+      username,
+      ...(seat !== undefined ? { seatNotice: `登录命中已有账号，已覆盖座位 ${seat.username}` } : {}),
+    };
   };
 
   /** 拿某个 provider 的 auth.methods 原始数组（Bun 插件在子进程里，走 RPC 取元数据）。 */
@@ -699,12 +751,18 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
     }
   };
 
+  /** 会话视图 + 座位覆盖说明（task-24）：命中已有账号时让用户看懂「不是加了新号」。 */
+  const sessionViewOf = (record: SessionRecord): LoginSessionView => ({
+    ...loginSessionView(record.session, record.username),
+    ...(record.seatNotice !== undefined ? { seatNotice: record.seatNotice } : {}),
+  });
+
   /** 把终态会话落成视图（保留会话供面板查询）。 */
   const settle = (record: SessionRecord): PluginLoginResult => {
     const { session } = record;
     if (session.state === "success" || session.state === "failed") retire(record);
     sweepRetired();
-    return { ok: session.state !== "failed", session: loginSessionView(session, record.username) };
+    return { ok: session.state !== "failed", session: sessionViewOf(record) };
   };
 
   /** 成功态 → 落库 + 刷新在场（落库失败把会话转成 failed 并如实带原因）。 */
@@ -717,6 +775,8 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
       session.error = persisted.error;
     } else {
       record.username = persisted.username;
+      // 命中已有座位（覆盖而非新建）的说明随会话视图回给面板（task-24）。
+      record.seatNotice = persisted.seatNotice;
       // 凭据已换新 ⇒ 运行期派生状态（额度缓存/冷却闸）必须失效并重新探测，
       // 否则页面/调度读到的还是登录前的旧快照（含旧 error），冷却闸还会挡住
       // 随后 interval_hours 内的重探（用户报「登录成功后剩余积分不更新」）。
@@ -1038,10 +1098,9 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
         const error = "会话不存在或已结束";
         return { ok: false, session: pluginLoginMissingView(sessionId, error), error };
       }
-      const { session } = record;
       return {
-        ok: session.state !== "failed",
-        session: loginSessionView(session, record.username),
+        ok: record.session.state !== "failed",
+        session: sessionViewOf(record),
       };
     },
 

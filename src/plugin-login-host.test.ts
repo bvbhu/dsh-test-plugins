@@ -430,6 +430,106 @@ describe("createPluginLoginHost（假插件钩子，零网络）", () => {
     expect((await f.vault.get("demo", "demo"))?.secret).toBe("sk-a");
   });
 
+  // ── task-24（2026-12-19）：判重链第 1 级 = 上游账号身份 op_group_id ──────────────
+  //
+  // 事故（用户原话「我今天早上登录的是两个不同的账号」）：minimax 设备码登录拿不到
+  // 稳定本地身份（uid 全空），判重按 region —— 同一账号的两个设备会话被登成两个
+  // 座位（实测 minimax 与 minimax#3 的 op_group_id 逐字相同）。现在登录成功后由
+  // 插件只读探测 membership，op_group_id 随 metadata 带回，宿主优先按它判重。
+
+  /** 匿名成功 + metadata.opGroupId（minimax 设备码 + identity 探测同款）。 */
+  function opGroupHooks(opGroupIdOf: () => string | undefined): PluginBridgeHooks {
+    return {
+      auth: {
+        methods: [
+          {
+            type: "api",
+            label: "设备码登录",
+            prompts: [],
+            authorize: async () => {
+              const opGroupId = opGroupIdOf();
+              return {
+                type: "success",
+                key: "mmoat-anon",
+                metadata: {
+                  kind: "oauth",
+                  region: "cn",
+                  ...(opGroupId !== undefined ? { opGroupId } : {}),
+                },
+              };
+            },
+          },
+        ],
+        loader: async () => ({ baseURL: "http://127.0.0.1:9/v1" }),
+      },
+      provider: { id: "demo", models: async () => ({ "m-1": { name: "模型一" } }) },
+    };
+  }
+
+  it("同一 op_group_id 两次登录 → 只一张座位（覆盖而非新建）且带覆盖说明", async () => {
+    const f = makeFixture("demo", { hooks: opGroupHooks(() => "2113583107994030795") });
+    const first = await f.host.pluginLogin("demo", 0, {});
+    expect(first.session?.username).toBe("demo");
+    expect(first.session?.seatNotice).toBeUndefined(); // 首次登录是新建座位
+    expect((await f.vault.get("demo", "demo"))?.raw?.opGroupId).toBe("2113583107994030795");
+
+    // 第二次登录（同账号、另一个设备会话）：op_group_id 相同 ⇒ 就地覆盖，不开新座位。
+    const second = await f.host.pluginLogin("demo", 0, {});
+    expect(second.ok).toBe(true);
+    expect(second.session?.username).toBe("demo");
+    expect(second.session?.seatNotice).toContain("已覆盖座位 demo");
+    const rows = await f.vault.list("demo");
+    expect(rows.map((r) => r.username)).toEqual(["demo"]); // 仍只有一个座位
+    expect((await f.vault.get("demo", "demo"))?.raw?.opGroupId).toBe("2113583107994030795");
+  });
+
+  it("不同 op_group_id → 两张座位（真新账号不并座）", async () => {
+    let call = 0;
+    const f = makeFixture("demo", {
+      hooks: opGroupHooks(() => (call++ === 0 ? "grp-A" : "grp-B")),
+    });
+    const first = await f.host.pluginLogin("demo", 0, {});
+    expect(first.session?.username).toBe("demo");
+    const second = await f.host.pluginLogin("demo", 0, {});
+    expect(second.session?.username).toBe("demo#2"); // op_group_id 不同 ⇒ 新座位
+    expect(second.session?.seatNotice).toBeUndefined();
+    const rows = await f.vault.list("demo");
+    expect(rows.map((r) => r.username).sort()).toEqual(["demo", "demo#2"]);
+    expect((await f.vault.get("demo", "demo"))?.raw?.opGroupId).toBe("grp-A");
+    expect((await f.vault.get("demo", "demo#2"))?.raw?.opGroupId).toBe("grp-B");
+  });
+
+  it("身份探测失败（无 opGroupId）→ 退化为 region 判据，登录仍成功", async () => {
+    const f = makeFixture("demo", { hooks: opGroupHooks(() => undefined) });
+    // 库里已有一个带 opGroupId 的座位（上一次探测成功留下的）。
+    await seedCredential(f.vault, {
+      provider: "demo", username: "demo", secret: "sk-old",
+      raw: { region: "cn", opGroupId: "grp-A", kind: "oauth" },
+    });
+    // 探测失败：metadata 没有 opGroupId —— 退化到旧判据（匿名 + region）复用同座位。
+    const second = await f.host.pluginLogin("demo", 0, {});
+    expect(second.ok).toBe(true);
+    expect(second.session?.username).toBe("demo");
+    expect(second.session?.seatNotice).toContain("已覆盖座位 demo");
+    expect((await f.vault.list("demo")).length).toBe(1);
+    // 座位原有的 opGroupId 继承（判重键不因一次探测失败丢失）。
+    expect((await f.vault.get("demo", "demo"))?.raw?.opGroupId).toBe("grp-A");
+    expect((await f.vault.get("demo", "demo"))?.secret).toBe("mmoat-anon");
+  });
+
+  it("op_group_id 在场但没命中 → 开新座位，不误覆盖同 region 的别的座位", async () => {
+    const f = makeFixture("demo", { hooks: opGroupHooks(() => "grp-new") });
+    // 库里已有一个同 region 座位（另一个账号，region 判据会误覆盖它）。
+    await seedCredential(f.vault, {
+      provider: "demo", username: "demo", secret: "sk-old", raw: { region: "cn", opGroupId: "grp-old" },
+    });
+    const res = await f.host.pluginLogin("demo", 0, {});
+    expect(res.ok).toBe(true);
+    expect(res.session?.username).toBe("demo#2"); // op_group_id 没命中 ⇒ 新座位
+    expect((await f.vault.get("demo", "demo"))?.secret).toBe("sk-old"); // 旧座位原样
+    expect((await f.vault.get("demo", "demo#2"))?.raw?.opGroupId).toBe("grp-new");
+  });
+
   it("pluginMethods：元数据可渲染（prompts 保留、函数剥离）", async () => {
     const f = makeFixture();
     const res = await f.host.pluginMethods("demo");

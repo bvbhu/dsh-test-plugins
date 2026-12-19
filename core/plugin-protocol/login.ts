@@ -473,6 +473,12 @@ export interface LoginSessionView {
   error?: string;
   /** 成功落库后的 credential username（多账号展示用）。 */
   username?: string;
+  /**
+   * 登录命中已有账号并**就地覆盖座位**时的说明（task-24，2026-12-19）；新建座位
+   * 时为 undefined。面板据此让用户明白「这次不是加了新号」—— 症状正是用户以为
+   * 登进了第二个账号，实际覆盖的还是第一个（minimax 实测同一 op_group_id）。
+   */
+  seatNotice?: string;
 }
 
 /** 会话 → 面板视图。`needsCode` 由状态推导，前端不必自己判状态机。 */

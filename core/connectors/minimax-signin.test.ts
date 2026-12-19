@@ -18,6 +18,7 @@ import {
   minimaxAccountOf,
   minimaxDeviceChallenge,
   minimaxDeviceToken,
+  minimaxMembershipIdentity,
   minimaxSigninStatus,
   type MinimaxAccount,
   type MinimaxDeviceChallenge,
@@ -265,5 +266,66 @@ describe("minimaxAccountOf 的 userId 口径", () => {
       extra: { uuid: "u-1", device_id: "d-1", user_id: "570298438491041801" },
     });
     expect(acct.userId).toBe("570298438491041801");
+  });
+});
+
+/**
+ * 上游账号身份探测（task-24，2026-12-19 用户报「我今天早上登录的是两个不同的账号」）。
+ *
+ * 事故：minimax 设备码登录拿不到稳定本地身份 ⇒ 判重按 region ⇒ 同一账号的两个
+ * 设备会话被登成两个座位（实测 `minimax` 与 `minimax#3` 的 op_group_id 逐字相同）。
+ * `minimaxMembershipIdentity` 用新 token 只读打一次 membership 取 op_group_id。
+ *
+ * 纪律（任务卡）：**只读**接口、**绝不触发续期**、探测失败一律回 null（登录不能失败）。
+ */
+describe("minimaxMembershipIdentity（上游账号身份，只读）", () => {
+  /** 假 fetch：按 URL 路由应答；记录调用次数（断言「401 不重试」）。 */
+  function fakeFetch(routes: Array<{ match: RegExp; status?: number; body?: unknown }>): {
+    fetchFn: typeof fetch;
+    calls: string[];
+  } {
+    const calls: string[] = [];
+    const fetchFn = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      calls.push(url);
+      for (const r of routes) {
+        if (r.match.test(url)) {
+          return new Response(JSON.stringify(r.body ?? {}), {
+            status: r.status ?? 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+    return { fetchFn, calls };
+  }
+
+  it("应答里的 op_group_id 带出（data 信封口径）", async () => {
+    const { fetchFn } = fakeFetch([
+      { match: /get_membership_info/, body: { data: { op_group_id: "2113583107994030795" } } },
+    ]);
+    const identity = await minimaxMembershipIdentity(ACCOUNT, { fetchFn });
+    expect(identity).toEqual({ opGroupId: "2113583107994030795" });
+  });
+
+  it("401 → null，且**只打一次**（身份探测绝不触发续期/重试）", async () => {
+    const { fetchFn, calls } = fakeFetch([{ match: /get_membership_info/, status: 401, body: {} }]);
+    const identity = await minimaxMembershipIdentity(ACCOUNT, { fetchFn });
+    expect(identity).toBeNull();
+    expect(calls.filter((u) => u.includes("get_membership_info"))).toHaveLength(1);
+  });
+
+  it("网络失败 / 非 JSON / 缺字段 → 一律 null（探测失败 ≠ 登录失败）", async () => {
+    const boom = vi.fn(async () => {
+      throw new Error("connect ECONNREFUSED");
+    }) as unknown as typeof fetch;
+    expect(await minimaxMembershipIdentity(ACCOUNT, { fetchFn: boom })).toBeNull();
+
+    const nonJson = vi.fn(async () => new Response("<html>502</html>", { status: 200 })) as unknown as typeof fetch;
+    expect(await minimaxMembershipIdentity(ACCOUNT, { fetchFn: nonJson })).toBeNull();
+
+    const missing = fakeFetch([{ match: /get_membership_info/, body: { data: {} } }]);
+    expect(await minimaxMembershipIdentity(ACCOUNT, { fetchFn: missing.fetchFn })).toBeNull();
   });
 });
