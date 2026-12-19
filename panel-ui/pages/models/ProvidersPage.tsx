@@ -941,13 +941,6 @@ export default function ProvidersPage(): React.JSX.Element {
           <option value="anthropic">Anthropic Messages</option>
           <option value="responses">OpenAI Responses</option>
         </select>
-        {form.protocol === "responses" ? (
-          <p className="pv-hint">
-            API 地址写到 <code>/v1</code>（会自动补 <code>/responses</code>）。使用现有转换器把网关内部
-            chat 请求无状态重放为 Responses 输入；不支持 <code>previous_response_id</code>、
-            <code>store</code>、托管工具等服务端状态字段。
-          </p>
-        ) : null}
         {form.protocol === "anthropic" ? (
           <p className="pv-hint">
             地址写到 <code>/v1</code> 或不写都可以（会自动补 <code>/v1/messages</code>）。
