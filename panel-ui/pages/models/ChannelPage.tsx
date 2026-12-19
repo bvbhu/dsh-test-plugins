@@ -134,6 +134,103 @@ function fmtTime(ms: number | null | undefined): string {
   return d.toLocaleString();
 }
 
+/**
+ * Trae 签到「多账号独立设备号」开关键名 —— 与 `panel/constants.ts`
+ * (SETTING_FIELDS 登记处)及 `core/connectors/trae.ts` 的
+ * TRAE_CHECKIN_DERIVED_DEVICE_SETTING_KEY 一字不差。
+ *
+ * ⚠️ panel-ui 不 import core(client bundle 不因此膨胀,与本页其它处同纪律),
+ * 字面量在此独立维护:三处任何一处改名都要同步,否则开关读写会静默错位。
+ */
+const TRAE_CHECKIN_DERIVED_DEVICE_SETTING_KEY = "trae.checkin.derived_device_id";
+
+/**
+ * Trae 签到「多账号独立设备号」开关(2026-12-19 用户定案「放到 trae 渠道页」:
+ * 从设置页「签到」卡迁来,只对 Trae 渠道渲染 —— 它只影响 trae 签到,跟渠道走)。
+ *
+ * ⚠️ 数据自取自存(与同页「重试与冷却」卡同款):读 `rendererApi.getSettings()`
+ * (setting 表本地库,不打上游)、写 `rendererApi.saveSettings()`。键仍在
+ * SETTING_FIELDS 登记(hidden = 设置页不渲染,后端读写照认),键名 / 默认 "0" /
+ * help 文案一字不变 —— 纯搬家,不改语义不改默认值。
+ *
+ * label/help 直接从下发 specs 取(单一真源在 constants.ts),不抄第二份文案。
+ * 交互口径同全站:勾选 change 即存(实时保存);保存失败重读回滚,界面不撒谎。
+ */
+function TraeCheckinDeviceToggle(): React.JSX.Element {
+  const [label, setLabel] = React.useState("Trae 签到多账号独立设备号");
+  const [help, setHelp] = React.useState("");
+  const [on, setOn] = React.useState(false);
+  const [error, setError] = React.useState("");
+  const [saving, setSaving] = React.useState(false);
+
+  /** 读一次(挂载时):值 + 文案一起取,spec 缺失时保留兜底文案。 */
+  async function load(): Promise<void> {
+    try {
+      const read = await rendererApi.getSettings();
+      const spec = read.specs.find((s) => s.key === TRAE_CHECKIN_DERIVED_DEVICE_SETTING_KEY);
+      if (spec) {
+        setLabel(spec.label);
+        if (spec.help) setHelp(spec.help);
+      }
+      setOn(read.values[TRAE_CHECKIN_DERIVED_DEVICE_SETTING_KEY] === "1");
+      setError("");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  React.useEffect(() => {
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  /** 勾选 change 即存;失败重读回滚(库里没变而界面已变 = 界面撒谎)。 */
+  async function save(next: boolean): Promise<void> {
+    setSaving(true);
+    setError("");
+    try {
+      const r = await rendererApi.saveSettings({
+        [TRAE_CHECKIN_DERIVED_DEVICE_SETTING_KEY]: next ? "1" : "0",
+      });
+      if (!r.ok) {
+        setError(r.message ?? "保存失败");
+        await load();
+        return;
+      }
+      setOn(next);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      await load();
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <article className="chan-card">
+      <header className="chan-head">
+        <h3>签到设备号</h3>
+        {saving ? <span className="hint">保存中…</span> : null}
+      </header>
+      {error ? (
+        <p className="chan-hint warn-line" role="alert">
+          {error}
+        </p>
+      ) : null}
+      <label className="setting-check">
+        <input
+          type="checkbox"
+          className="checkInput"
+          checked={on}
+          onChange={(ev) => void save(ev.target.checked)}
+        />
+        {label}
+      </label>
+      {help ? <p className="field-help">{help}</p> : null}
+    </article>
+  );
+}
+
 /** 数字人话(千分位,最多两位小数);null / undefined → 「—」。 */
 function fmtNum(v: number | null | undefined): string {
   if (v === null || v === undefined) return "—";
@@ -501,6 +598,10 @@ export default function ChannelPage({ provider }: ChannelPageProps): React.JSX.E
         emptyText={signedIn ? "暂无账号" : "未接入账号"}
         footer={creditsError ? <p className="chan-hint warn-line">{creditsError}</p> : null}
       />
+      {/* 签到设备号(2026-12-19 用户定案「放到 trae 渠道页」):从设置页「签到」卡
+          迁来,只对 Trae 渲染 —— 它只影响 trae 签到(多账号各自领奖励),跟渠道
+          走比跟设置页走更贴合;放在账号列表正下方,账号就是被签到的对象。 */}
+      {provider === "trae" ? <TraeCheckinDeviceToggle /> : null}
       {/* 插件渠道:账号靠插件的登录流程接入(2026-12-13 L1)。
           ⚠️ 这一段**只对插件渠道渲染** —— 原生渠道的账号一律由 Agent 写库,
           面板只读展示(2026-11-08 用户定案),不该在这里给原生渠道开登录入口。

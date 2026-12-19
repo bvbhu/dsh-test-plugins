@@ -7,7 +7,8 @@
  * 2. 开启（"1"）→ 按「本机号(device_id→machine_id fallback)+账号」派生
  *    16 位纯数字、稳定、互异的设备号；
  * 3. SETTING_FIELDS 里登记的键与 core 常量一字不差、def 是 "0"（关闭）、
- *    kind 是 bool、section 是 checkin（不挂「界面」——它改的是签到出站行为）。
+ *    kind 是 bool；2026-12-19 用户定案「放到 trae 渠道页」后归属改为
+ *    hidden（设置页不渲染，Trae 渠道卡渲染，读写仍认它）。
  *
  * 纪律：零网络 —— 纯逻辑测试，不构造 fetch。
  */
@@ -106,12 +107,16 @@ describe("traeDerivedCheckinDeviceOf(派生 + 默认关闭)", () => {
 });
 
 describe("设置项登记(SETTING_FIELDS 与 core 键名一致性)", () => {
-  it("键存在:def=\"0\"(默认关闭)、kind=bool、section=checkin", () => {
+  it("键存在:def=\"0\"(默认关闭)、kind=bool、hidden(2026-12-19 起设置页不渲染,渠道页渲染)", () => {
     const spec = SETTING_FIELDS.find((f) => f.key === "trae.checkin.derived_device_id");
     expect(spec).toBeTruthy();
     expect(spec!.key).toBe(TRAE_CHECKIN_DERIVED_DEVICE_SETTING_KEY);
     expect(spec!.def).toBe("0");
     expect(spec!.kind).toBe("bool");
-    expect(spec!.section).toBe("checkin");
+    // 归属变化(2026-12-19 用户定案「放到 trae 渠道页」):不再挂设置页任何段,
+    // 改 hidden —— getSettings/saveSettings 仍认它(读写照旧),渲染入口在
+    // panel-ui/pages/models/ChannelPage.tsx(仅 provider === "trae")。
+    expect(spec!.section).toBeUndefined();
+    expect(spec!.hidden).toBe(true);
   });
 });

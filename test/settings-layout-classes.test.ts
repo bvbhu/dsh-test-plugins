@@ -27,6 +27,7 @@ const popoverTs = readFileSync(join(here, "..", "panel-ui", "components", "Popov
 const selectTs = readFileSync(join(here, "..", "panel-ui", "components", "SettingsSelect.tsx"), "utf8");
 const botToolsTs = readFileSync(join(here, "..", "panel-ui", "components", "BotBindingTools.tsx"), "utf8");
 const constantsTs = readFileSync(join(here, "..", "panel", "constants.ts"), "utf8");
+const channelPageTs = readFileSync(join(here, "..", "panel-ui", "pages", "models", "ChannelPage.tsx"), "utf8");
 const panelTypesTs = readFileSync(join(here, "..", "panel", "types.ts"), "utf8");
 const panelOverviewTs = readFileSync(join(here, "..", "panel", "overview.ts"), "utf8");
 const panelPanelTs = readFileSync(join(here, "..", "panel", "panel.ts"), "utf8");
@@ -1072,17 +1073,27 @@ describe("设置页长标签卡片布局类", () => {
     expect(css).toContain(".ov-logTbl .ov-copyBtn {");
   });
 
-  it("签到设备号卡（2026-12-16，trae-checkin-device 的 checkin 段）：不是死开关", () => {
+  it("签到设备号开关（2026-12-16 落地；2026-12-19 用户定案「放到 trae 渠道页」）：不在设置页，在 Trae 渠道卡", () => {
     // 背景：trae.checkin.derived_device_id 由 trae-checkin-device 登记进
-    // SETTING_FIELDS（section 单列 "checkin"），但 sectionCard 白名单原本只有
-    // gateway/external_refresh/retry/ui ⇒ 能改库却页面上看不见的死开关。
-    // 修法：SECTION_TITLES + sectionCard 白名单 + 「其他」tab 各加一处。
-    expect(panelTs).toContain("checkin:");
-    expect(panelTs).toContain('title: "签到"');
-    expect(panelTs).toContain('sectionCard("checkin")');
-    // 键已登记（登记处在 constants.ts，由 trae-checkin-device 维护）。
+    // SETTING_FIELDS（原 section 单列 "checkin"）。2026-12-19 用户定案把它
+    // 从设置页「签到」卡挪到 Trae 渠道页 —— 它只影响 trae 签到，跟渠道走。
+    //
+    // 设置页侧：checkin 段整体移除（SECTION_TITLES / sectionCard 白名单 /
+    // 「其他」tab 各删一处），不得残留渲染入口。
+    expect(panelTs).not.toContain('sectionCard("checkin")');
+    expect(panelTs).not.toContain('title: "签到"');
+    // 键仍登记（登记处在 constants.ts，hidden = 设置页不渲染，渠道页渲染）。
     expect(constantsTs).toContain('key: "trae.checkin.derived_device_id"');
-    expect(constantsTs).toContain('section: "checkin"');
+    const deviceBlock = constantsTs.slice(constantsTs.indexOf('key: "trae.checkin.derived_device_id"'));
+    expect(deviceBlock).toContain("hidden: true");
+    expect(deviceBlock).not.toContain('section: "checkin"');
+    // 渠道页侧：Trae 卡内渲染 checkbox 开关（仅 provider === "trae"），
+    // 读写走 getSettings / saveSettings（数据自取自存，不打上游）。
+    expect(channelPageTs).toContain('provider === "trae"');
+    expect(channelPageTs).toContain('"trae.checkin.derived_device_id"');
+    expect(channelPageTs).toContain('type="checkbox"');
+    expect(channelPageTs).toContain("rendererApi.getSettings()");
+    expect(channelPageTs).toContain("rendererApi.saveSettings(");
     // 不暴露派生算法细节（用户不需要知道怎么派生的）。
     expect(constantsTs).not.toContain("SHA-256");
   });
