@@ -5,6 +5,7 @@ import {
   headersOf,
   LocalPortAuthError,
   localPortBodyOf,
+  LocalPortUpstreamError,
   parseChatSse,
   resetLocalPortFallbackWarning,
   withLocalPortFallback,
@@ -126,11 +127,11 @@ describe("createLocalPortUpstream", () => {
 
   it("连接失败（fetch reject）⇒ 立即 reject，withLocalPortFallback 快速回落直连", async () => {
     resetLocalPortFallbackWarning();
-    const directStream = vi.fn(async function* () {
+    const directStream = vi.fn(async function* (_r: UpstreamRequest) {
       yield { id: "direct", choices: [] } as unknown as ChatCompletionChunk;
     });
     const direct: Upstream = {
-      stream: () => directStream(),
+      stream: (r) => directStream(r),
       complete: async () => ({ id: "direct", choices: [] }) as never,
     };
     const local = createLocalPortUpstream({
@@ -244,6 +245,125 @@ describe("withLocalPortFallback", () => {
     const upstream = withLocalPortFallback({ local, direct: () => direct });
     await expect(collect(upstream.stream(REQ))).rejects.toThrow("缺少凭据的网关 key");
     await expect(upstream.complete(REQ)).rejects.toThrow("缺少凭据的网关 key");
+    expect(directStream).not.toHaveBeenCalled();
+  });
+});
+
+describe("withLocalPortFallback 一次请求只发一次（2026-12-19 修复：端口已拿到响应绝不回落）", () => {
+  /** 数 fetch 调用次数 —— 「同一请求发两次」的直接判据。 */
+  function countingFetch(
+    respond: () => Response,
+  ): { fetchImpl: typeof fetch; calls: () => number } {
+    let n = 0;
+    const fetchImpl = async () => {
+      n += 1;
+      return respond();
+    };
+    return { fetchImpl, calls: () => n };
+  }
+
+  it("① 本地端口 200 但首块前流中断（SSE 解析抛错）⇒ 不回落：direct 没被调、请求只发一次", async () => {
+    resetLocalPortFallbackWarning();
+    const { fetchImpl, calls } = countingFetch(() =>
+      new Response("data: {oops 不是 json\n\n", { status: 200, headers: { "content-type": "text/event-stream" } }),
+    );
+    const directStream = vi.fn(async function* (_r: UpstreamRequest) {
+      yield { id: "direct", choices: [] } as unknown as ChatCompletionChunk;
+    });
+    const direct: Upstream = { stream: (r) => directStream(r), complete: async () => ({}) as never };
+    const local = createLocalPortUpstream({ port: 4000, fetchImpl });
+    const upstream = withLocalPortFallback({ local, direct: () => direct, logger: { warn: vi.fn() } });
+    await expect(collect(upstream.stream(REQ))).rejects.toThrow(LocalPortUpstreamError);
+    expect(calls()).toBe(1); // 端口这条只发了一次，没有补发直连
+    expect(directStream).not.toHaveBeenCalled();
+  });
+
+  it("② 本地端口 checkResponse 非 2xx（500）⇒ 错误原样抛给消费者、不回落", async () => {
+    resetLocalPortFallbackWarning();
+    const { fetchImpl, calls } = countingFetch(() =>
+      new Response(JSON.stringify({ error: { message: "上游原文" } }), { status: 500 }),
+    );
+    const directStream = vi.fn(async function* (_r: UpstreamRequest) {
+      yield { id: "direct", choices: [] } as unknown as ChatCompletionChunk;
+    });
+    const direct: Upstream = { stream: (r) => directStream(r), complete: async () => ({}) as never };
+    const local = createLocalPortUpstream({ port: 4000, fetchImpl });
+    const upstream = withLocalPortFallback({ local, direct: () => direct, logger: { warn: vi.fn() } });
+    await expect(collect(upstream.stream(REQ))).rejects.toMatchObject({
+      statusCode: 500,
+      message: "本地网关 http://127.0.0.1:4000/v1/chat/completions 返回 500",
+    });
+    expect(calls()).toBe(1);
+    expect(directStream).not.toHaveBeenCalled();
+    // complete() 同样不回落
+    await expect(upstream.complete(REQ)).rejects.toMatchObject({ statusCode: 500 });
+    expect(calls()).toBe(2); // stream 一次 + complete 一次，各自只发一次
+    expect(directStream).not.toHaveBeenCalled();
+  });
+
+  it("③ 本地端口连接拒绝（fetch reject）⇒ 仍回落直连（保留既有行为），且各只发一次", async () => {
+    resetLocalPortFallbackWarning();
+    const { fetchImpl, calls } = countingFetch(() => {
+      throw new TypeError("fetch failed");
+    });
+    const directStream = vi.fn(async function* (_r: UpstreamRequest) {
+      yield { id: "direct", choices: [] } as unknown as ChatCompletionChunk;
+    });
+    const direct: Upstream = { stream: (r) => directStream(r), complete: async () => ({ id: "direct", choices: [] }) as never };
+    const local = createLocalPortUpstream({ port: 1, fetchImpl });
+    const upstream = withLocalPortFallback({ local, direct: () => direct, logger: { warn: vi.fn() } });
+    const chunks = await collect(upstream.stream(REQ));
+    expect(chunks.map((c) => c.id)).toEqual(["direct"]);
+    expect(calls()).toBe(1); // fetch 只被调一次（端口连接失败那次）；直连不经过 fetch
+    expect(directStream).toHaveBeenCalledTimes(1);
+  });
+
+  it("④ 正常 200 ⇒ 不回落：chunk 正常产出、direct 没被调", async () => {
+    resetLocalPortFallbackWarning();
+    const { fetchImpl, calls } = countingFetch(() =>
+      new Response(sse([{ id: "c1", choices: [{ index: 0, delta: { content: "ok" } }] }]), {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      }),
+    );
+    const directStream = vi.fn(async function* (_r: UpstreamRequest) {
+      yield { id: "direct", choices: [] } as unknown as ChatCompletionChunk;
+    });
+    const direct: Upstream = { stream: (r) => directStream(r), complete: async () => ({}) as never };
+    const local = createLocalPortUpstream({ port: 4000, fetchImpl });
+    const upstream = withLocalPortFallback({ local, direct: () => direct, logger: { warn: vi.fn() } });
+    const chunks = await collect(upstream.stream(REQ));
+    expect(chunks.map((c) => c.id)).toEqual(["c1"]);
+    expect(calls()).toBe(1);
+    expect(directStream).not.toHaveBeenCalled();
+  });
+
+  it("端到端：同一请求只走一条出口 —— 端口拿到响应后任何失败都不触发 direct（等价「一条 ledger 租约」）", async () => {
+    resetLocalPortFallbackWarning();
+    // 端口先回 200，随后流里夹一个坏帧：修复前这里会回落 direct（第二条租约），
+    // 修复后必须整条流从端口这一跳走完或原样报错。
+    let calls = 0;
+    const fetchImpl = async () => {
+      calls += 1;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("data: {\"id\":\"c1\"}\n\ndata: {bad}\n\n"));
+          controller.close();
+        },
+      });
+      return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+    };
+    const directStream = vi.fn();
+    const direct: Upstream = { stream: directStream, complete: async () => ({}) as never };
+    const local = createLocalPortUpstream({ port: 4000, fetchImpl });
+    const upstream = withLocalPortFallback({ local, direct: () => direct, logger: { warn: vi.fn() } });
+    // 首块正常产出后第二帧解析失败：必须原样抛错（yielded 分支），绝不回落。
+    const chunks: ChatCompletionChunk[] = [];
+    const iter = upstream.stream(REQ) as unknown as AsyncIterator<ChatCompletionChunk>;
+    chunks.push((await iter.next()).value as ChatCompletionChunk);
+    await expect(iter.next()).rejects.toThrow(LocalPortUpstreamError);
+    expect(chunks.map((c) => c.id)).toEqual(["c1"]);
+    expect(calls).toBe(1);
     expect(directStream).not.toHaveBeenCalled();
   });
 });

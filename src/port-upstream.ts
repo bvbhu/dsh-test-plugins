@@ -54,6 +54,25 @@ export class LocalPortAuthError extends UpstreamError {
   }
 }
 
+/**
+ * 本地端口这一跳**已经拿到响应**之后发生的失败：网关回了非 2xx、响应体缺失、
+ * SSE 解析错、流在首块前中断……
+ *
+ * 为什么单独一类（2026-12-19 用户报「运行中 2 条在途」的根因修复）：
+ * 这类失败意味着请求**已经真的发到上游**（或网关已给了结论）。此时若回落
+ * 直连，同一份请求会被打两遍：上游被调两遍、token 扣两份、并发槽占两份，
+ * 面板「运行中」就显示两条在途（成对两行的 prompt_tokens 完全相等即铁证）。
+ * 只有**连接层**失败（fetch 本身 reject：ECONNREFUSED / fetch failed / socket）
+ * 才是「端口这跳没走通」，才允许回落。判据靠这个类型，不靠「首块产出前」。
+ */
+export class LocalPortUpstreamError extends UpstreamError {
+  constructor(message: string, statusCode?: number) {
+    // kind 固定 "upstream"：这类失败的 HTTP 出口本来就该是 5xx（请求已发出、
+    // 网关/解析给了坏结论），具体状态码由 statusCode 携带。
+    super("upstream", message, statusCode !== undefined ? { statusCode } : undefined);
+  }
+}
+
 /** 只提示一次「本地网关不可用，已回落直连」，避免每条请求刷日志。 */
 let warnedFallback = false;
 /** 测试复位一次性告警标志。 */
@@ -231,9 +250,9 @@ export function createLocalPortUpstream(opts: LocalPortUpstreamOptions): Upstrea
     if (res.status === 401 || res.status === 403) {
       throw new LocalPortAuthError(res.status, message);
     }
-    throw new UpstreamError("upstream", message, {
-      statusCode: res.status,
-    });
+    // 其余非 2xx = 网关**已经回了结论**（把上游真实说法带回来了）：请求已发出，
+    // 绝不回落重发 —— 原样抛给消费者（用户定案「上游原文必须原样返回」）。
+    throw new LocalPortUpstreamError(message, res.status);
   }
 
   return {
@@ -248,12 +267,22 @@ export function createLocalPortUpstream(opts: LocalPortUpstreamOptions): Upstrea
         } catch (err) {
           // 鉴权拒是配置错，不是「本地端口不可用」：原样抛出，不告警回落。
           if (err instanceof LocalPortAuthError) throw err;
-          warnFallback(opts.logger, err);
+          // checkResponse 的非 2xx（LocalPortUpstreamError）＝网关已经回了结论：
+          // 原样抛出，绝不让 toUpstreamError 把它裹成「连接失败」再触发回落。
+          if (err instanceof LocalPortUpstreamError) throw err;
+          // 走到这里 = fetch 本身 reject（ECONNREFUSED / fetch failed / abort）：
+          // 端口这跳没走通，允许 withLocalPortFallback 回落直连。
           throw toUpstreamError(err);
         }
-        if (!res.body) throw toUpstreamError(new Error("本地网关未返回响应体"));
+        // 走到这里 = 网关已经回了响应（哪怕是错误体）：再失败一律不回落。
+        if (!res.body) throw new LocalPortUpstreamError("本地网关未返回响应体");
         // 流已经开始后不再回落：失败原样抛给 translateStream。
-        yield* parseChatSse(res.body);
+        try {
+          yield* parseChatSse(res.body);
+        } catch (err) {
+          // 首块前流中断 / SSE 解析错：请求已经发出去了，绝不回落重发。
+          throw new LocalPortUpstreamError(err instanceof Error ? err.message : String(err));
+        }
       })();
     },
     async complete(req: UpstreamRequest): Promise<ChatCompletion> {
@@ -263,17 +292,26 @@ export function createLocalPortUpstream(opts: LocalPortUpstreamOptions): Upstrea
         checkResponse(res);
       } catch (err) {
         if (err instanceof LocalPortAuthError) throw err;
-        warnFallback(opts.logger, err);
+        // checkResponse 的非 2xx ＝网关已回结论：原样抛出（不裹成连接错误回落）。
+        if (err instanceof LocalPortUpstreamError) throw err;
+        // fetch reject = 连接层失败 → 允许回落；checkResponse 的非 2xx 已抛
+        // LocalPortUpstreamError，不会走到这里。
         throw toUpstreamError(err);
       }
+      if (!res.body) throw new LocalPortUpstreamError("本地网关未返回响应体");
       const chunks: ChatCompletionChunk[] = [];
-      if (res.body) for await (const chunk of parseChatSse(res.body)) chunks.push(chunk);
+      try {
+        for await (const chunk of parseChatSse(res.body)) chunks.push(chunk);
+      } catch (err) {
+        throw new LocalPortUpstreamError(err instanceof Error ? err.message : String(err));
+      }
       if (chunks.length > 0) return aggregateCompletion(chunks, req.model);
       try {
         const payload = (await res.json()) as ChatCompletion;
         return payload;
       } catch (err) {
-        throw toUpstreamError(err);
+        // 响应已经拿到、只是非 SSE JSON 解不出来：同样不回落。
+        throw new LocalPortUpstreamError(err instanceof Error ? err.message : String(err));
       }
     },
   };
@@ -282,8 +320,12 @@ export function createLocalPortUpstream(opts: LocalPortUpstreamOptions): Upstrea
 /**
  * 「本地端口优先，连接失败回落直连」的 Upstream 包装。
  *
- * 只在**第一块到达之前**的失败才回落：一旦 yield 过 chunk，流中途错误必须原样
- * 抛出（重放会重复输出）。`complete()` 同样只在连接阶段失败时回落。
+ * 回落判据**不靠「第一块产出前」**（2026-12-19 修复）：端口已经拿到响应后
+ * 的任何失败（网关回了结论 / SSE 解析错 / 首块前流中断）都抛 LocalPortUpstreamError，
+ * 绝不回落 —— 否则同一请求会被打两遍（上游调两遍、token 扣两份、并发槽占两份）。
+ * 只有**连接层**失败（fetch 本身 reject：端口没起 / ECONNREFUSED / fetch failed）
+ * 才允许回落；鉴权拒（401/403，配置错）同样不回落。一旦 yield 过 chunk，
+ * 流中途错误必须原样抛出（重放会重复输出）。
  */
 export function withLocalPortFallback(opts: {
   local: Upstream;
@@ -305,7 +347,12 @@ export function withLocalPortFallback(opts: {
           return;
         } catch (err) {
           // 鉴权拒（401/403）是配置错误：不回落直连（否则同一请求会被打两遍）。
-          if (yielded || err instanceof LocalPortAuthError) throw err;
+          if (err instanceof LocalPortAuthError) throw err;
+          // 本地端口**已经拿到响应**后失败：请求已发出，再回落直连 = 同一请求打两次。
+          if (err instanceof LocalPortUpstreamError) throw err;
+          // 已经产出 chunk 后流中途失败：原样抛错（重放会重复输出）。
+          if (yielded) throw err;
+          // 剩下的只有「端口这跳没走通」（fetch 连接层失败）：才允许回落直连。
           warn(err);
           yield* opts.direct().stream(req);
         }
@@ -316,6 +363,7 @@ export function withLocalPortFallback(opts: {
         return await opts.local.complete(req);
       } catch (err) {
         if (err instanceof LocalPortAuthError) throw err;
+        if (err instanceof LocalPortUpstreamError) throw err;
         warn(err);
         return opts.direct().complete(req);
       }
