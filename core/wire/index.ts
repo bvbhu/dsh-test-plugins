@@ -118,11 +118,27 @@ const ASTUDIO_CODEC: WireCodec = {
   },
 };
 
+/**
+ * 通用兼容供应商 Responses 协议（用户 2026-12-19 明确授权）。
+ *
+ * 与 ASTUDIO_CODEC 共用 `toResponsesRequest` / `ResponsesQuirks`——区别只在
+ * 端点：`responses` 是标准 `{base}/responses`，astudio 有自己的内建 host/path。
+ * 只支持无状态 messages 重放；Responses 服务端状态字段不进白名单。
+ */
+const RESPONSES_CODEC: WireCodec = {
+  family: "responses",
+  encodeBody(body, model, effort, creds) {
+    const quirks = responsesQuirksFrom(creds?.["quirks"]);
+    return toResponsesRequest(body, model, effort, quirks);
+  },
+};
+
 /** 协议 → 编解码器。未注册的协议返回 `undefined`（调用方按 chat 族兜底）。 */
 export function wireCodecFor(protocol: string): WireCodec | undefined {
   if (protocol === "minimax") return MINIMAX_CODEC;
   if (protocol === "anthropic") return ANTHROPIC_CODEC;
   if (protocol === "astudio") return ASTUDIO_CODEC;
+  if (protocol === "responses") return RESPONSES_CODEC;
   return undefined;
 }
 

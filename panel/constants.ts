@@ -12,7 +12,7 @@ export const DEFAULT_GATEWAY_PORT = 4000;
 
 // magpie / OpenCode 插件桥也作为 provider 协议登记（用户 m02230 定案「都做」）：
 // 只是多一种请求站口，模型/凭据/调度仍按 endpoint 管理。
-export const KNOWN_PROTOCOLS = ["openai", "anthropic", "workbuddy", "trae", "sensenova", "minimax", "codearts", "astudio", "plugin"] as const;
+export const KNOWN_PROTOCOLS = ["openai", "anthropic", "workbuddy", "trae", "sensenova", "minimax", "codearts", "astudio", "responses", "plugin"] as const;
 
 /**
  * 请求日志记录档位 —— 逐字对齐既有中文说明。
@@ -46,6 +46,9 @@ export const KIND_BY_PROTOCOL: Record<string, "channel" | "endpoint"> = {
   // AStudio 有桌面登录态发现、签到和积分池，和 codearts 一样属于账号池渠道；
   // 不登记会被概览当成 endpoint，渠道卡的账号/签到入口都站不来。
   astudio: "channel",
+  // 通用 Responses 兼容供应商与 openai/anthropic 同类：base URL + key，没有
+  // 签到/额度/账号池，归 endpoint。
+  responses: "endpoint",
   plugin: "endpoint",
 };
 

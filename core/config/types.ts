@@ -42,6 +42,12 @@
  * `plugin` 之前):请求体走 **OpenAI Responses 方言**
  * (`/model-gateway/v1/responses`,`chat/completions` 是 404),所以它的线族是
  * `responses` 而不是 chat 族。
+ *
+ * `responses` 是 2026-12-19 新增的**通用兼容供应商** Responses 协议(用户明确
+ * 授权「为兼容供应商提供 Responses API 支持」):`base_url` 按既有约定填到
+ * `/v1`,网关 POST `{base}/responses`。实现复用 astudio 已验证的 Responses
+ * codec / SSE 转换器,但**只做无状态 messages 重放**——不透传
+ * `previous_response_id` / `store` / Conversations / 托管工具等服务端状态。
  * ⚠️ 加进这个白名单是**硬要求**:`toProtocol()` 会把不在表里的协议静默降级成
  * `openai`,于是 `preparePeer` 拼出 `"" + "/chat/completions"`(没有 host),
  * 客户端看到的是 `Failed to parse URL from /chat/completions`。
@@ -55,6 +61,7 @@ export const PROVIDER_PROTOCOLS = [
   "minimax",
   "codearts",
   "astudio",
+  "responses",
   "plugin",
 ] as const;
 

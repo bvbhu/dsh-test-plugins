@@ -107,6 +107,7 @@ describe("常量导出", () => {
       "minimax",
       "codearts",
       "astudio",
+      "responses",
       "plugin",
     ]);
     expect(DEFAULT_PROVIDER_PROTOCOL).toBe("openai");

@@ -126,6 +126,12 @@ export async function preparePeer(
         statusCode: 500,
       });
     }
+  } else if (protocol === "responses") {
+    // 用户 2026-12-19 授权「兼容供应商 Responses API」：base_url 按既有约定
+    // 填到 `/v1`，标准端点为 `{base}/responses`。若用户填了完整端点则不重复追加。
+    // 只覆盖 URL；请求体/SSE 全走 core/wire 的 responses codec，与 astudio 同构。
+    const suffix = "/responses";
+    url = !baseUrl ? suffix : baseUrl.endsWith(suffix) ? baseUrl : `${baseUrl}${suffix}`;
   } else {
     // openai 兼容与未知协议:base_url 已含 /v1,直接拼 /chat/completions。
     // ⚠️ 2026-12-14:trae/minimax/codearts/sensenova/workbuddy/astudio 已全部插件化,

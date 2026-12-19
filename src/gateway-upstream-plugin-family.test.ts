@@ -69,6 +69,13 @@ describe("bodyForProtocol 的插件线族覆盖", () => {
       bodyForProtocol("p", "plugin", req, {}),
     );
   });
+
+  it("通用 responses 协议无需 familyOverride 就走 Responses body", () => {
+    const body = bodyForProtocol("p", "responses", req, {}) as Record<string, unknown>;
+    expect(body).toMatchObject({ model: "plugin-model", stream: true, instructions: "sys" });
+    expect(Array.isArray(body.input)).toBe(true);
+    expect(body).not.toHaveProperty("messages");
+  });
 });
 
 describe("iterUpstreamChunks 的插件线族覆盖", () => {
@@ -100,6 +107,16 @@ describe("iterUpstreamChunks 的插件线族覆盖", () => {
     const out: ChatCompletionChunk[] = [];
     for await (const c of iterUpstreamChunks(sseStream(sse), "plugin", meta, "p", "responses")) out.push(c);
     expect(out.map((c) => c.choices[0]?.delta?.content ?? "").join("")).toBe("好");
+  });
+
+  it("通用 responses 协议无需 familyOverride 就走 responses 流翻译", async () => {
+    const sse =
+      `data: ${JSON.stringify({ type: "response.output_text.delta", delta: "好" })}\n\n` +
+      `data: ${JSON.stringify({ type: "response.completed", response: { usage: { input_tokens: 1, output_tokens: 1 } } })}\n\n`;
+    const out: ChatCompletionChunk[] = [];
+    for await (const c of iterUpstreamChunks(sseStream(sse), "responses", meta, "p")) out.push(c);
+    expect(out.map((c) => c.choices[0]?.delta?.content ?? "").join("")).toBe("好");
+    expect(out.some((c) => c.usage?.total_tokens === 2)).toBe(true);
   });
 
   it("anthropic 流内 error 帧必须抛断（否则客户端收到半截且 200）", async () => {
