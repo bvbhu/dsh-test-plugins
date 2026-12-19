@@ -450,7 +450,12 @@ export function classify_openai_error(
     );
   }
 
-  if (httpStatus === 429) {
+  // ⚠️ 429 也先过额度判据（2026-12-19）：modelscope 的额度耗尽是
+  // **429 + `error.message: "insufficient balance"`**，先按 429 归 rate_limit
+  // 会让它混进「等一会就恢复」的限流语义，文案只剩「上游限流:insufficient balance」。
+  // 判据本身很窄（见 isQuotaExhaustedResponse），真限流（Too many requests /
+  // Throttling.ServiceOverloaded）不命中，仍落到下面的 rate_limit。
+  if (httpStatus === 429 && !isQuotaExhaustedResponse(httpStatus, body)) {
     return make("rate_limit", "上游限流", true, 429);
   }
   // ⚠️ **额度耗尽必须排在 4xx 之前**(2026-12-14):402「积分不足」与 400
@@ -500,11 +505,15 @@ function extractCode(body: unknown): number | undefined {
  *
  * - HTTP **402 Payment Required** —— 支付类状态码,行业惯例就是「额度/余额不足」;
  * - body 的 `type` = `insufficient_quota`(OpenAI 生态的标准写法);
- * - body 的 `code` = `"402"`(字符串形态 —— 上游常把 code 写成字符串,见实测报文)。
+ * - body 的 `code` = `"402"`(字符串形态 —— 上游常把 code 写成字符串,见实测报文);
+ * - body 的 `error.message`(或顶层 `message`)含 **`insufficient balance`**
+ *   (2026-12-19 补:modelscope 的额度耗尽就是 429 + 这句,不是 402)。
  *
- * ⚠️ **不含 429**:限流已经是 `rate_limit`,走的是「等一会就恢复」的语义,
- * 不该混进「额度用完」。两者在网关里是不同 kind(见
- * `core/gateway/types.ts` 的 `QuotaExhausted`),处置也不同。
+ * ⚠️ **429 状态码本身不是判据**:限流已经是 `rate_limit`,走的是「等一会就恢复」
+ * 的语义,不该混进「额度用完」。两者在网关里是不同 kind(见
+ * `core/gateway/types.ts` 的 `QuotaExhausted`),处置也不同。只有 message 明确
+ * 说了 `insufficient balance` 时,429 才归额度耗尽 —— 判据刻意只认这一句短语:
+ * `Too many requests` / `rate limit` / `throttl` 都是限流的说法,绝不能被误伤。
  */
 export function isQuotaExhaustedResponse(httpStatus: number, body: unknown): boolean {
   // 402 状态码:行业惯例即「余额/额度不足」。
@@ -520,5 +529,14 @@ export function isQuotaExhaustedResponse(httpStatus: number, body: unknown): boo
   const code = inner["code"];
   if (typeof code === "string" && code.trim() === "402") return true;
   if (typeof code === "number" && code === 402) return true;
+  // `message` 含 `insufficient balance`(modelscope 余额耗尽的原话)。
+  // 只看 error.message / 顶层 message,不扫整个 body 的任意文本。
+  const message =
+    typeof inner["message"] === "string"
+      ? inner["message"]
+      : typeof b["message"] === "string"
+        ? b["message"]
+        : "";
+  if (message.toLowerCase().includes("insufficient balance")) return true;
   return false;
 }

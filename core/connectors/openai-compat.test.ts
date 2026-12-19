@@ -9,6 +9,7 @@ import {
   OpenAICompatAdapter,
   build_openai_headers,
   classify_openai_error,
+  isQuotaExhaustedResponse,
   normalize_reasoning,
   retryAfterOf,
   upstreamDetailOf,
@@ -215,6 +216,72 @@ describe("classify_openai_error 上游原文兜底", () => {
     const err = classify_openai_error(402, { error: { type: "insufficient_quota", code: "402" } });
     expect(err.kind).toBe("quota_exhausted");
     expect(err.message).toContain(`{"type":"insufficient_quota","code":"402"}`);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// modelscope 额度耗尽(429 + "insufficient balance")vs 真限流(2026-12-19)
+// ---------------------------------------------------------------------------
+
+describe("isQuotaExhaustedResponse", () => {
+  it("429 + error.message = insufficient balance → quota_exhausted(不再混入限流)", () => {
+    const err = classify_openai_error(429, {
+      error: { message: "insufficient balance", request_id: "f7073809-1" },
+    });
+    expect(err.kind).toBe("quota_exhausted");
+    expect(err.retryable).toBe(true);
+    expect(err.httpStatus).toBe(429);
+    expect(err.message).toContain("上游额度耗尽");
+    expect(err.message).not.toContain("上游限流");
+  });
+
+  it("insufficient balance 大小写不敏感 / 顶层 message 也认", () => {
+    expect(isQuotaExhaustedResponse(429, { error: { message: "Insufficient Balance" } })).toBe(true);
+    expect(isQuotaExhaustedResponse(429, { message: "Insufficient Balance." })).toBe(true);
+  });
+
+  it("真限流(Throttling.ServiceOverloaded / Too many requests)仍是 rate_limit", () => {
+    const err = classify_openai_error(429, {
+      error: {
+        code: "Throttling.ServiceOverloaded",
+        message: "An error occurred in model serving, error message is: [Too many requests.]",
+        param: null,
+        type: "Throttling.ServiceOverloaded",
+      },
+      request_id: "fb91e5e5-1",
+    });
+    expect(err.kind).toBe("rate_limit");
+    expect(err.retryable).toBe(true);
+    expect(err.message).toContain("上游限流");
+  });
+
+  it("限流说法(rate limit / throttl / too many requests)一律不误伤成额度", () => {
+    for (const message of [
+      "Too many requests",
+      "rate limit exceeded",
+      "Throttling.Concurrency",
+      "please throttle your requests",
+    ]) {
+      expect(isQuotaExhaustedResponse(429, { error: { message } })).toBe(false);
+    }
+    expect(isQuotaExhaustedResponse(429, {})).toBe(false);
+  });
+
+  it("老判据仍成立(402 / insufficient_quota / code 402)", () => {
+    expect(isQuotaExhaustedResponse(402, {})).toBe(true);
+    expect(
+      isQuotaExhaustedResponse(429, { error: { message: "WorkRally 积分不足", type: "insufficient_quota", code: "402" } }),
+    ).toBe(true);
+    expect(isQuotaExhaustedResponse(400, { type: "insufficient_quota" })).toBe(true);
+    expect(isQuotaExhaustedResponse(400, { error: { code: 402 } })).toBe(true);
+    const err = classify_openai_error(402, { type: "insufficient_quota", code: "402" });
+    expect(err.kind).toBe("quota_exhausted");
+  });
+
+  it("非对象体 / 无 message 的 429 → 不命中", () => {
+    expect(isQuotaExhaustedResponse(429, null)).toBe(false);
+    expect(isQuotaExhaustedResponse(429, "insufficient balance")).toBe(false);
+    expect(isQuotaExhaustedResponse(429, { error: "insufficient balance" })).toBe(false);
   });
 });
 
