@@ -153,6 +153,18 @@ describe("codeartsIdeCheckin", () => {
     expect(res.ok).toBe(false);
   });
 
+  // 用户 2026-12-19 定案:「只要真的请求了上游,返回上游原始报错必须原样返回」。
+  it("claim 被拒且无 message 字段 → message 带上游应答原文(不只自造文案)", async () => {
+    const { fetchFn } = fakeFetch({
+      "/v1/ops/delivery": () => ({ body: deliveryOf([ELIGIBLE]) }),
+      "/v1/ops/claim": () => ({ body: { code: 400, data: null } }),
+    });
+    const res = await codeartsIdeCheckin(ACCOUNT, { fetchFn });
+    expect(res.ok).toBe(false);
+    expect(res.message).toContain("claim 被拒(code 400)");
+    expect(res.message).toContain(`{"code":400,"data":null}`);
+  });
+
   it("status=CLAIMED（已领未确认）→ 跳过 claim，只补 confirm", async () => {
     const { fetchFn, calls } = fakeFetch({
       "/v1/ops/delivery": () => ({ body: deliveryOf([{ ...ELIGIBLE, claimable: false, status: "CLAIMED" }]) }),

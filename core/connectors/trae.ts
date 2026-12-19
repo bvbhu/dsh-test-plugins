@@ -536,16 +536,20 @@ export function parse_expiry(value: unknown): number {
  * `rate_limit + retryable` 处理 —— 让选路器换个账号继续,而不是整条链路失败。
  * 也不做物理删凭据:临时限制会自己解除。
  */
-export function classify_solo_error(code: number): UpstreamError {
+export function classify_solo_error(code: number, body?: unknown): UpstreamError {
+  // ⚠️ 上游原文必须进 message(用户 2026-12-19 定案:真请求过上游就原样带回)。
+  // 流内错误体常只有 code;带 message/其它字段时序列化兜底,不让原文丢在 raw 里。
+  const raw = traeSnippet(body);
+  const withRaw = (text: string): string => (raw === "" ? text : `${text} — 上游:${raw}`);
   // 1005 = 套餐额度 → RATE_LIMIT
   if (code === 1005) {
-    return new UpstreamError("rate_limit", "套餐额度耗尽", true, 429);
+    return new UpstreamError("rate_limit", withRaw("套餐额度耗尽"), true, 429);
   }
   // 4017 = 账号临时限制 → RATE_LIMIT(可换号)
   if (code === TRAE_CODE_ACCOUNT_RESTRICTED) {
     return new UpstreamError(
       "rate_limit",
-      "账号临时限制(上游 4017),已切换到其它账号",
+      withRaw("账号临时限制(上游 4017),已切换到其它账号"),
       true,
       429,
     );
@@ -558,24 +562,43 @@ export function classify_solo_error(code: number): UpstreamError {
   if (code === 4001 || code === 4002) {
     return new UpstreamError(
       "rate_limit",
-      "账号/成员不可用(code=4001/4002),已切换到其它候选",
+      withRaw("账号/成员不可用(code=4001/4002),已切换到其它候选"),
       true,
       429,
     );
   }
   // 401/403 = 账号失效 → AUTH
   if (code === 401 || code === 403) {
-    return new UpstreamError("auth", "账号已失效", false, 401);
+    return new UpstreamError("auth", withRaw("账号已失效"), false, 401);
   }
   // 4008/4011/429 = 频控 → RATE_LIMIT
   if (code === 4008 || code === 4011 || code === 429) {
-    return new UpstreamError("rate_limit", "请求过于频繁", true, 429);
+    return new UpstreamError("rate_limit", withRaw("请求过于频繁"), true, 429);
   }
   // 5xx → UPSTREAM
   if (code >= 500) {
-    return new UpstreamError("upstream", "上游错误", true, code);
+    return new UpstreamError("upstream", withRaw("上游错误"), true, code);
   }
-  return new UpstreamError("bad_request", "请求错误", false, 400);
+  return new UpstreamError("bad_request", withRaw("请求错误"), false, 400);
+}
+
+/** 上游原文摘要(压白 + 截断)—— 错误 message 必须带上(用户 2026-12-19 定案)。 */
+function traeSnippet(body: unknown): string {
+  let text: string;
+  if (typeof body === "string") {
+    text = body;
+  } else if (body === null || body === undefined) {
+    return "";
+  } else {
+    try {
+      text = JSON.stringify(body) ?? "";
+    } catch {
+      text = String(body);
+    }
+  }
+  const trimmed = text.replace(/\s+/g, " ").trim();
+  if (trimmed === "" || trimmed === "{}" || trimmed === "[]" || trimmed === "null") return "";
+  return trimmed.slice(0, 200);
 }
 
 // ---------------------------------------------------------------------------
@@ -620,26 +643,30 @@ export class TraeAdapter implements AuthConnector {
   classifyError(httpStatus: number, body: unknown): UpstreamError {
     // ⚠️ 上游原件透传(用户 m36329):客户端该看到上游原文,不是这四字文案。
     const original = upstreamRawResponse(httpStatus, body);
+    // ⚠️ message 也必须带上原文(用户 2026-12-19 定案):日志与
+    // endpoint_cooldown.last_error 都读 message,只有 raw 兜不住那两处。
+    const raw = traeSnippet(body);
+    const withRaw = (text: string): string => (raw === "" ? text : `${text} — 上游:${raw}`);
     // trae 的流内错误 HTTP 永远 200，按 code 分类
     if (httpStatus === 200) {
       const code = extract_code(body);
       if (code !== undefined) {
-        return classify_solo_error(code);
+        return classify_solo_error(code, body);
       }
     }
     if (httpStatus === 429) {
-      return new UpstreamError("rate_limit", "上游限流", true, 429, undefined, original);
+      return new UpstreamError("rate_limit", withRaw("上游限流"), true, 429, undefined, original);
     }
     if (httpStatus === 401 || httpStatus === 403) {
-      return new UpstreamError("auth", "认证失败", false, httpStatus, undefined, original);
+      return new UpstreamError("auth", withRaw("认证失败"), false, httpStatus, undefined, original);
     }
     if (httpStatus >= 500) {
-      return new UpstreamError("upstream", "上游错误", true, httpStatus, undefined, original);
+      return new UpstreamError("upstream", withRaw("上游错误"), true, httpStatus, undefined, original);
     }
     if (httpStatus >= 400) {
-      return new UpstreamError("bad_request", "请求错误", false, httpStatus, undefined, original);
+      return new UpstreamError("bad_request", withRaw("请求错误"), false, httpStatus, undefined, original);
     }
-    return new UpstreamError("upstream", "未知错误", true, httpStatus, undefined, original);
+    return new UpstreamError("upstream", withRaw("未知错误"), true, httpStatus, undefined, original);
   }
 }
 

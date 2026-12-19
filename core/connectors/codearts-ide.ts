@@ -311,7 +311,14 @@ export async function codeartsIdeCheckin(
     const ack = await idePost(account, CODEARTS_IDE_CONFIRM_PATH, { campaignId: campaign.campaignId }, "领取确认", opts);
     const code = typeof ack["code"] === "number" ? ack["code"] : -1;
     if (code !== 0) {
-      return { ok: false, code, message: `补确认被拒(code ${code}) —— 积分未入账`, credit: 0, expireAt: null, already: true };
+      return {
+        ok: false,
+        code,
+        message: `补确认被拒(code ${code})${businessDetailOf(ack)} —— 积分未入账`,
+        credit: 0,
+        expireAt: null,
+        already: true,
+      };
     }
     const data = (ack["data"] ?? {}) as Record<string, unknown>;
     return {
@@ -346,8 +353,14 @@ export async function codeartsIdeCheckin(
     return { ok: false, code: claimCode, message: "今日已签(上游回报并发冲突/重复领取)", credit: 0, expireAt: null, already: true };
   }
   if (claimCode !== 0) {
-    const msg = typeof claim["message"] === "string" ? claim["message"] : "";
-    return { ok: false, code: claimCode, message: `claim 被拒(code ${claimCode})${msg ? `:${msg}` : ""}`, credit: 0, expireAt: null, already: false };
+    return {
+      ok: false,
+      code: claimCode,
+      message: `claim 被拒(code ${claimCode})${businessDetailOf(claim)}`,
+      credit: 0,
+      expireAt: null,
+      already: false,
+    };
   }
   const claimData = (claim["data"] ?? {}) as Record<string, unknown>;
   const claimStatus = typeof claimData["status"] === "string" ? claimData["status"] : "";
@@ -358,11 +371,10 @@ export async function codeartsIdeCheckin(
     const ack = await idePost(account, CODEARTS_IDE_CONFIRM_PATH, { campaignId: campaign.campaignId }, "领取确认", opts);
     const confirmCode = typeof ack["code"] === "number" ? ack["code"] : -1;
     if (confirmCode !== 0) {
-      const msg = typeof ack["message"] === "string" ? ack["message"] : "";
       return {
         ok: false,
         code: confirmCode,
-        message: `claim 成功但 confirm 被拒(code ${confirmCode})${msg ? `:${msg}` : ""} —— 积分未入账`,
+        message: `claim 成功但 confirm 被拒(code ${confirmCode})${businessDetailOf(ack)} —— 积分未入账`,
         credit,
         expireAt,
         already: false,
@@ -380,6 +392,24 @@ export async function codeartsIdeCheckin(
   }
   // 意外状态（上游改协议）：照实报，不当成功。
   return { ok: false, code: -1, message: `claim 返回异常状态 ${claimStatus}`, credit, expireAt, already: false };
+}
+
+/**
+ * 上游业务失败的可读原文:`message` 优先,拿不到就整体序列化(用户 2026-12-19
+ * 定案:真请求过上游就必须带回原文,不能只留自造的「claim 被拒(code N)」)。
+ *
+ * 序列化结果「没信息」(空对象/null)时返回空串 —— 那种应答里没有可回显内容。
+ */
+function businessDetailOf(payload: Record<string, unknown>): string {
+  const msg = typeof payload["message"] === "string" ? payload["message"].trim() : "";
+  if (msg !== "") return `:${msg}`;
+  try {
+    const raw = JSON.stringify(payload);
+    if (raw !== "" && raw !== "{}" && raw !== "null") return `:${raw.slice(0, 300)}`;
+  } catch {
+    /* 序列化失败就只报 code */
+  }
+  return "";
 }
 
 /** ISO 串 → epoch 秒；解析不出 null。 */

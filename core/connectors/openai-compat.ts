@@ -317,14 +317,52 @@ function numberFrom(body: unknown): number | undefined {
   return undefined;
 }
 
+/** 兜底原文的长度上限(与已知字段的 300 一致)。 */
+const RAW_DETAIL_MAX = 300;
+
+/**
+ * 已知字段都拿不到时,把整个 body 序列化成「上游原文」文本。
+ *
+ * 用户 2026-12-19 定案:「任何情况下,只要真的请求了上游,返回上游原始报错
+ * 必须原样返回」。形如 workrally 的 `{"type":"insufficient_quota","code":"402"}`
+ * 一个已知字段都不命中,以前 detail 为空 ⇒ 错误里只剩我们自造的
+ * 「上游额度耗尽」,上游原文整条丢掉(endpoint_cooldown.last_error 实测)。
+ *
+ * 序列化结果本身「没信息」(空对象/空数组/null/空串)时返回空串 —— 那种 body
+ * 里没有上游可回显的东西,回退只会造出 `上游错误:{}` 这类噪声。
+ */
+function rawBodyTextOf(body: unknown): string {
+  let text: string;
+  if (typeof body === "string") {
+    // 非 JSON 的纯文本体:文本本身就是原文。
+    text = body;
+  } else if (body === null || body === undefined) {
+    return "";
+  } else {
+    try {
+      text = JSON.stringify(body) ?? "";
+    } catch {
+      // 循环引用等序列化失败:String() 总能给出点什么。
+      text = String(body);
+    }
+  }
+  const trimmed = text.trim();
+  if (trimmed === "" || trimmed === "{}" || trimmed === "[]" || trimmed === "null") return "";
+  return trimmed.slice(0, RAW_DETAIL_MAX);
+}
+
 /**
  * 上游错误体里的人话理由(取第一个读得出的)。
  *
- * 顺序:`error.message` → `message` → `detail`
- * → `msg` → `error`(字符串)。读不出 → 空串(调用方退回自己的类别标签)。
+ * 顺序:`error.message` → `message` → `detail` → `msg` → `error`(字符串)
+ * → **整体原文兜底**(用户 2026-12-19 定案:真请求过上游就必须带回原文)。
+ * 读不出 → 空串(调用方退回自己的类别标签)。
  */
 export function upstreamDetailOf(body: unknown): string {
-  if (!body || typeof body !== "object") return "";
+  if (!body || typeof body !== "object") {
+    // 非对象体:纯文本就是原文;null/undefined/数字没有可回显的内容。
+    return typeof body === "string" ? rawBodyTextOf(body) : "";
+  }
   const b = body as Record<string, unknown>;
   const err = b["error"];
   if (err && typeof err === "object") {
@@ -335,7 +373,9 @@ export function upstreamDetailOf(body: unknown): string {
     const v = b[key];
     if (typeof v === "string" && v.trim() !== "") return v.trim().slice(0, 300);
   }
-  return "";
+  // 已知字段全空 → 整体序列化成原文,前面标明是原文(不冒充已知字段)。
+  const raw = rawBodyTextOf(body);
+  return raw === "" ? "" : `原文:${raw}`;
 }
 
 /**
@@ -352,6 +392,11 @@ export function upstreamDetailOf(body: unknown): string {
  * 用户只看到一句「上游错误」,既不知道上游说了什么,也拿不到上游给的冷却
  * 时长(于是每次 503 都按全局 15 分钟熔断)。现在 message 追加上游理由,
  * `retryAfter` 从 body / 响应头里读(见 {@link retryAfterOf})。
+ *
+ * ⚠️ 2026-12-19(用户定案「只要真的请求了上游,返回上游原始报错必须原样返回」):
+ * 已知字段读不出时 `upstreamDetailOf` 兜底把**整个 body** 序列化进 message
+ * —— workrally 的 `{"type":"insufficient_quota","code":"402"}` 以前只剩自造的
+ * 「上游额度耗尽」,现在原文会原样出现在错误里。
  */
 export function classify_openai_error(
   httpStatus: number,

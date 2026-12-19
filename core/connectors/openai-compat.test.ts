@@ -133,9 +133,25 @@ describe("upstreamDetailOf", () => {
     expect(upstreamDetailOf({ detail: "b" })).toBe("b");
     expect(upstreamDetailOf({ msg: "c" })).toBe("c");
   });
-  it("读不出 → 空串", () => {
+  it("读不出 → 空串(空对象没有可回显的原文)", () => {
     expect(upstreamDetailOf({})).toBe("");
-    expect(upstreamDetailOf("x")).toBe("");
+    expect(upstreamDetailOf(null)).toBe("");
+    expect(upstreamDetailOf(0)).toBe("");
+  });
+  // 用户 2026-12-19 定案:「只要真的请求了上游,返回上游原始报错必须原样返回」。
+  it("已知字段全空 → 整体序列化成原文(标明是原文)", () => {
+    expect(upstreamDetailOf({ type: "insufficient_quota", code: "402" })).toBe(
+      `原文:{"type":"insufficient_quota","code":"402"}`,
+    );
+  });
+  it("纯文本体(非 JSON)直接当原文", () => {
+    expect(upstreamDetailOf("upstream said no")).toBe("upstream said no");
+  });
+  it("超长原文截断到 300 字符", () => {
+    const long = { message: "" , detail: "", type: "x".repeat(500) };
+    const out = upstreamDetailOf(long);
+    expect(out.startsWith("原文:")).toBe(true);
+    expect(out.length).toBeLessThanOrEqual(`原文:`.length + 300);
   });
 });
 
@@ -167,6 +183,38 @@ describe("classify_openai_error 带上游原文与 retry_after", () => {
   it("connector.classifyError 也把响应头传进去", () => {
     const ce = new OpenAICompatAdapter().classifyError(503, { error: { message: "x", retry_after: 3 } }, {});
     expect(ce.retryAfter).toBe(3);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 上游原文兜底(用户 2026-12-19 定案:「只要真的请求了上游,返回上游原始报错
+// 必须原样返回」—— workrally 402 冷却问题暴露的缺口)
+// ---------------------------------------------------------------------------
+
+describe("classify_openai_error 上游原文兜底", () => {
+  it("workrally 形状(无 message 字段)→ message 含该 JSON 原文", () => {
+    const err = classify_openai_error(402, { type: "insufficient_quota", code: "402" });
+    expect(err.kind).toBe("quota_exhausted");
+    expect(err.message).toContain(`{"type":"insufficient_quota","code":"402"}`);
+    expect(err.message).toContain("上游额度耗尽");
+  });
+
+  it("有 message 字段时仍优先用 message,不双重拼接", () => {
+    const err = classify_openai_error(429, { message: "tpm exhausted", type: "x", code: "8" });
+    expect(err.message).toBe("上游限流:tpm exhausted");
+    expect(err.message).not.toContain("原文:");
+  });
+
+  it("超长 body 截断到 300 字符(不无限长)", () => {
+    const err = classify_openai_error(500, { type: "t".repeat(500) });
+    expect(err.message.length).toBeLessThanOrEqual("上游错误:原文:".length + 300);
+    expect(err.message.startsWith("上游错误:原文:")).toBe(true);
+  });
+
+  it("error 包裹的 workrally 形状也兜底(嵌套对象整体序列化)", () => {
+    const err = classify_openai_error(402, { error: { type: "insufficient_quota", code: "402" } });
+    expect(err.kind).toBe("quota_exhausted");
+    expect(err.message).toContain(`{"type":"insufficient_quota","code":"402"}`);
   });
 });
 

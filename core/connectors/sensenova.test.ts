@@ -1159,6 +1159,19 @@ describe("classifyError 上游原样(用户 m05267)", () => {
     expect(ad.classifyError(500, "").message).toBe("上游错误");
     expect(ad.classifyError(500, null).message).toBe("上游错误");
   });
+
+  // 用户 2026-12-19 定案:「特殊情况允许加自己的字段,如 sensenova」——
+  // reset_at 这类附加信息可以有,但上游原文仍必须在 message 里。
+  it("额度耗尽(429 + entitlement):原文在 message,reset_at 这类自有字段照加", () => {
+    const err = ad.classifyError(
+      429,
+      { error: { message: "token plan entitlement exhausted", type: "quota_exceeded_error", code: "8" } },
+      { "x-as-one-reset-at": "1790000000" },
+    );
+    expect(err.kind).toBe("quota_exhausted");
+    expect(err.message).toContain("token plan entitlement exhausted");
+    expect(err.resetAt).toBe(1790000000);
+  });
 });
 
 describe("isTransientInvalidParameter（2026-11-28 伪 400）", () => {

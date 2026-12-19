@@ -295,6 +295,16 @@ describe("classify_solo_error", () => {
     expect(classify_solo_error(429).kind).toBe("rate_limit");
     expect(classify_solo_error(503).kind).toBe("upstream");
   });
+
+  // 用户 2026-12-19 定案:「只要真的请求了上游,返回上游原始报错必须原样返回」。
+  it("带 body 时 message 含上游原文(流内错误体只有 code 时也整体序列化)", () => {
+    const err = classify_solo_error(4017, {
+      code: 4017,
+      message: "account restricted by risk control",
+    });
+    expect(err.message).toContain("account restricted by risk control");
+    expect(err.message).toContain("临时限制");
+  });
 });
 
 // ---------------------------------------------------------------------------
