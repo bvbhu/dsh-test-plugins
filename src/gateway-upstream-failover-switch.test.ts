@@ -136,7 +136,7 @@ describe("逻辑模型换挡:不重复打同一台端点", () => {
     });
 
     expect(data.choices[0].message.content).toBe("ok");
-    // 两个凭据各3次（共6次失败）后仍未耗尽任何一方的4次预算，第7次成功。
+    // 失败在两个凭据间轮换；第6次调用成功，未耗尽任一凭据的4次预算。
     expect(calls).toBe(6);
   });
 
@@ -196,7 +196,7 @@ describe("逻辑模型换挡:不重复打同一台端点", () => {
         stream: false,
       }),
     ).rejects.toBeTruthy();
-    // 每个凭据最多首次+3次重试(两台 = 八次)；第7次失败后最后一台的预算耗尽。
-    expect(seen.length).toBe(7);
+    // 每个凭据最多首次+3次重试(两台 = 八次)；第8次失败后预算耗尽。
+    expect(seen.length).toBe(8);
   });
 });

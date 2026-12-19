@@ -824,14 +824,14 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
     // 永远返回「无可用上游:all_cooldown」,连上游自己说的 30 秒都不给试。
     const directRequest =
       routerChain.length > 0 && routerChain.every((i) => i.direct === true);
-    // 请求开始时已在冷却中的端点（可能来自其它并发请求）—— 本请求内始终排除。
-    // 这样重试时可用 `ignoreCooldown` 忽略**本请求自己**落下的冷却，却不会误选
-    // 请求开始前就冷却的端点，也不改共享 health 账本。
-    const initiallyCooledIds = new Set(
-      routerChain
-        .filter((it) => it.endpoint.inCooldown(Date.now() / 1000))
-        .map((it) => it.endpoint.endpointId),
-    );
+    // 每条请求开始时快照冷却端点（可能来自其它并发请求），不把本请求开始前
+    // 已冷却的端点重新带回候选链；请求内新落的冷却则只对本请求的 plan 忽略。
+    const initiallyCooledIdsOf = (): Set<string> =>
+      new Set(
+        routerChain
+          .filter((it) => it.endpoint.inCooldown(Date.now() / 1000))
+          .map((it) => it.endpoint.endpointId),
+      );
 
     /**
      * 解析单张图 —— 发一次「单图解析」请求,成功返回转写文字,失败返回 `null`。
@@ -1021,6 +1021,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
         // 文字证据再选路 —— 桥接**不阻断**主请求(失败时原样放行)。
         const bridged = await bridgeImagesIfNeeded(req, sessionId ?? "");
         const tried = new Set<string>();
+        const initiallyCooledIds = directRequest ? new Set<string>() : initiallyCooledIdsOf();
         // ⏱️ TTFT 起点:客户端请求进网关的时刻(`req_t0 = time.monotonic()`
         // 只取一次,不随每档 attempt 重开)。⚠️ 放在 attempt 循环**外**:sensenova
         // 的「429 同号硬等」发生在连接器内部(runWithAccount),那段时间也是
@@ -1950,6 +1951,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
         // 文字证据再选路 —— 桥接**不阻断**主请求(失败时原样放行)。
         const bridged = await bridgeImagesIfNeeded(req, sessionId ?? "");
         const tried = new Set<string>();
+        const initiallyCooledIds = directRequest ? new Set<string>() : initiallyCooledIdsOf();
         // ⚠️ **被抢占过的端点**(m02240):同 stream() 口径 —— 抢占是「直连要这个
         // 位置」,选回它只会被再抢一次。换档 = 去**别的**模型。
         const preemptedEndpoints = new Set<string>();
@@ -2502,7 +2504,14 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             // 🧹 2026-12-17:原样交出 lastError(不自造结论式文案)。
             throw lastError ?? gerr;
           }
-            if (decision.allowed && endpointAttempt < maxAttempts) {
+            const canRetryEndpoint =
+              decision.allowed &&
+              routerChain.some(
+                (it) =>
+                  !preemptedEndpoints.has(it.endpoint.endpointId) &&
+                  (triedAttempts.get(it.endpoint.endpointId) ?? 0) < maxAttempts,
+              );
+            if (canRetryEndpoint) {
               const delayS = decision.delayS;
               const sameEndpoint429 =
                 directRequest && gerr.kind === UpstreamErrorKind.RateLimit;
