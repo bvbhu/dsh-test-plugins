@@ -1172,7 +1172,7 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
           // ⚠️ **「没实现 provider.models」≠「插件未加载」**(2026-12-15 修
           // 「CodeArts 无法刷新模型列表」):codearts 等手写插件**故意不实现**
           // `provider.models`（它走原生目录 `/v1/model/builtin`，见
-          // `src/plugin-builtin-codearts.ts`）。旧实现把这两种情况混成同一句
+          // magpie-codearts 插件）。旧实现把这两种情况混成同一句
           // 错误，而 `panel/channels-sync.ts` 的回落判据只认**空清单签名**
           // —— 「未加载或不是函数」不在其列 ⇒ 用户点刷新得到的是报错，
           // 「无法刷新」。

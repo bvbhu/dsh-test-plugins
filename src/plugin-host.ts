@@ -39,6 +39,13 @@ import type { WireFamily } from "@as-one/core/src/wire/index.js";
 import { BunPluginHost, findBunExecutable } from "./plugin-bun-host.js";
 // 插件出口代理（2026-12-13）：注入到插件工厂的 options.fetch（见 withProxyFetchOptions）。
 import { pluginProxyFetch } from "./plugin-proxy.js";
+// 插件迁出后的**只读宿主能力**（2026-12-20）：
+// - `sensenovaLoginFrozen`：sensenova 整渠道冻结开关（运营临时开关，改代码后靠
+//   HMR/reload 生效 ⇒ 加载时快照即可，见下方 PluginHostCaps 注释）；
+// - `sensenovaResetAtFromHub`：429 恢复时刻的只读缓存查询（插件不再 import core，
+//   由宿主把这个闭包送进 options.resetAtOf，插件不兜底现查上游）。
+import { SENSENOVA_LOGIN_STATE } from "@as-one/core/src/config/credentials.js";
+import { sensenovaResetAtFromHub } from "@as-one/core/src/connectors/sensenova-reset.js";
 
 /** setting 表键：插件 provider 配置（JSON）。 */
 export const PLUGIN_PROVIDERS_KEY = "plugin.providers";
@@ -219,6 +226,26 @@ export interface PluginCredentialRow {
  * 只能拿它去逐行比对。比对放在本文件（纯逻辑），宿主只负责把行取出来。
  */
 export type PluginCredentialLister = (provider: string) => Promise<PluginCredentialRow[]>;
+
+/**
+ * 注入给插件工厂的**只读宿主能力**（2026-12-20，插件迁出用）。
+ *
+ * 为什么单独成簇：这些是「插件不再 import core、只能由宿主送进 options」的
+ * 只读值/闭包。与 `renewCredential`/`settingOf` 一样走工厂第二参（setting 表
+ * 存不了函数），但语义上都是**只读**（不写凭据、不写设置），插件拿不到宿主真源。
+ *
+ * - `sensenovaLoginFrozen`：sensenova 整渠道冻结开关的**加载时快照**（bool）。
+ *   迁移插件按 `if (options?.sensenovaLoginFrozen)` 判断 —— 必须是 bool，传函数
+ *   会恒为真。冻结是运营临时开关（改代码 + HMR/reload 生效），加载时快照即正确：
+ *   reload 会重建宿主、重读 SENSENOVA_LOGIN_STATE.frozen。
+ * - `resetAtOf`：给定 provider/username 从运行期额度缓存取限流恢复时刻
+ *   （epoch 秒，取不到 null）。**只读缓存，不兜底现查上游** —— 429 连发时
+ *   最不该做的就是再打一次 pool-usage。非 sensenova provider 无窗口字段 ⇒ null。
+ */
+export interface PluginHostCaps {
+  sensenovaLoginFrozen: boolean;
+  resetAtOf: (provider: string, username: string) => number | null;
+}
 
 /**
  * 由凭据行组装插件 `getAuth()` 收到的账号对象（2026-12-14，修 trae 出站事故）。
@@ -456,6 +483,8 @@ async function withProxyFetchOptions(
    * 同名字段以宿主为准（设置表是宿主真源，与 renewCredential 的覆盖位一致）。
    */
   settingOf?: (key: string) => string | null,
+  /** 只读宿主能力（2026-12-20）：sensenova 冻结开关 + 额度重置时刻查询。 */
+  caps?: PluginHostCaps,
 ): Promise<Record<string, unknown>> {
   const base = options ?? {};
   // 用户已显式给了 options.fetch 时不覆盖（插件作者/用户的自定义优先），
@@ -465,10 +494,22 @@ async function withProxyFetchOptions(
     : {};
   // 设置只读通道：宿主真源，注入了就覆盖配置表同名字段（只读函数无风险）。
   const setting = settingOf ? { settingOf } : {};
-  if (typeof base.fetch === "function") return { ...base, ...renew, ...setting };
+  // 只读插件宿主能力（2026-12-20）：无Caps时仍注入安全默认（false / 查不到即null），
+  // 保证所有插件拿到的 options 形状一致；调用方（createPluginHost）总会传 caps。
+  const hostCaps: PluginHostCaps = caps ?? {
+    sensenovaLoginFrozen: false,
+    resetAtOf: () => null,
+  };
+  const injected = {
+    ...renew,
+    ...setting,
+    sensenovaLoginFrozen: hostCaps.sensenovaLoginFrozen,
+    resetAtOf: hostCaps.resetAtOf,
+  };
+  if (typeof base.fetch === "function") return { ...base, ...injected };
   const proxyFetch = await pluginProxyFetch();
-  if (proxyFetch === undefined) return { ...base, ...renew, ...setting };
-  return { ...base, fetch: proxyFetch, ...renew, ...setting };
+  if (proxyFetch === undefined) return { ...base, ...injected };
+  return { ...base, fetch: proxyFetch, ...injected };
 }
 async function loadOne(
   config: PluginProviderConfig,
@@ -490,6 +531,8 @@ async function loadOne(
    * （当前唯一消费方：trae 插件的多账号独立设备号开关）。
    */
   settingOf?: (key: string) => string | null,
+  /** 只读宿主能力（2026-12-20）：随工厂 options 传给插件。 */
+  caps?: PluginHostCaps,
 ): Promise<{ hooks: PluginBridgeHooks; bunHost?: BunPluginHost }> {
   const entry = resolveEntry(config.spec, baseDir);
   const runtime = config.runtime ?? "auto";
@@ -513,6 +556,7 @@ async function loadOne(
         providerId ?? "",
         renewCredentialOf,
         settingOf,
+        caps,
       );
       return { hooks: await resolveHooks(mod, withProxy) };
     } catch (err) {
@@ -581,6 +625,19 @@ export async function createPluginHost(
    * 插件（trae）用它读设置键。只读，value 原样返回（"1"/"0"/缺省），不解读。
    */
   const settingOf = (key: string): string | null => db.setting.get(key)?.v ?? null;
+  /**
+   * 只读宿主能力（2026-12-20，插件迁出）：
+   * - frozen 取**加载时快照** —— 迁移插件按 `if (options.sensenovaLoginFrozen)`
+   *   判断，必须 bool；运营改冻结开关后靠 HMR/reload 重建宿主生效。
+   * - resetAtOf 复用 core 的只读缓存查询（`sensenovaResetAtFromHub`）：
+   *   key = `${provider}/${username}`，读不到 / 已过期 ⇒ null。
+   *   只依赖 provider/username 两个字符串，与具体插件实现解耦（签名通用）。
+   */
+  const caps: PluginHostCaps = {
+    sensenovaLoginFrozen: SENSENOVA_LOGIN_STATE.frozen,
+    resetAtOf: (provider, username) =>
+      sensenovaResetAtFromHub(username, Math.floor(Date.now() / 1000)),
+  };
   const loaded = new Map<string, LoadedPlugin>();
   const configs = new Map<string, PluginProviderConfig>();
 
@@ -600,7 +657,7 @@ export async function createPluginHost(
     for (const [provider, config] of Object.entries(raw)) {
       configs.set(provider, config);
       try {
-        const one = await loadOne(config, baseDir, bust, provider, renewCredentialOf, settingOf);
+        const one = await loadOne(config, baseDir, bust, provider, renewCredentialOf, settingOf, caps);
         loaded.set(provider, {
           config,
           hooks: one.hooks,
@@ -634,7 +691,7 @@ export async function createPluginHost(
     for (const [provider, config] of Object.entries(raw)) {
       configs.set(provider, config);
       try {
-        const one = await loadOne(config, baseDir, bust, provider, renewCredentialOf, settingOf);
+        const one = await loadOne(config, baseDir, bust, provider, renewCredentialOf, settingOf, caps);
         loaded.set(provider, {
           config,
           hooks: one.hooks,

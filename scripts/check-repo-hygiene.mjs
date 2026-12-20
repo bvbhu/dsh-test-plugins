@@ -54,10 +54,11 @@ const LIB_DIR = join(root, "lib");
  * esbuild splitting 产出的共享 chunk 变少,clean build 实测 64 个;
  * 2026-12-18 合并 external-port 行进网关 + 清理 6 个 channel-* 行后,
  * 行入口只剩 5 个(index/core/external-usage/bot-dsh/bot-mhy),clean build 实测 48 个。
+ * 2026-12-20 六个自带 magpie 插件迁出（不再 bundle 进 lib/）,clean build 实测 38 个。
  * 这条检查要拦的是「build 中途失败只剩 4 个」的事故形态,不是卡正常增删;
- * 下限留 44,仍远高于 4,且缺 client.js/.map 会另外直接报错。
+ * 下限留 32（实测 38 - 6 的安全余量）,仍远高于 4,且缺 client.js/.map 会另外直接报错。
  */
-const LIB_MIN_FILES = 44;
+const LIB_MIN_FILES = 32;
 const LIB_REQUIRED = ["client.js", "client.js.map"];
 
 if (!existsSync(LIB_DIR)) {

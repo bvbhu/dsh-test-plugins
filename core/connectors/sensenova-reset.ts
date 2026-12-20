@@ -36,6 +36,25 @@
 import { quotaHub } from "../datahub/quota.js";
 import { rate_limit_reset_at, type SensenovaResetSnapshot } from "./sensenova-usage.js";
 
+/**
+ * **只读**从运行期额度中心取某账号的限流恢复时刻（epoch 秒）；给不出 ⇒ null。
+ *
+ * 与 {@link sensenovaRateLimitResetAt} 的区别：本函数**只走 A 路径**（读 quotaHub
+ * 缓存），**不兜底现查** pool-usage。用途是插件迁出后由宿主经 `options.resetAtOf`
+ * 注入给插件（2026-12-20）—— 插件在自己的 429 错误路径上只想要一个「缓存里有就给、
+ * 没有就 null」的只读查询，不该为了查重置时刻再打一次上游（那正是风控时最不该做的）。
+ *
+ * 判据与 A 路径一致（{@link rate_limit_reset_at}）：窗口见底取较晚的 reset_at，
+ * 否则回落被选中窗口的 expires_at，已过期 ⇒ null。
+ */
+export function sensenovaResetAtFromHub(
+  username: string,
+  nowEpochS: number,
+): number | null {
+  const cached = quotaHub.get(`sensenova/${username}`)?.snapshot ?? null;
+  return rate_limit_reset_at(cached, nowEpochS);
+}
+
 /** 兜底现查的节流窗口（毫秒）—— 同一账号在这个窗口内只查一次。 */
 export const SENSENOVA_RESET_LOOKUP_THROTTLE_MS = 60_000;
 

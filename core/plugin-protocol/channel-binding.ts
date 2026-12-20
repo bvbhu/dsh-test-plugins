@@ -45,11 +45,13 @@ import type { WireFamily } from "../wire/index.js";
  * `minimax-code-global` / `workbuddy-ai` 一律**不自动认领**
  * （要国际版必须显式填 `plugin` 字段，避免错连国际端点）。
  *
- * ⚠️ 2026-12-14：trae 已改为**自带插件**（`src/plugin-builtin-trae.ts`，
- * provider id = 渠道名 `trae`，凭据/路由按 provider 行 id 直连），原第三方
- * `trae-cn` 插件渠道连同 `trae-cn` provider 行、重复凭据与重复 real_model
- * 一并删除 —— 两个渠道同时出现会让面板出现两个 Trae、调度重复计数。
+ * ⚠️ 2026-12-14：trae 已改为**自带插件**（provider id = 渠道名 `trae`，
+ * 凭据/路由按 provider 行 id 直连），原第三方 `trae-cn` 插件渠道连同
+ * `trae-cn` provider 行、重复凭据与重复 real_model 一并删除 —— 两个渠道
+ * 同时出现会让面板出现两个 Trae、调度重复计数。
  * workbuddy/astudio 同日自带化，条目保留只为第三方插件场景（当前未配置）。
+ * 2026-12-20：这 6 个自带插件已迁出到独立目录 `~/.as-one/plugins/magpie-<name>/`，
+ * provider id 不变，渠道发现与凭据对齐口径照旧。
  */
 export const CHANNEL_PLUGIN_PROVIDERS: Readonly<Record<string, readonly string[]>> = {
   minimax: ["minimax-code"],
@@ -436,7 +438,7 @@ export function quotaSnapshotOf(
     }
     // 只有 amount 没有 limit（2026-12-15 修，用户报「三家渠道额度未采集」）：
     // magpie 契约里 limit 是可选字段，minimax/astudio/workbuddy 上游本来就没有
-    // 「总额」概念（充值/活动发放，见 src/plugin-builtin-minimax.ts 的注释）——
+    // 「总额」概念（充值/活动发放，见 magpie-minimax 插件的注释）——
     // 只回 amount 不回 limit 是合法形态。旧实现要求 amount/limit 成对才写
     // remaining ⇒ 这几家 remaining 恒 null ⇒ 面板额度判定记「无密钥」⇒
     // 「刷新不完整」+ 行内「未采集」。现在：只有 amount 也产出 remaining

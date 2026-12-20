@@ -180,7 +180,7 @@ export async function preparePeer(
 
   // ⚠️ 2026-12-14:workbuddy 首用自检(code 11140 探针)随 workbuddy 插件化删除 ——
   // workbuddy 已走插件路径(createPluginFetch),不再经过 preparePeer 的原生分支;
-  // 插件的 auth.loader/usage 钩子承担账号探测(见 src/plugin-builtin-workbuddy.ts)。
+  // 插件的 auth.loader/usage 钩子承担账号探测(见 magpie-workbuddy 插件)。
   if (connector) {
     try {
       const token = await waitAbortable(Promise.resolve().then(() => connector.getToken(creds as never)), signal);

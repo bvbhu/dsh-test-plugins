@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { openDatabase, type AsOneDatabase } from "@as-one/core/src/db/database.js";
 import { createPluginHost, PLUGIN_PROVIDERS_KEY } from "./plugin-host.js";
+import { SENSENOVA_LOGIN_STATE } from "@as-one/core/src/config/credentials.js";
 
 let dir = "";
 let db: AsOneDatabase;
@@ -552,6 +553,63 @@ describe("renewCredentialOf：插件 401 续期的宿主写回通道（2026-12-1
     const loaded = await hooks?.auth?.loader?.(async () => ({}));
     expect((loaded?.headers ?? {})["x-has-renew"]).toBe("undefined");
     expect((loaded?.headers ?? {})["x-renew-access"]).toBe("");
+    host.close();
+  });
+});
+
+/**
+ * 只读宿主能力注入（2026-12-20，插件迁出）：`sensenovaLoginFrozen` + `resetAtOf`
+ * 经 `withProxyFetchOptions` 并进插件工厂 options。迁移后的 sensenova 插件在不
+ * import core 的前提下靠这两个字段实现冻结判断与 429 恢复时刻查询。
+ *
+ * 纪律：假插件把 options 字段反射到 loader.headers 供断言，零网络。
+ */
+describe("宿主只读能力注入（2026-12-20，插件迁出）", () => {
+  /** 假插件把 options 里的 caps 和调用结果写进 loader 返回的 headers。 */
+  function writeCapsInspectPlugin(name: string): string {
+    const path = join(dir, `${name}.mjs`);
+    writeFileSync(
+      path,
+      [
+        `export default async (_input, options) => ({`,
+        `  auth: {`,
+        `    loader: async () => {`,
+        `      const frozen = options?.sensenovaLoginFrozen;`,
+        `      const resetAt =`,
+        `        typeof options?.resetAtOf === "function"`,
+        `          ? options.resetAtOf("sensenova", "u1")`,
+        `          : "NO_FN";`,
+        `      return {`,
+        `        baseURL: "http://127.0.0.1:9/v1",`,
+        `        headers: {`,
+        `          "x-frozen-type": typeof frozen,`,
+        `          "x-frozen": String(frozen),`,
+        `          "x-reset-at": String(resetAt),`,
+        `        },`,
+        `        fetch: async () => new Response("ok"),`,
+        `      };`,
+        `    },`,
+        `  },`,
+        `});`,
+        ``,
+      ].join("\n"),
+      "utf8",
+    );
+    return path;
+  }
+
+  it("createPluginHost 注入的 sensenovaLoginFrozen 是 boolean，resetAtOf 是可调函数", async () => {
+    setConfig({ p: { spec: writeCapsInspectPlugin("caps-injected") } });
+    const host = await createPluginHost(db, { baseDir: dir });
+    const hooks = host.hooksOf("p");
+    const loaded = await hooks?.auth?.loader?.(async () => ({}));
+    const headers = loaded?.headers as Record<string, string> | undefined;
+    // frozen：断言是 bool 而非函数（迁移插件按 `if (options.sensenovaLoginFrozen)`
+    // 判断，传函数会恒为真），且值与 SENSENOVA_LOGIN_STATE.frozen 一致。
+    expect(headers?.["x-frozen-type"]).toBe("boolean");
+    expect(headers?.["x-frozen"]).toBe(String(SENSENOVA_LOGIN_STATE.frozen));
+    // resetAtOf：函数被注入且可调（没写过额度快照 ⇒ null）。
+    expect(headers?.["x-reset-at"]).not.toBe("NO_FN");
     host.close();
   });
 });

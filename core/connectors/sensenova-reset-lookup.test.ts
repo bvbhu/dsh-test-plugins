@@ -13,6 +13,7 @@ import { quotaHub } from "../datahub/quota.js";
 import {
   clearSensenovaResetLookupCache,
   sensenovaRateLimitResetAt,
+  sensenovaResetAtFromHub,
   SENSENOVA_RESET_LOOKUP_THROTTLE_MS,
 } from "./sensenova-reset.js";
 
@@ -132,5 +133,60 @@ describe("sensenovaRateLimitResetAt：A 读缓存优先", () => {
     await sensenovaRateLimitResetAt("u1", NOW, lookup);
     // 缓存里仍然没有这个账号 —— 免得「部分快照」冒充「完整快照」。
     expect(quotaHub.get("sensenova/u1")).toBeUndefined();
+  });
+});
+
+/**
+ * `sensenovaResetAtFromHub`：**只读 A 路径**的包装（2026-12-20 插件迁出用）。
+ *
+ * 产物要移植到插件后，宿主经 `options.resetAtOf` 把这份只读查询交给插件：
+ * 插件在自己的 429 错误路径上只读缓存，**不兜底现查**（风控时不该再打上游）。
+ * 本组锁住：读什么、怎么取时刻、已过期给 null、无兜底函数。
+ */
+describe("sensenovaResetAtFromHub：只读缓存（不兜底现查）", () => {
+  it("缓存里 5h 见底 ⇒ 返回该窗口 reset_at（epoch 秒）", () => {
+    seedSnapshot("u2", {
+      w5_remaining: 0,
+      w7_remaining: 500_000,
+      w5_reset_at: NOW + 600,
+      w7_reset_at: NOW + 86_400,
+      expires_at: NOW + 600,
+    });
+    expect(sensenovaResetAtFromHub("u2", NOW)).toBe(NOW + 600);
+  });
+
+  it("两窗口都见底 ⇒ 取**较晚**的 reset_at（两侧都回满才恢复）", () => {
+    seedSnapshot("u2", {
+      w5_remaining: 0,
+      w7_remaining: 0,
+      w5_reset_at: NOW + 600,
+      w7_reset_at: NOW + 86_400,
+      expires_at: NOW + 600,
+    });
+    expect(sensenovaResetAtFromHub("u2", NOW)).toBe(NOW + 86_400);
+  });
+
+  it("窗口未耗尽 ⇒ 回落 expires_at", () => {
+    seedSnapshot("u2", {
+      w5_remaining: 100,
+      w7_remaining: 100,
+      w5_reset_at: NOW + 600,
+      w7_reset_at: NOW + 86_400,
+      expires_at: NOW + 300,
+    });
+    expect(sensenovaResetAtFromHub("u2", NOW)).toBe(NOW + 300);
+  });
+
+  it("时刻已过去 ⇒ null", () => {
+    seedSnapshot("u2", {
+      w5_remaining: 0,
+      w5_reset_at: NOW - 1,
+      expires_at: NOW - 1,
+    });
+    expect(sensenovaResetAtFromHub("u2", NOW)).toBeNull();
+  });
+
+  it("缓存里没有该账号 ⇒ null（**不兜底现查**）", () => {
+    expect(sensenovaResetAtFromHub("nobody", NOW)).toBeNull();
   });
 });
