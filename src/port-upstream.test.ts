@@ -76,6 +76,7 @@ describe("createLocalPortUpstream", () => {
     expect(seenUrl).toBe("http://127.0.0.1:4000/v1/chat/completions");
     const headers = seenInit?.headers as Record<string, string>;
     expect(headers.Authorization).toBe("Bearer secret-key");
+    expect(headers["x-as-one-internal-forward"]).toBe("1");
     expect(headers["x-bili-plugin-purpose"]).toBe("compaction");
     expect(headers["x-bili-plugin-agent"]).toBe("a");
     expect(JSON.parse(String(seenInit?.body))).toMatchObject({ stream_options: { include_usage: true } });

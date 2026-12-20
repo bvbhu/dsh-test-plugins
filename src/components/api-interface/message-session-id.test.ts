@@ -98,4 +98,10 @@ describe("messages 会话号：x-as-one-session-id 优先", () => {
     expect(captured.reqs[0]?.extra?.session_id).toBe("derived-sid");
     expect(captured.dones[0]?.session_id).toBe("derived-sid");
   });
+
+  it("内部端口转发头 ⇒ 跳过网关侧 requestDone", async () => {
+    const captured = await capture({ "x-as-one-internal-forward": "1" }, () => "derived-sid");
+    expect(captured.reqs).toHaveLength(1);
+    expect(captured.dones).toHaveLength(0);
+  });
 });

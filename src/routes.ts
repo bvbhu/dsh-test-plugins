@@ -44,7 +44,7 @@ import {
   writeJson,
 } from "./wire.js";
 import { applyApiInterface } from "./components/api-interface/index.js";
-import { sessionIdHeaderOf } from "./components/api-interface/chat.js";
+import { internalForwardHeaderOf, sessionIdHeaderOf } from "./components/api-interface/chat.js";
 import type { AsOneRuntime } from "./setup.js";
 import {
   isWorkbuddyBanMessage,
@@ -271,6 +271,8 @@ export function buildGatewayRoutes(
         let cacheKey: string | null = null;
         let discarded: string[] | null = null;
         let body: Record<string, unknown> = {};
+        const internalForward = internalForwardHeaderOf(nreq.headers);
+        const recordDone = internalForward ? () => {} : done;
         const t0 = Date.now();
         try {
           if ((nreq.method ?? "POST").toUpperCase() !== "POST") {
@@ -343,7 +345,7 @@ export function buildGatewayRoutes(
                     `[as-one] stream ${outcome} model=${model} ttft=${firstChunkMs ?? "-"}ms total=${totalMs}ms`,
                   );
                 }
-                done({
+                recordDone({
                   model,
                   stream: true,
                   // 已发字节后失败:状态码仍是 200(客户端拿到的是断流);
@@ -378,7 +380,7 @@ export function buildGatewayRoutes(
           const payload = await redactedUpstream.complete(upstreamReq);
           const totalMs = Date.now() - t0;
           writeJson(nres, 200, payload);
-          done({
+          recordDone({
             model,
             stream: false,
             ok: true,
@@ -397,7 +399,7 @@ export function buildGatewayRoutes(
           // 脱敏 fail-closed：绝不把可能含明文 key 的请求发出去。
           if (exc instanceof RedactRejectedError) {
             writeJson(nres, exc.status, { detail: exc.message });
-            done({
+            recordDone({
               model,
               stream,
               ok: false,
@@ -434,7 +436,7 @@ export function buildGatewayRoutes(
             logger.error?.("[as-one] chat completions internal error", exc);
             writeJson(nres, 500, { detail: "Internal Server Error" });
           }
-          done({
+          recordDone({
             model,
             stream,
             ok: false,

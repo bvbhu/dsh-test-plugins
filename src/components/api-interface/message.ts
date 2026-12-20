@@ -61,6 +61,7 @@ import { inboundReasoningEffort } from "@as-one/core/src/gateway/thinking-contro
 import {
   doneFromError,
   fireRequestDone,
+  internalForwardHeaderOf,
   requestSourceOf,
   runFailureHook,
   sessionIdHeaderOf,
@@ -793,6 +794,8 @@ export async function handleMessages(
   const inbound = fromAnthropicRequest({ ...body, model });
   const stream = inbound.stream;
   const source = requestSourceOf(req.headers, body);
+  const internalForward = internalForwardHeaderOf(req.headers);
+  const requestDone = internalForward ? undefined : (info: Parameters<typeof fireRequestDone>[1]) => fireRequestDone(deps, info);
 
   if (deps.beforeResolve) await deps.beforeResolve();
   if (deps.guard?.(model, req, res)) return;
@@ -841,7 +844,7 @@ export async function handleMessages(
           );
         }
         const ok = outcome === "ok";
-        fireRequestDone(deps, {
+        requestDone?.({
           ...doneBase,
           stream: true,
           ok,
@@ -862,7 +865,7 @@ export async function handleMessages(
         });
       });
     } catch (exc) {
-      fireRequestDone(deps, {
+      requestDone?.({
         ...doneBase,
         stream: true,
         ...doneFromError(exc, Date.now() - t0),
@@ -877,7 +880,7 @@ export async function handleMessages(
   try {
     const payload = await redactedUpstream.complete(upstreamReq);
     sendJson(res, 200, toAnthropicMessage(payload, { id: messageId, model }));
-    fireRequestDone(deps, {
+    requestDone?.({
       ...doneBase,
       stream: false,
       ok: true,
@@ -889,7 +892,7 @@ export async function handleMessages(
       usage: usageToTokens(payload.usage),
     });
   } catch (exc) {
-    fireRequestDone(deps, {
+    requestDone?.({
       ...doneBase,
       stream: false,
       ...doneFromError(exc, Date.now() - t0),

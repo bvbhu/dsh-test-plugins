@@ -131,4 +131,10 @@ describe("会话号：本地端口这一跳的 x-as-one-session-id 优先", () =
     expect(captured.reqs[0]?.extra?.session_id).toBeUndefined();
     expect(captured.dones[0]?.session_id).toBeNull();
   });
+
+  it("内部端口转发头 ⇒ 跳过网关侧 requestDone（adapter 侧仍负责记账）", async () => {
+    const captured = await capture(body, { "x-as-one-internal-forward": "1" }, () => "derived-sid");
+    expect(captured.reqs).toHaveLength(1);
+    expect(captured.dones).toHaveLength(0);
+  });
 });

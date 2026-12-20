@@ -128,6 +128,17 @@ export function sessionIdHeaderOf(
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+/** 判断是否为 adapter → 本地 4000 网关的内部转发请求。 */
+export function internalForwardHeaderOf(
+  headers: NodeJS.Dict<string | string[]>,
+): boolean {
+  const wanted = "x-as-one-internal-forward";
+  const key = Object.keys(headers).find((k) => k.toLowerCase() === wanted);
+  const value = key === undefined ? undefined : headers[key];
+  const raw = Array.isArray(value) ? value[0] : value;
+  return typeof raw === "string" && raw.trim() === "1";
+}
+
 /**
  * 请求来源标记(2026-12-10 用户定案):bill/billion-context 会给请求加
  * `x-bili-plugin-*` 头,purpose=compaction 的就是压缩摘要请求 —— 必须能在
@@ -283,6 +294,8 @@ export async function handleChatCompletions(
   }
   const stream = Boolean(body.stream);
   const source = requestSourceOf(req.headers, body);
+  const internalForward = internalForwardHeaderOf(req.headers);
+  const requestDone = internalForward ? undefined : (info: RequestDoneInfo) => fireRequestDone(deps, info);
 
   // 宿主钩子（额度预热）与渠道级熔断：核心网关不注入 = 完全保持旧行为。
   if (deps.beforeResolve) await deps.beforeResolve();
@@ -326,7 +339,7 @@ export async function handleChatCompletions(
           );
         }
         const ok = outcome === "ok";
-        fireRequestDone(deps, {
+        requestDone?.({
           ...source,
           model,
           stream: true,
@@ -358,7 +371,7 @@ export async function handleChatCompletions(
       // 未知模型…)origin/purpose 全落 null —— bill 的压缩摘要一旦撞上并发上限,
       // 在明细日志里就退化成「来源不明」，面板/统计无法把它们算进 bill 名下。
       // 来源判定与成败无关(它读的是入站头与 body)，四条出口必须一致带上。
-      fireRequestDone(deps, {
+      requestDone?.({
         ...source,
         model,
         stream: true,
@@ -379,7 +392,7 @@ export async function handleChatCompletions(
   try {
     const payload = await redactedUpstream.complete(upstreamReq);
     sendJson(res, 200, payload);
-    fireRequestDone(deps, {
+    requestDone?.({
       model,
       stream: false,
       ok: true,
@@ -397,7 +410,7 @@ export async function handleChatCompletions(
   } catch (exc) {
     // 同流式的首块前失败分支:非流式失败也必须带 `...source`,
     // 否则 bill 的压缩摘要请求失败后照样落「来源不明」。
-    fireRequestDone(deps, {
+    requestDone?.({
       ...source,
       model,
       stream: false,

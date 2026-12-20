@@ -108,7 +108,11 @@ export function localPortBodyOf(req: UpstreamRequest): Record<string, unknown> {
 }
 
 export function headersOf(key: string | undefined, req: UpstreamRequest): Record<string, string> {
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  // 标记 adapter → 本地 4000 网关的内部转发；网关已由 adapter 记账时不得再重复记一笔。
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    "x-as-one-internal-forward": "1",
+  };
   if (key) headers.Authorization = `Bearer ${key}`;
   // 本地 4000 端口这一跳必须**显式传会话号**：`localPortBodyOf` 走 bodyFor
   // 白名单，session_id 会被摘掉，服务端 deriveSessionId 只能按内容哈希
