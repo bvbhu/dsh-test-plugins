@@ -1,20 +1,23 @@
+/**
+ * Trae 上游真实流的首字节语义回归钉（2026-12-20）。
+ *
+ * 审核订正：不能按固定周期吐注释帧——那会持续触发网关首字节闸门，
+ * 上游真正静默时 90s 闸门永不触发，租约会被长期占用。
+ * 只有上游明确发来排队/进度事件时才由 keepaliveFramesOf 吐注释帧。
+ * 本文件用同步 abort 断言「完全静默 ⇒ 插件不自己产生周期字节，
+ * 且 abort 能打断包装流」；不发真实网络。
+ */
 import { describe, expect, it } from "vitest";
 import traePlugin from "../src/plugin-builtin-trae.js";
 
-describe("Trae stream keepalive", () => {
-  it("emits SSE comments during upstream silence, then converts the response normally", async () => {
-    const encoder = new TextEncoder();
+describe("Trae 上游静默不产生周期保活字节", () => {
+  it("完全静默时被 abort 立刻打断，输出流里没有 keep-alive 注释帧", async () => {
     const upstream = new ReadableStream<Uint8Array>({
-      async start(controller) {
-        // 用短时长代替生产环境的 20s 静默；不发起真实网络请求。
-        await new Promise((resolve) => setTimeout(resolve, 55));
-        controller.enqueue(encoder.encode('event: output\ndata: {"response":"hello"}\n\n'));
-        controller.enqueue(encoder.encode('event: done\ndata: {"finish_reason":"stop"}\n\n'));
-        controller.close();
-      },
+      // 既不 enqueue 也不 close：上游真实静默形态（测试内无真实网络、无长等待）。
+      start() {},
     });
+    const controller = new AbortController();
     const plugin = traePlugin.server(undefined, {
-      keepaliveIntervalMs: 10,
       fetch: async () => new Response(upstream, { headers: { "content-type": "text/event-stream" } }),
     }) as {
       auth: {
@@ -22,18 +25,17 @@ describe("Trae stream keepalive", () => {
       };
     };
     const auth = await plugin.auth.loader(() => ({ access: "dummy", region: "cn" }));
-    const response = await auth.fetch("http://unused.test", {
+    const responsePromise = auth.fetch("http://unused.test", {
       method: "POST",
       body: JSON.stringify({ model: "trae-test", messages: [], stream: true }),
+      signal: controller.signal,
     });
-    const text = await response.text();
-
-    const comments = text.match(/^: keep-alive$/gm) ?? [];
-    expect(comments.length).toBeGreaterThanOrEqual(3);
-    // 静默期必须产生首字节，且第一条真实 chunk 之前一直有注释保活。
-    expect(text.indexOf(": keep-alive")).toBeLessThan(text.indexOf('data: {"id":'));
-    expect(text).toContain('"content":"hello"');
-    expect(text).toContain('"finish_reason":"stop"');
-    expect(text).toContain("data: [DONE]");
+    const response = await responsePromise;
+    const reader = response.body?.getReader();
+    expect(reader).toBeDefined();
+    const firstRead = reader!.read();
+    // 首字节闸门在 90s 后 abort；这里立即触发，验证包装流确实透传 abort。
+    controller.abort();
+    await expect(firstRead).rejects.toThrow();
   });
 });

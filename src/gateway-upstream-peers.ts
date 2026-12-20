@@ -32,6 +32,39 @@ export interface Peer {
 }
 
 /**
+ * 等待既有 Promise,但允許呼叫端 abort 時立即放棄等待。
+ *
+ * vault/connector API 沒有 AbortSignal 參數,底層工作可能繼續;這裡只保證
+ * 網關請求不必等它完成,從而能及時走 clientGone 收尾並釋放租約。
+ */
+function waitAbortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    // 原始调用已发起,即使现在不再等待也要消费其迟到拒绝,避免 unhandled rejection。
+    void promise.catch(() => {});
+    return Promise.reject(new DOMException("Aborted", "AbortError"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      cleanup();
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    const cleanup = () => signal.removeEventListener("abort", onAbort);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        cleanup();
+        resolve(value);
+      },
+      (error: unknown) => {
+        cleanup();
+        reject(error);
+      },
+    );
+  });
+}
+
+/**
  * 连接器附加字段:凭据 raw 里的区域 / 身份字段。
  *
  * ⚠️ **不能拿 provider id 当 region**(曾经的 bug):trae 的
@@ -51,9 +84,10 @@ export async function connectorExtra(
   vault: CredentialVault,
   provider: string,
   username: string,
+  signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
   try {
-    const cred = await vault.get(provider, username);
+    const cred = await waitAbortable(vault.get(provider, username), signal);
     const raw = (cred?.raw ?? {}) as Record<string, unknown>;
     const out: Record<string, unknown> = {};
     const region = raw["region"];
@@ -89,6 +123,7 @@ export async function connectorExtra(
     if (raw["quirks"] !== undefined) out.quirks = raw["quirks"];
     return out;
   } catch {
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
     // 读不到凭据 raw 不该让请求失败:连接器有 token 兜底判定。
     return {};
   }
@@ -97,13 +132,14 @@ export async function connectorExtra(
 export async function preparePeer(
   item: RouterChainItem,
   vault: CredentialVault,
+  signal?: AbortSignal,
 ): Promise<Peer> {
   const ep = item.endpoint;
   const provider = ep.provider;
   const username = ep.credentialKey[1];
-  const secret = await vault.secret(provider, username);
+  const secret = await waitAbortable(vault.secret(provider, username), signal);
   const connector = getConnector(ep.protocol);
-  const extra = await connectorExtra(vault, provider, username);
+  const extra = await connectorExtra(vault, provider, username, signal);
 
   const protocol = ep.protocol;
   const baseUrl = (ep.baseUrl || "").trim().replace(/\/+$/, "");
@@ -147,7 +183,7 @@ export async function preparePeer(
   // 插件的 auth.loader/usage 钩子承担账号探测(见 src/plugin-builtin-workbuddy.ts)。
   if (connector) {
     try {
-      const token = await connector.getToken(creds as never);
+      const token = await waitAbortable(Promise.resolve().then(() => connector.getToken(creds as never)), signal);
       headers = connector.decorateRequest({ headers: {} }, token, creds as never).headers ?? {};
     } catch (err) {
       // getToken 失败:把连接器错误翻成网关 UpstreamError(认证类),不外泄内部错误。

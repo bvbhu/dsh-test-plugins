@@ -1297,7 +1297,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
           try {
             // A4:`preparePeer` 可能先跑一次**只读自检**(新账号的首个请求)——
             // 命中 11140 时它直接抛错,这次对话请求根本不会发出去。
-            const peer = await preparePeer(item, vault);
+            const peer = await preparePeer(item, vault, abort.signal);
             const { url, headers, connector, creds } = peer;
             // ⚠️ O1:按**当轮成员**的输出上限钳 max_tokens。每轮都从**客户端原值**
             // 重算(不能拿上一轮钳过的值继续 min)。
@@ -2163,7 +2163,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             const protocol = item.endpoint.protocol;
             // A4:`preparePeer` 可能先跑一次**只读自检**(新账号的首个请求)——
             // 命中 11140 时它直接抛错,这次对话请求根本不会发出去。
-            const peer = await preparePeer(item, vault);
+            const peer = await preparePeer(item, vault, abort.signal);
             const { url, headers, connector, creds } = peer;
             // ⚠️ O1:同上,按当轮成员钳 max_tokens。
             const clamped = clampMaxTokens(

@@ -37,8 +37,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { InMemoryRouterDeps, Router, seededRandom } from "@as-one/core/src/router/router.js";
 import { Scheduler } from "@as-one/core/src/scheduler/engine.js";
 import { CredentialVault } from "@as-one/core/src/config/credentials.js";
+import { registerConnector } from "@as-one/core/src/connectors/index.js";
+import type { AuthConnector, RequestDecoration, TokenState } from "@as-one/core/src/connectors/types.js";
 import { buildResolveUpstream, type UpstreamRuntime } from "./gateway-upstream.js";
 import { toRouterChain } from "./gateway-upstream-body.js";
+import { preparePeer } from "./gateway-upstream-peers.js";
 import { forwardSseStream, chatSseCodec } from "./components/api-interface/stream.js";
 
 const DEAD_HOST = "http://127.0.0.1:9";
@@ -59,6 +62,33 @@ function memoryVault(): CredentialVault {
     put: async () => {},
     remove: async () => false,
   });
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+function slowTokenConnector(vendorId: string, token: Promise<{ accessToken: string; expiresAt: number }>): AuthConnector {
+  return {
+    vendorId,
+    getToken: () => token,
+    decorateRequest: (_base: RequestDecoration, state: TokenState) => ({ headers: { Authorization: `Bearer ${state.accessToken}` } }),
+    classifyError: () => ({ kind: "upstream", message: "unused", httpStatus: 500 }),
+  } as unknown as AuthConnector;
+}
+
+function peerItem(provider: string) {
+  return {
+    endpoint: {
+      provider,
+      model: "fake-model",
+      credentialKey: [provider, "user"],
+      protocol: provider,
+      baseUrl: DEAD_HOST,
+    },
+  } as never;
 }
 
 /** 一个端点行(snake_case,与库里 endpoint_chain 行同形)。 */
@@ -191,6 +221,81 @@ function stubHeartbeatFetch(): void {
 }
 
 describe("客户端断开(.return() 绕过 catch)的租约泄漏", () => {
+  it("preparePeer:慢 getToken 等待中 abort 会先于 token 完成而 reject", async () => {
+    const vendor = "lease-abort-peer-test";
+    const token = deferred<{ accessToken: string; expiresAt: number }>();
+    registerConnector(slowTokenConnector(vendor, token.promise));
+    const controller = new AbortController();
+    const vault = {
+      secret: async () => "sk-test",
+      get: async () => ({ raw: {} }),
+    };
+    const pending = preparePeer(peerItem(vendor), vault as never, controller.signal);
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    // abort 只放弃等待,底层 token 请求仍可能结束;其后完成不得形成未处理拒绝。
+        token.resolve({ accessToken: "late-token", expiresAt: 0 });
+  });
+
+  it("网关 preparePeer 等 token 时客户端 abort 立即 finish 并释放租约", async () => {
+    const vendor = "lease-abort-gateway-test";
+    const token = deferred<{ accessToken: string; expiresAt: number }>();
+    registerConnector(slowTokenConnector(vendor, token.promise));
+    const row = {
+      endpoint: {
+        ...ENDPOINT_ROW.endpoint,
+        provider: vendor,
+        protocol: vendor,
+        credential_key: [vendor, "user"],
+      },
+    };
+    const scheduler = new Scheduler({
+      getSetting: () => null,
+      setSetting: () => {},
+      logicalModelRow: () => null,
+      membersOf: () => [],
+      endpointChain: () => [row] as never,
+      directChain: () => [],
+      quotas: () => ({}),
+      settings: () => ({}),
+      ttftHistoryOf: () => new Map(),
+    });
+    const router = new Router(new InMemoryRouterDeps(), {
+      clock: { wallNow: () => 0, monoNow: () => 0 },
+      rng: seededRandom(1),
+    });
+    const runtime: UpstreamRuntime = {
+      scheduler,
+      router,
+      vault: memoryVault(),
+      registry: {} as UpstreamRuntime["registry"],
+      requestTimeoutMs: () => 0,
+    };
+    const finishSpy = vi.spyOn(router, "finish");
+    const client = new AbortController();
+    const iterator = buildResolveUpstream(runtime)("logical-model")!.stream({
+      messages: [{ role: "user", content: "hi" }],
+      model: "logical-model",
+      stream: true,
+      clientSignal: client.signal,
+    })[Symbol.asyncIterator]();
+    const next = iterator.next();
+    // 给异步选路/commit/preparePeer 机会:此时 getToken 仍保持 pending。
+    for (let i = 0; i < 20 && router.snapshot().inflightTotal === 0; i += 1) {
+      await Promise.resolve();
+    }
+    expect(router.snapshot().inflightTotal).toBe(1);
+    client.abort();
+    // abortable preparePeer 应立即进入现有 clientGone catch,不等 token promise。
+    await expect(next).resolves.toMatchObject({ done: true });
+    expect(router.snapshot().inflightTotal).toBe(0);
+    expect(finishSpy).toHaveBeenCalledTimes(1);
+    const outcome = finishSpy.mock.calls[0]![1] as { kind?: string; ok?: boolean };
+    expect(outcome.kind).toBe("client_disconnected");
+    expect(outcome.ok).toBe(false);
+    token.resolve({ accessToken: "late-token", expiresAt: 0 });
+  });
+
   it("用例 A:生成器在 yield 处被 .return() → finally 补收尾,租约当场归还", async () => {
     vi.useFakeTimers();
     const { runtime, router, scheduler } = makeRuntime();
