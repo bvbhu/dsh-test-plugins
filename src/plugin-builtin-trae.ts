@@ -302,6 +302,7 @@ function openAiChunkStream(
   body: ReadableStream<Uint8Array>,
   model: string,
   signal?: AbortSignal,
+  keepaliveIntervalMs = 10_000,
 ): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
   const reader = body.getReader();
@@ -310,6 +311,8 @@ function openAiChunkStream(
   const builder = new TraeChunkBuilder(completionIdOf(), Math.floor(Date.now() / 1000), model);
   let flushed = false;
   let controllerRef: ReadableStreamDefaultController<Uint8Array> | null = null;
+  let keepaliveTimer: ReturnType<typeof setInterval> | undefined;
+  let sawRealEvent = false;
   const emit = (controller: ReadableStreamDefaultController<Uint8Array>, chunks: ChatCompletionChunk[]): void => {
     for (const chunk of chunks) {
       controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
@@ -322,6 +325,7 @@ function openAiChunkStream(
   // ⇒ 并发租约不释放（最长拖到 600s ledger purge）。这里把 abort 直接透到
   // 包装流：主动 cancel 上游 reader + controller.error，让网关立刻收连接。
   const onAbort = () => {
+    if (keepaliveTimer !== undefined) clearInterval(keepaliveTimer);
     void reader.cancel().catch(() => {});
     controllerRef?.error(new DOMException("The operation was aborted.", "AbortError"));
   };
@@ -330,6 +334,14 @@ function openAiChunkStream(
     else signal.addEventListener("abort", onAbort, { once: true });
   }
   return new ReadableStream<Uint8Array>({
+    start(controller) {
+      controllerRef = controller;
+      // 排队期间上游可能完全静默；注释让网关首字节闸门知道连接仍活着，
+      // SSE 消费端会丢弃注释，不会进入用户可见内容。
+      keepaliveTimer = setInterval(() => {
+        if (!sawRealEvent) controller.enqueue(encoder.encode(": keep-alive\n\n"));
+      }, Math.max(1, keepaliveIntervalMs));
+    },
     async pull(controller) {
       controllerRef = controller;
       if (signal?.aborted) {
@@ -340,6 +352,7 @@ function openAiChunkStream(
         if (!flushed) {
           const { done, value } = await reader.read();
           if (done) {
+            if (keepaliveTimer !== undefined) clearInterval(keepaliveTimer);
             flushed = true;
             const tail = parser.finish();
             const tailEvents = tail.map(([event, data]) => decodeTraeEvent(event, data));
@@ -349,16 +362,22 @@ function openAiChunkStream(
             emit(controller, builder.feed(tailEvents));
             emit(controller, builder.finish());
             controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+            if (keepaliveTimer !== undefined) clearInterval(keepaliveTimer);
             controller.close();
             return;
           }
           const pairs = parser.push(decoder.decode(value, { stream: true }));
           const { before, done: sawDone } = splitTraeDoneEvents(pairs);
+          if (before.some((event) => event.kind === "delta" || event.kind === "done" || event.kind === "error")) {
+            sawRealEvent = true;
+            if (keepaliveTimer !== undefined) clearInterval(keepaliveTimer);
+          }
           // ⚠️ 排队/进度事件不产 chunk，但必须吐 SSE 注释字节 —— 网关的 90s
           // 首字节闸门按字节探针判定，零字节即误杀健康排队（见 keepaliveFramesOf）。
           for (const frame of keepaliveFramesOf(encoder, before)) controller.enqueue(frame);
           emit(controller, builder.feed(before));
           if (sawDone) {
+            if (keepaliveTimer !== undefined) clearInterval(keepaliveTimer);
             // ⚠️ 不能等上游 FIN：trae 说完之后 socket 常挂着 keep-alive，
             // 插件继续 pull() 会让网关的 rawLines() 永远等不到 [DONE]，
             // 生成器悬挂 ⇒ router.finish 不执行 ⇒ 并发租约不释放。
@@ -367,16 +386,19 @@ function openAiChunkStream(
             flushed = true;
             emit(controller, builder.finish());
             controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+            if (keepaliveTimer !== undefined) clearInterval(keepaliveTimer);
             controller.close();
             void reader.cancel().catch(() => {});
           }
           return;
         }
       } catch (err) {
+        if (keepaliveTimer !== undefined) clearInterval(keepaliveTimer);
         controller.error(err instanceof Error ? err : new Error(String(err)));
       }
     },
     cancel(reason) {
+      if (keepaliveTimer !== undefined) clearInterval(keepaliveTimer);
       if (signal) signal.removeEventListener("abort", onAbort);
       void reader.cancel(reason).catch(() => {});
     },
@@ -393,6 +415,7 @@ async function pluginFetchOf(
   view: TraeAccountView,
   sessionIdOf: () => string,
   hostFetch: typeof fetch,
+  keepaliveIntervalMs: number,
 ): Promise<(input: string | URL | Request, init?: RequestInit) => Promise<Response>> {
   const identity = identityOf(view);
   const baseUrl = REGION_BASES[view.region] ?? DEFAULT_API_BASE_CN;
@@ -465,7 +488,7 @@ async function pluginFetchOf(
     }
     // 第三参把网关的 abort 透进包装流：上游静默（200 头后零字节）时，
     // 空闲超时 abort 必须能打断 `reader.read()`，否则租约不释放。
-    return new Response(openAiChunkStream(response.body, model, init?.signal ?? undefined), {
+    return new Response(openAiChunkStream(response.body, model, init?.signal ?? undefined, keepaliveIntervalMs), {
       status: 200,
       headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
     });
@@ -724,6 +747,10 @@ function oauthLoginMethod(hostFetch: typeof fetch, hostOptions: Record<string, u
  */
 function server(_input: unknown, options: Record<string, unknown> = {}): Record<string, unknown> {
   const hostFetch = fetchOf(options);
+  const keepaliveIntervalMs =
+    typeof options["keepaliveIntervalMs"] === "number" && Number.isFinite(options["keepaliveIntervalMs"])
+      ? Math.max(1, options["keepaliveIntervalMs"] as number)
+      : 10_000;
   /** DSH 会话号（chat.headers 钩子带进来）→ 上游稳定会话键。 */
   const state: { sessionId: string } = { sessionId: "" };
   /** 独立授权 loginTimeoutMs：可经 options 注入（测试/宿主配置）。 */
@@ -762,7 +789,7 @@ function server(_input: unknown, options: Record<string, unknown> = {}): Record<
         const view = await accountOf(getAuth);
         return {
           baseURL: REGION_BASES[view.region] ?? DEFAULT_API_BASE_CN,
-          fetch: await pluginFetchOf(view, () => state.sessionId, hostFetch),
+          fetch: await pluginFetchOf(view, () => state.sessionId, hostFetch, keepaliveIntervalMs),
         };
       },
       /** 面板额度。 */
