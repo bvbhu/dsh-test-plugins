@@ -856,14 +856,12 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
     // 永远返回「无可用上游:all_cooldown」,连上游自己说的 30 秒都不给试。
     const directRequest =
       routerChain.length > 0 && routerChain.every((i) => i.direct === true);
-    // 每条请求开始时快照冷却端点（可能来自其它并发请求），不把本请求开始前
-    // 已冷却的端点重新带回候选链；请求内新落的冷却则只对本请求的 plan 忽略。
-    const initiallyCooledIdsOf = (): Set<string> =>
-      new Set(
-        routerChain
-          .filter((it) => it.endpoint.inCooldown(Date.now() / 1000))
-          .map((it) => it.endpoint.endpointId),
-      );
+    // 冷却过滤统一交给 Router.plan 实时健康判定：逻辑模型由 plan 按实时
+    // inCooldown 跳过冷却端点，直连保留无视冷却语义（ignoreCooldown: directRequest）。
+    // 旧实现用请求开始时拍的快照 initiallyCooledIdsOf 补冷却过滤，但快照来自
+    // 调度器链构造时的旧健康状态，运行期新写入的冷却不在快照里；plan 又因
+    // ignoreCooldown:true 跳过实时 inCooldown 检查 → 逻辑模型再次选中冷却端点
+    // （用户 2026-12-20 报「冷却没持久化/逻辑模型无视冷却请求」）。
 
     /**
      * 解析单张图 —— 发一次「单图解析」请求,成功返回转写文字,失败返回 `null`。
@@ -1053,7 +1051,6 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
         // 文字证据再选路 —— 桥接**不阻断**主请求(失败时原样放行)。
         const bridged = await bridgeImagesIfNeeded(req, sessionId ?? "");
         const tried = new Set<string>();
-        const initiallyCooledIds = directRequest ? new Set<string>() : initiallyCooledIdsOf();
         // ⏱️ TTFT 起点:客户端请求进网关的时刻(`req_t0 = time.monotonic()`
         // 只取一次,不随每档 attempt 重开)。⚠️ 放在 attempt 循环**外**:sensenova
         // 的「429 同号硬等」发生在连接器内部(runWithAccount),那段时间也是
@@ -1157,7 +1154,6 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             ...preemptedEndpoints,
             ...(directRequest ? tried : exhaustedEndpoints),
             ...tried,
-            ...(!directRequest ? initiallyCooledIds : []),
           ]);
           const plan = router.plan({
             // ⚠️ **被抢占过的端点不再选**(m02240):抢占是「直连要这个位置」,
@@ -1171,7 +1167,10 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             // ⚠️ 桥接后消息里已无图 → needs_vision 自然为 false,
             // 选路走普通的非视觉池(同一口径)。
             needsVision: hasVision(bridged.messages),
-            ignoreCooldown: true,
+            // ⚠️ 逻辑模型由 Router.plan 实时健康过滤冷却（ignoreCooldown:false）；
+            // 直连保留无视冷却语义（ignoreCooldown:true）—— 冷却只挡后续请求，
+            // 不挡「直连的这一次」(m02240)。
+            ignoreCooldown: directRequest,
             // 压缩分块会填:块大小按真实模型窗口算,选路就不许挑装不下它的端点。
             minInputTokens: req.minInputTokens,
           });
@@ -1898,22 +1897,18 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
           }
           const sameEndpoint429 =
             directRequest && gerr.kind === UpstreamErrorKind.RateLimit;
-          const canRetryEndpoint =
-            decision.allowed &&
-            ((sameEndpoint429 && endpointAttempt < maxAttempts) ||
-              routerChain.some(
-              (it) =>
-                !tried.has(it.endpoint.endpointId) &&
-                !preemptedEndpoints.has(it.endpoint.endpointId) &&
-                (triedAttempts.get(it.endpoint.endpointId) ?? 0) < maxAttempts,
-            ) ||
-              (gerr.kind === UpstreamErrorKind.Connection &&
-                routerChain.some(
-                  (it) =>
-                    !preemptedEndpoints.has(it.endpoint.endpointId) &&
-                    (triedAttempts.get(it.endpoint.endpointId) ?? 0) < maxAttempts,
-                )));
-          if (canRetryEndpoint) {
+          // ⚠️ 2026-12-20 可观测性修复:onRequestAttemptFailure 移出 canRetryEndpoint
+          // 分支，让 retry:false 的**可重试**上游失败也写尝试日志（之前只记会继续
+          // 换档的）。判据用错误 kind：终态失败（bad_request / auth / auth_challenge）
+          // 不记（由 completion 记录），可重试失败（rate_limit / upstream / timeout /
+          // connection）无论有没有预算/端点可换都记。抢占/客户端断开/超窗/作废等
+          // 早退路径已在上方 return/throw，不会到这。
+          if (
+            gerr.kind === UpstreamErrorKind.RateLimit ||
+            gerr.kind === UpstreamErrorKind.Upstream ||
+            gerr.kind === UpstreamErrorKind.Timeout ||
+            gerr.kind === UpstreamErrorKind.Connection
+          ) {
             runtime.onRequestAttemptFailure?.({
               model,
               real_model_id: `${item.endpoint.provider}/${item.endpoint.model}`,
@@ -1933,6 +1928,23 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               conversation: req.requestSource?.conversation ?? null,
               purpose_source: req.requestSource?.purposeSource ?? null,
             });
+          }
+          const canRetryEndpoint =
+            decision.allowed &&
+            ((sameEndpoint429 && endpointAttempt < maxAttempts) ||
+              routerChain.some(
+              (it) =>
+                !tried.has(it.endpoint.endpointId) &&
+                !preemptedEndpoints.has(it.endpoint.endpointId) &&
+                (triedAttempts.get(it.endpoint.endpointId) ?? 0) < maxAttempts,
+            ) ||
+              (gerr.kind === UpstreamErrorKind.Connection &&
+                routerChain.some(
+                  (it) =>
+                    !preemptedEndpoints.has(it.endpoint.endpointId) &&
+                    (triedAttempts.get(it.endpoint.endpointId) ?? 0) < maxAttempts,
+                )));
+          if (canRetryEndpoint) {
             const delayS = decision.delayS;
             console.warn(
               `[as-one] failover ${attempt}/${maxAttempts} model=${model} ` +
@@ -2010,7 +2022,6 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
         // 文字证据再选路 —— 桥接**不阻断**主请求(失败时原样放行)。
         const bridged = await bridgeImagesIfNeeded(req, sessionId ?? "");
         const tried = new Set<string>();
-        const initiallyCooledIds = directRequest ? new Set<string>() : initiallyCooledIdsOf();
         // ⚠️ **被抢占过的端点**(m02240):同 stream() 口径 —— 抢占是「直连要这个
         // 位置」,选回它只会被再抢一次。换档 = 去**别的**模型。
         const preemptedEndpoints = new Set<string>();
@@ -2076,7 +2087,6 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             ...preemptedEndpoints,
             ...(directRequest ? tried : exhaustedEndpoints),
             ...tried,
-            ...(!directRequest ? initiallyCooledIds : []),
           ]);
           const plan = router.plan({
             // ⚠️ **被抢占过的端点不再选**(m02240):同 stream() 口径。
@@ -2087,7 +2097,10 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             // ⚠️ 桥接后消息里已无图 → needs_vision 自然为 false,
             // 选路走普通的非视觉池(同一口径)。
             needsVision: hasVision(bridged.messages),
-            ignoreCooldown: true,
+            // ⚠️ 逻辑模型由 Router.plan 实时健康过滤冷却（ignoreCooldown:false）；
+            // 直连保留无视冷却语义（ignoreCooldown:true）—— 冷却只挡后续请求，
+            // 不挡「直连的这一次」(m02240)。
+            ignoreCooldown: directRequest,
             // 压缩分块会填:块大小按真实模型窗口算,选路就不许挑装不下它的端点。
             minInputTokens: req.minInputTokens,
           });
@@ -2565,22 +2578,18 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
           }
             const sameEndpoint429 =
               directRequest && gerr.kind === UpstreamErrorKind.RateLimit;
-            const canRetryEndpoint =
-              decision.allowed &&
-              ((sameEndpoint429 && endpointAttempt < maxAttempts) ||
-                routerChain.some(
-                (it) =>
-                  !tried.has(it.endpoint.endpointId) &&
-                  !preemptedEndpoints.has(it.endpoint.endpointId) &&
-                  (triedAttempts.get(it.endpoint.endpointId) ?? 0) < maxAttempts,
-              ) ||
-                (gerr.kind === UpstreamErrorKind.Connection &&
-                  routerChain.some(
-                    (it) =>
-                      !preemptedEndpoints.has(it.endpoint.endpointId) &&
-                      (triedAttempts.get(it.endpoint.endpointId) ?? 0) < maxAttempts,
-                  )));
-            if (canRetryEndpoint) {
+            // ⚠️ 2026-12-20 可观测性修复:onRequestAttemptFailure 移出 canRetryEndpoint
+            // 分支，让 retry:false 的**可重试**上游失败也写尝试日志（之前只记会继续
+            // 换档的）。判据用错误 kind：终态失败（bad_request / auth / auth_challenge）
+            // 不记（由 completion 记录），可重试失败（rate_limit / upstream / timeout /
+            // connection）无论有没有预算/端点可换都记。抢占/客户端断开/超窗/作废等
+            // 早退路径已在上方 return/throw，不会到这。
+            if (
+              gerr.kind === UpstreamErrorKind.RateLimit ||
+              gerr.kind === UpstreamErrorKind.Upstream ||
+              gerr.kind === UpstreamErrorKind.Timeout ||
+              gerr.kind === UpstreamErrorKind.Connection
+            ) {
               runtime.onRequestAttemptFailure?.({
                 model,
                 real_model_id: `${item.endpoint.provider}/${item.endpoint.model}`,
@@ -2600,6 +2609,23 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                 conversation: req.requestSource?.conversation ?? null,
                 purpose_source: req.requestSource?.purposeSource ?? null,
               });
+            }
+            const canRetryEndpoint =
+              decision.allowed &&
+              ((sameEndpoint429 && endpointAttempt < maxAttempts) ||
+                routerChain.some(
+                (it) =>
+                  !tried.has(it.endpoint.endpointId) &&
+                  !preemptedEndpoints.has(it.endpoint.endpointId) &&
+                  (triedAttempts.get(it.endpoint.endpointId) ?? 0) < maxAttempts,
+              ) ||
+                (gerr.kind === UpstreamErrorKind.Connection &&
+                  routerChain.some(
+                    (it) =>
+                      !preemptedEndpoints.has(it.endpoint.endpointId) &&
+                      (triedAttempts.get(it.endpoint.endpointId) ?? 0) < maxAttempts,
+                  )));
+            if (canRetryEndpoint) {
               const delayS = decision.delayS;
               console.warn(
                 `[as-one] failover ${attempt}/${maxAttempts} model=${model} ` +

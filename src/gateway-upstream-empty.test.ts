@@ -98,10 +98,12 @@ describe("上游 200 但零内容 → 换档 + 冷却(2026-12-01)", () => {
     }).rejects.toMatchObject({ kind: UpstreamErrorKind.Upstream, statusCode: 502 });
     expect(chunks).toHaveLength(0);
     // 首档 502 → noteFailure 记冷却 + failover 放行 → 跨供应商又试了一档(两档都空 → 最终抛)。
+    // 2026-12-20 可观测性修复:两档都是可重试 upstream 失败,都写尝试日志
+    // (旧实现只记会继续换档的那一次)。
     expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(2);
     const failed = finishSpy.mock.calls.filter(([_, info]) => (info as { ok: boolean }).ok === false);
     expect(failed.length).toBeGreaterThanOrEqual(1);
-    expect(attempts).toHaveLength(1);
+    expect(attempts).toHaveLength(2);
     expect(attempts[0]).toMatchObject({ status: 502, real_model_id: "fake/fake-model" });
     expect(JSON.stringify(attempts[0])).not.toContain("hi");
     vi.unstubAllGlobals();

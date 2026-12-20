@@ -44,6 +44,7 @@ import {
   UpstreamErrorKind,
   chainItemFrom,
   endpointFrom,
+  inCooldown,
   type ChainItem,
   type EndpointSnapshot,
   type RequestOutcome,
@@ -957,6 +958,43 @@ describe("ignoreCooldown(直连真实模型语义)", () => {
     const again = router.plan({ chain: ch, sessionId: "s2" });
     expect(again.item).toBeNull();
     expect(again.reason).toBe("all_cooldown");
+  });
+
+  // 2026-12-20 冷却持久化修复回归:构造 chain 后**不重建**,直接往 health 账本
+  // 写冷却,plan({ignoreCooldown:false}) 必须跳过该端点 —— 锁实时健康注入。
+  // 旧实现用请求开始时拍的快照 initiallyCooledIdsOf 补冷却过滤,但快照来自
+  // 调度器链构造时的旧健康状态,运行期新写入的冷却不在快照里;plan 又因
+  // ignoreCooldown:true 跳过实时 inCooldown 检查 → 逻辑模型再次选中冷却端点。
+  it("构造 chain 后直接写 health 冷却,plan({ignoreCooldown:false}) 跳过该端点(实时健康注入)", () => {
+    const { router, clock } = makeRouter();
+    const ch = chain([{ model: "mA" }, { model: "mB" }]);
+    const cooledId = ch[0].endpoint.endpointId;
+
+    // 直接往健康账本写冷却(不经过 plan/commit/finish 闭环)—— 模拟运行期
+    // 其它请求写入的冷却。冷却截止 = now + 900s(全局 floor)。
+    const now = clock.wallNow();
+    router.health.put(cooledId, {
+      fails: 1,
+      cooldownUntil: now + 900,
+      lastError: "429 rate limited",
+      updatedAt: now,
+      lastKind: "rate_limit",
+      lastStatus: 429,
+    });
+
+    // A inCooldown = true（直接读健康账本，chain 项的 health 由 plan 注入）
+    expect(router.health.get(cooledId)!.cooldownUntil).toBe(now + 900);
+    expect(inCooldown(router.health.get(cooledId)!, now)).toBe(true);
+
+    // plan({ignoreCooldown:false}) 必须跳过 A,选 B
+    const plan = router.plan({ chain: ch, sessionId: "s", ignoreCooldown: false });
+    expect(plan.item).not.toBeNull();
+    expect(plan.item!.endpoint.endpointId).toBe(ch[1].endpoint.endpointId);
+    expect(plan.reason).toBe("ordered");
+
+    // 对照:ignoreCooldown:true(直连语义)仍可选到 A
+    const direct = router.plan({ chain: ch, sessionId: "s2", ignoreCooldown: true });
+    expect(direct.item?.endpoint.endpointId).toBe(cooledId);
   });
 });
 

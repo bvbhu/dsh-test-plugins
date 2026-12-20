@@ -206,3 +206,156 @@ describe("逻辑模型换挡:不重复打同一台端点", () => {
     expect(seen.length).toBe(8);
   });
 });
+
+// ===========================================================================
+// 冷却持久化(2026-12-20 用户报「冷却没持久化/逻辑模型无视冷却请求」)
+// ===========================================================================
+
+describe("冷却持久化:逻辑模型尊重运行期冷却", () => {
+  it("A 以 429 写入冷却后,下一次 plan 必须选 B(不重建 chain)", async () => {
+    // 两个不同 provider 的端点 = 逻辑模型链 A/B。
+    // A 第一次请求吃 429 → 落冷却;第二次请求必须跳过 A 选 B。
+    const runtime = makeRuntime([
+      endpointRow("provider-a", "model-a", "acc-a"),
+      endpointRow("provider-b", "model-b", "acc-b"),
+    ]);
+    let firstCall = true;
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      if (firstCall) {
+        firstCall = false;
+        return rateLimited(); // A 第一次吃 429（仅一次）
+      }
+      return new Response(OK_JSON, {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }));
+
+    const resolve = buildResolveUpstream(runtime);
+    // 第一次请求:命中 A,429 → A 落冷却 → 换 B 成功
+    const data1 = await resolve("logical-model")!.complete({
+      messages: [{ role: "user", content: "hi" }],
+      model: "logical-model",
+      stream: false,
+    });
+    expect(data1.choices[0].message.content).toBe("ok");
+
+    // A 已冷却
+    const cooledA = runtime.router.health.get(
+      "provider-a/model-a@provider-a/acc-a",
+    );
+    expect(cooledA).toBeDefined();
+    expect(cooledA!.cooldownUntil).toBeGreaterThan(0);
+    // 路由用 mock clock(wallNow=0)，cooldownUntil 相对 0；只需确认冷却已写入
+    expect(cooledA!.lastKind).toBe("rate_limit");
+
+    // 第二次请求:必须跳过冷却的 A,选 B
+    const data2 = await resolve("logical-model")!.complete({
+      messages: [{ role: "user", content: "hi" }],
+      model: "logical-model",
+      stream: false,
+    });
+    expect(data2.choices[0].message.content).toBe("ok");
+  });
+
+  it("直连请求仍可选冷却端点(ignoreCooldown:true 语义保留)", async () => {
+    // 直连链:所有条目 direct:true → directRequest=true → ignoreCooldown:true
+    // 冷却挡不住「直连的这一次」(m02240)。
+    const directRow = {
+      endpoint: {
+        provider: "direct-p",
+        model: "direct-m",
+        credential_key: ["direct-p", "acc-d"],
+        protocol: "openai",
+        base_url: DEAD_HOST,
+        concurrency: 4,
+        supports_vision: false,
+      },
+      strategy: "ordered",
+      direct: true,
+    };
+    const scheduler = new Scheduler({
+      getSetting: () => null,
+      setSetting: () => {},
+      logicalModelRow: () => null,
+      membersOf: () => [],
+      endpointChain: () => [],
+      directChain: () => [directRow] as never,
+      quotas: () => ({}),
+      settings: () => ({}),
+      ttftHistoryOf: () => new Map(),
+    });
+    const router = new Router(new InMemoryRouterDeps(), {
+      clock: { wallNow: () => 0, monoNow: () => 0 },
+      rng: seededRandom(1),
+    });
+    const runtime: UpstreamRuntime = {
+      scheduler,
+      router,
+      vault: memoryVault(),
+      registry: {} as UpstreamRuntime["registry"],
+      retryPolicy: () => ({
+        maxAttempts: 1,
+        cooldownFloorS: 0,
+        baseS: 0,
+        factor: 2,
+        capS: 0,
+        jitterRatio: 0,
+        codes: new Set(["429"]),
+      } as never),
+    };
+
+    // 先让端点落冷却(直接写 health)
+    const epId = "direct-p/direct-m@direct-p/acc-d";
+    router.health.put(epId, {
+      fails: 1,
+      cooldownUntil: 9999999999,
+      lastError: "429",
+      updatedAt: 0,
+      lastKind: "rate_limit",
+      lastStatus: 429,
+    });
+
+    // 直连请求仍可选到冷却端点
+    let fetchCalled = false;
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      fetchCalled = true;
+      return new Response(OK_JSON, {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }));
+
+    const resolve = buildResolveUpstream(runtime);
+    await resolve("direct-model")!.complete({
+      messages: [{ role: "user", content: "hi" }],
+      model: "direct-model",
+      stream: false,
+    });
+    expect(fetchCalled).toBe(true);
+  });
+
+  it("retry:false 时 onRequestAttemptFailure 仍被调用(可观测性修复)", async () => {
+    // 单端点链:失败后无其它端点可换 → canRetryEndpoint=false → 旧实现不记日志。
+    // 修复后:每个真实上游失败尝试都写日志。
+    const runtime = makeRuntime([endpointRow("solo", "solo-m", "acc-s")]);
+    const failureSpy = vi.fn();
+    runtime.onRequestAttemptFailure = failureSpy;
+
+    vi.stubGlobal("fetch", vi.fn(async () => rateLimited()));
+
+    const resolve = buildResolveUpstream(runtime);
+    await expect(
+      resolve("logical-model")!.complete({
+        messages: [{ role: "user", content: "hi" }],
+        model: "logical-model",
+        stream: false,
+      }),
+    ).rejects.toBeTruthy();
+
+    // 真实上游失败尝试被记录(即便不重试)
+    expect(failureSpy).toHaveBeenCalledTimes(1);
+    expect(failureSpy.mock.calls[0][0].error_kind).toBe("rate_limit");
+    expect(failureSpy.mock.calls[0][0].stream).toBe(false);
+  });
+});
