@@ -296,6 +296,7 @@ function completionIdOf(): string {
 type TraeDiagnosticEvent = {
   event: string;
   elapsedMs: number;
+  reason?: string;
   status?: number;
   contentType?: string;
   responseHeaders?: Record<string, string>;
@@ -305,7 +306,7 @@ type TraeDiagnosticEvent = {
 };
 type TraeDiagnosticLogger = (event: TraeDiagnosticEvent) => void;
 
-/** 仅输出枚举/计时与明确白名单响应头；不把 URL、请求头、body 或错误文案写入日志。 */
+  /** 仅输出枚举/计时与明确白名单响应头；不把 URL、请求头、body 或错误文案写入日志。 */
 function diagnosticHeadersOf(headers: Headers): Record<string, string> {
   const out: Record<string, string> = {};
   for (const key of ["date", "server", "retry-after", "content-length", "x-tt-logid"]) {
@@ -336,9 +337,11 @@ function openAiChunkStream(
   let sawChunk = false;
   let sawDownstream = false;
   let sawEvent = false;
+  let wroteThisRead = false;
   const emit = (controller: ReadableStreamDefaultController<Uint8Array>, chunks: ChatCompletionChunk[]): void => {
     for (const chunk of chunks) {
       controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
+      wroteThisRead = true;
     }
   };
   // ⚠️ 上游「接了请求、回了 200 头、然后一字节不吐」的静默形态下，
@@ -365,6 +368,7 @@ function openAiChunkStream(
       }
       try {
         if (!flushed) {
+          wroteThisRead = false;
           const { done, value } = await reader.read();
           if (done) {
             flushed = true;
@@ -394,11 +398,21 @@ function openAiChunkStream(
           // 首字节闸门按字节探针判定，零字节即误杀健康排队（见 keepaliveFramesOf）。
           for (const frame of keepaliveFramesOf(encoder, before)) {
             controller.enqueue(frame);
+            wroteThisRead = true;
             if (!sawDownstream) { sawDownstream = true; diagnostic?.("first-downstream-byte", { bytes: frame.byteLength }); }
           }
           const chunks = builder.feed(before);
           emit(controller, chunks);
           if (!sawDownstream && chunks.length > 0) { sawDownstream = true; diagnostic?.("first-downstream-byte"); }
+          // 上游本轮确实返回了字节，但翻译结果为空（上游注释行、未知 event、
+          // payload 形态变化）—— 必须镜像上游字节进度补一条 SSE 注释，否则
+          // 网关 90s 首字节闸按下游零字节误判死流。注释由网关 parseSseData
+          // 丢弃，不产生用户可见 chunk。
+          if (value.byteLength > 0 && !wroteThisRead) {
+            controller.enqueue(encoder.encode(": trae upstream-active\n\n"));
+            wroteThisRead = true;
+            if (!sawDownstream) { sawDownstream = true; diagnostic?.("first-downstream-byte", { reason: "upstream-active" }); }
+          }
           if (sawDone) {
             // ⚠️ 不能等上游 FIN：trae 说完之后 socket 常挂着 keep-alive，
             // 插件继续 pull() 会让网关的 rawLines() 永远等不到 [DONE]，

@@ -476,6 +476,92 @@ describe("自带 trae 插件", () => {
     expect(upstream.cancelled()).toBe(true);
   });
 
+  // 2026-12-20 首字节误杀回归：上游持续吐字节但这些字节翻译不出 chunk
+  // （SSE 注释、未知 event 名、payload 形态变化）时，插件若一个下游字节都不写，
+  // 网关首字节闸（响应头后 90s 按下游字节计时）会把活跃上游误判成死流 →
+  // 504 + 15 分钟冷却。补测试钉住「下游字节进度镜像上游读到的字节」。
+  describe("上游活跃但翻译为空时的字节镜像", () => {
+    /** 回放固定上游体，返回插件流式响应全文（与原排队用例同口径）。 */
+    async function streamTextOf(sse: string): Promise<string> {
+      const fake = (async () =>
+        new Response(sse, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        })) as unknown as typeof fetch;
+      const hooks = await resolveHooks(traePluginModule, { fetch: fake });
+      const pluginFetch = createPluginFetch({
+        hooks,
+        account: ACCOUNT,
+        provider: { id: "trae" },
+        providerId: "trae",
+        sessionId: "sess-1",
+      });
+      const res = await pluginFetch("http://127.0.0.1:9/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "deepseek-v4.1-flash", messages: [{ role: "user", content: "hi" }], stream: true }),
+      });
+      return res.text();
+    }
+
+    it("上游只发 : keep-alive 注释与未知 event 时，插件输出字节但网关解析不出 chunk", async () => {
+      const sse = [
+        `: keep-alive`,
+        ``,
+        `event: unrecognized_future_event`,
+        `data: {"anything":1}`,
+        ``,
+        `event: unrecognized_future_event`,
+        `data: {"anything":2}`,
+        ``,
+      ].join("\n");
+      const text = await streamTextOf(sse);
+      // 每轮 reader.read() 拿到字节、但没有翻译出 chunk 时补一条注释帧。
+      const activeFrames = text.split("\n").filter((line) => line === ": trae upstream-active");
+      expect(activeFrames.length).toBeGreaterThanOrEqual(1);
+      const payloads = parseSseData(text).filter((p) => p["__done__"] !== true);
+      // 没有真实 output 事件 ⇒ 注释帧被网关丢弃，最终只有 builder.finish() 的
+      // 空 delta finish 块，没有任何用户可见内容 chunk。
+      expect(payloads).toHaveLength(1);
+      const choice = (payloads[0]!["choices"] as Array<Record<string, unknown>>)[0]!;
+      expect(choice["delta"]).toEqual({});
+      expect(choice["finish_reason"]).toBe("stop");
+    });
+
+    it("上游 body 永不返回字节：多次 pull 后插件输出仍为零字节（首字节闸必须生效）", async () => {
+      const upstream = neverClosingTraeBody([]);
+      const fake = (async () =>
+        new Response(upstream.body, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        })) as unknown as typeof fetch;
+      const hooks = await resolveHooks(traePluginModule, { fetch: fake });
+      const pluginFetch = createPluginFetch({
+        hooks,
+        account: ACCOUNT,
+        provider: { id: "trae" },
+        providerId: "trae",
+        sessionId: "sess-1",
+      });
+      const res = await pluginFetch("http://127.0.0.1:9/chat/completions", {
+        method: "POST",
+        body: JSON.stringify({ model: "m", messages: [], stream: true }),
+      });
+      const reader = res.body!.getReader();
+      for (let i = 0; i < 3; i += 1) {
+        const pending = new Promise<{ state: "pending" }>((resolve) => {
+          setTimeout(() => resolve({ state: "pending" }), 0);
+        });
+        const settled = await Promise.race<{ state: "read"; r: unknown } | { state: "pending" }>([
+          reader.read().then((r) => ({ state: "read" as const, r })),
+          pending,
+        ]);
+        expect(settled.state).toBe("pending");
+      }
+      await reader.cancel();
+    });
+  });
+
   it("流式：上游只发裸 data: [DONE]（无 event: done）body 不关闭，同样自己收尾", async () => {
     const upstream = neverClosingTraeBody([TRAE_BARE_DONE]);
     const fake = (async () =>
