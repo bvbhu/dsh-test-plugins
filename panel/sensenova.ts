@@ -407,6 +407,19 @@ const snAuthFlow = async (username: string): Promise<SensenovaAuthFlow> => {
     }
   }
   // ② refresh_token 免密码续期
+  // ⚠️ 冻结闸放在 ② 之前（2026-12-20 lead 收窄）：拿新 JWT 的**所有**拿法
+  // （refresh 续期 / 密码重登）都是登录尝试，冻结期间一次都不打 —— 旧实现
+  // 把闸放在 ③ 前面，refresh 续期照旧每轮探针打 token 端点（三个号都没有
+  // 可用 refresh_token，注定失败，纯加重风控）。① 的 valid-JWT 短路不受
+  // 影响：拿现成 JWT 直读 pool-usage 不是登录尝试。
+  if (SENSENOVA_LOGIN_STATE.frozen) {
+    throw new UpstreamError(
+      "auth",
+      "登录已冻结：上游风控中，暂不自动登录 —— 等网页端能正常登录后解冻(SENSENOVA_LOGIN_STATE.frozen = false)",
+      false,
+      401,
+    );
+  }
   if (hasRefresh) {
     try {
       const f = new SensenovaAuthFlow();
@@ -423,16 +436,6 @@ const snAuthFlow = async (username: string): Promise<SensenovaAuthFlow> => {
     throw new UpstreamError(
       "auth",
       "既没有可用的控制台令牌/续期凭证,也没有已保存密码 —— 请点「登录并抓 key」输一次密码(之后会存下来)",
-      false,
-      401,
-    );
-  }
-  // ⚠️ 2026-12-18 用户定案「至少不再尝试登录」:冻结期间**一次都不打** `/nova/login`。
-  // 风控看频率,每轮探针回落重登正是加重风控的来源。
-  if (SENSENOVA_LOGIN_STATE.frozen) {
-    throw new UpstreamError(
-      "auth",
-      "sensenova 登录已冻结:上游风控中,暂不自动登录 —— 等网页端能正常登录后解冻(SENSENOVA_LOGIN_STATE.frozen = false)",
       false,
       401,
     );
@@ -746,6 +749,17 @@ const snQuotaFetch = async (username: string): Promise<SensenovaQuota | null> =>
   const rawJwt = cred?.raw?.console_jwt;
   const rawRefresh = cred?.raw?.console_refresh_token;
   const hasRefresh = typeof rawRefresh === "string" && rawRefresh !== "";
+  const exp = typeof rawJwt === "string" && rawJwt !== "" ? jwt_expiry_epoch_s(rawJwt) : null;
+  const expired = exp !== null && exp <= wallNow() + 30;
+  // ⚠️ 冻结闸（用户 2026-12-18 定案，2026-12-20 lead 收窄）：JWT 缺失/过期时，
+  // 拿新 JWT 的**所有**拿法（refresh 续期 / 密码重登）都是登录尝试，冻结期间
+  // 一次都不打 —— 旧实现只闸了 ② 的密码重登，① 的 refresh 续期照旧每轮探针
+  // 打 token 端点（三个号都没有可用 refresh_token，注定失败，纯加重风控）。
+  // JWT 仍有效时只读 pool-usage，不属于登录尝试，不受此闸约束；畸形 JWT
+  // （读不出 exp）按「不知道过期」处理，与 jwtNeedsRenewal 同口径，也不闸。
+  if (SENSENOVA_LOGIN_STATE.frozen && (expired || typeof rawJwt !== "string" || rawJwt === "")) {
+    return bail("登录已冻结：上游风控中，暂不自动登录 —— 等网页端能正常登录后解冻（把 SENSENOVA_LOGIN_STATE.frozen 改回 false）");
+  }
   if (typeof rawJwt !== "string" || rawJwt === "") {
     // ⚠️ 有 refresh_token 就能**不用密码**换一个 JWT —— 别在这里就劝用户输密码。
     if (hasRefresh) {
@@ -764,8 +778,6 @@ const snQuotaFetch = async (username: string): Promise<SensenovaQuota | null> =>
     }
     return bail("没有控制台令牌 —— 请在下方「登录并抓 key」"); // 无 JWT,查不了
   }
-  const exp = jwt_expiry_epoch_s(rawJwt);
-  const expired = exp !== null && exp <= wallNow() + 30;
   let flow = new SensenovaAuthFlow();
   let jwt: string | undefined = expired ? undefined : rawJwt;
   if (expired) {
@@ -782,23 +794,14 @@ const snQuotaFetch = async (username: string): Promise<SensenovaQuota | null> =>
         void err; // 回落密码重登,那里的报错更有信息量
       }
     }
-    // ② 回落「用密码重新登录」(同款路径)
+    // ② 回落「用密码重新登录」(同款路径)。冻结闸已前移到函数开头（见上），
+    // 这里不再重复判 —— 冻结期间根本进不到这一支。
     if (!jwt) {
       const pwd = cred?.refreshSecret ?? null;
       if (!pwd) {
         return bail(
           `控制台令牌已于 ${exp !== null ? new Date(exp * 1000).toLocaleString() : "?"} 过期` +
             ",且没有可用的续期凭证或已保存密码 —— 请「登录并抓 key」或「只保存密码」",
-        );
-      }
-      // ⚠️ 2026-12-18 用户定案「至少不再尝试登录」:冻结期间不回落密码重登。
-      // `core/config/credentials.ts` 里这段注释早已声明原生侧也在冻结范围内,
-      // 但代码从未接线 —— 每轮探针回落重登正是加重风控的来源(用户原话:
-      // 「我在网页端也无法登录」,说明我们自己在持续打登录接口)。
-      if (SENSENOVA_LOGIN_STATE.frozen) {
-        return bail(
-          "sensenova 登录已冻结:上游风控中,暂不自动登录 —— 等网页端能正常登录后解冻" +
-            "(把 SENSENOVA_LOGIN_STATE.frozen 改回 false 并知会)",
         );
       }
       try {
@@ -1036,7 +1039,7 @@ const snLogin = async (
   // `/nova/login` —— 「以为只冻了自动、手动照打」正是风控加深的来源。解冻 =
   // 把 SENSENOVA_LOGIN_STATE.frozen 改回 false。
   if (SENSENOVA_LOGIN_STATE.frozen) {
-    const frozenMsg = "sensenova 登录已冻结(上游风控中),暂不发起登录尝试";
+    const frozenMsg = "登录已冻结：上游风控中，暂不自动登录（解冻后重试）";
     record(false, "login:frozen", frozenMsg);
     return { ok: false, message: frozenMsg };
   }

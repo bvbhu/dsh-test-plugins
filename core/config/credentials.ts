@@ -61,13 +61,22 @@ import { readJsonFile, watchJsonFile, writeJsonFileAtomic, StoreError } from "./
 // ===========================================================================
 
 /**
- * SenseNova 登录尝试的临时冻结态（2026-12-18 用户定案：上游已触发风控）。
+ * SenseNova 登录/续期尝试的临时冻结态（2026-12-18 用户定案：上游已触发风控；
+ * 2026-12-20 lead 收窄范围：连 refresh_token 续期也一并冻结）。
  *
  * 背景：三个 sensenova 账号的 console_jwt 全部过期、也没有 refresh_token，
  * 唯一的恢复路径是「用存的密码重登」—— 那就是一再打 `/nova/login`。
- * 风控看的是频率：每 5 分钟一次的自动重登正是加重风控的来源。冻结期间
- * **所有自动密码登录**（插件 usageOf 与原生 snQuotaFetch 的回落分支）都不再
- * 发起请求；`refresh_token` 免密码续期不受影响（它不触风控）。
+ * 风控看的是频率：每 5 分钟一次的自动重登正是加重风控的来源。
+ *
+ * 冻结范围（**所有**登录/续期尝试，冻结期间一次上游都不发）：
+ * - 密码登录（插件 usageOf 与原生 snQuotaFetch / snAuthFlow / snLogin 的
+ *   `/nova/login` 路径）；
+ * - refresh_token 免密码续期（OIDC token 端点）—— 2026-12-20 起也纳入冻结：
+ *   它是「拿新 JWT」的另一条登录尝试，且三个号都没有可用 refresh_token，
+ *   留着只会每轮探针多打一次注定失败的 token 请求。
+ *
+ * ⚠️ **不受此闸约束**的：JWT 仍有效时用 JWT 直读 pool-usage（只读额度接口，
+ * 不碰登录端点）—— 冻结的是「登录尝试」，不是「读额度」。
  *
  * ⚠️ 这是**临时运营开关**，不是配置项：解冻 = 把 `frozen` 改回 `false` 并
  * 知会 lead；冻结期间用户想重试只能等解冻（或换网络后手动登录——但手动
@@ -77,7 +86,7 @@ import { readJsonFile, watchJsonFile, writeJsonFileAtomic, StoreError } from "./
  * 且将来若接面板开关，直接改这个字段即可。
  */
 export const SENSENOVA_LOGIN_STATE: { frozen: boolean } = {
-  /** 是否冻结 sensenova 的密码登录尝试（true = 冻结）。 */
+  /** 是否冻结 sensenova 的登录/续期尝试（true = 冻结）。 */
   frozen: true,
 };
 

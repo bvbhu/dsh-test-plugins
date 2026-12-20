@@ -128,10 +128,13 @@ const snLoginFailAt = new Map<string, number>();
  * ⚠️ **JWT 过期时不能静默降级**：宁可如实报 error（面板显示「读不到」），也不要
  * 拿一个假的到期时间糊过去 —— due-first 的排序键全靠它。
  *
- * ⚠️ **「令牌不可用」的文案必须区分两种状态**（2026-12-18 用户报：三个号全部
+ * ⚠️ **「令牌不可用」的文案必须区分状态**（2026-12-18 用户报：三个号全部
  * 报「无 JWT、续期与密码重登都没成功」，实际是**从来没存过密码** ——
- * `refresh_secret_len=10`）：「未保存密码」要说清「去面板补存密码」，
- * 「密码已存但登录被拒」要说清「上游疑似风控、稍后重试」，并受退避/冻结闸约束。
+ * `refresh_secret_len=10`）：冻结态优先说「登录已冻结：上游风控中，暂不
+ * 自动登录」；解冻后「未保存密码」要说清「去面板补存密码」，「密码已存但
+ * 登录被拒」要说清「上游疑似风控、稍后重试」，并受退避/冻结闸约束。
+ * ⚠️ 冻结期间 refresh_token 续期也一并冻结（2026-12-20 lead 收窄）——
+ * JWT 仍有效时直读 pool-usage 不受影响，那不是登录尝试。
  */
 async function usageOf(
   getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>,
@@ -148,31 +151,39 @@ async function usageOf(
   const password = typeof snapshot["refresh"] === "string" ? snapshot["refresh"] : "";
 
   const flow = new SensenovaAuthFlow(hostFetch);
-  // JWT 过期（约 3h）→ 先试 refresh_token 换新（不用密码、不触风控）。
+  // JWT 过期（约 3h）→ 解冻时才走 refresh_token 换新 / 密码重登；冻结期间
+  // 这两条**一条都不发**（见下方 frozen 分支，2026-12-20 lead 收窄范围）。
   const exp = consoleJwt ? jwt_expiry_epoch_s(consoleJwt) : null;
   const expired = exp !== null && exp <= Math.floor(Date.now() / 1000) + 30;
   /** 上一次密码登录被拒的原文（退避期内展示用）。 */
   let lastLoginRejected = "";
-  /** 本轮是否因退避而没发起登录（决定被拒文案的口径）。 */
+  /** 本轮是否因退避/冻结而没发起登录（决定被拒文案的口径）。 */
   let backoffActive = false;
   let jwt = consoleJwt;
   /** 本轮续期/重登拿到的**新**控制台 JWT（回给宿主落库，见尾部返回注释）。 */
   let renewedConsoleJwt = "";
   if (!jwt || expired) {
-    let renewed = "";
-    if (refreshToken) {
-      try {
-        renewed = await flow.refreshConsoleJwt(account, refreshToken);
-      } catch {
-        renewed = "";
+    if (SENSENOVA_LOGIN_STATE.frozen) {
+      // 冻结中：不打 /nova/login，**也不打** refresh_token 续期端点（2026-12-20
+      // lead 收窄：续期同样是「拿新 JWT」的登录尝试，且三个号都没有可用
+      // refresh_token，留着只会每轮探针多打一次注定失败的 token 请求）。
+      // 上游风控已确认，用户 2026-12-18 定案「至少不再尝试登录」。
+      lastLoginRejected = "登录已冻结：上游风控中，暂不自动登录";
+      backoffActive = true;
+      // ⚠️ 换新没发生就**空着**：绝不用过期 JWT 冒充有效去打 pool-usage ——
+      // 那只会多打一次上游 401，把「登录已冻结」藏成「接口失败」。
+      jwt = "";
+    } else {
+      let renewed = "";
+      if (refreshToken) {
+        try {
+          renewed = await flow.refreshConsoleJwt(account, refreshToken);
+        } catch {
+          renewed = "";
+        }
       }
-    }
-    // 回落「用密码重新登录」（与原生 snQuotaFetch 同一条路径）。
-    if (!renewed && password) {
-      if (SENSENOVA_LOGIN_STATE.frozen) {
-        // 冻结中：不打 /nova/login（上游风控已确认，用户 2026-12-18 定案）。
-        lastLoginRejected = "上游风控中，登录尝试已临时冻结";
-      } else {
+      // 回落「用密码重新登录」（与原生 snQuotaFetch 同一条路径）。
+      if (!renewed && password) {
         // 退避：上次被拒后 5 分钟内不再自动重打 —— 风控看频率，
         // 每 5 分钟一次的自动重登正是加重风控的来源（与原生侧
         // panel/sensenova.ts 的 SN_JWT_RENEW_FAIL_BACKOFF_MS 同级）。
@@ -191,26 +202,26 @@ async function usageOf(
           }
         }
       }
+      // ⚠️ 换新失败就**空着**：绝不用过期 JWT 冒充有效去打 pool-usage ——
+      // 那只会多打一次上游 401，把「令牌不可用」藏成「接口失败」。
+      jwt = renewed;
+      if (jwt !== "") renewedConsoleJwt = jwt;
     }
-    // ⚠️ 换新失败就**空着**：绝不用过期 JWT 冒充有效去打 pool-usage ——
-    // 那只会多打一次上游 401，把「令牌不可用」藏成「接口失败」。
-    jwt = renewed;
-    if (jwt !== "") renewedConsoleJwt = jwt;
   }
   if (!jwt) {
     // 如实报「读不到」：不伪造额度数字，也不给假到期时间。
-    // ⚠️ 文案必须把「没配密码」与「密码被拒」分开（用户 2026-12-18 报：
-    // 旧文案「无 JWT、续期与密码重登都没成功」把两者混成一句，用户以为
-    // 是密码错，实际是三个号**从来没存过密码**（refresh_secret_len=10）。
+    // ⚠️ 文案分层（2026-12-18 用户报 + 2026-12-20 lead 收窄）：冻结态**优先**于
+    // 「没配密码」—— 冻结期间面板登录入口同样被闸住，提示「去补存密码」用户
+    // 无从下手；先说「登录已冻结：上游风控中，暂不自动登录」，解冻后再谈补密码。
+    // 旧文案「无 JWT、续期与密码重登都没成功」把「没存密码」与「被拒」混成一句，
+    // 用户以为密码错，实际是三个号**从来没存过密码**（refresh_secret_len=10）。
     let error: string;
-    if (!password) {
+    if (SENSENOVA_LOGIN_STATE.frozen) {
+      error = "登录已冻结：上游风控中，暂不自动登录（解冻后自动恢复）";
+    } else if (!password) {
       error =
         "该账号未保存密码，无法自动重登：请在面板为该账号补存密码" +
         "（「登录并抓 key」或「只保存密码」入口）后重试";
-    } else if (SENSENOVA_LOGIN_STATE.frozen) {
-      error =
-        "上游风控中，sensenova 登录尝试已临时冻结：暂不再自动重试，" +
-        "请稍后手动重试或换网络";
     } else if (backoffActive) {
       error = `上游拒绝登录（疑似风控）：${lastLoginRejected}`;
     } else {

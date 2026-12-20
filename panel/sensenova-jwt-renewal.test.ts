@@ -175,11 +175,16 @@ function stubFetchRenewable(calls: { n: number }): void {
 
 beforeEach(() => {
   db = openDatabase(":memory:");
+  // ⚠️ 2026-12-20：冻结语义扩到「连 refresh_token 续期也不打」后，续期/退避
+  // 用例测的是**解冻态**行为 —— 显式解冻再断言（默认冻结态会先命中冻结闸）。
+  // 「登录冻结闸」那组用例各自显式设 frozen，不受这里影响。
+  SENSENOVA_LOGIN_STATE.frozen = false;
 });
 
 afterEach(() => {
   db.close();
   vi.unstubAllGlobals();
+  SENSENOVA_LOGIN_STATE.frozen = true; // 恢复默认冻结态（长期态）
 });
 
 describe("getSensenovaStatus 的 JWT 续期绕过额度冷却", () => {
@@ -541,6 +546,96 @@ describe("登录冻结闸:sensenova 原生侧不再打 /nova/login", () => {
       // 解冻后允许真的去打(即使被上游拒),与冻结的「零请求」形成对照。
       expect(calls.n).toBeGreaterThan(0);
       expect(res.ok).toBe(false);
+    } finally {
+      SENSENOVA_LOGIN_STATE.frozen = prevFrozen;
+    }
+  });
+
+  it("冻结中:额度探针零上游请求 —— JWT 过期 + 有 refresh_token 也不续期", async () => {
+    // 2026-12-20 lead 收窄：refresh 续期同样是「拿新 JWT」的登录尝试。
+    // 旧实现 refresh 尝试在冻结闸之前 ⇒ 每轮探针仍打一次注定失败的 token 端点。
+    const prevFrozen = SENSENOVA_LOGIN_STATE.frozen;
+    SENSENOVA_LOGIN_STATE.frozen = true;
+    const calls = { n: 0 };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        calls.n += 1;
+        return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+      }),
+    );
+    try {
+      const username = "frozen-probe";
+      const domain = createSensenovaDomain(
+        makeCtx(username, {
+          console_jwt: jwtWithExp(Math.floor(Date.now() / 1000) - 10),
+          console_refresh_token: "rt-live",
+        }),
+        makeDeps(),
+      );
+      await domain.methods.getSensenovaStatus();
+      await delay(300); // 等 fire-and-forget 的 snQuotaFetch 跑完
+      // 关键断言:冻结 = token 端点与 /nova/login 一次都不发。
+      expect(calls.n).toBe(0);
+      const status = await domain.methods.getSensenovaStatus();
+      const acct = status.accounts.find((a) => a.username === username);
+      expect(acct?.last_error).toContain("登录已冻结");
+      expect(acct?.last_error).toContain("风控");
+    } finally {
+      SENSENOVA_LOGIN_STATE.frozen = prevFrozen;
+    }
+  });
+
+  it("冻结中:手动重抓 key(snAuthFlow)被闸住,零上游请求", async () => {
+    // snRepairKey → snAuthFlow：拿 JWT 管 key 的自愈链，冻结期间整体不发请求。
+    const prevFrozen = SENSENOVA_LOGIN_STATE.frozen;
+    SENSENOVA_LOGIN_STATE.frozen = true;
+    const calls = { n: 0 };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        calls.n += 1;
+        return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+      }),
+    );
+    try {
+      const username = "frozen-repair";
+      // 覆盖 vault.get：secret 置空 —— snRepairKey 会先探现存 key（那不是登录
+      // 尝试，但会打一次 /v1/models），没 secret 才直接走到 snAuthFlow 的冻结闸。
+      const baseCtx = makeCtx(username, {}, true);
+      const vault = baseCtx.vault as unknown as Record<string, unknown>;
+      vault.get = async (_p: string, u: string) =>
+        u === username
+          ? { provider: "sensenova", username: u, secret: null, refreshSecret: "pwd-fake", raw: {} }
+          : null;
+      const domain = createSensenovaDomain(baseCtx, makeDeps());
+      const res = await domain.methods.sensenovaRefetchKey("sensenova/" + username);
+      expect(res.ok).toBe(false);
+      expect(res.message).toContain("登录已冻结");
+      expect(calls.n).toBe(0);
+    } finally {
+      SENSENOVA_LOGIN_STATE.frozen = prevFrozen;
+    }
+  });
+
+  it("冻结中但 JWT 仍有效 -> 照常直读 pool-usage(冻结只拦登录尝试)", async () => {
+    // lead 确认过的口径:探针用**有效 JWT** 读 pool-usage 不打登录接口,可以保留。
+    const prevFrozen = SENSENOVA_LOGIN_STATE.frozen;
+    SENSENOVA_LOGIN_STATE.frozen = true;
+    const calls = { n: 0 };
+    stubFetch(calls);
+    try {
+      const username = "frozen-valid-jwt";
+      const domain = createSensenovaDomain(
+        makeCtx(username, { console_jwt: jwtWithExp(Math.floor(Date.now() / 1000) + 7200) }),
+        makeDeps(),
+      );
+      await domain.methods.getSensenovaStatus();
+      await waitCallsAtLeast(calls, 1);
+      expect(calls.n).toBeGreaterThanOrEqual(1); // pool-usage 照读
+      const status = await domain.methods.getSensenovaStatus();
+      const acct = status.accounts.find((a) => a.username === username);
+      expect(acct?.last_error).toBeNull();
     } finally {
       SENSENOVA_LOGIN_STATE.frozen = prevFrozen;
     }

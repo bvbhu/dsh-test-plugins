@@ -216,50 +216,58 @@ describe("插件：sensenova", () => {
   // 续期成功时回 signIn:"renewed" + 新令牌，宿主据此 vault.rotate rawPatch。
   // ──────────────────────────────────────────────────────────────────────────
   it("usageOf：JWT 过期 → refresh_token 续期成功 → 回 signIn:renewed + 新令牌（供宿主落库）", async () => {
-    const fetch = makeRecorder();
-    const plugin = await loadPlugin();
-    const hooks = (await plugin.server({} as never, { fetch })) as Record<string, unknown>;
-    const authHooks = hooks.auth as {
-      usage: (getAuth: () => Promise<Record<string, unknown>>) => Promise<Record<string, unknown>>;
-    };
-    const nowSec = Math.floor(Date.now() / 1000);
-    const W5 = { limit: "120000", used: "88499", remaining: "31501", reset_at: "1797335140" };
-    fetch.setRespond((req) => {
-      // ① OIDC token 端点：refresh_token 换新 JWT（上游顺带轮换 refresh_token）。
-      if (req.url.includes("/oauth2/token")) {
+    // ⚠️ 这条测的是**解冻态**的续期链路（冻结语义 2026-12-20 扩到 refresh
+    // 续期后，默认冻结态会先命中冻结闸），故显式解冻再断言。
+    const prevFrozen = SENSENOVA_LOGIN_STATE.frozen;
+    SENSENOVA_LOGIN_STATE.frozen = false;
+    try {
+      const fetch = makeRecorder();
+      const plugin = await loadPlugin();
+      const hooks = (await plugin.server({} as never, { fetch })) as Record<string, unknown>;
+      const authHooks = hooks.auth as {
+        usage: (getAuth: () => Promise<Record<string, unknown>>) => Promise<Record<string, unknown>>;
+      };
+      const nowSec = Math.floor(Date.now() / 1000);
+      const W5 = { limit: "120000", used: "88499", remaining: "31501", reset_at: "1797335140" };
+      fetch.setRespond((req) => {
+        // ① OIDC token 端点：refresh_token 换新 JWT（上游顺带轮换 refresh_token）。
+        if (req.url.includes("/oauth2/token")) {
+          return new Response(
+            JSON.stringify({ access_token: `jwt-new-${nowSec + 3600}`, refresh_token: "rt-rotated-new" }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        // ② pool-usage：用**新 JWT** 打（拿额度窗口）。
         return new Response(
-          JSON.stringify({ access_token: `jwt-new-${nowSec + 3600}`, refresh_token: "rt-rotated-new" }),
+          JSON.stringify({
+            plan: { name: "Free Plan" },
+            pools: [{ name: "通用积分池", pool_type: "default", grant_balance: "0", window_5h: W5 }],
+          }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
-      }
-      // ② pool-usage：用**新 JWT** 打（拿额度窗口）。
-      return new Response(
-        JSON.stringify({
-          plan: { name: "Free Plan" },
-          pools: [{ name: "通用积分池", pool_type: "default", grant_balance: "0", window_5h: W5 }],
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
-    });
-    const res = (await authHooks.usage(async () => ({
-      type: "api", key: TEST_API_KEY, username: "buhhuv",
-      console_jwt: `x.${Buffer.from(JSON.stringify({ exp: nowSec - 10 })).toString("base64url")}.y`,
-      console_refresh_token: "rt-old",
-    }))) as {
-      signIn?: string;
-      renewed?: { consoleJwt?: string; consoleRefreshToken?: string };
-      windows: Array<{ amount?: number }>;
-    };
+      });
+      const res = (await authHooks.usage(async () => ({
+        type: "api", key: TEST_API_KEY, username: "buhhuv",
+        console_jwt: `x.${Buffer.from(JSON.stringify({ exp: nowSec - 10 })).toString("base64url")}.y`,
+        console_refresh_token: "rt-old",
+      }))) as {
+        signIn?: string;
+        renewed?: { consoleJwt?: string; consoleRefreshToken?: string };
+        windows: Array<{ amount?: number }>;
+      };
 
-    // ⚠️ 续期成功必须回 renewed 标记 + **新**令牌（宿主据此写回 vault，下次
-    // 探针直接用库里的新值，不再重打 refresh）。
-    expect(res.signIn).toBe("renewed");
-    expect(res.renewed?.consoleJwt).toBe(`jwt-new-${nowSec + 3600}`);
-    expect(res.renewed?.consoleRefreshToken).toBe("rt-rotated-new");
-    // 额度照常读（续期只是前置步骤，读数口径不变）。
-    expect(res.windows[0]?.amount).toBe(31501);
-    // 两次出站：一次 token 续期、一次 pool-usage。
-    expect(fetch.calls).toHaveLength(2);
+      // ⚠️ 续期成功必须回 renewed 标记 + **新**令牌（宿主据此写回 vault，下次
+      // 探针直接用库里的新值，不再重打 refresh）。
+      expect(res.signIn).toBe("renewed");
+      expect(res.renewed?.consoleJwt).toBe(`jwt-new-${nowSec + 3600}`);
+      expect(res.renewed?.consoleRefreshToken).toBe("rt-rotated-new");
+      // 额度照常读（续期只是前置步骤，读数口径不变）。
+      expect(res.windows[0]?.amount).toBe(31501);
+      // 两次出站：一次 token 续期、一次 pool-usage。
+      expect(fetch.calls).toHaveLength(2);
+    } finally {
+      SENSENOVA_LOGIN_STATE.frozen = prevFrozen;
+    }
   });
 
   it("usageOf：JWT 仍有效 → 不回 renewed（无需落库），signIn:kept", async () => {
@@ -462,26 +470,35 @@ describe("插件：sensenova", () => {
   // 修复：文案拆成两种可操作状态；登录尝试受冻结/退避闸约束，不加重风控。
   // ────────────────────────────────────────────────────────────────────────────
   it("未保存密码 → 提示「补存密码」，且绝不拿空密码打 /nova/login", async () => {
-    const fetch = makeRecorder();
-    const plugin = await loadPlugin();
-    const hooks = (await plugin.server({} as never, { fetch })) as Record<string, unknown>;
-    const authHooks = hooks.auth as {
-      usage: (getAuth: () => Promise<Record<string, unknown>>) => Promise<Record<string, unknown>>;
-    };
-    // 现场三号的形态：**过期的** console_jwt、无 refresh_token、**没存密码**（无 refresh 字段）。
-    const res = (await authHooks.usage(async () => ({
-      type: "api", key: TEST_API_KEY, username: "buhhuv",
-      console_jwt: `x.${Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) - 10 })).toString("base64url")}.y`,
-    }))) as { error?: string };
-    // ⚠️ 必须是「补存密码」口径，不能再出现混了两种原因的旧文案。
-    expect(res.error).toContain("未保存密码");
-    expect(res.error).toContain("补存密码");
-    // ⚠️ 一次上游都不该打：既不拿空密码去 /nova/login，也不拿**过期 JWT**
-    // 冒充有效去打 pool-usage（旧实现后者照打，把「令牌不可用」藏成接口 401）。
-    expect(fetch.calls).toHaveLength(0);
+    // ⚠️ 冻结态优先报「登录已冻结」（见下一条用例）—— 这条测的是**解冻后**
+    // 的「没存密码」口径，故显式解冻再断言（2026-12-20 冻结语义扩到 refresh
+    // 续期后，原默认冻结态会先命中冻结文案）。
+    const prevFrozen = SENSENOVA_LOGIN_STATE.frozen;
+    SENSENOVA_LOGIN_STATE.frozen = false;
+    try {
+      const fetch = makeRecorder();
+      const plugin = await loadPlugin();
+      const hooks = (await plugin.server({} as never, { fetch })) as Record<string, unknown>;
+      const authHooks = hooks.auth as {
+        usage: (getAuth: () => Promise<Record<string, unknown>>) => Promise<Record<string, unknown>>;
+      };
+      // 现场三号的形态：**过期的** console_jwt、无 refresh_token、**没存密码**（无 refresh 字段）。
+      const res = (await authHooks.usage(async () => ({
+        type: "api", key: TEST_API_KEY, username: "buhhuv",
+        console_jwt: `x.${Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) - 10 })).toString("base64url")}.y`,
+      }))) as { error?: string };
+      // ⚠️ 必须是「补存密码」口径，不能再出现混了两种原因的旧文案。
+      expect(res.error).toContain("未保存密码");
+      expect(res.error).toContain("补存密码");
+      // ⚠️ 一次上游都不该打：既不拿空密码去 /nova/login，也不拿**过期 JWT**
+      // 冒充有效去打 pool-usage（旧实现后者照打，把「令牌不可用」藏成接口 401）。
+      expect(fetch.calls).toHaveLength(0);
+    } finally {
+      SENSENOVA_LOGIN_STATE.frozen = prevFrozen;
+    }
   });
 
-  it("冻结中：已存密码也不发起登录尝试，文案提示临时冻结", async () => {
+  it("冻结中：已存密码也不发起登录尝试，文案提示登录已冻结", async () => {
     // SENSENOVA_LOGIN_STATE.frozen 默认 true（2026-12-18 用户定案：上游已风控）。
     const fetch = makeRecorder();
     const plugin = await loadPlugin();
@@ -494,9 +511,54 @@ describe("插件：sensenova", () => {
       console_jwt: `x.${Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) - 10 })).toString("base64url")}.y`,
       refresh: "s3cret", // 密码已存，但冻结中不许打 /nova/login
     }))) as { error?: string };
-    expect(res.error).toContain("临时冻结");
+    expect(res.error).toContain("登录已冻结");
     expect(res.error).toContain("风控");
     expect(fetch.calls).toHaveLength(0); // 冻结 = 一次上游都不打
+  });
+
+  it("冻结中：连 refresh_token 续期也不发（2026-12-20 收窄），零上游请求", async () => {
+    // lead 收窄范围：refresh 续期同样是「拿新 JWT」的登录尝试 —— 三个号都
+    // 没有可用 refresh_token，旧实现每轮探针仍会打一次注定失败的 token 端点。
+    const fetch = makeRecorder();
+    const plugin = await loadPlugin();
+    const hooks = (await plugin.server({} as never, { fetch })) as Record<string, unknown>;
+    const authHooks = hooks.auth as {
+      usage: (getAuth: () => Promise<Record<string, unknown>>) => Promise<Record<string, unknown>>;
+    };
+    const res = (await authHooks.usage(async () => ({
+      type: "api", key: TEST_API_KEY, username: "buhhuv",
+      console_jwt: `x.${Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) - 10 })).toString("base64url")}.y`,
+      console_refresh_token: "rt-old", // 有 refresh_token，但冻结中不许续期
+      refresh: "s3cret",
+    }))) as { error?: string };
+    expect(res.error).toContain("登录已冻结");
+    // 关键断言：token 端点（/oauth2/token）与 /nova/login 都一次都不发。
+    expect(fetch.calls).toHaveLength(0);
+  });
+
+  it("冻结中但 JWT 仍有效 → 照常直读 pool-usage（冻结只拦登录尝试）", async () => {
+    // lead 确认过的口径：探针用**有效 JWT** 读 pool-usage 不打登录接口，可保留。
+    const fetch = makeRecorder();
+    const plugin = await loadPlugin();
+    const hooks = (await plugin.server({} as never, { fetch })) as Record<string, unknown>;
+    const authHooks = hooks.auth as {
+      usage: (getAuth: () => Promise<Record<string, unknown>>) => Promise<Record<string, unknown>>;
+    };
+    fetch.setRespond(() =>
+      new Response(
+        JSON.stringify({
+          pools: [{ pool_type: "default", window_5h: { limit: "120000", used: "0", remaining: "120000", reset_at: "1797335140" } }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    const res = (await authHooks.usage(async () => ({
+      type: "api", key: TEST_API_KEY, username: "buhhuv",
+      console_jwt: `x.${Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600 })).toString("base64url")}.y`,
+    }))) as { windows: Array<{ amount?: number }>; error?: string };
+    expect(res.error).toBeUndefined();
+    expect(res.windows[0]?.amount).toBe(120000);
+    expect(fetch.calls).toHaveLength(1); // 只有 pool-usage 这一次读
   });
 
   it("登录被拒 → 提示风控（不是密码错），且退避期内不再自动重试", async () => {
