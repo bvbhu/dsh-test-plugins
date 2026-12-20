@@ -135,6 +135,28 @@ function bodyOf(call: RecordedCall): Record<string, unknown> {
 }
 
 describe("自带 trae 插件", () => {
+  it("链路诊断默认关闭，启用时只输出脱敏诊断字段", async () => {
+    const { fetch: fake } = recorder();
+    const quietHooks = await resolveHooks(traePluginModule, { fetch: fake });
+    const quietFetch = createPluginFetch({ hooks: quietHooks, account: ACCOUNT, provider: { id: "trae" }, providerId: "trae", sessionId: "sess-1" });
+    await quietFetch("http://127.0.0.1:9/chat/completions", { method: "POST", body: JSON.stringify({ model: "m", messages: [], stream: true }) });
+    // 不读流时不触发 body 诊断；headers/request-start 也不可见，因为默认关闭。
+    const events: Array<Record<string, unknown>> = [];
+    const hooks = await resolveHooks(traePluginModule, { fetch: fake, diagnosticLogger: (event: Record<string, unknown>) => events.push(event) });
+    const pluginFetch = createPluginFetch({ hooks, account: ACCOUNT, provider: { id: "trae" }, providerId: "trae", sessionId: "sess-1" });
+    const res = await pluginFetch("http://127.0.0.1:9/chat/completions", { method: "POST", headers: { authorization: "SECRET-HEADER" }, body: JSON.stringify({ model: "private-model", messages: [{ role: "user", content: "PRIVATE BODY" }], stream: true }) });
+    await res.text();
+    expect(events.map((event) => event["event"])).toContain("request-start");
+    expect(events.map((event) => event["event"])).toContain("headers");
+    expect(events.map((event) => event["event"])).toContain("first-body-chunk");
+    expect(events.map((event) => event["event"])).toContain("first-sse-event");
+    expect(events.map((event) => event["event"])).toContain("first-downstream-byte");
+    const serialized = JSON.stringify(events);
+    expect(serialized).not.toContain("SECRET-HEADER");
+    expect(serialized).not.toContain("PRIVATE BODY");
+    expect(serialized).not.toContain("private-model");
+  });
+
   it("只导出 default 工厂：resolveHooks 能解析出 auth/config/provider 钩子", async () => {
     const hooks = await resolveHooks(traePluginModule, {});
     expect(typeof hooks.auth?.loader).toBe("function");

@@ -293,6 +293,28 @@ function completionIdOf(): string {
   return `chatcmpl-${randomUUID().replace(/-/g, "")}`;
 }
 
+type TraeDiagnosticEvent = {
+  event: string;
+  elapsedMs: number;
+  status?: number;
+  contentType?: string;
+  responseHeaders?: Record<string, string>;
+  kind?: string;
+  bytes?: number;
+  errorName?: string;
+};
+type TraeDiagnosticLogger = (event: TraeDiagnosticEvent) => void;
+
+/** 仅输出枚举/计时与明确白名单响应头；不把 URL、请求头、body 或错误文案写入日志。 */
+function diagnosticHeadersOf(headers: Headers): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const key of ["date", "server", "retry-after", "content-length", "x-tt-logid"]) {
+    const value = headers.get(key);
+    if (value !== null) out[key] = value.slice(0, 160);
+  }
+  return out;
+}
+
 /**
  * trae SSE → **OpenAI chunk SSE**（网关按 openai 族解析插件流）。
  *
@@ -302,6 +324,7 @@ function openAiChunkStream(
   body: ReadableStream<Uint8Array>,
   model: string,
   signal?: AbortSignal,
+  diagnostic?: (event: string, extra?: Partial<TraeDiagnosticEvent>) => void,
 ): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
   const reader = body.getReader();
@@ -310,6 +333,9 @@ function openAiChunkStream(
   const builder = new TraeChunkBuilder(completionIdOf(), Math.floor(Date.now() / 1000), model);
   let flushed = false;
   let controllerRef: ReadableStreamDefaultController<Uint8Array> | null = null;
+  let sawChunk = false;
+  let sawDownstream = false;
+  let sawEvent = false;
   const emit = (controller: ReadableStreamDefaultController<Uint8Array>, chunks: ChatCompletionChunk[]): void => {
     for (const chunk of chunks) {
       controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
@@ -322,6 +348,7 @@ function openAiChunkStream(
   // ⇒ 并发租约不释放（最长拖到 600s ledger purge）。这里把 abort 直接透到
   // 包装流：主动 cancel 上游 reader + controller.error，让网关立刻收连接。
   const onAbort = () => {
+    diagnostic?.("abort");
     void reader.cancel().catch(() => {});
     controllerRef?.error(new DOMException("The operation was aborted.", "AbortError"));
   };
@@ -352,12 +379,26 @@ function openAiChunkStream(
             controller.close();
             return;
           }
+          if (!sawChunk) {
+            sawChunk = true;
+            diagnostic?.("first-body-chunk", { bytes: value.byteLength });
+          }
           const pairs = parser.push(decoder.decode(value, { stream: true }));
           const { before, done: sawDone } = splitTraeDoneEvents(pairs);
+          if (!sawEvent && pairs.length > 0) {
+            sawEvent = true;
+            const [event, data] = pairs[0]!;
+            diagnostic?.("first-sse-event", { kind: decodeTraeEvent(event, data).kind });
+          }
           // ⚠️ 排队/进度事件不产 chunk，但必须吐 SSE 注释字节 —— 网关的 90s
           // 首字节闸门按字节探针判定，零字节即误杀健康排队（见 keepaliveFramesOf）。
-          for (const frame of keepaliveFramesOf(encoder, before)) controller.enqueue(frame);
-          emit(controller, builder.feed(before));
+          for (const frame of keepaliveFramesOf(encoder, before)) {
+            controller.enqueue(frame);
+            if (!sawDownstream) { sawDownstream = true; diagnostic?.("first-downstream-byte", { bytes: frame.byteLength }); }
+          }
+          const chunks = builder.feed(before);
+          emit(controller, chunks);
+          if (!sawDownstream && chunks.length > 0) { sawDownstream = true; diagnostic?.("first-downstream-byte"); }
           if (sawDone) {
             // ⚠️ 不能等上游 FIN：trae 说完之后 socket 常挂着 keep-alive，
             // 插件继续 pull() 会让网关的 rawLines() 永远等不到 [DONE]，
@@ -373,6 +414,7 @@ function openAiChunkStream(
           return;
         }
       } catch (err) {
+        diagnostic?.("error", { errorName: err instanceof Error ? err.name : "Error" });
         controller.error(err instanceof Error ? err : new Error(String(err)));
       }
     },
@@ -393,10 +435,16 @@ async function pluginFetchOf(
   view: TraeAccountView,
   sessionIdOf: () => string,
   hostFetch: typeof fetch,
+  diagnosticLogger?: TraeDiagnosticLogger,
 ): Promise<(input: string | URL | Request, init?: RequestInit) => Promise<Response>> {
   const identity = identityOf(view);
   const baseUrl = REGION_BASES[view.region] ?? DEFAULT_API_BASE_CN;
   return async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const started = performance.now();
+    const diagnostic = (event: string, extra: Partial<TraeDiagnosticEvent> = {}) => {
+      try { diagnosticLogger?.({ event, elapsedMs: Math.round(performance.now() - started), ...extra }); } catch { /* 诊断不得影响请求 */ }
+    };
+    diagnostic("request-start");
     const rawBody = typeof init?.body === "string" ? init.body : "{}";
     let payload: Record<string, unknown> = {};
     try {
@@ -436,12 +484,19 @@ async function pluginFetchOf(
       // ⚠️ 覆盖桥给的 `Authorization: Bearer …`：trae 认的是 `Cloud-IDE-JWT`。
       ...build_headers(view.access, identity, randomUUID()),
     });
-    const response = await hostFetch(url, {
+    let response: Response;
+    try {
+      response = await hostFetch(url, {
       method: "POST",
       headers,
       body: JSON.stringify(body),
       ...(init?.signal ? { signal: init.signal } : {}),
-    });
+      });
+    } catch (err) {
+      diagnostic("error", { errorName: err instanceof Error ? err.name : "Error" });
+      throw err;
+    }
+    diagnostic("headers", { status: response.status, contentType: response.headers.get("content-type") ?? "", responseHeaders: diagnosticHeadersOf(response.headers) });
     // 非 2xx 原样返回：桥会按 provider 分类器（trae 连接器）抛 UpstreamError。
     if (!response.ok) return response;
     const contentType = response.headers.get("content-type") ?? "";
@@ -465,7 +520,7 @@ async function pluginFetchOf(
     }
     // 第三参把网关的 abort 透进包装流：上游静默（200 头后零字节）时，
     // 空闲超时 abort 必须能打断 `reader.read()`，否则租约不释放。
-    return new Response(openAiChunkStream(response.body, model, init?.signal ?? undefined), {
+    return new Response(openAiChunkStream(response.body, model, init?.signal ?? undefined, diagnostic), {
       status: 200,
       headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
     });
@@ -724,6 +779,9 @@ function oauthLoginMethod(hostFetch: typeof fetch, hostOptions: Record<string, u
  */
 function server(_input: unknown, options: Record<string, unknown> = {}): Record<string, unknown> {
   const hostFetch = fetchOf(options);
+  const diagnosticLogger = typeof options["diagnosticLogger"] === "function"
+    ? options["diagnosticLogger"] as TraeDiagnosticLogger
+    : undefined;
   /** DSH 会话号（chat.headers 钩子带进来）→ 上游稳定会话键。 */
   const state: { sessionId: string } = { sessionId: "" };
   /** 独立授权 loginTimeoutMs：可经 options 注入（测试/宿主配置）。 */
@@ -762,7 +820,7 @@ function server(_input: unknown, options: Record<string, unknown> = {}): Record<
         const view = await accountOf(getAuth);
         return {
           baseURL: REGION_BASES[view.region] ?? DEFAULT_API_BASE_CN,
-          fetch: await pluginFetchOf(view, () => state.sessionId, hostFetch),
+          fetch: await pluginFetchOf(view, () => state.sessionId, hostFetch, diagnosticLogger),
         };
       },
       /** 面板额度。 */
