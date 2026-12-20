@@ -85,23 +85,6 @@ export function buildTierPositions(
   return positions;
 }
 
-/** 某档的成员是否全部冷却;空账号列表视为未冷却。 */
-function allAccountsCooling(group: LogicalModelGroup): boolean {
-  const accountGroups = (group.deployments ?? [])
-    .map((d) => d.accounts ?? [])
-    .filter((accounts) => accounts.length > 0);
-  return accountGroups.length > 0 && accountGroups.every((accounts) => accounts.every((a) => a.in_cooldown));
-}
-
-function coolingSeconds(group: LogicalModelGroup): number {
-  return Math.max(
-    0,
-    ...(group.deployments ?? []).flatMap((d) =>
-      (d.accounts ?? []).filter((a) => a.in_cooldown).map((a) => a.cooldown_remaining_s ?? 0),
-    ),
-  );
-}
-
 function msg(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
@@ -126,28 +109,13 @@ export function LogicalModelsPage(): React.JSX.Element {
   const [formDisplayName, setFormDisplayName] = React.useState("");
   /** ⭐ 有序成员数组 —— 数组下标就是 priority,提交时原样发送。 */
   const [formMembers, setFormMembers] = React.useState<LogicalMember[]>([]);
+  const detailRequest = React.useRef(0);
+  const [detailLoading, setDetailLoading] = React.useState(false);
 
-  async function load(refreshPlans = true): Promise<void> {
+  async function load(): Promise<void> {
     try {
       const [lm, dep] = await Promise.all([rendererApi.getLogicalModels(), rendererApi.getDeployments()]);
-      const plans = refreshPlans
-        ? await Promise.all(lm
-            .filter((g) => (g.routing_strategy ?? "random") === "due-first")
-            .map(async (g) => {
-              try {
-                return [g.model, await rendererApi.getSchedulerPlan(g.model)] as const;
-              } catch {
-                return [g.model, null] as const; // 单模型诊断不可用时不阻塞逻辑模型列表
-              }
-            }))
-        : null;
       setGroups(lm);
-      if (plans) {
-        const positions = new Map<string, string>(
-          plans.flatMap(([name, plan]) => (plan ? [...buildTierPositions(name, plan.members)] : [])),
-        );
-        setTierPositions(positions);
-      }
       setCatalog(
         (dep.deployments ?? []).map((d) => ({ provider: d.provider, model: d.model })),
       );
@@ -183,12 +151,14 @@ export function LogicalModelsPage(): React.JSX.Element {
   }
 
   /** 编辑:回填表单(members 优先,否则 deployments;原样保序 —— 数组下标=priority)。 */
-  function startEdit(g: LogicalModelGroup): void {
+  async function startEdit(g: LogicalModelGroup): Promise<void> {
     if (editingName === g.model && !creating) {
       closeCard();
       return;
     }
     setCreating(false);
+    const requestId = ++detailRequest.current;
+    setDetailLoading(true);
     setEditingName(g.model);
     setFormDisplayName(g.display_name ?? "");
     setFormStrategy((g.routing_strategy ?? "random") as StrategyKey);
@@ -200,11 +170,27 @@ export function LogicalModelsPage(): React.JSX.Element {
         ? rawMembers.map(splitMember)
         : (g.deployments ?? []).map((d) => ({ provider: d.provider, model: d.model }));
     setFormMembers(members);
+    setTierPositions(new Map());
     setError("");
     setNotice("");
+    // 仅当前展开模型读取运行时快照，避免初始化时对所有模型请求调度计划。
+    const requestedName = g.model;
+    const [freshGroups, plan] = await Promise.all([
+      rendererApi.getLogicalModels().catch(() => null),
+      rendererApi.getSchedulerPlan(g.model).catch(() => null),
+    ]);
+    if (detailRequest.current !== requestId) return;
+    if (freshGroups) {
+      const fresh = freshGroups.find((item) => item.model === requestedName);
+      if (fresh) setGroups((current) => current.map((item) => item.model === requestedName ? fresh : item));
+    }
+    setTierPositions(plan ? buildTierPositions(requestedName, plan.members) : new Map());
+    setDetailLoading(false);
   }
 
   function closeCard(): void {
+    detailRequest.current += 1;
+    setDetailLoading(false);
     setEditingName("");
     setCreating(false);
   }
@@ -237,7 +223,6 @@ export function LogicalModelsPage(): React.JSX.Element {
     try {
       const oldMembers = groups.find((g) => g.model === editingName.trim())?.members ?? [];
       const newMembers = formMembers.filter((m) => m.provider && m.model).map((m) => `${m.provider}/${m.model}`);
-      const membersChanged = oldMembers.length !== newMembers.length || oldMembers.some((m, i) => m !== newMembers[i]);
       const r = await rendererApi.writeLogicalModel({
         model_name: editingName.trim(),
         // 显示名:空串 = 后端清成 NULL(回退用 model_name)。这里总是带上表单值,
@@ -253,8 +238,8 @@ export function LogicalModelsPage(): React.JSX.Element {
       }
       setNotice(r.message ?? "已保存");
       closeCard();
-      // 成员有变动才重读调度快照;显示名/策略等其他保存只刷新逻辑模型与冷却信息。
-      await load(membersChanged);
+      // 保存后只刷新列表数据；展开时再单独读取该模型的排序与冷却快照。
+      await load();
     } catch (e) {
       setError(msg(e));
     } finally {
@@ -293,8 +278,6 @@ export function LogicalModelsPage(): React.JSX.Element {
       <ul className="rows">
         {groups.map((g) => {
           const vision = visionOf(g);
-          const cooling = allAccountsCooling(g);
-          const cooldownSecondsValue = coolingSeconds(g);
           return (
             <li key={g.model} className="rowCard">
               <div className="rowHead">
@@ -308,7 +291,6 @@ export function LogicalModelsPage(): React.JSX.Element {
                   <span className="rowTag">{labelOf(g.routing_strategy ?? "random")}</span>
                 </span>
                 <span className="rowRuntime">
-                  {cooling ? <span className="pill alert" title={`所有账号均冷却中，最长剩余 ${fmtDuration(cooldownSecondsValue)}`}>冷却中</span> : null}
                   {vision ? (
                     <span
                       className="pill info"
@@ -352,11 +334,21 @@ export function LogicalModelsPage(): React.JSX.Element {
                   displayName={formDisplayName}
                   strategy={formStrategy}
                   members={formMembers}
+                  detailLoading={detailLoading}
                   tierPosition={
                     formStrategy === "due-first"
                       ? (m) => tierPositions.get(`${g.model}\0${m.provider}/${m.model}`)
                       : undefined
                   }
+                  coolingOf={(m) => {
+                    const deployment = g.deployments?.find((d) => d.provider === m.provider && d.model === m.model);
+                    const accounts = deployment?.accounts ?? [];
+                    const coolingAccounts = accounts.filter((a) => a.in_cooldown);
+                    if (!coolingAccounts.length) return undefined;
+                    const seconds = Math.max(...coolingAccounts.map((a) => a.cooldown_remaining_s ?? 0));
+                    const state = coolingAccounts.length === accounts.length ? "全账号冷却" : "部分账号冷却";
+                    return { text: `${state} ${fmtDuration(seconds)}`, title: coolingAccounts.map((a) => `${a.username}: ${fmtDuration(a.cooldown_remaining_s ?? 0)}`).join("；") };
+                  }}
                   onChangeName={setEditingName}
                   onChangeDisplayName={setFormDisplayName}
                   onChangeStrategy={(s) => setFormStrategy(s as StrategyKey)}

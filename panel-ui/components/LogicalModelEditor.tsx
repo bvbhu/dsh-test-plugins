@@ -59,6 +59,8 @@ export interface LogicalModelEditorProps {
   members: LogicalMember[];
   /** 运行时档位提示,只读且不参与拖拽/保存。 */
   tierPosition?: (member: LogicalMember) => string | undefined;
+  coolingOf?: (member: LogicalMember) => { text: string; title: string } | undefined;
+  detailLoading?: boolean;
   onChangeName?: (name: string) => void;
   onChangeDisplayName?: (displayName: string) => void;
   onChangeStrategy?: (strategy: string) => void;
@@ -84,6 +86,8 @@ export function LogicalModelEditor({
   strategy,
   members,
   tierPosition,
+  coolingOf,
+  detailLoading = false,
   onChangeName,
   onChangeDisplayName,
   onChangeStrategy,
@@ -267,7 +271,7 @@ export function LogicalModelEditor({
       <div className="chainHead">
         <span className="fieldLabel">档链</span>
         <span className={`chainHint${outside ? " chainHintDanger" : ""}`}>
-          {outside ? "松手即删除该档" : "拖动 ⠿ 调整优先级 · 拖出列表即删除"}
+          {outside ? "松手即删除该档" : detailLoading ? "正在读取排序与冷却状态…" : "拖动 ⠿ 调整优先级 · 拖出列表即删除"}
         </span>
       </div>
 
@@ -324,6 +328,7 @@ export function LogicalModelEditor({
                 ))}
               </select>
               {tierPosition?.(m) ? <span className="pill info" title="调度运行顺序中的档位及档内位次">{tierPosition(m)}</span> : null}
+              {coolingOf?.(m) ? <span className="pill alert" title={coolingOf(m)?.title}>{coolingOf(m)?.text}</span> : null}
             </div>
           </React.Fragment>
         ))}
