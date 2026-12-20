@@ -11,6 +11,11 @@
  * 纪律：不发真实网络 —— 上游 fetch 全部用假实现（记录 URL/头/体，回放固定 SSE）。
  */
 
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import { describe, expect, it } from "vitest";
 
 import { createPluginFetch, resolveHooks } from "@as-one/core/src/connectors/plugin-bridge.js";
@@ -665,22 +670,185 @@ describe("自带 trae 插件", () => {
     expect(capabilities["input"]!["image"]).toBe(true);
   });
 
-  // ── 签到多账号独立设备号（2026-12-16 用户需求，trae.checkin.derived_device_id）──
+  // ── 登录方法（2026-12-20 用户定案：设备号在登录时确定，两条登录链路）──
   //
-  // trae 签到奖励按设备号每天发一次：本机多账号共用真机指纹时每天只有第一个能领
-  // （上游 9095）。开启后插件**仅为签到接口**按「本机号+账号」派生稳定互异的
-  // 16 位纯数字设备号；关闭（含宿主未注入 settingOf 的旧装配态）时行为与原实现
-  // 逐字一致。判据全部走假 fetch，零网络。
-  describe("签到多账号独立设备号", () => {
-    /** 第二个账号的快照（同机：device_id/machine_id 相同，账号不同）。 */
-    const ACCOUNT2 = { ...ACCOUNT, username: "bvbhu7565", user_id: "933907710869818" };
+  // 链路 1「读取客户端登录态」：api 型，扫本机 Trae 桌面版 storage.json，把真机
+  // device_id / machine_id 带进 metadata（多账号不猜，列出候选）。
+  // 链路 2「独立发起授权」：oauth 型 method auto、opened:false；每次授权新生成
+  // device_id(15 位)/machine_id(64 hex)/P-256 密钥对，本地回调握手后 AuthCode
+  // 交换 + GetUserInfo，metadata 持久化设备字段。
+  // 判据全部走临时目录 + 假 fetch + 本地回调，零真实网络。
+  describe("登录方法：读取客户端登录态 + 独立发起授权", () => {
+    type ConnectorMethods = Array<{
+      type: string;
+      label: string;
+      prompts?: Array<Record<string, unknown>>;
+      authorize: (inputs: Record<string, string>) => Promise<Record<string, unknown>> | Record<string, unknown>;
+    }>;
 
-    /**
-     * 签到假上游：status 恒「未签可领」、claim 恒成功 —— 无状态，保证每次
-     * checkin() 都完整走 status→status→claim→status 四请求（领取成功后
-     * traeCheckinClaim 还会重查一次 status）。
-     */
-    function checkinRecorder(): { calls: RecordedCall[]; fetch: typeof fetch } {
+    /** 在临时 root 下放一个明文 Trae CN storage.json（traeDesktopCandidates 的候选路径）。 */
+    function writeStorage(root: string, cred: Record<string, unknown>, telemetry: Record<string, unknown>): void {
+      const dir = join(root, "Trae CN", "User", "globalStorage");
+      mkdirSync(dir, { recursive: true });
+      const storage = {
+        "iCubeAuthInfo://icube.cloudide": JSON.stringify(cred),
+        telemetry,
+      };
+      writeFileSync(join(dir, "storage.json"), JSON.stringify(storage), "utf8");
+    }
+
+    function methodsOf(hooks: Awaited<ReturnType<typeof resolveHooks>>): ConnectorMethods {
+      const methods = (hooks.auth as Record<string, unknown> | undefined)?.["methods"];
+      return (Array.isArray(methods) ? methods : []) as ConnectorMethods;
+    }
+
+    it("方法元数据：两项（读取客户端登录态 api / 独立发起授权 oauth）", async () => {
+      const hooks = await resolveHooks(traePluginModule, {});
+      const methods = methodsOf(hooks);
+      expect(methods).toHaveLength(2);
+      const [client, oauth] = methods;
+      expect(client!.type).toBe("api");
+      expect(client!.label).toBe("读取客户端登录态");
+      // 账号名可选提示（多账号时用户填，仅一个账号可留空）。
+      const prompt = client!.prompts?.[0];
+      expect(prompt?.["key"]).toBe("accountName");
+      expect(prompt?.["type"]).toBe("text");
+      expect(oauth!.type).toBe("oauth");
+      expect(oauth!.label).toBe("独立发起授权");
+      expect(typeof oauth!.authorize).toBe("function");
+      // oauth+auto 型：callback 闭包在 authorize 结果里（宿主立刻调用等本地回调）。
+      const opened = (await oauth!.authorize({})) as Record<string, unknown>;
+      expect(typeof opened["callback"]).toBe("function");
+      expect(opened["method"]).toBe("auto");
+      expect(opened["opened"]).toBe(false);
+      // 取消（abort）关掉本地回调服务，别把端口挂到超时。
+      const cb = opened["callback"] as (code?: string, ctx?: { signal?: AbortSignal }) => Promise<Record<string, unknown>>;
+      const aborted = await cb(undefined, { signal: AbortSignal.abort() }).catch((err) => ({
+        type: "failed",
+        error: err instanceof Error ? err.message : String(err),
+      }));
+      expect(aborted["type"]).toBe("failed");
+    });
+
+    it("读取客户端登录态：唯一账号 → 成功，metadata 带真机 device_id/machine_id，source=client", async () => {
+      const root = mkdtempSync(join(tmpdir(), "as-one-trae-login-"));
+      try {
+        writeStorage(
+          root,
+          {
+            token: "CLIENT-TOKEN-1",
+            refreshToken: "CLIENT-REFRESH-1",
+            userId: "933907710869817",
+            host: "https://api.trae.cn",
+            userRegion: "cn",
+            account: { username: "bvbhu1118" },
+          },
+          { devDeviceId: "1580244703019", machineId: "m-abc-123" },
+        );
+        const hooks = await resolveHooks(traePluginModule, {
+          fetch: (async () => {
+            throw new Error("客户端登录态导入不应发网络请求");
+          }) as unknown as typeof fetch,
+          clientHome: root,
+        });
+        const client = methodsOf(hooks)[0]!;
+        const result = await client.authorize({});
+        expect(result["type"]).toBe("success");
+        expect(result["access"]).toBe("CLIENT-TOKEN-1");
+        expect(result["refresh"]).toBe("CLIENT-REFRESH-1");
+        expect(result["uid"]).toBe("933907710869817");
+        const metadata = result["metadata"] as Record<string, unknown>;
+        // 真机设备号逐字来自客户端存储，不派生、不改写。
+        expect(metadata["device_id"]).toBe("1580244703019");
+        expect(metadata["machine_id"]).toBe("m-abc-123");
+        expect(metadata["source"]).toBe("client");
+        expect(metadata["username"] ?? "bvbhu1118").toBe("bvbhu1118");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it("读取客户端登录态：多账号不猜 → 失败并列出候选；指定账号名后成功", async () => {
+      const root = mkdtempSync(join(tmpdir(), "as-one-trae-login-"));
+      try {
+        writeStorage(
+          root,
+          {
+            token: "CLIENT-TOKEN-1",
+            userId: "933907710869817",
+            host: "https://api.trae.cn",
+            userRegion: "cn",
+            account: { username: "bvbhu1118" },
+          },
+          { devDeviceId: "1580244703019" },
+        );
+        // 第二个账号：Trae（sg edition）的 storage，host 指国际域。
+        const sgDir = join(root, "Trae", "User", "globalStorage");
+        mkdirSync(sgDir, { recursive: true });
+        writeFileSync(
+          join(sgDir, "storage.json"),
+          JSON.stringify({
+            "iCubeAuthInfo://icube.cloudide": JSON.stringify({
+              token: "CLIENT-TOKEN-2",
+              userId: "933907710869818",
+              host: "https://api.trae.ai",
+              userRegion: "us",
+              account: { username: "bvbhu7565" },
+            }),
+            telemetry: { devDeviceId: "1580244703020" },
+          }),
+          "utf8",
+        );
+        const hooks = await resolveHooks(traePluginModule, {
+          fetch: (async () => {
+            throw new Error("客户端登录态导入不应发网络请求");
+          }) as unknown as typeof fetch,
+          clientHome: root,
+        });
+        const client = methodsOf(hooks)[0]!;
+
+        // 未指定账号：不猜，列出候选。
+        const ambiguous = await client.authorize({});
+        expect(ambiguous["type"]).toBe("failed");
+        expect(String(ambiguous["error"])).toContain("请指定账号");
+        const candidates = ambiguous["candidates"] as Array<Record<string, unknown>>;
+        expect(candidates).toHaveLength(2);
+        expect(candidates.map((c) => c["username"]).sort()).toEqual(["bvbhu1118", "bvbhu7565"]);
+        expect(candidates.map((c) => c["uid"]).sort()).toEqual(["933907710869817", "933907710869818"]);
+
+        // 指定账号名：精确命中该账号（设备号也是该账号真机号）。
+        const picked = await client.authorize({ accountName: "bvbhu7565" });
+        expect(picked["type"]).toBe("success");
+        expect(picked["access"]).toBe("CLIENT-TOKEN-2");
+        expect(picked["uid"]).toBe("933907710869818");
+        const metadata = picked["metadata"] as Record<string, unknown>;
+        expect(metadata["device_id"]).toBe("1580244703020");
+        expect(metadata["source"]).toBe("client");
+
+        // 指定不存在的账号：失败并带候选（不静默退回第一个）。
+        const missing = await client.authorize({ accountName: "nobody" });
+        expect(missing["type"]).toBe("failed");
+        expect(String(missing["error"])).toContain("未找到客户端账号");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it("读取客户端登录态：本机没有登录态 → 失败并提示改用独立授权", async () => {
+      const root = mkdtempSync(join(tmpdir(), "as-one-trae-login-empty-"));
+      try {
+        const hooks = await resolveHooks(traePluginModule, { clientHome: root });
+        const result = await methodsOf(hooks)[0]!.authorize({});
+        expect(result["type"]).toBe("failed");
+        expect(String(result["error"])).toContain("没有发现 Trae 客户端登录态");
+        expect(String(result["error"])).toContain("独立发起授权");
+        expect(result["candidates"]).toEqual([]);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it("独立发起授权：url 带全新设备身份，本地回调握手 → 交换 + GetUserInfo → metadata 含设备字段", async () => {
       const calls: RecordedCall[] = [];
       const fake = (async (input: unknown, init?: RequestInit) => {
         const headers: Record<string, string> = {};
@@ -689,160 +857,170 @@ describe("自带 trae 插件", () => {
         });
         const url = String(input);
         calls.push({ url, headers, body: String(init?.body ?? "") });
-        const headersOut = { "content-type": "application/json" };
-        if (url.endsWith("/trae/api/v2/ug/checkin_credits/status")) {
+        if (url.endsWith("/trae/api/v3/oauth/ExchangeToken")) {
           return new Response(
             JSON.stringify({
-              checked_in: false,
-              credits: 0,
-              enable: true,
-              did_checked_in: false,
-              extra_credits: null,
-              code: 0,
-              message: "",
+              Result: {
+                AccessToken: "ACCESS-OAUTH-1",
+                RefreshToken: "REFRESH-OAUTH-1",
+                TokenExpireAt: 1799999999,
+              },
             }),
-            { status: 200, headers: headersOut },
+            { status: 200, headers: { "content-type": "application/json" } },
           );
         }
-        if (url.endsWith("/trae/api/v2/ug/checkin_credits/claim")) {
+        if (url.endsWith("/cloudide/api/v3/trae/GetUserInfo")) {
           return new Response(
-            JSON.stringify({ code: 0, message: "领取成功" }),
-            { status: 200, headers: headersOut },
+            JSON.stringify({ Result: { uid: "700000000000000001", nickname: "oau", enterpriseId: "ent-1" } }),
+            { status: 200, headers: { "content-type": "application/json" } },
           );
         }
-        throw new Error(`签到假上游收到意外 URL: ${url}`);
+        throw new Error(`独立授权假上游收到意外 URL: ${url}`);
       }) as unknown as typeof fetch;
-      return { calls, fetch: fake };
-    }
 
-    /** 签到请求里实际发出的 x-device-id 集合。 */
-    function deviceIdsOf(calls: RecordedCall[]): string[] {
-      return calls.map((c) => c.headers["x-device-id"] ?? "");
-    }
+      const hooks = await resolveHooks(traePluginModule, { fetch: fake, loginTimeoutMs: 5_000 });
+      const oauth = methodsOf(hooks)[1]!;
+      const opened = (await oauth.authorize({})) as Record<string, unknown>;
+      // oauth 型：返回授权 URL + 回调闭包（不走 code，自动等待）。
+      expect(typeof opened["url"]).toBe("string");
+      expect(typeof opened["callback"]).toBe("function");
+      expect(opened["method"]).toBe("auto");
+      expect(opened["opened"]).toBe(false);
+      const authUrl = new URL(String(opened["url"]));
+      expect(`${authUrl.origin}${authUrl.pathname}`).toBe("https://www.trae.cn/authorization");
+      const deviceId = authUrl.searchParams.get("device_id") ?? "";
+      const machineId = authUrl.searchParams.get("machine_id") ?? "";
+      expect(deviceId).toMatch(/^\d{15}$/);
+      expect(machineId).toMatch(/^[0-9a-f]{64}$/);
+      const callbackUrl = authUrl.searchParams.get("auth_callback_url") ?? "";
+      expect(callbackUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/authorize$/);
+      expect(authUrl.searchParams.get("code_challenge_method")).toBe("S256");
+      expect(authUrl.searchParams.get("code_challenge")).toMatch(/^[A-Za-z0-9_-]{43}$/);
 
-    it("宿主未注入 settingOf（旧装配态）→ 签到仍用真机指纹，行为与原来一致", async () => {
-      const { calls, fetch: fake } = checkinRecorder();
-      // 只给 fetch，不给 settingOf —— 复现 plugin-host 尚未接设置通道的旧宿主。
-      const hooks = await resolveHooks(traePluginModule, { fetch: fake });
-      const checkin = hooks.auth?.checkin as (
-        getAuth: () => Promise<Record<string, unknown>>,
+      // 浏览器回调（GET query，带 authCodeInfo）→ callback 闭包完成握手。
+      const cbPromise = opened["callback"] as (
+        code?: string,
+        ctx?: { signal?: AbortSignal },
       ) => Promise<Record<string, unknown>>;
-      const result = await checkin(async () => ACCOUNT);
-      // 走完整领取链（status→status→claim→status），不能崩、不能静默失败。
-      expect(result["outcome"]).toBe("claimed");
-      expect(calls.length).toBe(4);
-      // 四个请求的 x-device-id 都是快照里的真机指纹（13 位原值，逐字不变）。
-      for (const id of deviceIdsOf(calls)) {
-        expect(id).toBe("1580244703019");
-      }
+      const pending = cbPromise();
+      // 等本地回调服务监听就绪（callbackUrl 已返回说明 server 已 listen）。
+      const cbRes = await fetch(`${callbackUrl}?authCodeInfo=${encodeURIComponent(JSON.stringify({ AuthCode: "CODE-1" }))}`);
+      expect(cbRes.status).toBe(200);
+      const result = await pending;
+      expect(result["type"]).toBe("success");
+      expect(result["access"]).toBe("ACCESS-OAUTH-1");
+      expect(result["refresh"]).toBe("REFRESH-OAUTH-1");
+      expect(result["uid"]).toBe("700000000000000001");
+
+      // 交换请求：AuthCode + CodeVerifier + DeviceInfo（含公钥 PEM + 同一设备号）。
+      const exchangeCall = calls.find((c) => c.url.endsWith("/trae/api/v3/oauth/ExchangeToken"))!;
+      expect(exchangeCall).toBeTruthy();
+      const body = JSON.parse(exchangeCall.body) as Record<string, unknown>;
+      expect(body["ClientID"]).toBe("en1oxy7wnw8j9n");
+      expect(body["AuthCode"]).toBe("CODE-1");
+      expect(String(body["CodeVerifier"]).length).toBeGreaterThanOrEqual(43);
+      expect(body["IDEVersion"]).toBe("0.1.52");
+      const deviceInfo = body["DeviceInfo"] as Record<string, unknown>;
+      expect(deviceInfo["DeviceID"]).toBe(deviceId);
+      expect(deviceInfo["MachineID"]).toBe(machineId);
+      expect(deviceInfo["PlatformCode"]).toBe("SOLO_PC");
+      expect(deviceInfo["DeviceType"]).toBe("PC");
+      expect(deviceInfo["DeviceBrand"]).toBe("20Y5A002XX");
+      expect(deviceInfo["DeviceModel"]).toBe("20Y5A002XX");
+      expect(deviceInfo["OSVersion"]).toBe("Windows 10 Pro");
+      expect(String(deviceInfo["DevicePublicKey"])).toContain("BEGIN PUBLIC KEY");
+      // PKCE：challenge = base64url(sha256(verifier))。
+      const challenge = createHash("sha256")
+        .update(String(body["CodeVerifier"]))
+        .digest("base64url");
+      expect(authUrl.searchParams.get("code_challenge")).toBe(challenge);
+
+      // GetUserInfo 带 X-Cloudide-Token。
+      const userCall = calls.find((c) => c.url.endsWith("/cloudide/api/v3/trae/GetUserInfo"))!;
+      expect(userCall).toBeTruthy();
+      expect(userCall.headers["x-cloudide-token"]).toBe("ACCESS-OAUTH-1");
+
+      // metadata 持久化设备字段（后续签到/刷新直接用）。
+      const metadata = result["metadata"] as Record<string, unknown>;
+      expect(metadata["device_id"]).toBe(deviceId);
+      expect(metadata["machine_id"]).toBe(machineId);
+      expect(metadata["device_name"]).toBeTruthy();
+      expect(metadata["os_version"]).toBe("Windows 10 Pro");
+      expect(metadata["device_brand"]).toBe("20Y5A002XX");
+      expect(metadata["app_version"]).toBe("0.1.52");
+      expect(metadata["edition"]).toBe("solo");
+      expect(metadata["region"]).toBe("cn");
+      expect(metadata["host"]).toBe("https://api.trae.cn");
+      expect(metadata["user_id"]).toBe("700000000000000001");
+      expect(metadata["uid"]).toBe("700000000000000001");
+      expect(metadata["source"]).toBe("oauth");
+      const keypair = metadata["device_keypair"] as Record<string, unknown>;
+      expect(String(keypair["private_key_pem"])).toContain("BEGIN PRIVATE KEY");
+      expect(String(keypair["public_key_pem"])).toContain("BEGIN PUBLIC KEY");
     });
 
-    it("开关关闭（值 \"0\"）→ 同样用真机指纹（默认关闭语义）", async () => {
-      const { calls, fetch: fake } = checkinRecorder();
+    it("独立发起授权：两次授权各自生成不同 device_id / machine_id（不复用）", async () => {
+      const hooks = await resolveHooks(traePluginModule, { fetch: recorder().fetch, loginTimeoutMs: 5_000 });
+      const oauth = methodsOf(hooks)[1]!;
+      const a = (await oauth.authorize({})) as Record<string, unknown>;
+      const b = (await oauth.authorize({})) as Record<string, unknown>;
+      const ua = new URL(String(a["url"]));
+      const ub = new URL(String(b["url"]));
+      expect(ua.searchParams.get("device_id")).not.toBe(ub.searchParams.get("device_id"));
+      expect(ua.searchParams.get("machine_id")).not.toBe(ub.searchParams.get("machine_id"));
+      expect(ua.searchParams.get("device_id")).toMatch(/^\d{15}$/);
+      expect(ub.searchParams.get("device_id")).toMatch(/^\d{15}$/);
+      expect(ua.searchParams.get("machine_id")).toMatch(/^[0-9a-f]{64}$/);
+      expect(ub.searchParams.get("machine_id")).toMatch(/^[0-9a-f]{64}$/);
+      // 清理：两个本地回调服务关闭，避免悬挂。
+      const pa = (a["callback"] as (code?: string, ctx?: { signal?: AbortSignal }) => Promise<Record<string, unknown>>)(undefined, {
+        signal: AbortSignal.abort(),
+      }).catch(() => undefined);
+      const pb = (b["callback"] as (code?: string, ctx?: { signal?: AbortSignal }) => Promise<Record<string, unknown>>)(undefined, {
+        signal: AbortSignal.abort(),
+      }).catch(() => undefined);
+      await Promise.all([pa, pb]);
+    });
+
+    it("独立发起授权：回调超时 → callback 以失败结果返回（不伪成功）", async () => {
       const hooks = await resolveHooks(traePluginModule, {
-        fetch: fake,
-        settingOf: () => "0",
+        fetch: recorder().fetch,
+        loginTimeoutMs: 80,
       });
-      const checkin = hooks.auth?.checkin as (
-        getAuth: () => Promise<Record<string, unknown>>,
+      const oauth = methodsOf(hooks)[1]!;
+      const opened = (await oauth.authorize({})) as Record<string, unknown>;
+      const cb = opened["callback"] as (
+        code?: string,
+        ctx?: { signal?: AbortSignal },
       ) => Promise<Record<string, unknown>>;
-      const result = await checkin(async () => ACCOUNT);
-      expect(result["outcome"]).toBe("claimed");
-      for (const id of deviceIdsOf(calls)) {
-        expect(id).toBe("1580244703019");
-      }
+      const result = await cb();
+      expect(result["type"]).toBe("failed");
+      expect(String(result["error"])).toContain("超时");
     });
 
-    it("开关开启 → status 与 claim 全部带派生 16 位数字设备号（≠真机指纹）", async () => {
-      const { calls, fetch: fake } = checkinRecorder();
-      const hooks = await resolveHooks(traePluginModule, {
-        fetch: fake,
-        settingOf: (key: string) => (key === "trae.checkin.derived_device_id" ? "1" : null),
-      });
-      const checkin = hooks.auth?.checkin as (
-        getAuth: () => Promise<Record<string, unknown>>,
-      ) => Promise<Record<string, unknown>>;
-      const result = await checkin(async () => ACCOUNT);
-      expect(result["outcome"]).toBe("claimed");
-      expect(calls.length).toBe(4);
-      for (const id of deviceIdsOf(calls)) {
-        expect(id).toMatch(/^\d{16}$/);
-        expect(id).not.toBe("1580244703019");
-      }
-      // 同账号本轮内所有请求同一个派生值（status/claim 口径必须一致）。
-      expect(new Set(deviceIdsOf(calls)).size).toBe(1);
-    });
-
-    it("开关开启且值非 \"1\"（null/空串）→ 视为关闭", async () => {
-      // 开关判定必须严格认 \"1\"：其它任何值（含未播种的空）都按关闭。
-      for (const value of [null, ""]) {
-        const { calls, fetch: fake } = checkinRecorder();
-        const hooks = await resolveHooks(traePluginModule, {
-          fetch: fake,
-          settingOf: () => value,
-        });
-        const checkin = hooks.auth?.checkin as (
-          getAuth: () => Promise<Record<string, unknown>>,
-        ) => Promise<Record<string, unknown>>;
-        await checkin(async () => ACCOUNT);
-        for (const id of deviceIdsOf(calls)) {
-          expect(id).toBe("1580244703019");
+    it("独立发起授权：上游交换失败 → callback 以失败结果返回（带原因）", async () => {
+      const fake = (async (input: unknown, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/trae/api/v3/oauth/ExchangeToken")) {
+          return new Response(JSON.stringify({ message: "auth code expired" }), {
+            status: 403,
+            headers: { "content-type": "application/json" },
+          });
         }
-      }
-    });
-
-    it("稳定：同账号两次签到派生出同一个设备号（不随机漂移）", async () => {
-      const { calls, fetch: fake } = checkinRecorder();
-      const hooks = await resolveHooks(traePluginModule, { fetch: fake, settingOf: () => "1" });
-      const checkin = hooks.auth?.checkin as (
-        getAuth: () => Promise<Record<string, unknown>>,
+        throw new Error(`意外 URL: ${url} ${String(init?.body ?? "")}`);
+      }) as unknown as typeof fetch;
+      const hooks = await resolveHooks(traePluginModule, { fetch: fake, loginTimeoutMs: 5_000 });
+      const oauth = methodsOf(hooks)[1]!;
+      const opened = (await oauth.authorize({})) as Record<string, unknown>;
+      const cb = opened["callback"] as (
+        code?: string,
+        ctx?: { signal?: AbortSignal },
       ) => Promise<Record<string, unknown>>;
-      await checkin(async () => ACCOUNT);
-      await checkin(async () => ACCOUNT);
-      const ids = new Set(deviceIdsOf(calls));
-      expect(ids.size).toBe(1);
-      expect([...ids][0]).toMatch(/^\d{16}$/);
-    });
-
-    it("互异：同机两个账号派生出不同设备号（各自都能领）", async () => {
-      const { calls, fetch: fake } = checkinRecorder();
-      const hooks = await resolveHooks(traePluginModule, { fetch: fake, settingOf: () => "1" });
-      const checkin = hooks.auth?.checkin as (
-        getAuth: () => Promise<Record<string, unknown>>,
-      ) => Promise<Record<string, unknown>>;
-      await checkin(async () => ACCOUNT);
-      await checkin(async () => ACCOUNT2);
-      const ids = deviceIdsOf(calls);
-      expect(ids.length).toBe(8);
-      // 前四个 = 账号 1，后四个 = 账号 2：账号内一致、账号间互异。
-      expect(new Set(ids.slice(0, 4)).size).toBe(1);
-      expect(new Set(ids.slice(4)).size).toBe(1);
-      expect(ids[0]).not.toBe(ids[4]);
-    });
-
-    it("开启时模型请求（loader）仍用真机指纹 —— 只有签到接口换号", async () => {
-      // 派生只允许影响签到：上游对 chat 按真机指纹建有会话画像，换号只会
-      // 平添风控面。这条锁死「loader 不受开关影响」。
-      const { calls, fetch: fake } = recorder();
-      const hooks = await resolveHooks(traePluginModule, { fetch: fake, settingOf: () => "1" });
-      const pluginFetch = createPluginFetch({
-        hooks,
-        account: ACCOUNT,
-        provider: { id: "trae" },
-        providerId: "trae",
-        sessionId: "sess-1",
-      });
-      await pluginFetch("http://127.0.0.1:9/chat/completions", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          model: "deepseek-v4.1-flash",
-          messages: [{ role: "user", content: "hi" }],
-          stream: true,
-        }),
-      });
-      expect(calls).toHaveLength(1);
-      expect(calls[0]!.headers["x-device-id"]).toBe("1580244703019");
+      // 显式传 AuthCode（等价回调直接到达），触发 403 终态。
+      const result = await cb("CODE-REJECTED");
+      expect(result["type"]).toBe("failed");
+      expect(String(result["error"])).toContain("AuthCode 交换被拒绝");
+      expect(String(result["error"])).toContain("403");
     });
   });
 });

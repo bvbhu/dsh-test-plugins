@@ -1100,29 +1100,18 @@ describe("设置页长标签卡片布局类", () => {
     expect(overviewPageTs).not.toContain("实时日志(已结束的请求,固定条数可配置,5s 刷新)");
   });
 
-  it("签到设备号开关（2026-12-16 落地；2026-12-19 用户定案「放到 trae 渠道页」）：不在设置页，在 Trae 渠道卡", () => {
-    // 背景：trae.checkin.derived_device_id 由 trae-checkin-device 登记进
-    // SETTING_FIELDS（原 section 单列 "checkin"）。2026-12-19 用户定案把它
-    // 从设置页「签到」卡挪到 Trae 渠道页 —— 它只影响 trae 签到，跟渠道走。
-    //
-    // 设置页侧：checkin 段整体移除（SECTION_TITLES / sectionCard 白名单 /
-    // 「其他」tab 各删一处），不得残留渲染入口。
+  it("签到设备号派生开关已彻底移除（2026-12-20 用户定案：设备号登录时确定）", () => {
+    // 背景：trae.checkin.derived_device_id（2026-12-16 落地，「本机号+账号」派生
+    // 16 位设备号开关）已在 2026-12-20 随设备号派生机制整体移除 —— 设备号在
+    // 登录时确定（客户端导入 = 真机号；独立授权 = 每次登录一份独立设备号）。
+    // 设置页侧：checkin 段整体移除，不得残留渲染入口。
     expect(panelTs).not.toContain('sectionCard("checkin")');
     expect(panelTs).not.toContain('title: "签到"');
-    // 键仍登记（登记处在 constants.ts，hidden = 设置页不渲染，渠道页渲染）。
-    expect(constantsTs).toContain('key: "trae.checkin.derived_device_id"');
-    const deviceBlock = constantsTs.slice(constantsTs.indexOf('key: "trae.checkin.derived_device_id"'));
-    expect(deviceBlock).toContain("hidden: true");
-    expect(deviceBlock).not.toContain('section: "checkin"');
-    // 渠道页侧：Trae 卡内渲染 checkbox 开关（仅 provider === "trae"），
-    // 读写走 getSettings / saveSettings（数据自取自存，不打上游）。
-    expect(channelPageTs).toContain('provider === "trae"');
-    expect(channelPageTs).toContain('"trae.checkin.derived_device_id"');
-    expect(channelPageTs).toContain('type="checkbox"');
-    expect(channelPageTs).toContain("rendererApi.getSettings()");
-    expect(channelPageTs).toContain("rendererApi.saveSettings(");
-    // 不暴露派生算法细节（用户不需要知道怎么派生的）。
-    expect(constantsTs).not.toContain("SHA-256");
+    // 设置项表：键不再登记（隐藏项也不留）。
+    expect(constantsTs).not.toContain("trae.checkin.derived_device_id");
+    // 渠道页侧：不再有「签到设备号」勾选开关，也不再有该键的读写。
+    expect(channelPageTs).not.toContain("trae.checkin.derived_device_id");
+    expect(channelPageTs).not.toContain("TraeCheckinDeviceToggle");
   });
 
   it("重试策略卡按 EditHere 批注重排（2026-12-17）：小时单位 + 独立行 + 多值错误码", () => {

@@ -37,12 +37,18 @@ import { randomUUID } from "node:crypto";
 import {
   DEFAULT_API_BASE_CN,
   REGION_BASES,
-  TRAE_CHECKIN_DERIVED_DEVICE_SETTING_KEY,
   build_headers,
-  deriveTraeCheckinDeviceId,
   normalize_region,
   resolve_identity,
 } from "@as-one/core/src/connectors/trae.js";
+import {
+  TraeClientSelectionError,
+  importTraeClientAccounts,
+  pickTraeClientAccount,
+  startTraeIndependentLogin,
+  type TraeClientImportOptions,
+  type TraeIndependentLoginHandle,
+} from "@as-one/core/src/connectors/trae-login.js";
 import {
   TraeChunkBuilder,
   TraeSseParser,
@@ -538,41 +544,26 @@ async function usageOf(view: TraeAccountView, hostFetch: typeof fetch): Promise<
  * ⚠️ 宿主把「查状态 / 领取」两个意图压成同一个钩子（`pluginCheckin` 的 claim
  * 标志没往下传），所以这里自己判：已签 → done；没签 → 领一次。
  *
- * ## 多账号独立设备号（2026-12-16 用户需求，默认关闭）
+ * ## 设备号（2026-12-20 用户定案：移除派生，设备号在登录时确定）
  *
- * trae 签到奖励**按设备号每天发一次**：本机多账号共用同一真机指纹时，每天
- * 只有第一个账号能领（上游 9095「本设备今日已签」）。开关
- * （`trae.checkin.derived_device_id`，面板「界面」卡的 checkbox）开启后，
- * **仅为签到接口**按「本机设备号 + 账号」派生稳定互异的 16 位纯数字设备号，
- * 上游视为不同设备 → 各账号都能领；**模型/额度/目录请求的设备号一律不动**
- * （上游对 chat 按真机指纹建有会话画像，换号只会添风控面）。
- *
- * `settingOf` 是宿主注入的 setting 表只读通道（plugin-host.ts 的
- * `options.settingOf`，与 `options.renewCredential` 同一模式）：插件是自包含
- * bundle，这是它读设置的唯一通道。宿主未接/键非 "1" 时 `derivedDevice` 为
- * null，下面的 account 与原实现**逐字一致**（默认关闭语义）。
+ * 签到设备号只来自登录凭据 raw 的 `device_id` / `machine_id`（客户端登录态
+ * 导入，或独立发起授权时生成并持久化）—— 插件不再按 token 或「本机号+账号」
+ * 派生设备号。缺设备号时 `traeCheckinStatus` 明确抛 `CheckinCredentialError`
+ * （提示重新登录/导入客户端登录态），不静默伪造。
  */
 async function checkinOf(
   view: TraeAccountView,
   hostFetch: typeof fetch,
-  settingOf: ((key: string) => string | null | undefined) | null,
 ): Promise<Record<string, unknown>> {
-  const derivedDevice =
-    settingOf?.(TRAE_CHECKIN_DERIVED_DEVICE_SETTING_KEY) === "1"
-      ? deriveTraeCheckinDeviceId(view.deviceId || view.machineId || "", view.username)
-      : null;
   const account = {
     index: 0,
     username: view.username,
     token: view.access,
     region: view.region,
-    // 派生开启时**两处都要覆盖**（resolveTraeDevice 的优先序是
-    // extra.device_id > account.device_id > 按 token 派生），只改一处会被
-    // 另一处盖回去；machine_id/user_id/region 等其余 extra 原样保留。
-    device_id: derivedDevice ?? (view.deviceId || null),
-    extra: derivedDevice
-      ? { ...identityExtraOf(view), device_id: derivedDevice }
-      : identityExtraOf(view),
+    device_id: view.deviceId || null,
+    // 设备指纹头与 raw 持久化字段（device_brand/os_version/app_version/user_region）
+    // 透传给签到请求头（traeCheckinDeviceOf 读 extra）；缺省用登录侧常量。
+    extra: view.raw,
   };
   const status = await traeCheckinStatus(account, { fetchFn: hostFetch });
   if (status.checked_in || status.did_checked_in) {
@@ -586,6 +577,145 @@ async function checkinOf(
   };
 }
 
+// ---------------------------------------------------------------------------
+// 登录方法（2026-12-20 用户定案：两条登录链路，设备号在登录时确定）
+// ---------------------------------------------------------------------------
+
+/** 客户端登录态候选（面板/回执用，含用户名与来源提示）。 */
+interface ClientCandidate {
+  username: string;
+  uid: string | null;
+  edition: string | null;
+  region: string;
+  hint: string;
+}
+
+function clientCandidatesOf(accounts: ReturnType<typeof importTraeClientAccounts>): ClientCandidate[] {
+  return accounts.map((a) => ({
+    username: a.username,
+    uid: a.uid ?? null,
+    edition: a.edition ?? null,
+    region: a.region ?? "cn",
+    hint: a.hint,
+  }));
+}
+
+/**
+ * 登录方法 0：读取客户端登录态（真机设备号）。
+ *
+ * 行为：
+ * - api 型（免浏览器），authorize 立即返回成功或明确的候选/失败；
+ * - 扫描本机 Trae 桌面版 `storage.json`（+ CLI token）：发现到的账号与设备号
+ *   来自客户端登录态（`device_id` / `machine_id` 由客户端登录时确定）；
+ * - 多账号**不猜**：未指定账号（inputs.accountName）时返回失败并列出候选。
+ */
+function clientLoginMethod(hostOptions: Record<string, unknown>) {
+  /** 客户端根目录/平台可经 options 注入（测试用临时目录；生产不传 = 默认 home）。 */
+  const importOptions: TraeClientImportOptions = {
+    ...(typeof hostOptions["clientHome"] === "string" ? { home: hostOptions["clientHome"] as string } : {}),
+    ...(typeof hostOptions["clientPlatform"] === "string"
+      ? { platformName: hostOptions["clientPlatform"] as string }
+      : {}),
+  };
+  return {
+    type: "api",
+    label: "读取客户端登录态",
+    prompts: [
+      {
+        type: "text",
+        key: "accountName",
+        message: "客户端账号名（可选；仅一个账号可留空）",
+        placeholder: "留空自动使用唯一账号",
+      },
+    ],
+    authorize(inputs: Record<string, string>): Record<string, unknown> {
+      const accounts = importTraeClientAccounts(importOptions);
+      if (accounts.length === 0) {
+        return {
+          type: "failed",
+          error:
+            "本机没有发现 Trae 客户端登录态（请先在 Trae 客户端登录，或改用「独立发起授权」）",
+          candidates: [],
+        };
+      }
+      const requested = inputs?.["accountName"];
+      let picked;
+      try {
+        picked = pickTraeClientAccount(accounts, requested);
+      } catch (err) {
+        if (err instanceof TraeClientSelectionError) {
+          return {
+            type: "failed",
+            error: err.message,
+            candidates: clientCandidatesOf(err.candidates),
+          };
+        }
+        throw err;
+      }
+      if (!picked.token) {
+        return {
+          type: "failed",
+          error: `客户端登录态「${picked.username}」缺少访问令牌，请在 Trae 客户端重新登录`,
+        };
+      }
+      return {
+        type: "success",
+        key: picked.token,
+        access: picked.token,
+        ...(picked.refreshToken ? { refresh: picked.refreshToken } : {}),
+        ...(picked.uid ? { uid: picked.uid } : {}),
+        metadata: picked.metadata,
+      };
+    },
+  };
+}
+
+/**
+ * 登录方法 1：独立发起授权（不依赖本机 Trae 客户端）。
+ *
+ * - oauth 型，method:"auto"、opened:false —— 面板打开返回的 URL，宿主立刻调
+ *   callback 闭包等待本地 HTTP 回调（GET/POST /authorize）；
+ * - 每次授权新生成 machine_id / device_id / P-256 密钥对，成功结果 metadata
+ *   持久化设备字段（后续签到/刷新直接使用）；
+ * - callback 负责：超时/失败转 `{type:"failed", error}`，不伪成功。
+ */
+function oauthLoginMethod(hostFetch: typeof fetch, hostOptions: Record<string, unknown>) {
+  return {
+    type: "oauth",
+    label: "独立发起授权",
+    prompts: [] as Array<Record<string, unknown>>,
+    async authorize(_inputs: Record<string, string>): Promise<Record<string, unknown>> {
+      const timeoutMs = typeof hostOptions["loginTimeoutMs"] === "number" ? hostOptions["loginTimeoutMs"] : undefined;
+      let handle: TraeIndependentLoginHandle;
+      try {
+        handle = await startTraeIndependentLogin({ fetchFn: hostFetch, timeoutMs });
+      } catch (err) {
+        return {
+          type: "failed",
+          error: `启动 Trae 独立授权失败：${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+      return {
+        url: handle.url,
+        instructions:
+          "在浏览器打开授权页并登录 Trae 账号，完成后本页面会自动继续（如未自动完成请稍候，授权回调在后台等待）。",
+        method: "auto",
+        opened: false,
+        callback: async (code?: string, ctx?: { signal?: AbortSignal }) => {
+          try {
+            const result = await handle.callback(code, ctx);
+            return result;
+          } catch (err) {
+            return { type: "failed", error: err instanceof Error ? err.message : String(err) };
+          } finally {
+            await handle.cancel().catch(() => {});
+          }
+        },
+      };
+    },
+  };
+}
+
 /**
  * 插件工厂。
  *
@@ -594,17 +724,13 @@ async function checkinOf(
  */
 function server(_input: unknown, options: Record<string, unknown> = {}): Record<string, unknown> {
   const hostFetch = fetchOf(options);
-  /**
-   * 宿主设置只读通道（2026-12-16，多账号独立设备号开关用）：
-   * `(key) => setting 表当前值 | null`。宿主未注入（旧安装态/测试默认）时为
-   * null，所有开关按关闭处理 —— 行为与原实现逐字一致。
-   */
-  const settingOf =
-    typeof options["settingOf"] === "function"
-      ? (options["settingOf"] as (key: string) => string | null | undefined)
-      : null;
   /** DSH 会话号（chat.headers 钩子带进来）→ 上游稳定会话键。 */
   const state: { sessionId: string } = { sessionId: "" };
+  /** 独立授权 loginTimeoutMs：可经 options 注入（测试/宿主配置）。 */
+  const loginTimeoutMs =
+    typeof options["loginTimeoutMs"] === "number" && Number.isFinite(options["loginTimeoutMs"])
+      ? (options["loginTimeoutMs"] as number)
+      : undefined;
 
   const accountOf = async (getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>) => {
     const snapshot = await getAuth();
@@ -647,8 +773,13 @@ function server(_input: unknown, options: Record<string, unknown> = {}): Record<
       /** 面板签到。 */
       async checkin(getAuth: () => Promise<Record<string, unknown>> | Record<string, unknown>) {
         const view = await accountOf(getAuth);
-        return checkinOf(view, hostFetch, settingOf);
+        return checkinOf(view, hostFetch);
       },
+      /** 登录方式（2026-12-20）：读取客户端登录态 / 独立发起授权。 */
+      methods: [
+        clientLoginMethod(options),
+        oauthLoginMethod(hostFetch, loginTimeoutMs === undefined ? {} : { loginTimeoutMs }),
+      ],
     },
 
     provider: {

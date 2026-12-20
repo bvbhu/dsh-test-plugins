@@ -6,8 +6,8 @@
  * `countExact:false` / `perAccountCredit:null`(2026-11-11 的设备限制决策),
  * 前端共享纯函数据此只输出「已签」。
  *
- * 设备限制的前提已随 `trae.checkin.derived_device_id` 开关消失(开启后每账号
- * 派生独立设备号),所以这里把聚合抽成纯函数并直接测生产实现:
+ * 设备限制的前提已随 2026-12-20 用户定案消失(设备号在登录时确定,独立授权
+ * 每次登录一份新设备号,不再按账号派生),所以这里把聚合抽成纯函数并直接测生产实现:
  * `countExact:true` + 统一单账号值 → 前端 display 出 `2/2 已签 · 今日 100×2`。
  */
 import { describe, expect, it } from "vitest";

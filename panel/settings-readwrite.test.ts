@@ -133,39 +133,21 @@ describe("saveSettings 校验(两种提交形状)", () => {
   });
 });
 
-describe("签到设备号开关(trae.checkin.derived_device_id,2026-12-16;2026-12-19 迁 Trae 渠道页)", () => {
-  it("bool 往返:保存 true 落库 \"1\",再读回显 true;保存 false 落库 \"0\"", async () => {
+describe("签到设备号派生开关已移除(2026-12-20 用户定案:设备号登录时确定)", () => {
+  it("trae.checkin.derived_device_id 不再是已知设置键:保存被拒且不落库", async () => {
     const setting = makeRepo();
     const dom = createOverviewDomain(ctxWith(setting, makeRepo()), deps);
-
-    // 开(扁平形状,client 半 savePanelSettings 的实际形态)。
     const on = await dom.methods.saveSettings({ "trae.checkin.derived_device_id": true });
-    expect(on.ok).toBe(true);
-    expect(setting.rows.get("trae.checkin.derived_device_id")).toBe("1");
-
-    // 回显:true(getSettings 把 "1" 规范化成 true,与面板勾选框同口径)。
-    const read1 = await dom.methods.getSettings();
-    expect(read1.values["trae.checkin.derived_device_id"]).toBe("1");
-    // 归属变化(2026-12-19「放到 trae 渠道页」):键落 trae 段(按键名前缀推导),
-    // 设置页不再有 checkin 段。
-    expect(read1.sections["trae"]?.["trae.checkin.derived_device_id"]).toBe("1");
-
-    // 关(嵌套形状,段名改为新归属 trae)。
-    const off = await dom.methods.saveSettings({ trae: { "trae.checkin.derived_device_id": false } });
-    expect(off.ok).toBe(true);
-    expect(setting.rows.get("trae.checkin.derived_device_id")).toBe("0");
+    expect(on.ok).toBe(false);
+    expect(setting.rows.has("trae.checkin.derived_device_id")).toBe(false);
   });
 
-  it("缺省播种 \"0\"(默认关),键落 trae 段且 spec hidden(设置页不渲染)", async () => {
+  it("getSettings 不下发该键的值、归属段或 spec", async () => {
     const dom = createOverviewDomain(ctxWith(makeRepo(), makeRepo()), deps);
     const read = await dom.methods.getSettings();
-    // 默认关:不开这个开关,行为与改造前逐字一致。
-    expect(read.values["trae.checkin.derived_device_id"]).toBe("0");
-    // 段存在 —— Trae 渠道页开关靠 values/sections 取初值(渲染入口已迁出设置页)。
-    expect(read.sections["trae"]?.["trae.checkin.derived_device_id"]).toBe("0");
-    // hidden:设置页 specsOf 过滤掉它,渲染入口只剩 ChannelPage(provider === "trae")。
-    const spec = read.specs.find((s) => s.key === "trae.checkin.derived_device_id");
-    expect(spec?.hidden).toBe(true);
+    expect(read.values["trae.checkin.derived_device_id"]).toBeUndefined();
+    expect(read.sections["trae"]?.["trae.checkin.derived_device_id"]).toBeUndefined();
+    expect(read.specs.find((s) => s.key === "trae.checkin.derived_device_id")).toBeUndefined();
   });
 });
 

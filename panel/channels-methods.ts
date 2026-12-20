@@ -36,7 +36,6 @@ import {
 import type { ChannelPluginBinding } from "@as-one/core/src/plugin-protocol/channel-binding.js";
 import { invalidateCheckinCache } from "./checkin-cache.js";
 import { claimTargetsOf, pickRepresentativeAccount } from "./checkin-select.js";
-import { traeDerivedCheckinDeviceOf, traeDerivedCheckinOn } from "./trae-checkin-device.js";
 import { codeartsIdeCheckin } from "@as-one/core/src/connectors/codearts-ide.js";
 import { astudioCheckin } from "@as-one/core/src/connectors/astudio-usage.js";
 import { readAstudioCheckin } from "@as-one/core/src/connectors/astudio-checkin-store.js";
@@ -1522,27 +1521,15 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
       }
       try {
         if (protocol === "trae") {
-          // 多账号独立设备号（trae.checkin.derived_device_id，默认关）：开启时
-          // 仅为签到接口按「本机号+账号」派生稳定互异的 16 位数字设备号 ——
-          // status/claim 都要换（口径必须一致：status 用 A 号、claim 用 B 号
-          // 会互相污染判断）；关闭时与原实现逐字一致。
-          const derivedDevice = traeDerivedCheckinDeviceOf(
-            (key) => ctx.db.setting.get(key)?.v ?? null,
-            acc.extra,
-            acc.username,
-          );
+          // 设备号在登录时确定（2026-12-20 用户定案：移除派生）：
+          // 凭据 raw 里的 device_id/machine_id 逐字用于 status/claim。
           const st = await traeCheckinStatus(
             {
               index: acc.index,
               username: acc.username,
               token: acc.token!,
               region: acc.region,
-              ...(derivedDevice
-                ? {
-                    device_id: derivedDevice,
-                    extra: { ...acc.extra, device_id: derivedDevice },
-                  }
-                : { extra: acc.extra }),
+              extra: acc.extra,
             },
             { baseUrl: checkinBaseOf(pdef) ?? undefined },
           );
@@ -1779,41 +1766,31 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
       // 逐账号独立(一个失败不遮蔽其余)。
       const rows: CheckinClaimRow[] = [];
       /**
-       * trae 的**设备级短路**(2026-11-10 实测定案)。
-       *
-       * trae 按**设备**放行每日签到:同一台机器上的多个账号,一天只有第一个
-       * 能签上,其余一律 `9095 本设备今日已签`。所以一旦本轮出现「设备已签」,
-       * 后面的账号**不必再打上游** —— 打过去也只会换回同一个 9095,
-       * 还会多消耗几次风控采样。
-       *
-       * 用 `skipped` 而不是 `failed`:这不是「账号有问题」,是设备额度用完了。
-       *
-       * ⚠️ 多账号独立设备号(2026-12-16)开启时**必须禁用**这条短路:它建立在
-       * 「同机多账号共用一个设备」的前提上;派生后每个账号一个设备,A 号的
-       * `device_checked_in`(A 的派生设备签过)对 B 号毫无信息量 —— 不关掉会把
-       * B/C/D 全部错杀成「本设备已签」。
+       * trae 设备号在登录时确定（2026-12-20 用户定案）：不同账号可能对应不同
+       * 登录设备（客户端真机号或独立授权生成的设备号）。只有当后续账号与
+       * 前一个设备级已签账号**明确共享同一设备号**时才短路，否则各账号按
+       * 自己的登录设备执行；不能仅凭「本 chromium 同机」误跳独立设备号。
        */
-      const traeDerivedDeviceOn =
-        pid === "trae" && traeDerivedCheckinOn((key) => ctx.db.setting.get(key)?.v ?? null);
-      let traeDeviceSpent = false;
+      let spentTraeDevice: string | null = null;
       for (const acc of targets) {
-        if (traeDeviceSpent) {
+        const accountDevice =
+          pid === "trae" ? String(acc.extra?.["device_id"] ?? "") : "";
+        if (spentTraeDevice !== null && accountDevice === spentTraeDevice) {
           rows.push({
             index: acc.index,
             provider: pid,
             username: acc.username,
             region: acc.region,
             status: "skipped",
-            message: "本设备今日已签(同机其它账号先签了);trae 按设备放行,一天只能签一个账号",
+            message: "本设备今日已签(同设备账号先签了);trae 按设备放行,一天只能签一个账号",
           });
           continue;
         }
         const row = await checkinClaimOne(pid, protocol, acc, checkinBaseOf(pdef) ?? undefined, confirm);
         rows.push(row);
-        // 只有「设备已签」才短路;账号级已签(already)说明是本账号自己签过,不影响别的账号。
-        // 派生设备号开启时不短路(见上方注释:前提「共用一个设备」已不成立)。
-        if (pid === "trae" && !traeDerivedDeviceOn && row.device_checked_in === true) {
-          traeDeviceSpent = true;
+        // 只有「设备已签」才记录该设备，后续明确同设备号账号可短路。
+        if (pid === "trae" && row.device_checked_in === true && accountDevice !== "") {
+          spentTraeDevice = accountDevice;
         }
       }
 

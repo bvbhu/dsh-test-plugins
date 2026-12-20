@@ -12,13 +12,14 @@
  *   3. claim 必须先 status 短路;confirm=false 时零写请求,confirm=true 才 POST 领取。
  *
  * 刻意差异(均在本文件顶部注释声明,供后续对账)：
- *   - trae 缺 device_id 时不报错拒绝,而是用 `resolve_identity(token)` 确定性派生
- *     (与 As One trae 连接器登录时使用的身份一致;既有实现直接抛凭据错误);
+ *   - trae 设备号**只认登录时确定的设备号**(2026-12-20 用户定案:移除按 token
+ *     派生机制)。缺设备号时明确抛 CheckinCredentialError(提示重新登录/导入
+ *     客户端登录态),不静默派生;
  *   - 网络级失败(fetch 拒绝/超时/应答流中断)统一包装为 CheckinError
  *     (既有实现会原样冒泡成 500;按"As One 不伪造成功、失败要带原因"的约定包装)。
  */
 
-import { resolve_identity } from "./trae.js";
+import { TRAE_DEVICE_BRAND, TRAE_IDE_VERSION, TRAE_OS_VERSION } from "./trae-login.js";
 
 // ---------------------------------------------------------------------------
 // 错误类型
@@ -250,24 +251,57 @@ export interface TraeCheckinAccount {
   token: string;
   /** 区域(小写);设置且 != "cn" 时直接区域拒绝。 */
   region?: string | null;
-  /** 客户端设备标识;缺省时按 token 确定性派生(见 resolve_identity)。 */
+  /** 客户端设备标识(登录时确定);缺省时由 extra.device_id 兜底,两处都缺则报错。 */
   device_id?: string | null;
-  /** 凭据原始字段(machine_id/device_id 等覆盖派生)。 */
+  /** 凭据原始字段(device_id/machine_id/device_brand 等,登录或导入时持久化)。 */
   extra?: Record<string, unknown>;
 }
 
-/** trae 签到请求头:用 `Cloud-IDE-JWT`,不是 Bearer。 */
-export function traeCheckinHeaders(token: string, device_id?: string): Record<string, string> {
+/** 签到设备指纹头(优先取凭据 raw 持久化值,缺省用登录侧常量)。 */
+export interface TraeCheckinDeviceHeaders {
+  device_id?: string | null;
+  machine_id?: string | null;
+  device_brand?: string | null;
+  os_version?: string | null;
+  app_version?: string | null;
+  user_region?: string | null;
+}
+
+/**
+ * trae 签到请求头:用 `Cloud-IDE-JWT`,不是 Bearer。
+ *
+ * 设备指纹头(参考 traework UgHeaders:签到/积分接口校验,缺任一环节会以 9074 拒绝):
+ * - `x-device-id` / `x-machine-id`:登录时确定的设备号;
+ * - `x-device-brand` / `x-device-type` / `x-os-version` / `x-app-version` / `X-User-Region`:
+ *   值优先取凭据 raw 的持久化字段,缺省用登录侧常量。
+ */
+export function traeCheckinHeaders(
+  token: string,
+  device_id?: string | null,
+  device?: TraeCheckinDeviceHeaders,
+): Record<string, string> {
+  const pick = (value: string | null | undefined, fallback: string): string =>
+    typeof value === "string" && value.trim() !== "" ? value.trim() : fallback;
+  const deviceId = pick(device_id ?? device?.device_id, "");
   const headers: Record<string, string> = {
     Authorization: `Cloud-IDE-JWT ${token}`,
     "Content-Type": "application/json",
     "User-Agent": "Mozilla/5.0",
     Origin: "https://www.trae.cn",
     Referer: "https://www.trae.cn/",
+    "X-User-Region": pick(device?.user_region, "CN"),
+    "x-device-brand": pick(device?.device_brand, TRAE_DEVICE_BRAND),
+    "x-device-type": "windows",
+    "x-os-version": pick(device?.os_version, TRAE_OS_VERSION),
+    "x-app-version": pick(device?.app_version, TRAE_IDE_VERSION),
   };
-  // 缺 device_id 时**不发** x-device-id 头(缺失 ≠ 空串;只在校验通过后才发)。
-  if (device_id && device_id.length > 0) {
-    headers["x-device-id"] = device_id;
+  // 缺设备号时**不发**对应头(缺失 ≠ 空串;只在校验通过后才发)。
+  if (deviceId.length > 0) {
+    headers["x-device-id"] = deviceId;
+  }
+  const machineId = pick(device?.machine_id, "");
+  if (machineId.length > 0) {
+    headers["x-machine-id"] = machineId;
   }
   return headers;
 }
@@ -392,49 +426,47 @@ export function requireCNCheckinAccount(account: { region?: string | null }, act
 }
 
 /**
- * trae 签到用 device_id:**一律按 token 确定性派生**(2026-11-09 用户实测定案)。
+ * trae 签到用 device_id:**只认登录时确定的设备号**(2026-12-20 用户定案)。
  *
- * ⚠️ 不能沿用 raw 里的真机指纹:同机 storage.json 的 device_id 对所有账号相同,
- * 上游按**设备**粒度放行每日签到 —— 多账号同机时只有第一个能签(9095 本设备已签)。
- * 每个账号用自己 token 派生的**独立**指纹 → 上游视为不同设备 → 各自可签。
+ * ## 历史(不要重蹈覆辙)
  *
- * 为什么不会重复领:签到是**账号级**幂等 —— 实测同一账号换设备指纹查 status,
- * `checked_in` 恒一致(已签的 accounts 返回 already),`did_checked_in` 只是
- * 设备维度提示,不参与「是否该领」。所以派生指纹对已签账号同样短路,不产生额外领取。
- */
-/**
- * trae 签到用 device_id:**优先真机指纹,缺省按 token 派生**(2026-11-10 修正)。
- *
- * ## 为什么改回真机指纹优先
- *
- * 2026-11-09 我一度让它**一律按 token 派生**,理由是「同机多账号共享真机指纹
- * 会被上游当成同一设备、只能签一个」。当时看到的是 9074(人多),误以为派生
- * 指纹能绕过设备限制。
- *
- * **2026-11-10 实测推翻了那个判断**:
- * - 真机指纹 → 上游返回 **9095「当前设备今日已经签到,请明日再来哦～」**
- *   —— 语义**准确**:这台机器今天签过了;
- * - 派生指纹 → 上游返回 **9074「当前参与用户太多」**
- *   —— 语义**误导**:它其实是「陌生设备」被限流的伪装,不是真的排队。
- *
- * 也就是说:**单台机器一天只能签 1 个 trae 账号,这是上游按设备的硬限制,
- * 派生指纹绕不过去,只会把失败原因伪装成「人多」。**
- *
- * 用真机指纹的好处是**失败原因可读**:用户看到 9095 就知道「这台机器今天签过
- * 另一个号了」,而不是反复重试一个永远签不上的 9074。
+ * - 2026-11-09 曾改成「一律按 token 派生」绕过同机多账号 9095,被 2026-11-10
+ *   实测推翻:派生指纹 → 9074(误导性「人多」),真机指纹 → 9095(准确)。
+ * - 2026-12-16 又加过「本机号+账号」派生 16 位数字的签到开关(默认关)。
+ * - 2026-12-20 用户定案**移除全部派生**:设备号在登录时确定,一条账号一份设备
+ *   身份;缺设备号时明确报错提示重新登录/导入客户端登录态,不静默派生。
  *
  * ## 顺序
  *
- * 1. `account.extra.device_id`(凭据 raw 里的真机指纹,同机多账号相同);
+ * 1. `account.extra.device_id`(凭据 raw 里持久化的设备号,客户端导入或独立授权);
  * 2. `account.device_id`(调用方显式给的);
- * 3. 兜底:按 token 确定性派生(没有真机指纹时的最后手段)。
+ * 3. 两处都没有 → 抛 {@link CheckinCredentialError}(不发任何请求)。
  */
 export function resolveTraeDevice(account: TraeCheckinAccount): string {
   const fromExtra = account.extra?.["device_id"];
   if (typeof fromExtra === "string" && fromExtra.trim() !== "") return fromExtra.trim();
   const explicit = account.device_id;
   if (typeof explicit === "string" && explicit.trim() !== "") return explicit.trim();
-  return resolve_identity(account.token, {}).device_id;
+  throw new CheckinCredentialError(
+    "trae 凭据缺少设备号,请重新登录(独立发起授权)或导入客户端登录态后再签到(不再按 token 派生设备号)",
+  );
+}
+
+/** 从凭据 raw/account 取签到设备指纹头(登录/导入时持久化的字段优先)。 */
+export function traeCheckinDeviceOf(account: TraeCheckinAccount, deviceId?: string): TraeCheckinDeviceHeaders {
+  const raw = account.extra ?? {};
+  const str = (key: string): string | undefined => {
+    const v = raw[key];
+    return typeof v === "string" && v.trim() !== "" ? v.trim() : undefined;
+  };
+  return {
+    device_id: deviceId ?? str("device_id") ?? account.device_id ?? undefined,
+    machine_id: str("machine_id"),
+    device_brand: str("device_brand"),
+    os_version: str("os_version"),
+    app_version: str("app_version"),
+    user_region: str("user_region"),
+  };
 }
 
 export type TraeCheckinOptions = CheckinHttpOptions;
@@ -447,7 +479,7 @@ export async function traeCheckinStatus(account: TraeCheckinAccount, opts: TraeC
   const r = await rawPost(
     opts.fetchFn ?? fetch,
     url,
-    traeCheckinHeaders(account.token, deviceId),
+    traeCheckinHeaders(account.token, deviceId, traeCheckinDeviceOf(account, deviceId)),
     opts.timeoutMs ?? TRAE_CHECKIN_TIMEOUT_MS,
   );
   if (r.status < 200 || r.status >= 300) {
@@ -603,7 +635,7 @@ export async function traeCheckinClaim(
     const r = await rawPost(
       opts.fetchFn ?? fetch,
       claimUrl,
-      traeCheckinHeaders(account.token, deviceId),
+      traeCheckinHeaders(account.token, deviceId, traeCheckinDeviceOf(account, deviceId)),
       opts.timeoutMs ?? TRAE_CHECKIN_TIMEOUT_MS,
     );
     if (r.status < 200 || r.status >= 300) {

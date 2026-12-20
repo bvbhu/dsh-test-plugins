@@ -35,7 +35,6 @@ import {
   isTransientCheckinError,
   checkinBackoffMs,
 } from "./checkin.js";
-import { resolve_identity } from "./trae.js";
 
 interface MockCall {
   url: string;
@@ -76,6 +75,7 @@ const traeAccount = (over: Record<string, unknown> = {}) => ({
   username: "u@example.com",
   token: "tok-trea",
   region: "cn",
+  device_id: "dev-trae-1",
   ...over,
 });
 
@@ -118,6 +118,34 @@ describe("traeCheckinHeaders", () => {
   it("无 device_id 时**不发** x-device-id 头(缺失 ≠ 空串)", () => {
     const h = traeCheckinHeaders("tok");
     expect("x-device-id" in h).toBe(false);
+  });
+
+  it("补齐设备指纹头:x-device-brand/x-device-type/x-os-version/x-app-version/X-User-Region", () => {
+    const h = traeCheckinHeaders("tok", "dev-123");
+    expect(h["x-device-brand"]).toBe("20Y5A002XX");
+    expect(h["x-device-type"]).toBe("windows");
+    expect(h["x-os-version"]).toBe("Windows 10 Pro");
+    expect(h["x-app-version"]).toBe("0.1.52");
+    expect(h["X-User-Region"]).toBe("CN");
+    expect("x-user-region" in h).toBe(false);
+    // 无 machine_id 不发 x-machine-id(缺失不伪造)
+    expect("x-machine-id" in h).toBe(false);
+  });
+
+  it("持久化字段优先:raw 的 device_brand/os_version/app_version/machine_id 覆盖默认值", () => {
+    const h = traeCheckinHeaders("tok", "dev-raw", {
+      device_id: "dev-raw",
+      machine_id: "machine-raw",
+      device_brand: "20Y5A002XX",
+      os_version: "Windows 11 Pro",
+      app_version: "0.1.53",
+      user_region: "cn",
+    });
+    expect(h["x-device-id"]).toBe("dev-raw");
+    expect(h["x-machine-id"]).toBe("machine-raw");
+    expect(h["x-os-version"]).toBe("Windows 11 Pro");
+    expect(h["x-app-version"]).toBe("0.1.53");
+    expect(h["X-User-Region"]).toBe("cn");
   });
 });
 
@@ -174,9 +202,11 @@ describe("parseTraeClaim", () => {
 });
 
 describe("traeCheckinStatus", () => {
-  it("POST 到 status 端点,请求体 {} ,校验派生 device_id 头", async () => {
+  it("POST 到 status 端点,请求体 {} ,逐字使用登录设备号 + machine_id 头", async () => {
     const { fetchFn, calls } = makeFetch(() => STATUS_OK({ checked_in: false, credits: 5, enable: true, code: 0 }));
-    const acc = traeAccount(); // 无 device_id → 派生
+    const acc = traeAccount({
+      extra: { device_id: "1580244703019", machine_id: "m".repeat(64), device_brand: "BRAND-1", os_version: "Windows 11", app_version: "0.1.52", user_region: "cn" },
+    });
     const st = await traeCheckinStatus(acc, { baseUrl: "https://api.trae.cn", fetchFn });
     expect(st.checked_in).toBe(false);
     expect(st.credits).toBe(5);
@@ -185,8 +215,12 @@ describe("traeCheckinStatus", () => {
     expect(calls[0].method).toBe("POST");
     expect(calls[0].body).toBe("{}");
     expect(calls[0].headers["Authorization"]).toBe("Cloud-IDE-JWT tok-trea");
-    expect(calls[0].headers["x-device-id"]).toBe(resolveTraeDevice(acc));
-    expect(calls[0].headers["x-device-id"]).toBe(resolve_identity("tok-trea").device_id);
+    expect(calls[0].headers["x-device-id"]).toBe("1580244703019");
+    expect(calls[0].headers["x-machine-id"]).toBe("m".repeat(64));
+    expect(calls[0].headers["x-device-brand"]).toBe("BRAND-1");
+    expect(calls[0].headers["x-os-version"]).toBe("Windows 11");
+    expect(calls[0].headers["x-app-version"]).toBe("0.1.52");
+    expect(calls[0].headers["X-User-Region"]).toBe("cn");
   });
 
   it("区域 != cn → CheckinRegionError,零请求", async () => {
@@ -218,11 +252,8 @@ describe("traeCheckinStatus", () => {
   });
 });
 
-describe("resolveTraeDevice:真机指纹优先(2026-11-10 实测修正)", () => {
-  it("凭据 raw 里有 device_id → 用真机指纹(不再强制派生)", () => {
-    // 2026-11-09 曾改成「一律按 token 派生」,以为能绕过同机多账号的设备限制。
-    // 2026-11-10 实测推翻:真机指纹 → 9095(准确:本设备已签);
-    // 派生指纹 → 9074(误导:人多)。所以回到真机指纹优先。
+describe("resolveTraeDevice:只认登录设备号(2026-12-20 移除派生)", () => {
+  it("凭据 raw 里有 device_id → 逐字使用", () => {
     const acc = traeAccount({ extra: { device_id: "machine-fingerprint-1580244703019" } });
     expect(resolveTraeDevice(acc)).toBe("machine-fingerprint-1580244703019");
   });
@@ -232,23 +263,33 @@ describe("resolveTraeDevice:真机指纹优先(2026-11-10 实测修正)", () => 
     expect(resolveTraeDevice(acc)).toBe("explicit-dev-123");
   });
 
-  it("两者都没有 → 按 token 派生(最后手段)", () => {
-    const acc = traeAccount({ token: "tok-trea" });
-    expect(resolveTraeDevice(acc)).toBe(resolve_identity("tok-trea").device_id);
+  it("两者都没有 → 明确抛 CheckinCredentialError,不按 token 派生", () => {
+    const acc = traeAccount({ token: "tok-trea", device_id: null, extra: {} });
+    expect(() => resolveTraeDevice(acc)).toThrow(CheckinCredentialError);
+    expect(() => resolveTraeDevice(acc)).toThrow(/缺少设备号.*重新登录/);
+    // 不论 token 如何,都不会产出 32 位 hex 派生值
+    let message = "";
+    try {
+      resolveTraeDevice(acc);
+    } catch (err) {
+      message = (err as Error).message;
+    }
+    expect(message).not.toMatch(/[0-9a-f]{32}/);
   });
 
-  it("同机两账号共享真机指纹 → 指纹相同(这是上游的设备级语义,不再试图区分)", () => {
-    // 单台机器一天只能签 1 个 trae 账号 —— 上游硬限制。用同一个真机指纹
-    // 才能拿到准确的 9095,而不是伪造出来的 9074。
-    const sharedRaw = { device_id: "machine-shared-fingerprint" };
-    const a = traeAccount({ token: "tok-trea-A", extra: sharedRaw });
-    const b = traeAccount({ token: "tok-trea-B", extra: sharedRaw });
-    expect(resolveTraeDevice(a)).toBe(resolveTraeDevice(b));
-    expect(resolveTraeDevice(a)).toBe("machine-shared-fingerprint");
+  it("缺设备号时 status 零请求直接失败", async () => {
+    const { fetchFn, calls } = makeFetch(() => STATUS_OK({}));
+    await expect(
+      traeCheckinStatus(traeAccount({ token: "tok-no-device", device_id: null, extra: {} }), { fetchFn }),
+    ).rejects.toThrow(CheckinCredentialError);
+    expect(calls).toHaveLength(0);
   });
 
-  it("空串/纯空白不算有 → 继续回落", () => {
+  it("空串/纯空白不算有 → 用调用方显式值;两处都空 → 抛错", () => {
     expect(resolveTraeDevice(traeAccount({ extra: { device_id: "   " }, device_id: "dev-x" }))).toBe("dev-x");
+    expect(() => resolveTraeDevice(traeAccount({ extra: { device_id: "   " }, device_id: "  " }))).toThrow(
+      CheckinCredentialError,
+    );
   });
 });
 
@@ -382,7 +423,7 @@ describe("traeCheckinClaim(confirm 语义:false 恒为零写请求)", () => {
     expect(calls[1].url).toBe(`https://api.trae.cn${TRAE_CHECKIN_CLAIM_PATH}`);
     expect(calls[1].method).toBe("POST");
     expect(calls[1].body).toBe("{}");
-    expect(calls[1].headers["x-device-id"]).toBe(resolveTraeDevice(traeAccount()));
+    expect(calls[1].headers["x-device-id"]).toBe("dev-trae-1");
     expect(calls[2].url).toContain(TRAE_CHECKIN_STATUS_PATH);
   });
 

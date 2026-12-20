@@ -581,25 +581,6 @@ export const SETTING_FIELDS: SettingFieldSpec[] = [
     label: "magpie 插件桥配置（provider → spec/modelMap）",
     section: "plugin",
   },
-  {
-    // Trae 签到多账号独立设备号（2026-12-16 用户需求）。
-    // ⚠️ 键名与 core/connectors/trae.ts 的
-    // TRAE_CHECKIN_DERIVED_DEVICE_SETTING_KEY 一字不差（插件侧读同一键）。
-    // 开启后：签到接口按「本机号+账号」派生稳定互异的 16 位数字设备号
-    // （上游按设备每天发一次签到奖励，同机多账号共用真机指纹时只有第一个
-    // 能领）；模型/额度/目录请求不受影响。默认关 = 行为逐字不变。
-    // ⚠️ 2026-12-19 用户定案「放到 trae 渠道页」：设置页**不再渲染**本项
-    //（原单列 "checkin" 卡随本项移出而整体消失），开关改在 Trae 渠道卡内
-    //（panel-ui/pages/models/ChannelPage.tsx，只对 provider === "trae" 渲染）。
-    // hidden 只前端隐藏：getSettings/saveSettings 仍认它（API/脚本可读写），
-    // 键、默认值 "0"、help 文案一字不变 —— 纯搬家，不改语义不改默认值。
-    key: "trae.checkin.derived_device_id",
-    def: "0",
-    kind: "bool",
-    label: "Trae 签到多账号独立设备号",
-    help: "开启后签到接口为每个账号派生互不相同的稳定设备号（与桌面客户端同形），本机多个 Trae 账号每天都能各自领取签到奖励；关闭时与默认行为完全一致。仅影响签到，不影响模型请求。",
-    hidden: true,
-  },
 ];
 
 /**

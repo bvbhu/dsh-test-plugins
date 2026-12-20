@@ -88,9 +88,8 @@ const SECTION_TITLES: Record<string, { title: string }> = {
   retry: {
     title: "重试策略",
   },
-  // (「签到」卡已随 trae.checkin.derived_device_id 开关于 2026-12-19 整体移除:
-  //  用户定案「放到 trae 渠道页」—— 该开关改在 Trae 渠道卡内渲染,设置页不再有
-  //  签到段;它只影响 trae 签到,跟渠道走比跟设置页走更贴合。)
+  // (「签到」段已于 2026-12-19 整体移除;trae.checkin.derived_device_id 开关
+  //  又在 2026-12-20 随设备号派生机制一并移除 —— 设备号改为登录时确定。)
   // (首字优先 fast-due-first 的「fast」设置卡已随策略于 2026-12-12 整体移除。)
   ui: {
     title: "界面",
@@ -2305,8 +2304,8 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   const ROUTE_KEYS = ["route.compact", "route.vision", "route.session_title"] as const;
 
   /** 单张设置卡(外部数据刷新 / 重试策略 / 界面)。
-   *  ⚠️ 2026-12-19「签到」段已移除:trae.checkin.derived_device_id 开关随
-   *  用户定案「放到 trae 渠道页」迁出设置页(见 constants.ts 该条目的 hidden 注释)。 */
+   *  ⚠️ 2026-12-19「签到」段已移除;2026-12-20 设备号派生开关也随派生机制一并移除
+   *  (设备号在登录时确定:客户端导入或独立授权)。 */
   function sectionCard(
     section: "gateway" | "external_refresh" | "retry" | "ui",
   ): React.JSX.Element | null {
