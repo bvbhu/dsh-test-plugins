@@ -1,12 +1,18 @@
-# 渠道接入指南（Trae / WorkBuddy / Qoder / CodeArts / MiniMax）
+# 渠道接入指南（Trae / WorkBuddy / SenseNova / CodeArts / MiniMax / Astudio / 自建）
 
 > 面向：要在 As One 里接入上游模型渠道的使用者与 agent。
 > 目标：说清**每个渠道需要什么凭据、你必须亲手做什么、以及最容易踩的坑**。
-> 代码依据：`core/connectors/*`、`core/collector/*`、`scripts/*-login.mjs`（截至 0.5.2）。
+> 代码依据：`core/connectors/*`、`core/plugin-protocol/*`、`scripts/*-login.mjs`（截至 2026-12-20，v0.7.1）。
+>
+> **2026-12-20 校订**：六个内置渠道已全部迁出为**独立 magpie 插件**，放在
+> `~/.as-one/plugins/magpie-<name>/` 目录（`index.mjs`）；**本体不再内置构建这些插件**
+> （`src/plugin-builtin-*.ts` 与 `lib/*-magpie-plugin.mjs` 均已删除）。
+> 加载方式改为 `plugin.providers` 的 `spec` 指向插件目录；provider 的 `protocol` 恒为 **`plugin`**，
+> 不再有 `trae` / `codearts` 之类的独立协议值。
+> **新接入渠道的推荐方式是 magpie 插件（独立插件目录），不再是 builtin 内置插件。**
+> **Qoder 渠道已于 2026-12-14 移除**（对应连接器/登录/面板全部删除）。
 
----
-
-## 0. 先理解接入模型
+## 0. 接入模型与插件目录
 
 As One 里一个「渠道」= **provider 定义** + **若干凭据（credential）** + **真实模型（real_model）**。
 接入一个新渠道，本质是让 `credential` 表里出现一行可用密钥，且它对应的 provider 协议正确。
@@ -14,14 +20,45 @@ As One 里一个「渠道」= **provider 定义** + **若干凭据（credential�
 - **唯一真源**：`~/.as-one/as-one.db`（SQLite）。`secret` 列是全流程唯一的明文出口。
 - **凭据键**：`<provider>/<username>`，例如 `workbuddy/<你的账号名>`。
 - **入口**：面板「模型 → 渠道 / 供应商」页；部分渠道另有专门的一次性脚本（见各节）。
+- **插件前置**：六个内置渠道须先按 §0.1 配好独立插件目录与 `plugin.providers`，面板渠道卡才可用。
 
-五个渠道分两类：
+### 0.1 插件目录与迁移（所有内置渠道共用）
+
+六个内置渠道（`trae` / `sensenova` / `workbuddy` / `minimax` / `codearts` / `astudio`）的
+插件本体现在位于独立插件目录：
+
+```
+~/.as-one/plugins/magpie-<name>/      # 例如 ~/.as-one/plugins/magpie-trae/index.mjs
+```
+
+**接入流程**：
+
+1. 把插件目录放到 `~/.as-one/plugins/magpie-<name>/`（含可加载入口 `index.mjs`）；
+2. 运行一次性迁移脚本：
+   ```powershell
+   node scripts/migrate-builtin-plugins.mjs                 # 预演（默认，只读）
+   node scripts/migrate-builtin-plugins.mjs --apply         # 真写（先备份，再单事务）
+   node scripts/migrate-builtin-plugins.mjs --db <path>     # 指定库（默认 ~/.as-one/as-one.db）
+   ```
+   ——把 DB setting 表 `plugin.providers` 里仍指向旧 `lib/<name>-magpie-plugin.mjs` 的
+   `spec` 平移到 `~/.as-one/plugins/magpie-<name>/`（已指向别处的一律跳过，其余字段逐字保留）；
+3. 或**手动改 `plugin.providers` 设置**：把对应 provider 的 `spec` 改成插件目录路径（宿主认绝对路径）。
+
+升级口径：**provider id 不变、凭据不变、面板渠道卡不变**；只改插件加载位置。
+`plugin.providers` 是 `setting` 表键，不是源码默认值——已装机态不会自动跟随，必须执行迁移脚本
+或手工改设置（否则插件删掉后旧 spec 会加载失败）。
+
+**新接入渠道**：写一个独立的 magpie 插件目录（参考 `core/plugin-protocol/` 契约与已迁出插件），
+通过 `plugin.providers` 绑定，不再往 `src/plugin-builtin-*.ts` 加东西（本体已不内置构建渠道插件）。
+
+渠道分几类：
 
 | 类型 | 渠道 | 你得做什么 |
 |---|---|---|
 | **能自动发现** | Trae | 只需在桌面客户端登录一次 |
-| **要手工给凭据** | WorkBuddy、Qoder | 自己从客户端/网页取令牌，粘贴进面板 |
+| **要手工给凭据** | WorkBuddy、SenseNova、Astudio | 自己从客户端/网页取令牌，粘贴进面板 |
 | **跑一次性脚本** | CodeArts、MiniMax | 执行登录脚本，按提示在浏览器授权 |
+| **已移除** | Qoder | 2026-12-14 下线，不再维护 |
 
 ---
 
@@ -89,28 +126,7 @@ As One 里一个「渠道」= **provider 定义** + **若干凭据（credential�
 
 ---
 
-## 3. Qoder —— 给 PAT 或 refreshToken
-
-### 需要什么
-- `apiKey`：**PAT**（`pt-…`），或
-- `refreshToken`（`drt-…`）。两者给其一即可，PAT 优先。
-
-### 你要做什么
-1. 登录 Qoder（**只接国内版**，`gateway.qoder.com.cn`）。
-2. 取 PAT 或 refreshToken。
-3. 面板「模型 → 渠道 → Qoder」填入。
-4. 验证：Qoder 页面能拉到模型目录与积分。
-
-### 坑
-- ⚠️ **Qoder 不是 OpenAI 兼容上游**。它要自定义 base64 请求体 + cosy 签名
-  (`md5(payloadB64 \n cosyKey \n date \n body \n path)`)，凭据是 PAT 先换 jobToken 再建 AES/RSA 会话。
-  所以**不能**把它当普通 `openai` 协议配 —— 协议必须是 `qoder`。
-- ⚠️ **国际版已移除**（2026-10-30 定案）。旧配置里 `base_url` 指向 `api1.qoder.sh` 也一律按国内处理。
-- 签到活动每日 **10:00 (UTC+8)** 刷新；一天内的状态按这个周期算，不是自然日 0 点。
-
----
-
-## 4. CodeArts —— 两族互不相通，跑脚本
+## 3. CodeArts —— 两族互不相通，跑脚本
 
 ### 需要什么
 CodeArts 有**两条完全不通的路**，别混：
@@ -151,7 +167,7 @@ node scripts/codearts-login.mjs --from-json path/to/session.json
 
 ---
 
-## 5. MiniMax —— 设备码授权
+## 4. MiniMax —— 设备码授权
 
 ### 需要什么
 OAuth2 **设备码**流程（RFC 8628 + PKCE S256）签发的 `access_token` + `refresh_token`。
@@ -179,7 +195,7 @@ node scripts/minimax-device-login.mjs --db <path>            # 指定库(默认 
 
 ---
 
-## 6. Anthropic Messages —— 自建渠道（base URL + key）
+## 5. Anthropic Messages —— 自建渠道（base URL + key）
 
 ### 需要什么
 一个说 **Anthropic Messages** 协议的端点地址，加一把 key。
@@ -211,13 +227,15 @@ node scripts/minimax-device-login.mjs --db <path>            # 指定库(默认 
 
 ---
 
-## 7. 通用检查清单
+## 6. 通用检查清单
 
 接入任何渠道后，按这个顺序确认：
 
 1. **凭据进库了吗** —— 渠道页能看到账号行。
-2. **协议对了吗** —— 面板「供应商」里该 provider 的 protocol 必须是正确值
-   （`trae` / `workbuddy` / `qoder` / `codearts` / `minimax` / `anthropic`，**不能**一律填 `openai`）。
+2. **协议对了吗** —— 面板「供应商」里该 provider 的 protocol 必须是正确值：
+   插件渠道一般恒为 `plugin`（且 `plugin.providers` 的 `spec` 指向 `~/.as-one/plugins/magpie-<name>/`，
+   不是旧的 `lib/<name>-magpie-plugin.mjs`），自建渠道用 `openai` / `anthropic` / `responses`，
+   **不能**一律填 `openai`。
 3. **额度能刷出来吗** —— 额度页有数字 = 凭据有效。
 4. **模型目录能拉吗** —— 渠道页展开卡片能看到模型列表。
 5. **真发一条消息** —— 这是最终验收。
@@ -227,7 +245,7 @@ node scripts/minimax-device-login.mjs --db <path>            # 指定库(默认 
 
 ---
 
-## 8. 风控红线（重要）
+## 7. 风控红线（重要）
 
 - **不要用不完整会话导入凭据**（WorkBuddy 9074、Trae 身份不全都由此而来）。
 - **不要靠换账号绕过设备级封禁**（WorkBuddy `11140`、Trae `11128`）。换号会指纹连坐。
