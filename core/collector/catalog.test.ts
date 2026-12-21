@@ -1,4 +1,4 @@
-/**
+﻿/**
  * catalog.ts 单测 —— 零真实上游(fetch 全程注入假实现)。
  *
  * 覆盖三类最容易静默出错的地方:
@@ -827,7 +827,7 @@ describe("fetch_trae_catalog", () => {
         expect(init?.method).toBe("POST");
         const body = JSON.parse(String(init?.body));
         expect(Object.keys(TRAE_WIRE_FUNCTIONS).length).toBeGreaterThan(0);
-        expect(body.function).toBe("solo_work_remote");
+        expect(body.function).toBe("solo_agent_remote");
         return {
           status: 200,
           text: async () =>
@@ -874,7 +874,7 @@ describe("fetch_trae_catalog", () => {
     expect(res.entries[0].callable).toBe(true);
     expect(res.entries[0].context_window).toBe(1000000);
     expect(res.warnings).toEqual([]);
-    // 只拉 solo_work_remote 一个 function + 1 次 remote
+    // 只拉 solo_agent_remote 一个 function + 1 次 remote
     expect(fetchFn).toHaveBeenCalledTimes(TRAE_WIRE_FUNCTIONS.cn.length + 1);
   });
 
@@ -925,7 +925,7 @@ describe("fetch_trae_catalog", () => {
     expect(res.entries.length).toBeGreaterThan(0);
     expect(res.warnings.length).toBe(1);
     expect(res.warnings[0]).toContain("名单失败");
-    // wire 只问 solo_work_remote 一个 function。
+    // wire 只问 solo_agent_remote 一个 function。
     expect(n).toBe(1);
   });
 

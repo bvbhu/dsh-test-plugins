@@ -1,4 +1,4 @@
-/**
+﻿/**
  * trae-wire 测试(纯函数,零网络)。
  */
 import { describe, expect, it } from "vitest";
@@ -144,7 +144,7 @@ describe("trae-wire: buildUpstreamBody / prepareTraeRequest", () => {
     expect(body.request_id).toBe("req-1");
     expect(body.mode).toBe("FunctionCall");
     expect(body.package_type).toBe("stable_cn");
-    expect(body.function).toBe("solo_work_remote");
+    expect(body.function).toBe("solo_agent_remote");
   });
 
   it("max_tokens 缺省 → DEFAULT_MAX_TOKENS", () => {

@@ -224,8 +224,8 @@ export const TRAE_WIRE_PATH = "/api/ide/v1/get_detail_param";
  * `solo_coder` 的名单。CN 与 AI 两区域同一份。
  */
 export const TRAE_WIRE_FUNCTIONS: Record<string, readonly string[]> = {
-  cn: ["solo_work_remote"],
-  ai: ["solo_work_remote"],
+  cn: ["solo_agent_remote"],
+  ai: ["solo_agent_remote"],
 };
 
 /**
@@ -234,7 +234,7 @@ export const TRAE_WIRE_FUNCTIONS: Record<string, readonly string[]> = {
  * 2026-12-16 用户定案：同样只留 `solo_work_remote`。此前多问的几个 function 是
  * 为了补齐其它通道独有的模型，但用户定案统一走「SOLO 工作区 · 远程」后，列表也只认它。
  */
-export const TRAE_REMOTE_FUNCTIONS: readonly string[] = ["solo_work_remote"];
+export const TRAE_REMOTE_FUNCTIONS: readonly string[] = ["solo_agent_remote"];
 
 /** 远程目录的区域化请求头(dsh `remoteDressing`)。 */
 function trae_region_dressing(region: string): Record<string, string> {

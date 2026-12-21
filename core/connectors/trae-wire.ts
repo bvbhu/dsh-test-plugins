@@ -41,7 +41,7 @@ export const PROMPT_MAX_TOKENS = 168000;
  * 的 lastCatalog 里两者 `wireFunction` 都是 `solo_work_remote`），用错通道就 4001 /
  * 拿不到返回。`TRAE_FUNCTION` 环境变量仍可覆盖。
  */
-export const DEFAULT_FUNCTION = "solo_work_remote";
+export const DEFAULT_FUNCTION = "solo_agent_remote";
 export const _IMAGE_PLACEHOLDER = "[图片未发送:trae 通道无法确认该模型支持图像输入]";
 
 /** 环境覆盖(先环境变量,后默认值)。 */

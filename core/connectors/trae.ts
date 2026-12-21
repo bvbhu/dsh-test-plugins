@@ -70,7 +70,7 @@ export const TRAE_CODE_ACCOUNT_RESTRICTED = 4017;
 export const DEFAULT_IDE_VERSION = "0.1.50";
 
 /** 默认 IDE 版本码（必须纯数字，点号会被 4001 拒） */
-export const DEFAULT_IDE_VERSION_CODE = "20260811";
+export const DEFAULT_IDE_VERSION_CODE = "20261124";
 
 /** CN 区域默认 API 地址 */
 export const DEFAULT_API_BASE_CN = "https://trae-api-cn.mchost.guru";
