@@ -698,6 +698,44 @@ describe("createPluginLoginHost（假插件钩子，零网络）", () => {
     expect(caps).toEqual({ m: { context: 1000 } });
   });
 
+  it("pluginModelCapabilitiesOf：透传插件 rate（含 0=免费，2026-12-21）", () => {
+    const caps = pluginModelCapabilitiesOf(
+      {
+        paid: { id: "paid", rate: 0.34 },
+        free: { id: "free", rate: 0 },
+        numericString: { id: "numericString", rate: "0.8" },
+        bad: { id: "bad", rate: -1 },
+      },
+      ["paid", "free", "numericString", "bad"],
+    );
+    expect(caps).toEqual({
+      paid: { rate: 0.34 },
+      free: { rate: 0 },
+      numericString: { rate: 0.8 },
+    });
+  });
+
+  it("pluginModels：把插件条目 rate 带进 capabilities（面板倍率列的数据源）", async () => {
+    const f = makeFixture("demo", {
+      hooks: {
+        auth: { loader: async () => ({ baseURL: "http://127.0.0.1:9/v1" }) },
+        provider: {
+          id: "demo",
+          models: async () => ({
+            "paid-model": { id: "paid-model", rate: 0.34 },
+            "free-model": { id: "free-model", rate: 0 },
+          }),
+        },
+      } as unknown as PluginBridgeHooks,
+    });
+    const res = await f.host.pluginModels("demo");
+    expect(res.ok).toBe(true);
+    expect(res.capabilities).toEqual({
+      "paid-model": { rate: 0.34 },
+      "free-model": { rate: 0 },
+    });
+  });
+
   // ── 2026-12-15 修「刷新模型列表出来 extra/models 两个假模型」─────────────
   // 事故链：自带插件工厂的默认 provider.models 回 `{models:[], extra}`
   // → 这里旧实现只认「数组/对象」两种形态 → 对象落进 Object.keys

@@ -556,6 +556,31 @@ describe("② 插件渠道 chCatalogFetch → 目录（带逐模型方言）", (
     expect((result.entries[1] as { family?: string }).family).toBe("anthropic");
   });
 
+  it("插件条目的 rate 透传到目录（0=免费也保留，2026-12-21）", async () => {
+    const sync = makeSync(
+      makeCtx({
+        binding: { pluginProvider: "workbuddy-ai", vendor: "workbuddy" },
+        pluginAuth: pluginAuthWith({
+          pluginModels: async (providerId) => ({
+            ok: true,
+            providerId,
+            models: ["fast-model", "free-model", "unknown-model"],
+            capabilities: {
+              "fast-model": { rate: 0.34 },
+              "free-model": { rate: 0 },
+            },
+          }),
+        }),
+      }),
+    );
+    const result = await sync.chCatalogFetch("workbuddy-ai", "u");
+    expect(result.entries.map((e) => [e.id, e.rate])).toEqual([
+      ["fast-model", 0.34],
+      ["free-model", 0],
+      ["unknown-model", null],
+    ]);
+  });
+
   it("插件目录为空 → source=empty（不冒充拉到了）", async () => {
     const sync = makeSync(
       makeCtx({

@@ -542,6 +542,14 @@ export interface PluginModelCapability {
   vision?: boolean | null;
   /** 展示名（插件给的人话名，缺省用 id）。 */
   name?: string | null;
+  /**
+   * 积分倍率（插件条目的 `rate` 字段，如 workbuddy-ai 的 `x0.34` → 0.34）。
+   *
+   * 2026-12-21：插件目录此前只透传窗口/视觉/展示名，`rate` 在
+   * `pluginModels` 收窄处丢失，面板只能硬编码 `rate:null`。`0` 是
+   * 「免费」的真实值（与「没给」不同），所以必须保留。
+   */
+  rate?: number | null;
 }
 
 /** pluginModels 面板方法的返回。 */

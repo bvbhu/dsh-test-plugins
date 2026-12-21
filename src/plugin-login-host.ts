@@ -390,6 +390,15 @@ export function pluginModelCapabilitiesOf(
     if (inputObj["image"] === true) cap.vision = true;
     const name = typeof raw["name"] === "string" ? raw["name"].trim() : "";
     if (name !== "" && name !== id) cap.name = name;
+    // 倍率（2026-12-21）：magpie 生态里 workbuddy-ai 等插件直接给 `rate`
+    // （0 表示免费，与「没给」不同），此前收窄只取窗口/视觉/展示名，把倍率
+    // 整段丢掉 —— 面板 pluginCatalogResultOf 只能硬编码 rate:null。
+    // 只认有限非负数；字符串数值（如 "0.34"）也收，插件间类型不完全一致。
+    const rawRate = raw["rate"];
+    if (rawRate !== null && rawRate !== undefined && typeof rawRate !== "boolean") {
+      const rate = Number(rawRate);
+      if (Number.isFinite(rate) && rate >= 0) cap.rate = rate;
+    }
 
     if (Object.keys(cap).length > 0) out[id] = cap;
   }

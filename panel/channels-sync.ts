@@ -444,7 +444,9 @@ export function createChannelsSyncDomain(
         vision: cap.vision === true,
         context_window: typeof cap.context === "number" ? cap.context : null,
         max_output: typeof cap.maxOutput === "number" ? cap.maxOutput : null,
-        rate: null,
+        // 倍率来自插件条目的 rate（workbuddy-ai /v3/config 的 credits "x0.00" 等）；
+        // 插件没给才是 null。0 是「免费」的真实值，必须原样透传。
+        rate: typeof cap.rate === "number" ? cap.rate : null,
         // origin=config：这些名字是**插件声明的**（不是 as-one 亲手拉的远程目录），
         // 归到「配置声明」比冒充 `remote` 更诚实。
         origin: "config",
