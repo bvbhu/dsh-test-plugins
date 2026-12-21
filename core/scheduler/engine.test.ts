@@ -1401,7 +1401,7 @@ describe("Planner.plan/commit/finish", () => {
     expect(planner.pins.count()).toBe(1); // 成功不 unpin
   });
 
-  it("会话亲和:命中/忙时保 pin/冷却或不在链时解除;成功永不 unpin", () => {
+  it("会话亲和:命中/忙时保 pin/冷却时解除;不在链上只是本轮换档;成功永不 unpin", () => {
     const { planner, chain } = snFlashPlanner();
     const ep = chain[0]!.endpoint;
     // 首次 ordered + commit → 落 pin
@@ -1425,7 +1425,13 @@ describe("Planner.plan/commit/finish", () => {
     planner.finish(p3, { leaseId: lid3, sessionId: "s", ok: false, kind: "http", status: 503 });
     expect(planner.pins.count()).toBe(0);
     expect(planner.plan(chain, { sessionId: "s" }).reason).toBe("all_cooldown");
-    // 不在链 → 解除 pin,走新链
+    // 不在链上 → 本轮换档走新链,但 **pin 保留**(2026-12-21 task-55)。
+    // 先重置冷却并重新落 pin,把「不在链上」和「冷却」两个原因分开测。
+    planner.health.purgeExpired(Number.POSITIVE_INFINITY);
+    const pRePin = planner.plan(chain, { sessionId: "s" });
+    const lidRePin = planner.commit(pRePin, { sessionId: "s" });
+    planner.finish(pRePin, { leaseId: lidRePin, sessionId: "s", ok: true });
+    expect(planner.pins.get("s")).toBe(ep.endpointId);
     const repo2 = new InMemoryRepo();
     repo2.setLogicalModel("other", { strategy: "ordered-fallback" });
     repo2.setMembers("other", [{ provider: "other", model: "m1" }]);
@@ -1434,7 +1440,27 @@ describe("Planner.plan/commit/finish", () => {
     const pOther = planner.plan(chain2, { sessionId: "s" });
     expect(pOther.reason).toBe("ordered");
     expect(pOther.item!.endpoint.realModelKey).toBe("other/m1");
-    expect(planner.pins.count()).toBe(0);
+    expect(planner.pins.count()).toBe(1);
+    expect(planner.pins.get("s")).toBe(ep.endpointId);
+  });
+
+  it("客户端断开(client_disconnected)不解 pin —— 与 router.ts 同口径", () => {
+    const { planner, chain } = snFlashPlanner();
+    const p1 = planner.plan(chain, { sessionId: "s" });
+    const pinnedId = p1.item!.endpoint.endpointId;
+    const lid1 = planner.commit(p1, { sessionId: "s" });
+    planner.finish(p1, {
+      leaseId: lid1,
+      sessionId: "s",
+      ok: false,
+      kind: "client_disconnected",
+      status: 0,
+    });
+    expect(planner.pins.get("s")).toBe(pinnedId);
+    // sensenova 是「粘性不换号」一族:冷却中不换号 → reason 是 affinity_sticky
+    expect(["affinity", "affinity_sticky"]).toContain(
+      planner.plan(chain, { sessionId: "s" }).reason,
+    );
   });
 
   it("粘性不换号(sensenova):限流不解除粘性、冷却不换号;新会话才换空闲号", () => {

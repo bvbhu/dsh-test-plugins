@@ -339,9 +339,11 @@ describe("会话亲和", () => {
     expect(third.reason).toBe("affinity");
   });
 
-  it("pin 那台已不在链上(下线/被删)→ 解除 pin 换档", () => {
-    // ⚠️ concurrency=2:让 pin 那台**有**空位,否则返回 all_busy 是「忙」而不是
-    // 「不在链上」,这条测试就测不到它想测的东西。
+  it("pin 那台不在**本次候选链**上(换档过滤 / 额度剔除 / 视觉池)→ 本轮换档但 pin 保留", () => {
+    // 2026-12-21 task-55:链里的缺项只说明「这一轮选不到它」,不说明端点失效。
+    // 缺项的四种来源(网关 tried/exhausted/preempted 过滤、调度器整条剔除积分
+    // 耗尽/闸门/时段规则、带图的视觉池、压缩分块的窗口约束)下一秒就可能回来;
+    // 以前在这里 drop 是一次性永久裁决 —— 一次 429 换档就毁掉整场会话的亲和。
     const { router } = makeRouter();
     const ch = chain([
       { model: "m0", concurrency: 2 },
@@ -354,15 +356,44 @@ describe("会话亲和", () => {
     const shorter = [ch[0]];
     expect(router.plan({ chain: shorter, sessionId: "s" }).reason).toBe("affinity");
 
-    // pin 指向的那台被摘掉(链换成只有 m1)→ pin 必须被解除
+    // 本轮换档过滤把 pin 那台剔掉(只剩 m1)→ 选 m1,但 pin 必须留着
     const other = [ch[1]];
     const next = router.plan({ chain: other, sessionId: "s" });
     expect(next.item?.endpoint.model).toBe("m1");
     expect(next.reason).toBe("ordered");
-    // plan 只**解除**失效的 pin,不负责重建 —— 新 pin 要等 commit 才落下去
-    expect(router.pins.get("s")).toBeNull();
+    expect(router.pins.get("s")).toBe(ch[0].endpoint.endpointId);
+
+    // 换档出去的这次 commit **不覆盖** pin(它还是 m0)
     router.commit(next.item, { sessionId: "s" });
-    expect(router.pins.get("s")).toBe(ch[1].endpoint.endpointId);
+    expect(router.pins.get("s")).toBe(ch[0].endpoint.endpointId);
+
+    // pin 那台回到链上 → 立刻亲和回来(而不是一直留在 m1)
+    const back = router.plan({ chain: ch, sessionId: "s" });
+    expect(back.item?.endpoint.model).toBe("m0");
+    expect(back.byAffinity).toBe(true);
+  });
+
+  it("pin 指向的端点被彻底删除:不挡选路,pin 到 TTL 自然过期", () => {
+    // 端点下线/被删时,plan 无法(也不该)在热路径上区分「临时剔除」与「永久
+    // 消失」—— 留着这条 pin 只是一条永远匹配不到的记录,由 TTL 收走。
+    const { router, clock } = makeRouter();
+    const ch = chain([
+      { model: "m0", concurrency: 2 },
+      { model: "m1", concurrency: 2 },
+    ]);
+    const first = router.plan({ chain: ch, sessionId: "s" });
+    router.commit(first.item, { sessionId: "s" });
+    expect(router.pins.get("s")).toBe(ch[0].endpoint.endpointId);
+
+    // m0 从链上彻底消失 → 选 m1,pin 仍指向 m0
+    const next = router.plan({ chain: [ch[1]], sessionId: "s" });
+    expect(next.item?.endpoint.model).toBe("m1");
+    expect(router.pins.get("s")).toBe(ch[0].endpoint.endpointId);
+
+    // TTL(900s)到期后 pin 自然消失 —— 不需要 plan 在热路径上做「它是不是
+    // 被删了」的猜测。
+    clock.advance(901);
+    expect(router.pins.get("s")).toBeNull();
   });
 
   it("同一会话的并发请求**不抢** pin —— 首个建立,其余照用但不覆盖", () => {
@@ -409,6 +440,28 @@ describe("会话亲和", () => {
     r2.commit(f2.item, { sessionId: "s" });
     r2.finish(f2.item, { sessionId: "s", ok: true });
     expect(r2.pins.get("s")).toBe(f2.item?.endpoint.endpointId);
+  });
+
+  it("客户端断开(kind=client_disconnected)不解 pin —— 那不是端点故障", () => {
+    // 2026-12-21 task-55:用户按停止 / 宿主取消流,上游没失败。
+    // 旧口径把它当普通失败 → drop pin → 下一次请求换一台,长会话缓存白丢
+    // (实测一天 10 次 status=0 断开)。
+    const { router } = makeRouter();
+    const ch = twoTier();
+    const first = router.plan({ chain: ch, sessionId: "s" });
+    const pinnedId = first.item?.endpoint.endpointId;
+    router.commit(first.item, { sessionId: "s" });
+
+    router.finish(first.item, {
+      sessionId: "s",
+      ok: false,
+      status: 0,
+      kind: "client_disconnected",
+      error: "客户端断开",
+    });
+    // pin 留着,下一次请求照旧亲和到同一台
+    expect(router.pins.get("s")).toBe(pinnedId);
+    expect(router.plan({ chain: ch, sessionId: "s" }).reason).toBe("affinity");
   });
 });
 

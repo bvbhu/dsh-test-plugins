@@ -162,11 +162,9 @@ export class Planner {
     const pinned = this.pins.get(sessionId);
     if (pinned) {
       const wanted = pinned;
-      let onChain = false;
       let affinityResult: Plan | null = null;
       for (const item of pool) {
         if (item.endpoint.endpointId !== wanted) continue;
-        onChain = true;
         // 「粘性期间不换号」一族(sensenova,见 scheduler/sticky.ts):
         // 本地冷却**不解除粘性**。冷却只是「新会话选号时别选它」的提示,不是
         // 「把这个会话赶到另一个账号」的理由 —— 换号换的是同一服务的另一把
@@ -188,7 +186,11 @@ export class Planner {
         if (stickyNoSwitch) return new Plan(null, "all_busy");
         break;
       }
-      if (!onChain) this.pins.drop(sessionId, wanted);
+      // ⚠️ **pin 不在本次链上 ≠ 端点失效**(2026-12-21 task-55,与 router.ts 同口径):
+      // 链是本次请求的候选集,视觉池 / 额度 / 时段规则 / 换档过滤都可能临时不含
+      // 那台端点,下一秒就会回来。以前在这里 drop = 一次视觉请求或一次额度刷新
+      // 就永久毁掉长会话的亲和;现在只有「进冷却」(上面)与 finish 的真失败才
+      // 解 pin,缺项只影响这一轮选谁。
       if (affinityResult) return affinityResult;
     }
 
@@ -443,7 +445,11 @@ export class Planner {
         const keepPin =
           isStickyNoSwitchProvider(ep.provider) &&
           (opts.kind === "rate_limit" || opts.status === 429);
-        if (!keepPin) this.pins.drop(opts.sessionId ?? "", ep.endpointId);
+        // ⚠️ client_disconnected 是**客户端不看了**,不是端点故障 —— 与 router.ts
+        // 同口径:健康照记(transient kind,不入冷却),但不解 pin,避免用户按一次
+        // 停止就把长会话从固定端点上摘走。
+        const clientDisconnected = opts.kind === "client_disconnected";
+        if (!keepPin && !clientDisconnected) this.pins.drop(opts.sessionId ?? "", ep.endpointId);
       }
     }
   }

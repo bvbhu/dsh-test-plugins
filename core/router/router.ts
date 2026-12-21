@@ -431,12 +431,10 @@ export class Router {
     const pinned = this.pins.get(sessionId);
     if (pinned) {
       const wanted = pinned;
-      let onChain = false;
       for (const item of pool) {
         if (item.endpoint.endpointId !== wanted) {
           continue;
         }
-        onChain = true;
         // 冷却中的粘住端点:解除 pin 换档(默认)。直连无视冷却(`ignoreCooldown`)
         // 时**保留** pin 并照常尝试它 —— 冷却只该挡后续请求,不该挡「直连的这一次」。
         if (inCooldown(item.endpoint.health ?? emptyHealthRecord(), now) && !ignoreCooldown) {
@@ -450,11 +448,24 @@ export class Router {
         // 在这里解除 pin 会在并发高峰期正好摧毁亲和。
         break;
       }
-      // 只有「真出问题了」才解除粘住:进冷却,或已不在链上(下线/被删;带图请求时,
-      // 粘在非视觉端点上 = 不在视觉池里,同样解除)。
-      if (!onChain) {
-        this.pins.drop(sessionId, wanted);
-      }
+      // ⚠️ **pin 不在 pool 里 ≠ 端点失效**(2026-12-21 task-55):这条链是**本次
+      // 选路的候选集**,缺项有四种来源,**全都与端点健康无关**:
+      //   · 换档过滤 —— 网关把 `tried` / `exhausted` / `preempted` 从链里剔掉,
+      //     本轮失败过一次的端点就「不在链上」;
+      //   · 调度器整条剔除 —— 积分耗尽、占额度闸门、时段规则命中(P0/排除);
+      //   · 带图请求的视觉池 —— 粘在非视觉端点上就「不在池里」;
+      //   · 压缩分块的窗口约束(`minInputTokens` 装不下)。
+      //
+      // 这些缺项**下一秒就可能回来**(额度刷新、规则时段结束、换成纯文本请求),
+      // 以前在这里 `pins.drop()` 是一次性的永久裁决:实测同一 session 24h 内
+      // 端点切换 105 次、其中 99% 的请求都是 200 —— 一次 429 换档、一次额度
+      // 刷新就把长会话的亲和彻底毁掉,上游前缀缓存全部落空。
+      //
+      // 现在的口径:**链里的缺项只影响「这一轮选谁」,不影响 pin 归属**。
+      // pin 只由三条路径解除:①上面这条「进冷却」;②`finish` 里请求真失败;
+      // ③TTL 到期(`session-pin.ts`)。端点被删除时 pin 会指向一个永远匹配不到
+      // 的 id,但那只是白占一条记录 —— 由 TTL 收走,不需要在热路径上猜「是不是
+      // 下线了」。
     }
 
     // 2) 负载感知策略:选择动作**必须在这里做**,因为只有这里拿得到实时在途数
@@ -882,7 +893,15 @@ export class Router {
     // ⚠️ 被抢占 / 作废都**不解除会话粘性**:两者都不是「这个端点坏了」
     // (抢占是别人要位置,作废是我们参数不对),粘性该留 —— 否则一次抢占或一次
     // 参数丢弃就把长会话的固定模型搅乱了。
-    if (!ok && !preempted && !voidAttempt) {
+    //
+    // ⚠️ **客户端断开同样不解 pin**(2026-12-21 task-55):上游没失败,是我们这一端
+    // 不看了(用户按停止 / 宿主取消了流)。它和「被抢占」「作废」是同一类:
+    // **不是这个端点坏了**。旧口径照样 drop —— 实测同一 session 24h 里 10 次
+    // `status=0` 的客户端断开,每次都把长会话从粘住的端点上摘下来,下一次请求
+    // 就换一台,上游缓存白丢。健康账本照旧记(transient kind,不落冷却),只是
+    // 不动粘性。
+    const clientDisconnected = opts.kind === "client_disconnected";
+    if (!ok && !preempted && !voidAttempt && !clientDisconnected) {
       this.pins.drop(sessionId, ep.endpointId);
     }
   }
