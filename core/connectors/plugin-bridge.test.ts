@@ -15,6 +15,7 @@ import {
   pluginChatUrl,
   pluginUrlOf,
   pluginRequestBody,
+  pluginConfigApiBaseOf,
   resolveHooks,
   type PluginBridgeHooks,
 } from "./plugin-bridge.js";
@@ -213,6 +214,144 @@ describe("pluginUrlOf（方言分派）", () => {
     // 已是对应家庭的完整端点时不重复追加。
     expect(pluginUrlOf("https://x/v1/responses", "responses")).toBe("https://x/v1/responses");
     expect(pluginChatUrl("https://x/v1/")).toBe("https://x/v1/chat/completions");
+  });
+
+  it("plugin config 的 api.url 已是完整端点时不重复拼后缀（2026-12-21 task-57）", () => {
+    // workbuddy-ai 的 api.url 是 <endpoint>/v2（不含 /chat/completions）——
+    // 桥补后缀后得到完整端点；若插件把完整端点直接写进 api.url，再拼就重复了。
+    expect(pluginUrlOf("https://www.workbuddy.ai/v2/chat/completions", "chat"))
+      .toBe("https://www.workbuddy.ai/v2/chat/completions");
+    expect(pluginUrlOf("https://www.workbuddy.ai/v1/messages", "anthropic"))
+      .toBe("https://www.workbuddy.ai/v1/messages");
+    expect(pluginUrlOf("https://x/v1/responses", "responses"))
+      .toBe("https://x/v1/responses");
+  });
+});
+
+describe("pluginConfigApiBaseOf（loader.baseURL 为空时回退模型/provider api，2026-12-21 task-57）", () => {
+  const workbuddyHooks: PluginBridgeHooks = {
+    config(cfg: Record<string, unknown>) {
+      const providers = (cfg["provider"] ??= {}) as Record<string, unknown>;
+      providers["workbuddy-ai"] = {
+        name: "WorkBuddy AI",
+        npm: "@ai-sdk/openai-compatible",
+        api: "https://www.workbuddy.ai/v2",
+        models: {
+          "deepseek-v4.1-flash": { name: "Deepseek-V4.1-Flash" },
+          "claude-sonnet-4-5": {
+            name: "Claude Sonnet 4.5",
+            // OpenCode/magpie 的 config model 把 Messages 端点写在 provider.api。
+            provider: { npm: "@ai-sdk/anthropic", api: "https://www.workbuddy.ai/v1" },
+          },
+        },
+      };
+    },
+  };
+
+  it("模型级 api.url 优先于 provider 级（原生/Claude 走 Messages）", async () => {
+    expect(await pluginConfigApiBaseOf(workbuddyHooks, "workbuddy-ai", "claude-sonnet-4-5"))
+      .toBe("https://www.workbuddy.ai/v1");
+  });
+
+  it("模型没有声明 api 时回落到 provider 级 api（chat 模型走 /v2）", async () => {
+    expect(await pluginConfigApiBaseOf(workbuddyHooks, "workbuddy-ai", "deepseek-v4.1-flash"))
+      .toBe("https://www.workbuddy.ai/v2");
+  });
+
+  it("兼容 api.url 对象形状（provider.models 的 live catalogue 条目）", async () => {
+    const hooks: PluginBridgeHooks = {
+      config(cfg: Record<string, unknown>) {
+        const providers = (cfg["provider"] ??= {}) as Record<string, unknown>;
+        providers["demo"] = {
+          api: "https://demo.example/v2",
+          models: {
+            "m1": { api: { id: "m1", url: "https://other.example/v2", npm: "@ai-sdk/openai-compatible" } },
+          },
+        };
+      },
+    };
+    expect(await pluginConfigApiBaseOf(hooks, "demo", "m1")).toBe("https://other.example/v2");
+  });
+
+  it("config 钩子抛错/缺位/坏数据一律返回 undefined（不阻断请求）", async () => {
+    const throwing: PluginBridgeHooks = {
+      config() { throw new Error("插件 config 坏了"); },
+    };
+    expect(await pluginConfigApiBaseOf(throwing, "p", "m")).toBeUndefined();
+    expect(await pluginConfigApiBaseOf({}, "p", "m")).toBeUndefined();
+    expect(await pluginConfigApiBaseOf(workbuddyHooks, "unknown-provider", "m")).toBeUndefined();
+  });
+});
+
+describe("createPluginFetch 的端点回退（2026-12-21 task-57：修 Failed to parse URL）", () => {
+  it("loader.baseURL 为空时按模型 api.url 发到绝对地址，不再拼相对 /chat/completions", async () => {
+    const seen: { url?: string; body?: Record<string, unknown> } = {};
+    const hooks: PluginBridgeHooks = {
+      config(cfg: Record<string, unknown>) {
+        const providers = (cfg["provider"] ??= {}) as Record<string, unknown>;
+        providers["workbuddy-ai"] = {
+          api: "https://www.workbuddy.ai/v2",
+          models: {
+            "deepseek-v4.1-flash": {},
+            "claude-sonnet-4-5": { provider: { api: "https://www.workbuddy.ai/v1" } },
+          },
+        };
+      },
+      auth: {
+        // 与 vendor 插件同款：故意返回空 baseURL，端点只在模型 api 上。
+        loader: async () => ({
+          baseURL: "",
+          fetch: async (input, _init) => {
+            seen.url = String(input);
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+          },
+        }),
+      },
+    };
+    const fetchFn = createPluginFetch({
+      hooks,
+      account: { type: "oauth" },
+      providerId: "workbuddy-ai",
+      family: "chat",
+    });
+    await fetchFn("", {
+      method: "POST",
+      body: JSON.stringify({ model: "deepseek-v4.1-flash", messages: [], stream: false }),
+    });
+    expect(seen.url).toBe("https://www.workbuddy.ai/v2/chat/completions");
+    expect(seen.url?.startsWith("/")).toBe(false);
+
+    // 原生模型：同一 hooks、不同模型 → 走 Messages 端点（family 由网关按 npm 注入）。
+    const nativeFetch = createPluginFetch({
+      hooks,
+      account: { type: "oauth" },
+      providerId: "workbuddy-ai",
+      family: "anthropic",
+    });
+    await nativeFetch("", {
+      method: "POST",
+      body: JSON.stringify({ model: "claude-sonnet-4-5", messages: [], stream: false }),
+    });
+    expect(seen.url).toBe("https://www.workbuddy.ai/v1/messages");
+  });
+
+  it("loader.baseURL 非空时仍优先用它，不读模型 api（旧行为逐字一致）", async () => {
+    let seenUrl = "";
+    const hooks: PluginBridgeHooks = {
+      config(cfg: Record<string, unknown>) {
+        const providers = (cfg["provider"] ??= {}) as Record<string, unknown>;
+        providers["demo"] = { api: "https://should-not.example/v2" };
+      },
+      auth: {
+        loader: async () => ({
+          baseURL: "https://loader.example/v1",
+          fetch: async (input) => { seenUrl = String(input); return new Response("{}", { status: 200 }); },
+        }),
+      },
+    };
+    const fetchFn = createPluginFetch({ hooks, account: {}, providerId: "demo", family: "chat" });
+    await fetchFn("", { method: "POST", body: JSON.stringify({ model: "m", messages: [], stream: false }) });
+    expect(seenUrl).toBe("https://loader.example/v1/chat/completions");
   });
 });
 

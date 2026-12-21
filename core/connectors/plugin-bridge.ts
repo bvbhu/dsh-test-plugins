@@ -297,17 +297,112 @@ export function pluginUrlOf(base: string, family: PluginFamily = "chat"): string
     const suffix = /\/v1$/.test(trimmed) ? "/messages" : "/v1/messages";
     if (!trimmed) return suffix;
     if (trimmed.endsWith(suffix)) return trimmed;
+    // 兼容 plugin config 的 api.url 直接写完整端点（workbuddy 的 <endpoint>/v1/messages）：
+    // 虽然按 /v1 规则会拼出 /v1/messages，这里再按完整后缀去一次重，避免双拼。
+    if (trimmed.endsWith("/v1/messages")) return trimmed;
     return `${trimmed}${suffix}`;
   }
   const suffix = family === "responses" ? "/responses" : "/chat/completions";
   if (!trimmed) return suffix;
   if (trimmed.endsWith(suffix)) return trimmed;
+  // 兼容 plugin config 的 api.url 已经写全路径（如 <endpoint>/v2/chat/completions）：
+  // 以 suffix 结尾就不再追加，避免 /chat/completions/chat/completions。
   return `${trimmed}${suffix}`;
 }
 
 /** 既有调用方的 chat 封装 —— family 缺省时与改动前逐字一致。 */
 export function pluginChatUrl(base: string): string {
   return pluginUrlOf(base, "chat");
+}
+
+/**
+ * 从插件 `config` 钩子写出的对象里取「API 基址」（2026-12-21，task-57）。
+ *
+ * 为什么需要：magpie 契约里 loader.baseURL 为空时，宿主按「模型 api.url → provider api」
+ * 取端点（vendor HOOKS.md:491「baseURL 优先于模型的 api 和 provider 的 api」＝
+ * baseURL 缺席时两者生效）。workbuddy-ai 的 loader 故意返回 `baseURL:""`，注释写明
+ * 「a model's own api.url says where it is served」——as-one 旧桥只认 loader.baseURL，
+ * 拼出相对路径 `/chat/completions` → fetch 报 `Failed to parse URL`。vendor 不可改，
+ * 因此桥补这个回退。
+ *
+ * 只读 config 钩子写出的 cfg 对象，不联网、不依赖宿主（与 plugin-host 的
+ * `providerConfigOf` 同口径）；任何异常/坏数据都吞掉返回 undefined，让调用方保留原行为。
+ * 模型级优先于 provider 级：原生/Claude 模型把 Messages 端点写在
+ * `models[m].provider.api`，普通模型只有 provider 级 `p.api`（workbuddy 的 `<endpoint>/v2`）。
+ */
+export async function pluginConfigApiBaseOf(
+  hooks: PluginBridgeHooks,
+  providerId: string | undefined,
+  model?: string,
+): Promise<string | undefined> {
+  // 同一 fetch 实例内 config 钩子只跑一次（见 createPluginFetch 的 configOf 缓存）。
+  // 这里直接实现收窄，调用方若需要复用可自行缓存 Promise。
+  return resolveConfigApiBase(await pluginConfigProviderOf(hooks, providerId), model);
+}
+
+/** 调插件 config 钩子并取出 provider 级原始对象（纯逻辑，坏数据返回 undefined）。 */
+async function pluginConfigProviderOf(
+  hooks: PluginBridgeHooks,
+  providerId: string | undefined,
+): Promise<Record<string, unknown> | undefined> {
+  const config = (hooks as Record<string, unknown>)["config"];
+  if (typeof config !== "function" || !providerId) return undefined;
+  try {
+    // magpie config 钩子通过改写传入的 cfg 对象写结果（也可能返回 Promise）。
+    const cfg: Record<string, unknown> = {};
+    const out = (config as (c: Record<string, unknown>) => unknown).call(hooks, cfg);
+    if (out && typeof (out as Promise<unknown>).then === "function") await out;
+    const providers = cfg["provider"];
+    if (!providers || typeof providers !== "object") return undefined;
+    const one = (providers as Record<string, unknown>)[providerId];
+    return one && typeof one === "object" ? (one as Record<string, unknown>) : undefined;
+  } catch {
+    // 插件 config 坏了不能阻断请求 —— 回退到旧的「相对路径」行为由上游报错处理。
+    return undefined;
+  }
+}
+
+/** 从 provider 级 config 对象里按模型取 api 基址（纯收窄）。 */
+function resolveConfigApiBase(
+  o: Record<string, unknown> | undefined,
+  model?: string,
+): string | undefined {
+  if (!o) return undefined;
+  // 模型级：原生模型把 Messages 端点写在 models[m].provider.api（vendor configModels）。
+  if (model) {
+    const models = o["models"];
+    if (models && typeof models === "object") {
+      const meta = (models as Record<string, unknown>)[model];
+      const fromModel = apiUrlOf(meta);
+      if (fromModel) return fromModel;
+    }
+  }
+  // provider 级：workbuddy 的 p.api = <endpoint>/v2（chat 端点）。
+  return apiUrlOf(o);
+}
+
+/**
+ * 收窄 plugin config 里的 api 声明，兼容 magpie 几种常见形状：
+ *   - `api: string`（provider.api / models[m].provider.api，vendor config 钩子写法）
+ *   - `api: { id, url, npm }`（provider.models 的 live catalogue 条目）
+ *   - `url: string`（直接给 url）
+ *   - `provider: { npm, api }`（模型级嵌套，configModels 的原生模型）
+ * 只接受非空字符串；坏数据返回 undefined，不猜。
+ */
+function apiUrlOf(value: unknown): string | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const o = value as Record<string, unknown>;
+  const api = o["api"];
+  if (typeof api === "string" && api.trim()) return api.trim();
+  if (api && typeof api === "object") {
+    const url = (api as Record<string, unknown>)["url"];
+    if (typeof url === "string" && url.trim()) return url.trim();
+  }
+  const url = o["url"];
+  if (typeof url === "string" && url.trim()) return url.trim();
+  const nested = o["provider"];
+  if (nested && typeof nested === "object") return apiUrlOf(nested);
+  return undefined;
 }
 
 /**
@@ -699,6 +794,14 @@ async function completionFromWire(
 export function createPluginFetch(deps: PluginUpstreamDeps): PluginFetch {
   const { hooks, account, provider = {}, modelMap, family = "chat" } = deps;
   let cached: Promise<{ baseURL: string; headers: Record<string, string>; fetchFn: PluginFetch }> | null = null;
+  // config 钩子只读、可能 async，且加载期 host 已经调过一次（familyOf）——
+  // 每个 fetch 实例缓存一次，避免每个请求都重跑插件 config（workbuddy 的 config
+  // 会 merge 一份很大的模型表，重跑浪费且可能触发副作用）。
+  let configProviderCached: Promise<Record<string, unknown> | undefined> | null = null;
+  const configProvider = (): Promise<Record<string, unknown> | undefined> => {
+    configProviderCached ??= pluginConfigProviderOf(hooks, deps.providerId);
+    return configProviderCached;
+  };
   const resolved = (): Promise<{ baseURL: string; headers: Record<string, string>; fetchFn: PluginFetch }> => {
     cached ??= loadPluginAuth(hooks, account, provider).then(async (opts) => {
       const headers: Record<string, string> = {
@@ -735,6 +838,8 @@ export function createPluginFetch(deps: PluginUpstreamDeps): PluginFetch {
       }
       const fetchFn = opts.fetch ?? deps.fetch ?? globalThis.fetch.bind(globalThis);
       return {
+        // 优先级（magpie HOOKS.md:491）：loader.baseURL > 显式 baseURL > 模型/provider api。
+        // 空串一律当「没给」，不再拼出相对路径 /chat/completions。
         baseURL: opts.baseURL || deps.baseURL || "",
         headers,
         fetchFn: fetchFn as PluginFetch,
@@ -751,15 +856,20 @@ export function createPluginFetch(deps: PluginUpstreamDeps): PluginFetch {
     // 原样透传，只在显式给了 modelMap 时改写 model id。
     const rawBody = typeof init?.body === "string" ? init.body : "{}";
     const payload = JSON.parse(rawBody) as Record<string, unknown>;
+    // 模型级 api.url 要按**逻辑模型名**查（插件 config.models 用逻辑 id），
+    // 不是 modelMap 改写后的上游 id —— 先记下来再改写。
+    const logicalModel = String(payload.model ?? "");
     if (modelMap) {
       const mapped = typeof modelMap === "function" ? modelMap(String(payload.model ?? "")) : modelMap[String(payload.model ?? "")];
       if (mapped) payload.model = mapped;
     }
+    // loader.baseURL 为空时回退到插件 config 的模型/provider api（缓存的 config 对象）。
+    const apiBase = r.baseURL || resolveConfigApiBase(await configProvider(), logicalModel) || "";
     const headers: Record<string, string> = {
       ...r.headers,
       ...(headerValue(init?.headers, "accept") ? { Accept: headerValue(init?.headers, "accept") as string } : {}),
     };
-    const response = await r.fetchFn(pluginUrlOf(r.baseURL, family), {
+    const response = await r.fetchFn(pluginUrlOf(apiBase, family), {
       method: "POST",
       headers,
       body: JSON.stringify(payload),
