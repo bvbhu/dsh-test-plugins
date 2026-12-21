@@ -325,6 +325,60 @@ function requestIdOf(err: UpstreamError): string | null {
 }
 
 /**
+ * 失败 attempt 的可观测性通知(2026-12-21 task-58)。
+ *
+ * ⚠️ **必须在 `router.finish` 之后、任何早退分支之前调用**：旧实现把它夹在
+ * `failoverDecision` 与 `canRetryEndpoint` 之间，于是 reasoning_effort 丢参重试
+ * (`continue`)、上游超窗 / 伪装超窗 (`throw BadRequest`)、总预算耗尽 (`throw`)
+ * 这几条路径会在通知之前离开 —— 面板 `router.ledger.recentRows` 里明明记了失败
+ * (502 ×2)，`requests-*.jsonl` 却一条 attempt 行都没有（用户 12-21 报 trae 缺口）。
+ * 这里与账本口径对齐：只有 `router.finish` 真正按失败结算的那一次才通知；
+ * `voidAttempt` / 首块已发 / 抢占不是端点失败，不通知（也不凭空造记录）。
+ *
+ * 只覆盖可重试四族：终态失败（bad_request / auth / auth_challenge）由完成行
+ * (`onRequestDone`) 记录，重复写会破坏「成功一行」的既有语义。
+ */
+function notifyAttemptFailure(args: {
+  runtime: UpstreamRuntime;
+  model: string;
+  req: UpstreamRequest;
+  /** 只取拼 `real_model_id` 与凭据用户名所需的两字段，避开两种 ChainItem 类型差异。 */
+  item: { endpoint: { provider: string; model: string; credentialKey: readonly [string, string] } };
+  err: UpstreamError;
+  t0: number;
+  stream: boolean;
+}): void {
+  const { runtime, model, req, item, err, t0, stream } = args;
+  if (
+    err.kind !== UpstreamErrorKind.RateLimit &&
+    err.kind !== UpstreamErrorKind.Upstream &&
+    err.kind !== UpstreamErrorKind.Timeout &&
+    err.kind !== UpstreamErrorKind.Connection
+  ) {
+    return;
+  }
+  runtime.onRequestAttemptFailure?.({
+    model,
+    real_model_id: `${item.endpoint.provider}/${item.endpoint.model}`,
+    username: item.endpoint.credentialKey[1],
+    stream,
+    status: httpStatusOf(err),
+    error_status: err.statusCode ?? httpStatusOf(err),
+    error: err.raw?.json ?? err.detail,
+    error_kind: err.kind,
+    request_id: requestIdOf(err),
+    latency_ms: Math.round(performance.now() - t0),
+    session_id: typeof req.extra?.session_id === "string" ? req.extra.session_id : null,
+    prompt_cache_key: req.prompt_cache_key ?? null,
+    origin: req.requestSource?.origin ?? null,
+    purpose: req.requestSource?.purpose ?? null,
+    agent: req.requestSource?.agent ?? null,
+    conversation: req.requestSource?.conversation ?? null,
+    purpose_source: req.requestSource?.purposeSource ?? null,
+  });
+}
+
+/**
  * 内置缺省重试策略 —— 与 `core/backoff.py:RETRY_DEFAULTS` 同值。
  * 装配层没注入 `retryPolicy` 时用它兜底(行为与默认设置一致)。
  */
@@ -1797,6 +1851,12 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
                 : engineCooldown),
             });
             leaseSettled = true;
+            // ⚠️ 2026-12-21 task-58:通知紧跟 router.finish（失败已真实结算），
+            // 且在下面所有早退分支之前 —— 丢参重试/超窗/预算耗尽都不能吞掉 attempt。
+            // finish 里 voidAttempt / 首块已发的分支不通知（端点没做错/流已开）。
+            if (!firstChunkEmitted && !overflow && !channelReject) {
+              notifyAttemptFailure({ runtime, model, req, item, err: gerr, t0, stream: true });
+            }
             // ⚠️ **凭据类失败 → 通知装配层后台换 key**(用户 m16528)。
             //    这里是**不阻塞**的:换 key 要登录 + 建 key + 等 IAM 传播
             //    (实测 ~8s),原地等会把这次请求的 TTFT 硬拖 8 秒起跳;
@@ -1897,38 +1957,6 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
           }
           const sameEndpoint429 =
             directRequest && gerr.kind === UpstreamErrorKind.RateLimit;
-          // ⚠️ 2026-12-20 可观测性修复:onRequestAttemptFailure 移出 canRetryEndpoint
-          // 分支，让 retry:false 的**可重试**上游失败也写尝试日志（之前只记会继续
-          // 换档的）。判据用错误 kind：终态失败（bad_request / auth / auth_challenge）
-          // 不记（由 completion 记录），可重试失败（rate_limit / upstream / timeout /
-          // connection）无论有没有预算/端点可换都记。抢占/客户端断开/超窗/作废等
-          // 早退路径已在上方 return/throw，不会到这。
-          if (
-            gerr.kind === UpstreamErrorKind.RateLimit ||
-            gerr.kind === UpstreamErrorKind.Upstream ||
-            gerr.kind === UpstreamErrorKind.Timeout ||
-            gerr.kind === UpstreamErrorKind.Connection
-          ) {
-            runtime.onRequestAttemptFailure?.({
-              model,
-              real_model_id: `${item.endpoint.provider}/${item.endpoint.model}`,
-              username: item.endpoint.credentialKey[1],
-              stream: true,
-              status: httpStatusOf(gerr),
-              error_status: gerr.statusCode ?? httpStatusOf(gerr),
-              error: gerr.raw?.json ?? gerr.detail,
-              error_kind: gerr.kind,
-              request_id: requestIdOf(gerr),
-              latency_ms: Math.round(performance.now() - t0),
-              session_id: typeof req.extra?.session_id === "string" ? req.extra.session_id : null,
-              prompt_cache_key: req.prompt_cache_key ?? null,
-              origin: req.requestSource?.origin ?? null,
-              purpose: req.requestSource?.purpose ?? null,
-              agent: req.requestSource?.agent ?? null,
-              conversation: req.requestSource?.conversation ?? null,
-              purpose_source: req.requestSource?.purposeSource ?? null,
-            });
-          }
           const canRetryEndpoint =
             decision.allowed &&
             ((sameEndpoint429 && endpointAttempt < maxAttempts) ||
@@ -2511,6 +2539,12 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               // 用户规则优先 / 无规则回落 Retry-After 现口径)。
               ...(overflow || channelReject ? {} : engineCooldown),
             });
+            // ⚠️ 2026-12-21 task-58:同 stream() —— 通知紧跟 router.finish 且在
+            // maskedOverflow / overflow / 总预算耗尽的 throw 之前，避免结算成功
+            // 却没写 attempt 行（面板 ×2、JSONL 0 的缺口）。
+            if (!overflow && !channelReject) {
+              notifyAttemptFailure({ runtime, model, req, item, err: gerr, t0, stream: false });
+            }
             // ⚠️ 与 stream() 同口径:凭据类失败 → 后台换 key(不阻塞)。
             if (gerr.kind === UpstreamErrorKind.Auth && item.endpoint.provider === "sensenova") {
               try {
@@ -2578,38 +2612,6 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
           }
             const sameEndpoint429 =
               directRequest && gerr.kind === UpstreamErrorKind.RateLimit;
-            // ⚠️ 2026-12-20 可观测性修复:onRequestAttemptFailure 移出 canRetryEndpoint
-            // 分支，让 retry:false 的**可重试**上游失败也写尝试日志（之前只记会继续
-            // 换档的）。判据用错误 kind：终态失败（bad_request / auth / auth_challenge）
-            // 不记（由 completion 记录），可重试失败（rate_limit / upstream / timeout /
-            // connection）无论有没有预算/端点可换都记。抢占/客户端断开/超窗/作废等
-            // 早退路径已在上方 return/throw，不会到这。
-            if (
-              gerr.kind === UpstreamErrorKind.RateLimit ||
-              gerr.kind === UpstreamErrorKind.Upstream ||
-              gerr.kind === UpstreamErrorKind.Timeout ||
-              gerr.kind === UpstreamErrorKind.Connection
-            ) {
-              runtime.onRequestAttemptFailure?.({
-                model,
-                real_model_id: `${item.endpoint.provider}/${item.endpoint.model}`,
-                username: item.endpoint.credentialKey[1],
-                stream: false,
-                status: httpStatusOf(gerr),
-                error_status: gerr.statusCode ?? httpStatusOf(gerr),
-                error: gerr.raw?.json ?? gerr.detail,
-                error_kind: gerr.kind,
-                request_id: requestIdOf(gerr),
-                latency_ms: Math.round(performance.now() - t0),
-                session_id: typeof req.extra?.session_id === "string" ? req.extra.session_id : null,
-                prompt_cache_key: req.prompt_cache_key ?? null,
-                origin: req.requestSource?.origin ?? null,
-                purpose: req.requestSource?.purpose ?? null,
-                agent: req.requestSource?.agent ?? null,
-                conversation: req.requestSource?.conversation ?? null,
-                purpose_source: req.requestSource?.purposeSource ?? null,
-              });
-            }
             const canRetryEndpoint =
               decision.allowed &&
               ((sameEndpoint429 && endpointAttempt < maxAttempts) ||

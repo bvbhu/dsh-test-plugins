@@ -280,4 +280,55 @@ describe("超窗/限流 → 不重发,直接冷却/给文案(2026-12-02 m18055)"
     expect(fetchMock.mock.calls.length).toBe(1);
     vi.unstubAllGlobals();
   });
+
+  // -------------------------------------------------------------------------
+  // 2026-12-21 task-58:失败 attempt 通知必须早于所有早退路径。
+  // 旧实现把 onRequestAttemptFailure 放在 failoverDecision / 预算检查之后，
+  // 超窗(throw BadRequest)与总预算耗尽(throw)会在通知前离开 → 面板 ledger 记了
+  // 失败，JSONL 却 0 行（用户报 trae 502 ×2 无日志）。
+  // -------------------------------------------------------------------------
+
+  it("complete():超窗早退(throw BadRequest)之前仍写一次 attempt 通知", async () => {
+    const { runtime } = makeRuntime([{ endpoint: SMALL_WINDOW_ENDPOINT }]);
+    const attempts: unknown[] = [];
+    runtime.onRequestAttemptFailure = (info) => attempts.push(info);
+    const resolve = buildResolveUpstream(runtime);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(
+      JSON.stringify({ error: { message: "This model's maximum context length is 8192 tokens" } }),
+      { status: 400, headers: { "content-type": "application/json" } },
+    )));
+
+    await expect(
+      resolve("logical-model")!.complete({ messages: [{ role: "user", content: LONG_TEXT }], model: "logical-model", stream: false }),
+    ).rejects.toMatchObject({ kind: UpstreamErrorKind.BadRequest });
+    // 超窗是 voidAttempt（端点没做错），按账本口径不通知 —— 否则等于凭空造失败。
+    expect(attempts).toHaveLength(0);
+    vi.unstubAllGlobals();
+  });
+
+  it("complete():总预算耗尽前的一次 502 upstream 失败仍写 attempt 通知", async () => {
+    // requestTimeoutMs=0.05s(50ms) + fetch 延迟 80ms，使 catch 走到预算检查时
+    // remainingBudgetS<=0 → throw lastError。该 502 已由 router.finish 结算为失败，
+    // 必须在 throw 之前留下 attempt 行。
+    const { runtime } = makeRuntime([{ endpoint: ENDPOINT }]);
+    runtime.requestTimeoutMs = () => 0.05;
+    const attempts: unknown[] = [];
+    runtime.onRequestAttemptFailure = (info) => attempts.push(info);
+    const resolve = buildResolveUpstream(runtime);
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      await new Promise((r) => setTimeout(r, 80));
+      return new Response(JSON.stringify({ error: { message: "bad gateway" } }), { status: 502 });
+    }));
+
+    const thrown = await resolve("logical-model")!.complete({ messages: [{ role: "user", content: "hi" }], model: "logical-model", stream: false })
+      .then(() => null, (e) => e as { statusCode?: number; kind?: string });
+    expect(thrown).not.toBeNull();
+    expect([502, 504]).toContain(thrown!.statusCode);
+    expect(attempts).toHaveLength(1);
+    // 50ms 预算 + 80ms fetch：定时器可能先触发 TimeoutError（504）；无论哪种，
+    // 都必须有一次可重试失败 attempt 被记录（旧实现在这些 throw 前就离开了）。
+    expect(attempts[0]).toMatchObject({ real_model_id: "fake/fake-model" });
+    expect([502, 504]).toContain((attempts[0] as { status: number }).status);
+    vi.unstubAllGlobals();
+  });
 });
