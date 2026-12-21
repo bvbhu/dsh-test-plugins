@@ -42,7 +42,12 @@ import { estimateMessagesTokens } from "./gateway-upstream-context.js";
 import { rerouteModel, type RerouteSettings } from "./reroute.js";
 import { compressRequestImages, imageCompressDefaults } from "./image-compress.js";
 import type { ImageCodec } from "./image-compress.js";
-import { redactRequestForLog, wrapRedactedUpstream } from "./wire.js";
+import {
+  readRedactSettings,
+  redactRequestForLog,
+  restoreOutChunk,
+  wrapRedactedUpstream,
+} from "./wire.js";
 import { createLocalPortUpstream, withLocalPortFallback } from "./port-upstream.js";
 import { DEFAULT_GATEWAY_PORT, readGatewayPort } from "./gateway-port-server.js";
 import type {
@@ -862,6 +867,7 @@ export async function* translateStream(
   source: AsyncIterable<ChatCompletionChunk>,
   modelName: string,
   signal?: AbortSignal,
+  redactEnabled = true,
 ): AsyncGenerator<DshStreamChunk> {
   const blocks = new Map<string, OpenBlock>(); // key: "text" | "reasoning" | `tool:${n}`
   const order: OpenBlock[] = [];
@@ -890,8 +896,14 @@ export async function* translateStream(
         signal === undefined ? iterator.next() : Promise.race([iterator.next(), abortSignalPromise(signal)]);
       const { done, value: chunk } = await next;
       if (done) break;
-      if (chunk.usage) usage = usageFromOpenAI(chunk.usage as unknown as Record<string, unknown>);
-      const choice = chunk.choices?.[0];
+      // 🔐 输出边界还原（用户 2026-12-21 定案）：占位符必须在模型输出回给 DSH
+      // 的那一刻换回真值，DSH 记录/看到的是原文。translateStream 是所有 DSH
+      // 模型输出的唯一汇聚点（4000 端口转发 / 直连兜底都走这里），在这一层
+      // 兜底还原，避免任何一层 wrap 被绕过时把 `{{API_KEY_...}}` 写进会话。
+      // 脱敏关闭时 restoreOutChunk 是 no-op（不会误还原用户输入里的字面量）。
+      const restored = restoreOutChunk(chunk, { enabled: redactEnabled });
+      if (restored.usage) usage = usageFromOpenAI(restored.usage as unknown as Record<string, unknown>);
+      const choice = restored.choices?.[0];
       if (!choice) continue;
       if (choice.finish_reason) finishReason = choice.finish_reason;
       const delta = choice.delta ?? {};
@@ -1781,6 +1793,7 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
       }
     }
     const t0 = Date.now();
+    const redactEnabled = readRedactSettings((key) => this.rt.getSetting?.(key) ?? null).enabled;
     let firstChunkMs: number | undefined;
     let seen: DshUsage | undefined;
     let ok = false;
@@ -1789,7 +1802,7 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
     try {
       for (;;) {
         try {
-          for await (const chunk of translateStream(upstream.stream(request), model, options.signal)) {
+          for await (const chunk of translateStream(upstream.stream(request), model, options.signal, redactEnabled)) {
             if (chunk.type !== "usage" && chunk.type !== "finish") yieldedAny = true;
             if (firstChunkMs === undefined && chunk.type !== "usage" && chunk.type !== "finish") {
               firstChunkMs = Date.now() - t0;

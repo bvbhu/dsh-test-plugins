@@ -17,6 +17,7 @@
 
 import { describe, expect, it, vi } from "vitest";
 import { UpstreamError } from "@as-one/core/src/gateway/types.js";
+import { defaultKeyVault } from "@as-one/core/src/redact/api-keys.js";
 import { allBusyError } from "@as-one/core/src/gateway/server.js";
 import type {
   ChatCompletionChunk,
@@ -374,6 +375,48 @@ describe("translateStream", () => {
   it("只有 reasoning 也算有内容(思考模型不回正文是合法的)", async () => {
     const out = await collectLegal(translateStream(of(chunk({ reasoning_content: "x" }, "stop")), "m"));
     expect(out.at(-1)?.type).toBe("finish");
+  });
+
+  it("输出边界：占位符（含工具参数）在变成 DSH 块前还原为真值", async () => {
+    const key = "{{API_KEY_3631b5f178}}";
+    const p = defaultKeyVault.placeholderFor(key);
+    const out = await collectLegal(
+      translateStream(
+        of(
+          chunk({ content: `key=${p}` }),
+          chunk({
+            tool_calls: [{ index: 0, id: "c1", function: { name: "open", arguments: `{"url":"${p}"}` } }],
+          }),
+          chunk({}, "stop"),
+        ),
+        "m",
+      ),
+    );
+    const textDelta = out.find((c) => c.type === "text-delta");
+    expect((textDelta as { text: string }).text).toBe(`key=${key}`);
+    const toolEnd = out.find((c) => c.type === "block-end" && (c.block as { type: string }).type === "tool-call");
+    expect((toolEnd as { block: { arguments: string } }).block.arguments).toBe(`{"url":"${key}"}`);
+  });
+
+  it("输出边界：未知占位符抛错，绝不把占位符写进 DSH 块", async () => {
+    const missing = "{{API_KEY_0000000000}}";
+    await expect(
+      collectLegal(translateStream(of(chunk({ content: missing }, "stop")), "m")),
+    ).rejects.toThrow(/输出还原失败/);
+  });
+
+  it("redact.enabled=0 时不还原（输出原样，尊重用户关闭脱敏）", async () => {
+    const out = await collectLegal(
+      translateStream(
+        of(chunk({ content: "{{API_KEY_0000000000}}" }, "stop")),
+        "m",
+        undefined,
+        false,
+      ),
+    );
+    expect((out.find((c) => c.type === "text-delta") as { text: string }).text).toBe(
+      "{{API_KEY_0000000000}}",
+    );
   });
 
   it("finishKindOf:length→max-tokens,function_call→tool-calls,未知→stop", () => {

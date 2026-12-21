@@ -11,6 +11,8 @@ import {
   KeyPlaceholderVault,
   PLACEHOLDER_MAX_LEN,
   StreamingRestorer,
+  UnresolvedPlaceholderError,
+  restoreOutputText,
   defaultKeyVault,
   findApiKeys,
   looksHighEntropyGeneric,
@@ -249,6 +251,46 @@ describe("占位符：同值稳定 / 不同值不同 / TTL / 上限", () => {
     expect(vault.valueFor(p1, 5000)).toBe("v1");
     expect(vault.valueFor(p2, 5000)).toBeUndefined(); // 被淘汰
     expect(vault.valueFor(p3, 5000)).toBe("v3");
+  });
+});
+
+describe("输出边界严格还原（用户 2026-12-21 定案）", () => {
+  it("未知占位符：restorePlaceholders 默认保持原样，restoreOutputText 抛错", () => {
+    const missing = "{{API_KEY_0000000000}}";
+    expect(restorePlaceholders(missing)).toBe(missing);
+    expect(() => restoreOutputText(missing)).toThrow(UnresolvedPlaceholderError);
+  });
+
+  it("已知占位符还原为真值；strict 模式不误伤", () => {
+    const vault = new KeyPlaceholderVault();
+    const key = "sk-abcdefghijklmnopqrstuvwx";
+    const placeholder = vault.placeholderFor(key);
+    expect(restoreOutputText(`Bearer ${placeholder}`, { vault })).toBe(`Bearer ${key}`);
+  });
+
+  it("StreamRestoreSession strict：未知占位符不静默透传", () => {
+    const session = new StreamRestoreSession({ strict: true });
+    const chunk = {
+      choices: [{ index: 0, delta: { content: "{{API_KEY_0000000000}}" }, finish_reason: null }],
+    } as never;
+    expect(() => session.restoreChunk(chunk)).toThrow(UnresolvedPlaceholderError);
+  });
+
+  it("StreamRestoreSession strict：跨 chunk 的完整占位符还原为真值", () => {
+    const key = "{{API_KEY_3631b5f178}}";
+    const p = defaultKeyVault.placeholderFor(key);
+    const session = new StreamRestoreSession({ vault: defaultKeyVault, strict: true });
+    let text = "";
+    for (const part of [p.slice(0, 6), p.slice(6, 15), p.slice(15)]) {
+      const c = {
+        choices: [{ index: 0, delta: { content: part }, finish_reason: null }],
+      } as never;
+      text += (session.restoreChunk(c) as { choices: Array<{ delta: { content?: string } }> }).choices[0]!.delta.content ?? "";
+    }
+    for (const extra of session.finishAll()) {
+      text += (extra.choices[0]?.delta?.content as string | undefined) ?? "";
+    }
+    expect(text).toBe(key);
   });
 });
 

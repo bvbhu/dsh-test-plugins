@@ -24,6 +24,7 @@ import {
   redactMessages,
   redactUnknownStrings,
   restoreCompletion,
+  restoreOutputText,
   StreamRestoreSession,
   type ExtraPattern,
   type KeyPlaceholderVault,
@@ -31,6 +32,7 @@ import {
   type RedactStats,
 } from "@as-one/core/src/redact/api-keys.js";
 import type { AsOneHttpRequest, AsOneHttpResponse } from "./context-types.js";
+export { UnresolvedPlaceholderError } from "@as-one/core/src/redact/api-keys.js";
 
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
 
@@ -264,7 +266,8 @@ export function wrapRedactedUpstream(
   return {
     stream(req: UpstreamRequest): AsyncIterable<ChatCompletionChunk> {
       const redacted = prepare(req);
-      const session = new StreamRestoreSession({ vault });
+      const settings = readRedactSettings(read);
+      const session = new StreamRestoreSession({ vault, strict: settings.enabled });
       return (async function* () {
         let last: ChatCompletionChunk | undefined;
         for await (const chunk of upstream.stream(redacted)) {
@@ -311,11 +314,102 @@ export function wrapRedactedUpstream(
     },
     async complete(req: UpstreamRequest): Promise<ChatCompletion> {
       const redacted = prepare(req);
+      const settings = readRedactSettings(read);
       const payload = await upstream.complete(redacted);
-      return restoreCompletion(payload, { vault });
+      return restoreCompletion(payload, { vault, strict: settings.enabled });
     },
     ...(upstream.hasModel ? { hasModel: (model: string) => upstream.hasModel!(model) } : {}),
   };
+}
+
+/**
+ * 输出边界的严格还原 —— 模型输出**回给 DSH / 客户端的那一刻**调用。
+ *
+ * 用户 2026-12-21 定案：占位符必须在模型输出时就还原，DSH 记录/看到的是原文。
+ * 所以还原不能只靠上游包装层（`wrapRedactedUpstream`）做一次 —— 那层可能在
+ * 4000 端口转发链路里被绕过，也可能因 vault 重启/TTL 缺失而静默放行。
+ * 这里用 `restoreOutputText`（strict）保证找不到真值时抛
+ * {@link UnresolvedPlaceholderError}，绝不把 `{{API_KEY_...}}` 原样写进 DSH
+ * 会话或工具参数。
+ */
+function restoreOutText(value: string, vault?: KeyPlaceholderVault): string {
+  return restoreOutputText(value, vault === undefined ? {} : { vault });
+}
+
+/** 严格还原一个 OpenAI chunk 的 delta 文本字段（content / reasoning / 工具参数）。 */
+export function restoreOutChunk<T>(
+  chunk: T,
+  opts: { vault?: KeyPlaceholderVault; enabled?: boolean } = {},
+): T {
+  if (opts.enabled === false) return chunk;
+  if (!chunk || typeof chunk !== "object") return chunk;
+  const choices = (chunk as { choices?: unknown }).choices;
+  if (!Array.isArray(choices)) return chunk;
+  // ⚠️ 必须和 wrapRedactedUpstream 共用同一个 vault（默认就是 defaultKeyVault），
+  // 否则请求侧造出的占位符在这一层查不到 → 误判为「映射丢失」。
+  const vault = opts.vault ?? defaultKeyVault;
+  const outChoices = choices.map((choice) => {
+    if (!choice || typeof choice !== "object") return choice;
+    const c = choice as Record<string, unknown>;
+    const delta = c.delta;
+    // usage 块没有 delta；finish 块 delta 为空对象 —— 都无文本可还原。
+    if (!delta || typeof delta !== "object") return choice;
+    const d = { ...(delta as Record<string, unknown>) };
+    for (const key of ["content", "reasoning_content"] as const) {
+      if (typeof d[key] === "string") d[key] = restoreOutText(d[key] as string, vault);
+    }
+    // reasoning 字段在部分方言里是对象 `{ effort, summary }` 或字符串。
+    if (typeof d.reasoning === "string") d.reasoning = restoreOutText(d.reasoning, vault);
+    if (Array.isArray(d.tool_calls)) {
+      d.tool_calls = (d.tool_calls as unknown[]).map((call) => {
+        if (!call || typeof call !== "object") return call;
+        const tc = call as Record<string, unknown>;
+        const fn = tc.function;
+        if (!fn || typeof fn !== "object") return call;
+        const f = fn as Record<string, unknown>;
+        if (typeof f.arguments === "string") f.arguments = restoreOutText(f.arguments, vault);
+        if (typeof f.name === "string") f.name = restoreOutText(f.name, vault);
+        return { ...tc, function: f };
+      });
+    }
+    return { ...c, delta: d };
+  });
+  return { ...chunk, choices: outChoices } as T;
+}
+
+/** 严格还原一个非流式 completion 的文本/推理/工具参数（含 message 块形状）。 */
+export function restoreOutCompletion<T>(
+  payload: T,
+  opts: { vault?: KeyPlaceholderVault; enabled?: boolean } = {},
+): T {
+  if (opts.enabled === false || !payload || typeof payload !== "object") return payload;
+  const choices = (payload as { choices?: unknown }).choices;
+  if (!Array.isArray(choices)) return payload;
+  const vault = opts.vault ?? defaultKeyVault;
+  const restored = choices.map((choice) => {
+    if (!choice || typeof choice !== "object") return choice;
+    const c = choice as Record<string, unknown>;
+    const msg = c.message;
+    if (!msg || typeof msg !== "object") return choice;
+    const m = { ...(msg as Record<string, unknown>) };
+    for (const key of ["content", "reasoning_content", "reasoning"] as const) {
+      if (typeof m[key] === "string") m[key] = restoreOutText(m[key] as string, vault);
+    }
+    if (Array.isArray(m.tool_calls)) {
+      m.tool_calls = (m.tool_calls as unknown[]).map((call) => {
+        if (!call || typeof call !== "object") return call;
+        const tc = call as Record<string, unknown>;
+        const fn = tc.function;
+        if (!fn || typeof fn !== "object") return call;
+        const f = fn as Record<string, unknown>;
+        if (typeof f.arguments === "string") f.arguments = restoreOutText(f.arguments, vault);
+        if (typeof f.name === "string") f.name = restoreOutText(f.name, vault);
+        return { ...tc, function: f };
+      });
+    }
+    return { ...c, message: m };
+  });
+  return { ...(payload as object), choices: restored } as T;
 }
 
 /**

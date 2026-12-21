@@ -491,15 +491,56 @@ export function redactApiKeys(text: string, opts: RedactOptions = {}): RedactRes
 // ---------------------------------------------------------------------------
 
 /**
- * 把文本里的占位符换回真值。未知占位符保持原样（不吞内容）。
+ * 把文本里的占位符换回真值。
+ *
+ * 默认（`strict` 省略/false）用于上游回复的常规还原：未知占位符保持原样，
+ * 避免把上游恰好输出的字面量当成错误；但**模型输出回给 DSH/客户端的最后一跳**
+ * 必须传 `strict: true`（见 {@link restoreOutputText}）—— 用户 2026-12-21 定案：
+ * 占位符绝不能泄漏到 DSH 的会话记录里（例如 tool 参数被当成真实 URL 执行），
+ * 找不到真值时宁可显式失败、也不要静默透传。
  */
 export function restorePlaceholders(
   text: string,
-  opts: { vault?: KeyPlaceholderVault } = {},
+  opts: { vault?: KeyPlaceholderVault; strict?: boolean } = {},
 ): string {
   if (typeof text !== "string" || !text.includes("{{API_KEY_")) return text;
   const vault = opts.vault ?? defaultKeyVault;
-  return text.replace(PLACEHOLDER_RE, (match) => vault.valueFor(match) ?? match);
+  let missing: string | undefined;
+  const out = text.replace(PLACEHOLDER_RE, (match) => {
+    const value = vault.valueFor(match);
+    if (value !== undefined) return value;
+    missing ??= match;
+    return match;
+  });
+  if (opts.strict === true && missing !== undefined) {
+    // 只报占位符 ID 的哈希（它本来就是 hash 截断），绝不打印真值。
+    throw new UnresolvedPlaceholderError(missing);
+  }
+  return out;
+}
+
+/** 输出边界还原失败：vault 里找不到占位符对应的真值（进程重启/TTL/上限淘汰）。 */
+export class UnresolvedPlaceholderError extends Error {
+  readonly placeholder: string;
+  constructor(placeholder: string) {
+    super(`[as-one] 输出还原失败：占位符 ${placeholder} 已不在内存映射中（进程重启或映射过期/淘汰），拒绝向 DSH 透传占位符`);
+    this.name = "UnresolvedPlaceholderError";
+    this.placeholder = placeholder;
+  }
+}
+
+/**
+ * 模型输出回给 DSH/客户端之前的**严格**还原：未知占位符直接抛
+ * {@link UnresolvedPlaceholderError}，绝不静默透传。
+ *
+ * 为什么必须严格（用户 2026-12-21 定案）：DSH 会把模型输出记进会话历史，
+ * 并在下一轮原样发回；一旦占位符漏进工具参数（如 `browser_tabs open` 的 url），
+ * 浏览器会去访问 `{{API_KEY_...}}` 这种无效地址，且脱敏上下文永久污染。
+ * 「真值找不回来」是明确的错误，应该让本次调用失败并提示重试，而不是把
+ * 坏数据悄悄写进会话。
+ */
+export function restoreOutputText(text: string, opts: { vault?: KeyPlaceholderVault } = {}): string {
+  return restorePlaceholders(text, { ...opts, strict: true });
 }
 
 /**
@@ -513,9 +554,11 @@ export function restorePlaceholders(
 export class StreamingRestorer {
   private buffer = "";
   private readonly vault: KeyPlaceholderVault;
+  private readonly strict: boolean;
 
-  constructor(opts: { vault?: KeyPlaceholderVault } = {}) {
+  constructor(opts: { vault?: KeyPlaceholderVault; strict?: boolean } = {}) {
     this.vault = opts.vault ?? defaultKeyVault;
+    this.strict = opts.strict === true;
   }
 
   /** 喂入一个增量，返回**现在可以安全输出**的文本（可能为空串）。 */
@@ -538,7 +581,7 @@ export class StreamingRestorer {
     if (splitAt <= 0) return "";
     const head = this.buffer.slice(0, splitAt);
     this.buffer = this.buffer.slice(splitAt);
-    return restorePlaceholders(head, { vault: this.vault });
+    return restorePlaceholders(head, { vault: this.vault, strict: this.strict });
   }
 
   /**
@@ -783,20 +826,21 @@ export function redactUnknownStrings(
  */
 export function restoreCompletion<T extends { choices?: unknown }>(
   payload: T,
-  opts: { vault?: KeyPlaceholderVault } = {},
+  opts: { vault?: KeyPlaceholderVault; strict?: boolean } = {},
 ): T {
   if (!payload || typeof payload !== "object") return payload;
   const choices = (payload as { choices?: unknown }).choices;
   if (!Array.isArray(choices)) return payload;
+  const restore = (text: string): string => restorePlaceholders(text, opts);
   const restored = choices.map((choice) => {
     if (!choice || typeof choice !== "object") return choice;
     const c = choice as Record<string, unknown>;
     const msg = c.message;
     if (!msg || typeof msg !== "object") return choice;
     const m = { ...(msg as Record<string, unknown>) };
-    if (typeof m.content === "string") m.content = restorePlaceholders(m.content, opts);
-    if (typeof m.reasoning_content === "string") m.reasoning_content = restorePlaceholders(m.reasoning_content, opts);
-    if (m.reasoning !== undefined && typeof m.reasoning === "string") m.reasoning = restorePlaceholders(m.reasoning, opts);
+    if (typeof m.content === "string") m.content = restore(m.content);
+    if (typeof m.reasoning_content === "string") m.reasoning_content = restore(m.reasoning_content);
+    if (m.reasoning !== undefined && typeof m.reasoning === "string") m.reasoning = restore(m.reasoning);
     if (Array.isArray(m.tool_calls)) {
       m.tool_calls = (m.tool_calls as unknown[]).map((call) => {
         if (!call || typeof call !== "object") return call;
@@ -804,7 +848,7 @@ export function restoreCompletion<T extends { choices?: unknown }>(
         const fn = tc.function;
         if (!fn || typeof fn !== "object") return call;
         const f = fn as Record<string, unknown>;
-        if (typeof f.arguments === "string") f.arguments = restorePlaceholders(f.arguments, opts);
+        if (typeof f.arguments === "string") f.arguments = restore(f.arguments);
         return { ...tc, function: f };
       });
     }
@@ -824,12 +868,14 @@ export class StreamRestoreSession {
   private readonly text: StreamingRestorer;
   private readonly reasoning: StreamingRestorer;
   private readonly vault: KeyPlaceholderVault;
+  private readonly strict: boolean;
   private readonly tools = new Map<number, StreamingRestorer>();
 
-  constructor(opts: { vault?: KeyPlaceholderVault } = {}) {
+  constructor(opts: { vault?: KeyPlaceholderVault; strict?: boolean } = {}) {
     this.vault = opts.vault ?? defaultKeyVault;
-    this.text = new StreamingRestorer({ vault: this.vault });
-    this.reasoning = new StreamingRestorer({ vault: this.vault });
+    this.strict = opts.strict === true;
+    this.text = new StreamingRestorer({ vault: this.vault, strict: this.strict });
+    this.reasoning = new StreamingRestorer({ vault: this.vault, strict: this.strict });
   }
 
   restoreChunk<T extends Record<string, unknown>>(chunk: T): T {
@@ -863,7 +909,7 @@ export class StreamRestoreSession {
           if (typeof f.arguments === "string" && f.arguments !== "") {
             let restorer = this.tools.get(tcIndex);
             if (!restorer) {
-              restorer = new StreamingRestorer({ vault: this.vault });
+              restorer = new StreamingRestorer({ vault: this.vault, strict: this.strict });
               this.tools.set(tcIndex, restorer);
             }
             const pushed = restorer.push(f.arguments);
