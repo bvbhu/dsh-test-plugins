@@ -888,6 +888,45 @@ describe("④ 原生渠道回归：quota 结果与改动前一致", () => {
     expect(snap).toMatchObject({ remaining: 5, limit: 10 });
   });
 
+  it("sensenova 即使绑定了插件也不走插件 auth.usage：走原生探针（2026-12-21 登录开关即时生效）", async () => {
+    // 背景：迁移后的 magpie-sensenova 把 `sensenovaLoginFrozen` 固化成加载时快照，
+    // 渠道页「是否登录」开关改的是实时冻结态 —— 走插件额度路径时开关要等 DSH 重载
+    // 才生效。所以 pluginQuotaSnapshotOf 对 sensenova 直接返回 undefined → 原生探针。
+    let pluginUsageCalled = 0;
+    let nativeCalled = 0;
+    const ctx = makeCtx({
+      binding: { pluginProvider: "sensenova", vendor: "sensenova" },
+      pluginAuth: pluginAuthWith({
+        pluginUsage: async () => {
+          pluginUsageCalled += 1;
+          return { ok: true, windows: [{ name: "plan", used: 1 }] };
+        },
+      }),
+    });
+    const sync = createChannelsSyncDomain(ctx, {
+      stripMemberFromLogicalModels: () => 0,
+      chQuotaCache: new QuotaHub(),
+      chQuotaGate: new Map<string, number>(),
+      chQuotaInflight: new Map(),
+      probeSensenovaQuota: async () => {
+        nativeCalled += 1;
+        return {
+          credentialKey: "sensenova/u",
+          remaining: 42,
+          limit: 100,
+          expires_at: null,
+          fetched_at: 1,
+          packs: [],
+          error: null,
+        };
+      },
+    });
+    const snap = await sync.chQuotaFetch("sensenova", "u");
+    expect(pluginUsageCalled).toBe(0);
+    expect(nativeCalled).toBe(1);
+    expect(snap).toMatchObject({ remaining: 42, limit: 100 });
+  });
+
   it("不在额度表里的原生渠道仍返回 null（行为不变）", async () => {
     const sync = makeSync(makeCtx({}));
     await expect(sync.chQuotaFetch("sensenova", "u")).resolves.toBeNull();

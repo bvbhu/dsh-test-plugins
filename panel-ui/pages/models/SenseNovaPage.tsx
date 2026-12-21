@@ -45,29 +45,8 @@ import { generalPoolSummary } from "@as-one/panel/src/sensenova-pool.js";
 import ModelTable from "../../components/ModelTable";
 import type { ModelTableEdit, ModelTableRow } from "../../components/ModelTable";
 import { AccountRows } from "../../components/AccountRows";
-import type { AccountRow, AccountRowRight } from "../../components/AccountRows";
-
-/** 数值取整 + 千分位(与 `n()` 一致);null/undefined → "—"。 */
-function n(value: number | null | undefined): string {
-  if (value === null || value === undefined) return "—";
-  return Math.round(value).toLocaleString("en-US");
-}
-
-/** epoch **秒** → 「HH:mm」(5h 窗口重置,当天内给到分钟才有意义)。 */
-function tsTime(value: number | null | undefined): string {
-  if (!value) return "—";
-  const d = new Date(value * 1000);
-  const p = (x: number) => String(x).padStart(2, "0");
-  return `${p(d.getHours())}:${p(d.getMinutes())}`;
-}
-
-/** epoch **秒** → 「MM-DD」(周窗口重置,给到分钟只是噪音)。 */
-function tsDate(value: number | null | undefined): string {
-  if (!value) return "—";
-  const d = new Date(value * 1000);
-  const p = (x: number) => String(x).padStart(2, "0");
-  return `${p(d.getMonth() + 1)}-${p(d.getDate())}`;
-}
+import type { AccountRow } from "../../components/AccountRows";
+import { sensenovaAccountRights } from "./sensenova-account-rows";
 
 /** 时长(秒)→ 「1h 30m / 2m 5s / 45s」(与 `format.fmtDuration` 一致)。 */
 function fmtDuration(v: number | null | undefined): string {
@@ -268,12 +247,17 @@ export default function SenseNovaPage(): React.JSX.Element {
   const elapsedSecText = (elapsedMs / 1000).toFixed(1);
   const refreshNote = refreshNoteOf(refresh, elapsedSecText, refreshing, localResult);
 
-  /** 账号行(第一段,2026-11-08 用户重新定案,2026-12-14 修主徽章):
+  /** 账号行(第一段,2026-11-08 用户重新定案,2026-12-14 修主徽章,2026-12-21 补最近到期):
    *
    *   `**5h可用 108,378** 重置 18:45  **周可用 134,708** 重置 12-15`
    *
    * `****` 包住的是徽章,两段「重置」是**纯文本**(`subPlain`)。两个口径各带名字、
    * 互不相加:5h 是当下能不能发请求,周是本周还剩多少,合成一个数两边都不对。
+   *
+   * 2026-12-21 用户定案「尽量在这里显示所有账号的剩余额度和到期时间;没有到期时间
+   * 的可以显示为 -,包括 sensenova」:每个账号再补一枚「最近到期」(主数字所属窗口
+   * 的重置时刻,没有则 `-`);一条额度数据都没有时也摆「剩余额度 —」+「最近到期 -」。
+   * 徽章拼装抽在 `sensenova-account-rows.ts`(纯函数,有单测)。
    *
    * ⚠️ 2026-12-14:新增 `bindingWindow` 决定**哪一枚徽章是第一顺位**(打高亮)。
    * 它就是卡头那个「较小值」来自的窗口 —— 卡头与展开页必须指向同一个窗口,
@@ -289,26 +273,7 @@ export default function SenseNovaPage(): React.JSX.Element {
   const accountRows: AccountRow[] = React.useMemo(() => {
     return accounts.map((acc) => {
       const pool = generalPoolSummary(acc.quota?.pools ?? null);
-      const rights: AccountRowRight[] = [];
-      if (pool && pool.remaining !== null) {
-        rights.push({
-          key: "5h可用",
-          value: n(pool.remaining),
-          sub: pool.w5ResetAt ? `重置 ${tsTime(pool.w5ResetAt)}` : null,
-          subPlain: true,
-          // 卡头那个「较小值」来自 5h 窗口时,这枚就是主数字 → 用 ok 色调强调它。
-          tone: pool.bindingWindow === "w5" ? "ok" : "warn",
-        });
-      }
-      if (pool && pool.weekRemaining !== null) {
-        rights.push({
-          key: "周可用",
-          value: n(pool.weekRemaining),
-          sub: pool.w7ResetAt ? `重置 ${tsDate(pool.w7ResetAt)}` : null,
-          subPlain: true,
-          tone: pool.bindingWindow === "w7" ? "ok" : "warn",
-        });
-      }
+      const rights = sensenovaAccountRights(pool);
       // 冷却中 → 红点(此刻派不出去);否则有密钥绿点、无密钥灰点。
       const dot: "ok" | "bad" | "off" = acc.cooling ? "bad" : acc.has_key ? "ok" : "off";
       const flags: string[] = [];
@@ -321,7 +286,7 @@ export default function SenseNovaPage(): React.JSX.Element {
         label: acc.account || acc.username,
         note: flags.join(" · "),
         dot,
-        right: rights.length > 0 ? rights : null,
+        right: rights,
       };
     });
   }, [accounts]);

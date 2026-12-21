@@ -22,6 +22,12 @@
  *       ② 「全部签到」= 只签到(显式动作,失败/已签如实汇总);
  *       ③ 「刷新模型列表」= **各卡片模型目录自己的按钮**(内嵌页里),只拉目录落库。
  *     展开卡片**不再**自动拉目录 —— 那会让「我只是想看看」也打一轮上游。
+ *     ⚠️ 2026-12-21 用户定案(新):**展开渠道时自动刷新额度** —— 只跑
+ *     `syncChannelQuota(provider, true)`(额度段,不拉目录、不签到),完成后重读
+ *     卡头并重挂内嵌页;模型列表**仍只由表头按钮手动拉取**。
+ *   - ⚠️ 2026-12-21:插件渠道卡头从「N 个账号」改成 `BalanceSummary`(逐账号余额 +
+ *     到期,没有到期显示 `-`);SenseNova 卡头放「是否登录」开关(`.signin-toggle`,
+ *     键 `sensenova.login_enabled`),取代原「上游风控中，暂不…」文案。
  *
  * ⚠️ 页面内按钮不走 `models-action` 通道(那条通道是给内嵌页的子标题行用的);
  *   渠道页自己就是整页,按钮直接摆在签到带上更常显。
@@ -98,7 +104,8 @@ const CHECKIN_PROVIDERS = new Set(["trae", "workbuddy", "minimax", "codearts", "
  * 完整时刻(含秒)+ 是否估算,一律放 title —— 卡头不放「约」字。
  */
 function fmtExpiry(ms: number | null): string {
-  if (!ms) return "—";
+  // 2026-12-21 用户定案:「没有到期时间的可以显示为 -」。
+  if (!ms) return "-";
   const d = new Date(ms);
   const pad = (n: number) => String(n).padStart(2, "0");
   const mm = pad(d.getMonth() + 1);
@@ -174,6 +181,10 @@ function BalanceSummary({ card }: { card: ChannelOverviewCard | undefined }): Re
     <span className="chx-balance">
       {card.accounts.map((a) => {
         const err = a.error ?? null;
+        // ⚠️ 2026-12-21 用户定案:SenseNova 的「是否登录」改成开关放渠道页,冻结文案
+        // (「登录已冻结：上游风控中，暂不自动登录…」)不再当余额显示 —— 冻结造成的
+        // 读不到额度按「未采集」摆,原因由旁边的登录开关表达。
+        const frozenLogin = /登录已冻结/.test(err ?? "");
         return (
         <span
           key={a.label}
@@ -189,7 +200,9 @@ function BalanceSummary({ card }: { card: ChannelOverviewCard | undefined }): Re
           }
         >
           <b>{a.label}</b>{" "}
-          {err !== null && a.left === null ? (
+          {frozenLogin ? (
+            <span className="chx-none">未采集</span>
+          ) : err !== null && a.left === null ? (
             // ⚠️ **错误优先于「未采集」**（2026-12-16）:探测失败时 remaining 也是
             // null ⇒ 旧渲染一律说「未采集」,用户会去点刷新;实际是「登录失效」,
             // 该去重新授权。完整原文在 title（hover 可见）。
@@ -199,9 +212,8 @@ function BalanceSummary({ card }: { card: ChannelOverviewCard | undefined }): Re
           ) : (
             <>
               {n(a.left)}
-              {a.expiresAtMs !== null && (
-                <em className="chx-expiry">{fmtExpiry(a.expiresAtMs)}</em>
-              )}
+              {/* 2026-12-21 用户定案:没有到期时间也显式摆 `-`(不再留空)。 */}
+              <em className="chx-expiry">{fmtExpiry(a.expiresAtMs)}</em>
             </>
           )}
         </span>
@@ -209,6 +221,41 @@ function BalanceSummary({ card }: { card: ChannelOverviewCard | undefined }): Re
       })}
       {!collected ? <span className="chx-hint">展开刷新后显示</span> : null}
     </span>
+  );
+}
+
+/**
+ * SenseNova「是否登录」开关（2026-12-21 用户定案：原「上游风控中，暂不…」状态文案
+ * 改成开关放渠道页）。
+ *
+ * 键是 `sensenova.login_enabled`（`panel/constants.ts` 的 hidden 设置项，设置页不渲染）：
+ * 打开 = 允许登录/续期（`SENSENOVA_LOGIN_STATE.frozen = false`），关闭 = 冻结（默认）。
+ * 只用既有类名 `.signin-toggle`（签到账号行同一枚开关样式），不新增 CSS。
+ *
+ * `checked === null` 表示设置还没读回来（或读取失败）→ 禁用，不假装是「关」。
+ */
+function SensenovaLoginToggle({
+  checked,
+  busy,
+  onToggle,
+}: {
+  checked: boolean | null;
+  busy: boolean;
+  onToggle: (next: boolean) => void;
+}): React.JSX.Element {
+  return (
+    <label
+      className="signin-toggle"
+      title="打开：允许 SenseNova 登录/续期（会向上游发登录请求）；关闭：保持冻结，不发任何登录请求"
+    >
+      <input
+        type="checkbox"
+        checked={checked === true}
+        disabled={busy || checked === null}
+        onChange={(e) => onToggle(e.target.checked)}
+      />
+      <span>是否登录</span>
+    </label>
   );
 }
 
@@ -225,6 +272,9 @@ export default function ChannelsPage(): React.JSX.Element {
   /** 刷新计数:每次「全部刷新」后 +1,**只用来给内嵌页换 key** ——
    *  内嵌页读的是本地库,重挂一次就能显示新缓存,不必给三页各加一个 props。 */
   const [quotaTick, setQuotaTick] = React.useState(0);
+  /** SenseNova「是否登录」开关的值（`sensenova.login_enabled`）;null = 还没读到。 */
+  const [loginEnabled, setLoginEnabled] = React.useState<boolean | null>(null);
+  const [loginBusy, setLoginBusy] = React.useState(false);
 
   const loadHead = React.useCallback(async () => {
     // 卡头聚合只读缓存,便宜(这一读不打上游);额度/目录刷新后重调它,摘要才跟得上。
@@ -246,6 +296,19 @@ export default function ChannelsPage(): React.JSX.Element {
     }
   }, []);
 
+  /**
+   * 读 SenseNova「是否登录」开关（2026-12-21 用户定案）。
+   * getSettings 是本地库读（getSettings 会顺带同步冻结态），不打上游。
+   */
+  const loadLoginToggle = React.useCallback(async () => {
+    try {
+      const s = await rendererApi.getSettings();
+      setLoginEnabled(s.values["sensenova.login_enabled"] === "1");
+    } catch {
+      /* 读不到就保持未知（开关禁用），不假装是「关」 */
+    }
+  }, []);
+
   React.useEffect(() => {
     // ⚠️ 2026-11-08 定案:**进入页面只刷积分余额**(且受装配层冷却约束 force=false),
     // 不拉模型目录、不签到 —— 目录在内嵌页的「刷新模型列表」按钮上,
@@ -255,8 +318,9 @@ export default function ChannelsPage(): React.JSX.Element {
     // 成功结果缓存到周期结束 —— 首次打开打一轮上游,当天再开就是 0 次。
     void loadHead();
     void loadCheckin();
+    void loadLoginToggle();
     void refreshAllRef.current(false);
-  }, [loadHead, loadCheckin]);
+  }, [loadHead, loadCheckin, loadLoginToggle]);
 
   /**
    * 「全部刷新」—— **只刷积分余额**(2026-11-08 用户定案)。
@@ -320,12 +384,49 @@ export default function ChannelsPage(): React.JSX.Element {
 
   const toggle = React.useCallback(
     (provider: string) => {
+      const opening = openId !== provider;
       setOpenId((cur) => (cur === provider ? "" : provider));
       // 展开/收起都重读卡头:内嵌页刷新过的渠道,收起后摘要要反映新缓存。
       void loadHead();
-      // ⚠️ 2026-11-08 用户定案:**展开不再自动拉模型目录**。
-      // 想更新目录就点卡片里模型列表上的「刷新模型列表」—— 展开只是「看一眼」,
-      // 不该顺手打一轮上游。**同样不签到、不刷额度**(各有自己的按钮)。
+      // ⚠️ 2026-11-08 用户定案:**展开不自动拉模型目录**(模型列表仍手动点按钮拉取)。
+      // ⚠️ 2026-12-21 用户定案(新):**展开渠道时自动刷新额度** —— 只跑额度段
+      // (`syncChannelQuota` 只探额度,不拉目录、不签到),完成后重读卡头并给内嵌页
+      // 换 key 重挂一次(它读的是本地缓存,不重挂还是旧数)。
+      if (opening) {
+        void (async () => {
+          try {
+            await rendererApi.syncChannelQuota(provider, true);
+          } catch {
+            /* 刷额度失败不挡展开:卡头/内嵌页会如实显示失败原因 */
+          }
+          await loadHead();
+          setQuotaTick((n) => n + 1);
+        })();
+      }
+    },
+    [loadHead, openId],
+  );
+
+  /** SenseNova「是否登录」开关:写库后立即生效(面板半 saveSettings 会同步冻结态)。 */
+  const toggleSensenovaLogin = React.useCallback(
+    async (next: boolean) => {
+      setLoginBusy(true);
+      setNote("");
+      try {
+        const r = await rendererApi.saveSettings({ "sensenova.login_enabled": next });
+        if (!r.ok) {
+          setNote(`SenseNova 登录开关保存失败 —— ${r.message ?? "未知原因"}`);
+          return;
+        }
+        setLoginEnabled(next);
+        // 冻结态变了:旧缓存里「冻结导致的失败快照」不再代表当前状态 → 重读卡头。
+        // 不自动打上游:是否立即尝试登录由「全部刷新 / 展开刷新额度」决定。
+        await loadHead();
+      } catch (e) {
+        setNote(`SenseNova 登录开关保存失败 —— ${e instanceof Error ? e.message : String(e)}`);
+      } finally {
+        setLoginBusy(false);
+      }
     },
     [loadHead],
   );
@@ -440,17 +541,18 @@ export default function ChannelsPage(): React.JSX.Element {
                 <span className={`chx-caret${open ? " open" : ""}`} aria-hidden="true" />
                 <span className="chx-name">{spec.label}</span>
               </button>
-              {spec.plugin ? (
-                // ⚠️ 插件渠道卡头只报**账号数**:逐账号额度挂在内嵌页(auth.usage
-                // 按 provider 问,口径只有一行,见 ChannelPage 的 accountRows)。
-                <span className="chx-balance">
-                  {card && card.accounts.length > 0
-                    ? `${card.accounts.length} 个账号`
-                    : "未接入账号"}
-                </span>
-              ) : (
-                <BalanceSummary card={card} />
-              )}
+              {/* 2026-12-21 用户定案:SenseNova 的「是否登录」做成开关放渠道页
+                  (原「上游风控中，暂不…」状态文案改由开关表达)。 */}
+              {spec.provider === "sensenova" ? (
+                <SensenovaLoginToggle
+                  checked={loginEnabled}
+                  busy={loginBusy}
+                  onToggle={(next) => void toggleSensenovaLogin(next)}
+                />
+              ) : null}
+              {/* 2026-12-21 用户定案:插件渠道卡头也从「N 个账号」改成逐账号余额摘要
+                  —— 所有账号都显示剩余额度与到期时间(没有到期显示 `-`),含 sensenova。 */}
+              <BalanceSummary card={card} />
             </header>
             {open ? (
               <div className="chx-body">

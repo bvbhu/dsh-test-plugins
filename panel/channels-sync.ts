@@ -270,6 +270,15 @@ export function createChannelsSyncDomain(
     pid: string,
     username: string,
   ): Promise<QuotaSnapshot | null | undefined> => {
+    // ⚠️ 2026-12-21：SenseNova 走**原生探针**（panel/sensenova.ts 的 snQuotaFetch），
+    // 不走插件 auth.usage。原因：迁移后的 magpie-sensenova 在加载时把
+    // `options.sensenovaLoginFrozen` 固化成启动快照（src/plugin-host.ts），渠道页的
+    // 「是否登录」开关改的是实时 `SENSENOVA_LOGIN_STATE.frozen` —— 走插件路径时
+    // 开关要等 DSH 重载才生效；原生探针每次现读 frozen，开关立即生效。
+    // 代价：插件 usage 的字段形态不再被使用，但原生探针写的是同一个缓存键
+    // （`sensenova/<username>`）且口径一致（display_window_of，见 panel/panel.ts 注释）。
+    // 绑定关系本身保留（登录入口等仍走插件协议）。
+    if (pid === "sensenova") return undefined;
     const binding = pluginBindingOf(pid);
     if (binding === undefined) return undefined; // 未绑定 → 原生
     const auth = ctx.pluginAuth;

@@ -61,6 +61,11 @@ import { targetLabelOf, type IdentityKind, type IdentityRowLike } from "@as-one/
 import { BOT_SETTING_FIELDS, KIND_BY_PROTOCOL, KNOWN_PROTOCOLS, REQUEST_LOG_CONTENT_MODES, SETTING_FIELDS } from "./constants.js";
 import type { SettingFieldSpec } from "./constants.js";
 import {
+  SENSENOVA_LOGIN_ENABLED_SETTING,
+  applySensenovaLoginSetting,
+  syncSensenovaLoginFrozen,
+} from "./sensenova-login.js";
+import {
   clampDay,
   countJsonlLines,
   dayAdd,
@@ -1865,6 +1870,10 @@ function validateSettingWrites(
         group[spec.key] = value;
         values[spec.key] = value;
       }
+      // SenseNova「是否登录」开关（2026-12-21 用户定案）：渠道页开关经 getSettings 读，
+      // 这里顺带把库里的值同步进 `SENSENOVA_LOGIN_STATE.frozen`（含刚播种的缺省值）。
+      // 用刚读进 values 的值（不重新 get：getSettings 必须保持一次性读表）。
+      syncSensenovaLoginFrozen(values[SENSENOVA_LOGIN_ENABLED_SETTING]);
       const masterKey = ctx.keyProvider.getKey() ?? null;
       const specs: SettingSpec[] = SETTING_FIELDS.map((f) => ({
         key: f.key,
@@ -1908,6 +1917,10 @@ function validateSettingWrites(
       const { writes } = result;
 
       for (const w of writes) ctx.db.setting.set(w.key, w.value);
+      // SenseNova「是否登录」开关：写库后立即同步进程内冻结态（不等重启）。
+      if (writes.some((w) => w.key === SENSENOVA_LOGIN_ENABLED_SETTING)) {
+        applySensenovaLoginSetting(ctx);
+      }
       try {
         ctx.scheduler.invalidate(); // 规则/退避改了要让调度器下次重新读配置
       } catch {

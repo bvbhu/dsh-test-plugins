@@ -38,6 +38,7 @@ import { createOverviewDomain } from "./overview.js";
 import { createPluginAuthDomain } from "./plugin-auth.js";
 import { getCachedCheckin, setCachedCheckin, invalidateCheckinCache } from "./checkin-cache.js";
 import { inCheckinScope } from "./checkin-scope.js";
+import { applySensenovaLoginSetting } from "./sensenova-login.js";
 import type {
   ApiResult,
   ChannelModelPatch,
@@ -160,6 +161,9 @@ export interface Panel extends RendererApi {
 }
 
 export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
+  // SenseNova「是否登录」开关（2026-12-21）：重启后按库里存的 `sensenova.login_enabled`
+  // 恢复 `SENSENOVA_LOGIN_STATE.frozen`。缺键 → 冻结（保持 2026-12-18 默认冻结）。
+  applySensenovaLoginSetting(ctx);
   // 网关状态**每次现读**(不缓存):restartGateway 会换掉 ctx.gatewayState.gateway。
   
   // 暴露面的内存 overlay(setDeploymentExposure 记录用户意图;持久化由逻辑模型成员表达)。

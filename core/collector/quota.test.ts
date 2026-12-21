@@ -4,6 +4,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   earliest_expiry,
+  codeartsFallbackExpirySeconds,
   number_of,
   parse_codearts_credits,
   parse_trae_pay_status,
@@ -374,7 +375,9 @@ describe("probe_codearts_quota:到期取活动 endTime", () => {
     expect(snap.error).toBeNull();
   });
 
-  it("有即将到期 → 明天此刻（fetched_at + 24h）", async () => {
+  // 2026-12-21 用户定案：无签到记录的「即将到期」兜底改为**当天北京时间 23:59:59**
+  // （旧值是 fetched_at + 24h = 明天此刻）。
+  it("有即将到期且无签到记录 → 当天北京时间 23:59:59", async () => {
     const fetchFn = routed({
       "package/overview": {
         ...overviewBody,
@@ -383,12 +386,14 @@ describe("probe_codearts_quota:到期取活动 endTime", () => {
       "/statistics/plugin": { end_date: "2026-12-17" },
     });
     const snap = await probe_codearts_quota(account, { fetchFn });
-    expect(snap.expires_at).toBe(snap.fetched_at + 86_400);
+    // 假 fetched_at 就是现在：北京当天 23:59:59。用 fake timers 固定时刻避免跨日抖动。
+    expect(snap.expires_at).toBe(codeartsFallbackExpirySeconds(snap.fetched_at!));
   });
 
-  // 2026-12-17 改：兜底不再写死过去日期，改为「下一个自然月 1 号的前一天 23:59:59」。
-  // 用 vi.useFakeTimers 固定「现在」= 2026-12-17（UTC），断言 2026-12-31 23:59:59。
-  it("end_date 读不到 → 下个自然月起始日的前一天 23:59:59（保底）", async () => {
+  // 2026-12-21 用户定案：兜底 = 当天北京时间 23:59:59（旧值是「下个自然月 1 号前一天」）。
+  // 用 vi.useFakeTimers 固定「现在」= 2026-12-17 00:00 UTC（= 北京 12-17 08:00），
+  // 断言 2026-12-17 23:59:59 北京 = 2026-12-17 15:59:59 UTC。
+  it("end_date 读不到 → 当天北京时间 23:59:59（保底）", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-17T00:00:00Z"));
     try {
@@ -397,14 +402,14 @@ describe("probe_codearts_quota:到期取活动 endTime", () => {
         "/statistics/plugin": { foo: 1 },
       });
       const snap = await probe_codearts_quota(account, { fetchFn });
-      // 下个自然月 1 号 = 2027-01-01 → 前一天 = 2026-12-31 23:59:59 UTC。
-      expect(snap.expires_at).toBe(Math.floor(Date.UTC(2026, 11, 31, 23, 59, 59) / 1000));
+      // 北京 2026-12-17 23:59:59 = UTC 2026-12-17 15:59:59。
+      expect(snap.expires_at).toBe(Math.floor(Date.UTC(2026, 11, 17, 15, 59, 59) / 1000));
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it("statistics 读失败 → 仍走兜底（下个自然月起始日的前一天 23:59:59）", async () => {
+  it("statistics 读失败 → 仍走兜底（当天北京时间 23:59:59）", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-17T00:00:00Z"));
     const fetchFn = (async (input: RequestInfo | URL) => {
@@ -416,7 +421,7 @@ describe("probe_codearts_quota:到期取活动 endTime", () => {
     }) as unknown as typeof fetch;
     try {
       const snap = await probe_codearts_quota(account, { fetchFn });
-      expect(snap.expires_at).toBe(Math.floor(Date.UTC(2026, 11, 31, 23, 59, 59) / 1000));
+      expect(snap.expires_at).toBe(Math.floor(Date.UTC(2026, 11, 17, 15, 59, 59) / 1000));
     } finally {
       vi.useRealTimers();
     }
@@ -442,5 +447,23 @@ describe("periodEndSecondsOf", () => {
     expect(periodEndSecondsOf(12345)).toBeNull();
     expect(periodEndSecondsOf(null)).toBeNull();
     expect(periodEndSecondsOf("2026/12/17")).toBeNull();
+  });
+});
+
+describe("codeartsFallbackExpirySeconds", () => {
+  it("UTC 日期与北京日期不同天时按北京日算（不写死 UTC+8 时差）", () => {
+    // 2026-12-17T17:00:00Z = 北京 12-18 01:00 → 当天北京 12-18 23:59:59
+    // = UTC 12-18 15:59:59。
+    expect(codeartsFallbackExpirySeconds(Date.parse("2026-12-17T17:00:00Z") / 1000)).toBe(
+      Math.floor(Date.UTC(2026, 11, 18, 15, 59, 59) / 1000),
+    );
+    // 2026-12-17T00:00:00Z = 北京 12-17 08:00 → 当天北京 12-17 23:59:59。
+    expect(codeartsFallbackExpirySeconds(Date.parse("2026-12-17T00:00:00Z") / 1000)).toBe(
+      Math.floor(Date.UTC(2026, 11, 17, 15, 59, 59) / 1000),
+    );
+    // 恰在北京零点前 1 秒（12-17 23:59:59 北京 = 12-17 15:59:59 UTC）→ 仍是 12-17 当天。
+    expect(codeartsFallbackExpirySeconds(Date.parse("2026-12-17T15:59:59Z") / 1000)).toBe(
+      Math.floor(Date.UTC(2026, 11, 17, 15, 59, 59) / 1000),
+    );
   });
 });

@@ -581,6 +581,22 @@ export const SETTING_FIELDS: SettingFieldSpec[] = [
     label: "magpie 插件桥配置（provider → spec/modelMap）",
     section: "plugin",
   },
+  {
+    // SenseNova「是否登录」开关（2026-12-21 用户定案：做成开关放在渠道页，取代原
+    // 「上游风控中，暂不…」状态文案）。
+    // ⚠️ 编辑入口在**渠道页 SenseNova 卡头**（ChannelsPage 的 .signin-toggle），
+    // 不在设置页 —— `hidden: true` 让设置页不渲染，但 getSettings/saveSettings 仍认它。
+    // 值语义：`"1"` = 允许登录/续期（SENSENOVA_LOGIN_STATE.frozen = false）；
+    // 缺省 / `"0"` = 冻结（保持 2026-12-18 定案的默认冻结，不因新增开关默认放开）。
+    // 同步逻辑在 `panel/sensenova-login.ts`（createPanel / getSettings / saveSettings）。
+    key: "sensenova.login_enabled",
+    def: "0",
+    kind: "bool",
+    label: "SenseNova 允许登录",
+    help:
+      "关闭时 SenseNova 不发任何登录/续期请求（保持默认冻结，避免上游风控）；打开后由面板原生探针按需登录与续期。",
+    hidden: true,
+  },
 ];
 
 /**

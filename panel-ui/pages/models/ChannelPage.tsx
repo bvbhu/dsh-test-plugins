@@ -2,12 +2,20 @@
  * 渠道页(Trae / WorkBuddy)—— 1:1 复刻 `ProviderCard.vue` 的数据与交互,
  * 版式按用户 2026-10-30 定案统一(与 SenseNova 同形):
  *
- * ⭐ 两段式(卡序固定,与 SenseNova 同形):
+ * ⭐ 卡序(2026-12-21 用户定案调整):
  *   ① 账号状态 —— **一个账号一行**(`components/AccountRows.tsx`):
  *      左 = 用户名(只写名字,不写「workbuddy/」这类渠道前缀,已加粗);
- *      右 = 「剩余积分 N」+「最近到期 TIME」。
+ *      右 = 「剩余积分 N」+「最近到期 TIME」(所有账号都摆;没有到期时间显示 `-`,
+ *      口径见 `channel-account-rows.ts`)。
  *   ② 模型目录 —— 列与交互由共享 `components/ModelTable.tsx` 统一定义,
- *      本页只负责**草稿 → 脏判 → 撤销 / 保存**。
+ *      本页只负责**草稿 → 脏判 → 撤销 / 保存**;目录仍只由表头按钮手动拉取。
+ *   ③ 接入账号(仅插件渠道)—— 2026-12-21 起**移到模型目录下面**(与模型列表交换
+ *      顺序,用户「图 3 卡片放到模型列表下面」定案);
+ *   ④ 重试与冷却。
+ *
+ * ⚠️ 2026-12-21 用户定案:原先那个只显示「额度 [刷新额度]」的卡片(图 2)**整块移除**;
+ *   额度改由账号行(逐账号快照)展示,展开渠道时由渠道页自动刷新额度(不再有页面内
+ *   「刷新额度」按钮)。插件动作按钮保留为无卡片的 rowHead + 回执。
  *
  * ⚠️ 2026-11-08 刷新语义重排(用户定案):
  *   - 本页**不再有**页面级刷新按钮(原来登记到子标题行右端的那颗已删);
@@ -54,6 +62,7 @@ import type { AccountRow, AccountRowRight } from "../../components/AccountRows";
 import PluginAccountAccess from "../../components/PluginAccountAccess";
 import { ProviderRetryCooldown } from "../../components/ProviderRetryCooldown";
 import { usageBadgeOf, usageErrorText } from "../../components/plugin-usage-view";
+import { pickAccountRowRight } from "./channel-account-rows";
 import type { PluginUsageResult } from "../../api";
 
 export interface ChannelPageProps {
@@ -124,20 +133,6 @@ export function pluginKindOf(result: unknown): "plugin" | "native" {
 export function bare(id: string): string {
   const i = id.indexOf("/");
   return i >= 0 ? id.slice(i + 1) : id;
-}
-
-/** epoch 毫秒 → 本地时间。入参必须是毫秒(后端投影层已折算)。 */
-function fmtTime(ms: number | null | undefined): string {
-  if (!ms) return "—";
-  const d = new Date(ms);
-  if (Number.isNaN(d.getTime())) return "—";
-  return d.toLocaleString();
-}
-
-/** 数字人话(千分位,最多两位小数);null / undefined → 「—」。 */
-function fmtNum(v: number | null | undefined): string {
-  if (v === null || v === undefined) return "—";
-  return Number(v).toLocaleString(undefined, { maximumFractionDigits: 2 });
 }
 
 /** 输入框字符串 → 声明值。空 / 0 / 非法一律当「不声明」(与 num 同义)。 */
@@ -278,41 +273,34 @@ export default function ChannelPage({ provider }: ChannelPageProps): React.JSX.E
   const signedIn = page?.signed_in === true;
   const credits: ChannelCredits | null = page?.credits ?? null;
 
-  /** 账号行(第一段):一行一个账号,右侧摆**该账号自己的**额度。
+  /** 账号行(第一段):一行一个账号,右侧摆**该账号自己的**「剩余积分 + 最近到期」。
+   *
+   *  用户 2026-12-21 定案:「尽量在这里显示所有账号的剩余额度和到期时间;没有到期
+   *  时间的可以显示为 -」。口径(逐账号快照 → 第一行回落插件 provider 级窗口徽章)
+   *  抽在 `channel-account-rows.ts`(纯函数,有单测)。
    *
    *  ⚠️ 用 `account.credits`(逐账号快照)而不是顶层 `page.credits`:后者只有一个口径
    *  (第一把有密钥的账号),多账号时会把同一个数字抄到每一行 —— 那是在撒谎。
-   *  没拉到额度的账号右侧留空(不摆「未知」)。
    *
-   *  ⚠️ 插件渠道(L2)的额度挂在**第一行**:插件的 `auth.usage` 是按 provider
-   *  问的(拿第一个账号的登录态),不是逐账号 —— 抄到每一行等于把一个数说成多个。 */
+   *  ⚠️ 插件渠道(L2)的 `auth.usage` 窗口是按 provider 问的(不是逐账号):
+   *  只在**没有逐账号快照时**给第一行回落,不抄到每一行。 */
   const accountRows: AccountRow[] = React.useMemo(() => {
     const list: ChannelAccount[] = page?.accounts ?? [];
     // 插件额度徽章:「已用 N%」(used 是已用,不是剩余 —— 见 plugin-usage-view)。
     const pluginBadges: AccountRowRight[] = isPlugin
       ? (pluginUsage?.windows ?? []).map(usageBadgeOf)
       : [];
-    return list.map((a, i) => {
-      const c = a.credits ?? null;
-      const hasLeft = c !== null && !c.not_applicable && c.left != null;
-      const nativeRight: AccountRowRight | null =
-        hasLeft && c
-          ? {
-              key: "剩余积分",
-              value: fmtNum(c.left),
-              sub: `最近到期 ${fmtTime(c.expires_at_ms)}`,
-              tone: "ok",
-            }
-          : null;
-      return {
-        id: a.label,
-        label: a.label,
-        note: a.region,
-        dot: "ok",
-        right:
-          i === 0 && pluginBadges.length > 0 ? pluginBadges : nativeRight,
-      };
-    });
+    return list.map((a, i) => ({
+      id: a.label,
+      label: a.label,
+      note: a.region,
+      dot: "ok" as const,
+      right: pickAccountRowRight({
+        credits: a.credits ?? null,
+        index: i,
+        providerBadges: pluginBadges,
+      }),
+    }));
   }, [page, isPlugin, pluginUsage]);
 
   /** 插件额度区的错误/失效原因(null = 没有要显示的原因)。 */
@@ -499,59 +487,37 @@ export default function ChannelPage({ provider }: ChannelPageProps): React.JSX.E
       <AccountRows
         accounts={accountRows}
         emptyText={signedIn ? "暂无账号" : "未接入账号"}
-        footer={creditsError ? <p className="chan-hint warn-line">{creditsError}</p> : null}
+        footer={
+          creditsError || usageError ? (
+            <>
+              {creditsError ? <p className="chan-hint warn-line">{creditsError}</p> : null}
+              {/* 2026-12-21:「额度 [刷新额度]」卡片整块移除(用户定案),错误原因并进
+                  账号区 footer —— 与 creditsError 同一位置,不丢信息。 */}
+              {usageError ? <p className="chan-hint warn-line">{usageError}</p> : null}
+            </>
+          ) : null
+        }
       />
-      {/* 插件渠道:账号靠插件的登录流程接入(2026-12-13 L1)。
-          ⚠️ 这一段**只对插件渠道渲染** —— 原生渠道的账号一律由 Agent 写库,
-          面板只读展示(2026-11-08 用户定案),不该在这里给原生渠道开登录入口。
-          ⚠️ 2026-12-16:门控从 `isPlugin || provider === "workbuddy"` 收敛为
-          `isPlugin` —— 探测后 workbuddy 自然 isPlugin=true(它已插件化),
-          原先的特判是「黑名单取反」时代的补丁,留着反而让「未确认」阶段也渲染
-          登录入口、行为不一致。 */}
-      {isPlugin ? (
-        <PluginAccountAccess providerId={provider} onChanged={() => void load()} />
-      ) : null}
-
-      {/* 插件额度与动作（L2/L3,2026-12-13）。
-          ⚠️ 额度徽章挂在**账号行**上（第一行,见 accountRows）；这一块只放
-          「刷新额度」按钮、动作按钮与回执。
-          ⚠️ 额度查询会真打插件上游 —— 打开页面时自动刷一次(2026-12-14 用户
-          定案),此后由这个按钮手动触发。 */}
-      {isPlugin ? (
-        <article className="chan-card">
-          <header className="chan-head">
-            <h3>额度</h3>
-            <button type="button" className="btn btn-sm" disabled={usageBusy} onClick={() => void loadUsage()}>
-              {usageBusy ? "查询中…" : "刷新额度"}
+      {/* 插件动作（L3,2026-12-13）—— 2026-12-21 用户定案:「额度 [刷新额度]」卡片
+          整块移除,动作按钮(如插件的「导出账号」)保留为无卡片的 rowHead + 回执;
+          额度本身改由账号行(逐账号快照)展示,展开渠道时自动刷新(见 ChannelsPage)。
+          ⚠️ 没有动作时这里什么都不渲染(不留空卡片/空行)。 */}
+      {(isPlugin ? (pluginUsage?.actions ?? []).length > 0 : false) ? (
+        <div className="rowHead">
+          {(pluginUsage?.actions ?? []).map((a) => (
+            <button
+              key={a.id}
+              type="button"
+              className="btn btn-sm"
+              title={a.confirm ?? undefined}
+              onClick={() => void runPluginAction(a.id)}
+            >
+              {a.label}
             </button>
-          </header>
-          {usageError ? <p className="chan-hint warn-line">{usageError}</p> : null}
-          {/* 还没有账号行时(没接入账号)把窗口列出来,免得读到了额度却看不见。 */}
-          {!usageError && (pluginUsage?.windows?.length ?? 0) > 0 && accountRows.length === 0 ? (
-            <p className="chan-hint">
-              {(pluginUsage?.windows ?? [])
-                .map((w) => `${w.name} ${usageBadgeOf(w).value}`)
-                .join(" · ")}
-            </p>
-          ) : null}
-          {(pluginUsage?.actions ?? []).length > 0 ? (
-            <div className="rowHead">
-              {(pluginUsage?.actions ?? []).map((a) => (
-                <button
-                  key={a.id}
-                  type="button"
-                  className="btn btn-sm"
-                  title={a.confirm ?? undefined}
-                  onClick={() => void runPluginAction(a.id)}
-                >
-                  {a.label}
-                </button>
-              ))}
-            </div>
-          ) : null}
-          {actionMsg ? <p className="chan-hint">{actionMsg}</p> : null}
-        </article>
+          ))}
+        </div>
       ) : null}
+      {actionMsg ? <p className="chan-hint">{actionMsg}</p> : null}
 
       {!page ? (
         <div className="chan-card">
@@ -603,6 +569,13 @@ export default function ChannelPage({ provider }: ChannelPageProps): React.JSX.E
               }
             />
           </article>
+
+          {/* 插件渠道:账号靠插件的登录流程接入(2026-12-13 L1)。2026-12-21 用户定案:
+              「接入账号」卡片(图 3)移到**模型目录下面**(与模型列表交换顺序)。
+              模型列表仍只由表头按钮手动拉取;这一块只是账号接入入口。 */}
+          {isPlugin ? (
+            <PluginAccountAccess providerId={provider} onChanged={() => void load()} />
+          ) : null}
 
           {/* 重试与冷却(2026-12-15 用户定案:逐供应商设置跟供应商走,不放设置页)。
               放在「模型目录」之后 —— 它是运营语义(失败后怎么处置),调完目录再看它;

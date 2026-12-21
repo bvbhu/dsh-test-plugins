@@ -46,6 +46,7 @@ import {
 import { CODEARTS_BASE_CN, codeartsIdentityHeaders } from "../connectors/codearts.js";
 import { signCodeartsRequest } from "../connectors/codearts-sign.js";
 import { readCodeartsCheckin } from "../connectors/codearts-checkin-store.js";
+import { BEIJING_OFFSET_S, beijingDayKey } from "../scheduler/daily-quota.js";
 
 // ---------------------------------------------------------------------------
 // 错误类型
@@ -745,6 +746,22 @@ export function periodEndSecondsOf(value: unknown): number | null {
   return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
 }
 
+/**
+ * CodeArts 到期兜底 = **当天北京时间 23:59:59** 的 epoch 秒（纯函数，导出给测试）。
+ *
+ * 2026-12-21 用户定案：「修改 codearts 的到期时间计算，兜底设定在当天 23:59」。
+ * 两个兜底分支（即将到期但无签到记录 / `end_date` 读不到）都落到这里。
+ *
+ * ⚠️ 不能用 `periodEndSecondsOf(今天)`：那是 **UTC** 23:59:59，比北京 23:59:59
+ * 晚 8 小时。先取北京日界（`beijingDayKey`，与 mrouter 每日额度同一口径），再减
+ * 偏移 —— 与 `panel/channels-sync.ts` 的 `beijingDayEndSecondsOf` 同一换算。
+ */
+export function codeartsFallbackExpirySeconds(nowS: number): number {
+  const dayEnd = periodEndSecondsOf(beijingDayKey(nowS));
+  // beijingDayKey 恒回合法 `YYYY-MM-DD`，periodEndSecondsOf 必非 null；兜底不减。
+  return (dayEnd ?? 0) - BEIJING_OFFSET_S;
+}
+
 export const CODEARTS_QUOTA_TIMEOUT_MS = 20_000;
 
 export interface CodeartsQuotaOptions {
@@ -923,16 +940,21 @@ export async function probe_codearts_quota(
   // 可领取的截止时间」（12/30-12/31），不是积分作废时间 —— 弃用。
   //
   // 规则（两条，优先级从上到下）：
-  //   1. `expiring_credit_amount > 0` → 有积分马上作废 → **明天此刻**（24h 后）；
+  //   1. `expiring_credit_amount > 0` → 有积分马上作废 → **当天北京时间 23:59:59**；
   //   2. 否则 → `end_date` 的**前一天 23:59:59**（end_date 是次日起始日）；
-  //      end_date 读不到时，用「本周期 end_date 的下一个自然月起始日的前一天」兜底
-  //      （⚠️ 2026-12-17 改：旧兜底把 2026-12-16 23:59:59 写死，过了那个时刻
-  //      下面 `expiresAt <= fetchedAt` 会把它裁成 null，到期估算就此永久失效；
-  //      周期按月滚动，所以按 fetchedAt 所在月的下一个自然月推算）。
+  //      end_date 读不到时同样兜底到**当天北京时间 23:59:59**。
+  //
+  // ⚠️ 2026-12-21 用户定案：「修改 codearts 的到期时间计算，兜底设定在当天 23:59」。
+  // 两处兜底统一为「当天北京时间 23:59:59」（`codeartsFallbackExpirySeconds`）：
+  //   - `expiring>0` 且无签到记录：旧值是 `fetchedAt + 24h`（明天此刻），不是「当天」；
+  //   - `end_date` 读不到：旧值（2026-12-17 改的）是「下个自然月 1 号前一天 23:59:59」，
+  //     实际把到期推到最多一个月后；用户要的是当天 23:59 兜底。
+  // （2026-12-17 那条改动只是为了不写死过去日期——当天 23:59 同样不是过去日期，
+  //  且 `expiresAt <= fetchedAt` 的裁剪仍在下面对极端边界兜住。）
   let expiresAt: number | null = null;
   let expiryBasis:
     | "checkin-record"
-    | "expiring-tomorrow"
+    | "expiring-day-end"
     | "period-end"
     | "period-end-fallback"
     | "unknown" = "unknown";
@@ -952,8 +974,8 @@ export async function probe_codearts_quota(
     } catch {
       /* 坏记录 → 退回粗估，不影响额度读数 */
     }
-    expiresAt = fromCheckin ?? fetchedAt + 86_400;
-    expiryBasis = fromCheckin !== null ? "checkin-record" : "expiring-tomorrow";
+    expiresAt = fromCheckin ?? codeartsFallbackExpirySeconds(fetchedAt);
+    expiryBasis = fromCheckin !== null ? "checkin-record" : "expiring-day-end";
   } else {
     // end_date 前一天 23:59:59：把 end_date 转 epoch 后减一天即得前一天，再压到
     // 当天 23:59:59 —— periodEndSecondsOf 本身返回「当天 23:59:59」，所以对
@@ -977,14 +999,10 @@ export async function probe_codearts_quota(
       /* end_date 读不到 → 走写死兜底 */
     }
     if (expiresAt === null) {
-      // 2026-12-17：不再写死过去日期。周期按月滚动（实测 end_date 是次月起始日），
-      // 推「下一个自然月 1 号」→ 前一天 23:59:59。若 fetchedAt 恰好落在那个
-      // 时刻之后（极端边界），下面的 expiresAt <= fetchedAt 仍会裁成 null（不猜）。
-      const now = new Date(fetchedAt * 1000);
-      const nextMonthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
-      expiresAt = periodEndSecondsOf(
-        new Date(nextMonthStart.getTime() - 86_400 * 1000).toISOString().slice(0, 10),
-      );
+      // 2026-12-21 用户定案：兜底 = 当天北京时间 23:59:59（不再写死过去日期，也不再
+      // 推到下个自然月前一天）。极端边界（读取耗时跨过 23:59:59）由下面
+      // `expiresAt <= fetchedAt` 裁成 null（不猜）。
+      expiresAt = codeartsFallbackExpirySeconds(fetchedAt);
       expiryBasis = "period-end-fallback";
     }
   }
