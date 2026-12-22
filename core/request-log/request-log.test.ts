@@ -707,21 +707,21 @@ describe("logRequests(log_requests) 集成", () => {
     w.close();
   });
 
-  it("errors 档成功与失败都写精简白名单元数据，正文和敏感字段完全缺席", () => {
+  it("errors 档成功与失败都写精简白名单元数据，正文和敏感字段完全缺席（来源三字段保留）", () => {
     const w = new RequestLogWriter(dir);
     const stats: unknown[] = [];
     const rows: RequestLogRow[] = [
-      { ts: new Date(2026, 9, 15, 12).getTime() / 1000, real_model_id: "p/m", ok: true, status: 200, request: "成功正文" },
-      { ts: new Date(2026, 9, 15, 12, 1).getTime() / 1000, real_model_id: "p/m", ok: false, status: 502, error: "fail", error_kind: "upstream", error_status: 502, request_id: "upstream-req-7", request: "失败正文" },
+      { ts: new Date(2026, 9, 15, 12).getTime() / 1000, real_model_id: "p/m", ok: true, status: 200, request: "成功正文", origin: "bill", purpose: "compaction", agent: "dsh-豆包CLI" },
+      { ts: new Date(2026, 9, 15, 12, 1).getTime() / 1000, real_model_id: "p/m", ok: false, status: 502, error: "fail", error_kind: "upstream", error_status: 502, request_id: "upstream-req-7", request: "失败正文", origin: "direct" },
     ];
     logRequests(rows, { record: (delta) => stats.push(delta), writer: w, getSetting: () => "1", getContentMode: withMode("errors") });
     const raw = readFileSync(join(dir, "requests-20261015.jsonl"), "utf8");
     const lines = raw.trim().split("\n").map((s) => JSON.parse(s) as Record<string, unknown>);
     expect(lines).toHaveLength(2);
-    expect(lines[0]).toMatchObject({ ok: true, status: 200, logical_model: null, endpoint_id: "p/m@p/", content_mode: "errors", usage: { prompt_tokens: 0, cached_tokens: 0, completion_tokens: 0 } });
-    expect(lines[1]).toMatchObject({ ok: false, status: 502, error: "upstream", error_kind: "upstream", error_status: 502, request_id: "upstream-req-7", content_mode: "errors" });
+    expect(lines[0]).toMatchObject({ ok: true, status: 200, logical_model: null, endpoint_id: "p/m@p/", content_mode: "errors", origin: "bill", purpose: "compaction", agent: "dsh-豆包CLI", usage: { prompt_tokens: 0, cached_tokens: 0, completion_tokens: 0 } });
+    expect(lines[1]).toMatchObject({ ok: false, status: 502, error: "upstream", error_kind: "upstream", error_status: 502, request_id: "upstream-req-7", content_mode: "errors", origin: "direct", purpose: null, agent: null });
     for (const line of lines) {
-      for (const forbidden of ["payload", "payload_edges", "structure", "discarded_fields", "prompt_cache_key", "origin", "purpose", "agent", "conversation", "username"]) {
+      for (const forbidden of ["payload", "payload_edges", "structure", "discarded_fields", "prompt_cache_key", "conversation", "username"]) {
         expect(line).not.toHaveProperty(forbidden);
       }
     }
@@ -754,10 +754,26 @@ describe("logRequests(log_requests) 集成", () => {
     }, deps)).toBe(true);
     const raw = readFileSync(join(dir, "requests-20261015.jsonl"), "utf8");
     const line = JSON.parse(raw) as Record<string, unknown>;
-    expect(line).toMatchObject({ ok: false, status: 429, request_id: "rid-attempt", content_mode: "errors" });
+    expect(line).toMatchObject({ ok: false, status: 429, request_id: "rid-attempt", content_mode: "errors", origin: null, purpose: null, agent: null });
     expect(line.error).toEqual({ code: "RATE_LIMIT", request_id: "rid-attempt" });
     expect(raw).not.toContain("private prompt");
     expect(stats).toHaveLength(0);
+    w.close();
+  });
+
+  it("errors 档的 attempt failure 同样保留来源三字段（用来区分主回合/压缩的失败尝试）", () => {
+    const w = new RequestLogWriter(dir);
+    const deps = { record: () => {}, writer: w, getSetting: () => "1", getContentMode: withMode("errors") };
+    expect(logRequestAttemptFailure({
+      ts: new Date(2026, 9, 15, 12, 2).getTime() / 1000,
+      real_model_id: "p/m", ok: false, status: 429,
+      origin: "bill", purpose: "compaction", agent: "dsh-豆包CLI",
+      purpose_source: "header",
+      error_kind: "rate_limit", error: "rate limited",
+    }, deps)).toBe(true);
+    const line = JSON.parse(readFileSync(join(dir, "requests-20261015.jsonl"), "utf8")) as Record<string, unknown>;
+    expect(line).toMatchObject({ origin: "bill", purpose: "compaction", agent: "dsh-豆包CLI", content_mode: "errors" });
+    expect(line).not.toHaveProperty("conversation");
     w.close();
   });
 

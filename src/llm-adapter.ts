@@ -1665,7 +1665,7 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
         const failure = err instanceof AsOneLlmError
           ? err
           : toLlmError(err, `As One 调用失败(${options.model})`);
-        this.record(options.model, false, failure, options.signal?.aborted === true, startedAt, undefined, undefined, undefined);
+        this.record(options, options.model, false, failure, options.signal?.aborted === true, startedAt, undefined, undefined, undefined);
       }
       throw err;
     }
@@ -1821,13 +1821,14 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
     } finally {
       // 与 /v1 路由同一口径记一条明细:面板「实时日志」要能看到 DSH 的调用。
       const aborted = options.signal?.aborted === true;
-      this.record(model, ok, failure, aborted, t0, firstChunkMs, seen, request);
+      this.record(options, model, ok, failure, aborted, t0, firstChunkMs, seen, request);
       onRecorded();
     }
   }
 
   /** 统计挂钩失败绝不能影响已经发出的响应。 */
   private record(
+    options: DshGenerateOptions,
     model: string,
     ok: boolean,
     failure: AsOneLlmError | undefined,
@@ -1861,6 +1862,13 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
         session_id: typeof request?.extra?.session_id === "string" ? request.extra.session_id : null,
         prompt_cache_key: request?.prompt_cache_key ?? null,
         discarded_fields: null,
+        // 双请求归因(2026-12-22):DSH 适配器是进程内路径,不经过 HTTP 入口
+        // requestSourceOf,过去 origin/purpose/agent 全落 null;从 options.purpose
+        // 与请求来源如实填,purpose 不是 compaction 时保持 null(不猜测)。
+        origin: "direct",
+        purpose: options.purpose === "compaction" ? "compaction" : null,
+        agent: null,
+        purpose_source: options.purpose === "compaction" ? "header" : null,
         // DSH 路径的请求日志同样绝不落盘原 key（用户 2026-12-17 定案）。
         request: request === undefined ? undefined : redactRequestForLog(
           { model: request.model, messages: request.messages, stream: true },

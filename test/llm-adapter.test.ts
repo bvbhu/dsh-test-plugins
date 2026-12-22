@@ -1277,8 +1277,34 @@ describe("AsOneLlmAdapter", () => {
       status: 200,
       error: null,
       usage: { prompt_tokens: 5, cached_tokens: 2, completion_tokens: 3 },
+      // 双请求归因:DSH 进程内路径也要留下来源,不能全落 null。
+      origin: "direct",
+      purpose: null,
+      agent: null,
+      purpose_source: null,
     });
     expect(captured.done?.latency_ms).toBeGreaterThanOrEqual(0);
+  });
+
+  it("purpose=compaction 记入完成行（双请求归因：压缩与主回合可在日志里区分）", async () => {
+    const captured: Captured = {};
+    const answer: ChatCompletionChunk = {
+      id: "c1",
+      object: "chat.completion.chunk",
+      created: 0,
+      model: "auto",
+      choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }],
+    };
+    const adapter = new AsOneLlmAdapter(fakeRuntime([answer], captured), { localPortForward: false });
+    for await (const _c of adapter.stream({ ...emptyOptions, purpose: "compaction" })) {
+      /* drain */
+    }
+    expect(captured.done).toMatchObject({
+      origin: "direct",
+      purpose: "compaction",
+      agent: null,
+      purpose_source: "header",
+    });
   });
 
   it("失败路径也记账,且 error_kind 由宿主码反推", async () => {
