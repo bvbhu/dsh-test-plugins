@@ -27,8 +27,9 @@
  * - A(核心):生成器在 `yield` 处被消费者 `.return()` → 租约当场归还、
  *   finish 恰一次且 kind=client_disconnected;
  * - B(幂等):正常成功路径不因补收尾多记一次(finish 恰一次、ok:true);
- * - C(幂等):首字节超时换档路径不因补收尾重复 finish(无多余的
- *   client_disconnected 记账)。
+ * - C(幂等):端点 A 返 502 换档路径不因补收尾重复 finish(无多余的
+ *   client_disconnected 记账)。2026-12-22 网关移除了首字节超时闸门，
+ *   原「首字节超时触发换档」已改写成等价的上游 502 失败换档。
  *
  * 假 fetch + 内存 router,不发真实网络(AGENTS.md 测试纪律)。
  */
@@ -45,8 +46,6 @@ import { preparePeer } from "./gateway-upstream-peers.js";
 import { forwardSseStream, chatSseCodec } from "./components/api-interface/stream.js";
 
 const DEAD_HOST = "http://127.0.0.1:9";
-/** 与生产常量 `STREAM_FIRST_BYTE_TIMEOUT_MS` 同值(90 秒)。 */
-const FIRST_BYTE_TIMEOUT_MS = 90_000;
 
 afterEach(() => {
   vi.useRealTimers();
@@ -370,8 +369,7 @@ describe("客户端断开(.return() 绕过 catch)的租约泄漏", () => {
     expect(router.snapshot().inflightTotal).toBe(0);
   });
 
-  it("用例 C(幂等):首字节超时换档路径不因 finally 补收尾重复 finish", async () => {
-    vi.useFakeTimers();
+  it("用例 C(幂等):端点 A 返 502 换档路径不因 finally 补收尾重复 finish", async () => {
     // 两个端点(不同 provider,满足跨渠道换档口径):A 零字节挂死、B 正常。
     const rows = [
       { endpoint: { ...ENDPOINT_ROW.endpoint } },
@@ -402,21 +400,12 @@ describe("客户端断开(.return() 绕过 catch)的租约泄漏", () => {
     const finishSpy = vi.spyOn(router, "finish");
 
     let calls = 0;
-    vi.stubGlobal("fetch", vi.fn(async (_url: unknown, init?: RequestInit) => {
+    vi.stubGlobal("fetch", vi.fn(async () => {
       calls += 1;
       const encoder = new TextEncoder();
       if (calls === 1) {
-        // 端点 A:零字节挂死,等首字节超时 abort(与 stream-idle 测试同款)。
-        const stream = new ReadableStream<Uint8Array>({
-          pull() {
-            return new Promise<void>((_resolve, reject) => {
-              init?.signal?.addEventListener("abort", () => {
-                reject(new Error("aborted by first-byte timeout"));
-              }, { once: true });
-            });
-          },
-        });
-        return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+        // 端点 A:上游直接 502（2026-12-22 替代已移除的首字节超时触发换档）。
+        return new Response("upstream unavailable", { status: 502, headers: { "content-type": "text/plain" } });
       }
       // 端点 B:正常吐一块就收尾(带 [DONE])。
       const stream = new ReadableStream<Uint8Array>({
@@ -441,21 +430,20 @@ describe("客户端断开(.return() 绕过 catch)的租约泄漏", () => {
       }
     })();
 
-    // 推进 90s:端点 A 首字节超时 → catch 里 finish(timeout + 短冷却)→
-    // leaseSettled 置位 → 换档 → 端点 B 成功 → finish(ok)→ finally 闸全跳过。
-    await vi.advanceTimersByTimeAsync(FIRST_BYTE_TIMEOUT_MS);
+    // 端点 A 502 → catch 里 finish(upstream) → leaseSettled 置位 → 换档 →
+    // 端点 B 成功 → finish(ok) → finally 闸全跳过。
     await consume;
 
     expect(chunks.length).toBe(1);
     expect(calls).toBe(2);
     expect(router.snapshot().inflightTotal).toBe(0);
-    // 恰好两次 finish:端点 A 的 timeout(含短冷却)+ 端点 B 的 success;
+    // 恰好两次 finish:端点 A 的 upstream 失败 + 端点 B 的 success;
     // finally 的闸一次都没补 —— 没有多余的 client_disconnected 记账。
     expect(finishSpy).toHaveBeenCalledTimes(2);
     const infos = finishSpy.mock.calls.map(
       ([, info]) => info as { ok?: boolean; kind?: string; cooldown?: string },
     );
-    expect(infos.filter((i) => i.kind === "timeout").length).toBe(1);
+    expect(infos.filter((i) => i.kind === "upstream").length).toBe(1);
     expect(infos.filter((i) => i.kind === "client_disconnected").length).toBe(0);
     expect(infos.filter((i) => i.ok === true).length).toBe(1);
   });
