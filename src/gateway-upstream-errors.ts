@@ -68,6 +68,26 @@ export function isWorkbuddyBanError(err: Pick<UpstreamError, "detail">): boolean
 }
 
 /**
+ * **本机侧断网**失败判据(2026-12-22 用户定案:「由于我电脑断网导致的请求失败,
+ * 不换模型,直接返回 dsh 处理」)。
+ *
+ * 只认「本机出不去」的信号——TLS 握手前本地 socket 断开、网络不可达、
+ * DNS 解析失败。命中时换档只会把整条链白跑一遍(还可能给上游打脏请求),
+ * 错误原文原样交回 DSH 由客户端处置。
+ *
+ * ⚠️ **判据边界**:刻意**不**收 `ECONNRESET` / `UND_ERR_SOCKET` —— 远端服务器
+ * 主动重置、代理掐断也能产生它们,算进断网会误杀正常换档(回归护栏见
+ * `src/gateway-upstream-errors.test.ts`)。网络层瞬时失败本就不落冷却
+ * (`TRANSIENT_KINDS` 含 `connection`),这里额外挡掉用户规则可能给出的冷却。
+ */
+const LOCAL_NETWORK_FAILURE_RE =
+  /client network socket disconnected before secure tls connection was established|ENETUNREACH|ENETDOWN|EHOSTUNREACH|EAI_AGAIN|ENOTFOUND|getaddrinfo/i;
+
+export function isLocalNetworkFailure(gerr: Pick<UpstreamError, "detail">): boolean {
+  return LOCAL_NETWORK_FAILURE_RE.test(gerr.detail);
+}
+
+/**
  * 这次失败是不是「11128 渠道校验拦截」—— **不是账号的错**。
  *
  * 调研结论(`TROUBLESHOOTING-11-128.md`):11128 是**请求内容/客户端身份**没过
@@ -353,6 +373,8 @@ export function engineCooldownOptsOf(
   opts: { maxHonoredRetryAfterS?: number } = {},
 ): EngineCooldownOpts {
   if (ed.gatewaySelfError) return { cooldown: "none" };
+  // 2026-12-22 用户定案:本机断网不是端点的错,用户规则也不该罚它冷却。
+  if (isLocalNetworkFailure(gerr)) return { cooldown: "none" };
   if (ed.matchedRule === null) return retryAfterCooldownOpts(gerr, opts.maxHonoredRetryAfterS);
   if (ed.action.cooldownFromMessage === true) {
     // workbuddy 6004 那种:上游在文案里明说了「将在 <时刻> 重置」——
@@ -414,9 +436,12 @@ export function canFailoverByRule(gerr: UpstreamError, provider?: string): boole
  *   `LOGICAL_SWITCH_DELAY_S` 常量已删除。
  *
  * 🔌 **引擎接线(2026-12-15,任务卡 §6.1 三档合并口径)**:
- * 0. **网关自造错误硬闸**先短路(§3.3-1):这些文案是 as-one 自己在 commit
- *    之前抛的,不是上游故障;有了消息级规则后一条宽泛配置(如 `message:
- *    "并发"`)可能把它们捞进来 —— 不重试、不换档,不受任何规则影响;
+ * 0. **硬闸**先短路,不受任何规则影响:
+ *    · **网关自造错误**(§3.3-1):这些文案是 as-one 自己在 commit 之前抛的,
+ *      不是上游故障;有了消息级规则后一条宽泛配置(如 `message: "并发"`)
+ *      可能把它们捞进来 —— 不重试、不换档;
+ *    · **本机侧断网**(2026-12-22 用户定案):断网时换档只会把整条链白跑一遍,
+ *      还可能把上游打脏;直接把上游原始报错交回 DSH,不换档、不冷却;
  * 1. **规则显式裁决了 retry**(用户规则命中,`retrySource` 是 builtin-rule/
  *    provider-rule)→ **规则终审**,不再问 `RetryPolicy.shouldRetry` ——
  *    KIND_SPEC 的 `retryable=false`(bad_request/auth/auth_challenge)会把
@@ -465,6 +490,11 @@ export function failoverDecision(input: {
       failureMessageOf({ detail: input.gerr.detail, rawText: input.gerr.raw?.text }),
     )
   ) {
+    return { allowed: false, delayS: 0 };
+  }
+  // 🔒 本机断网硬闸(2026-12-22 用户定案,与上面的网关自造错误并列):
+  // 直连和逻辑模型两条分支之前统一短路,避免断网时把整条链白跑一遍。
+  if (isLocalNetworkFailure(input.gerr)) {
     return { allowed: false, delayS: 0 };
   }
   const ed = input.engineDecision;
@@ -616,6 +646,11 @@ export function toGatewayError(err: unknown): UpstreamError {
       code === "ECONNREFUSED" ||
       code === "ENOTFOUND" ||
       code === "ECONNRESET" ||
+      // 本机侧网络不可达(2026-12-22):归 Connection 才能让 detail 保留
+      // 「connect ENETUNREACH ...」原文,供 {@link isLocalNetworkFailure} 判定。
+      code === "ENETUNREACH" ||
+      code === "ENETDOWN" ||
+      code === "EHOSTUNREACH" ||
       code === "EPIPE" ||
       code === "EAI_AGAIN" ||
       code === "UND_ERR_SOCKET"
