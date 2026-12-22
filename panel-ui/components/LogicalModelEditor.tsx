@@ -15,6 +15,10 @@
  */
 import React from "react";
 import { insertIndexAt, moveItemTo, outsideRect } from "./logical-model-dnd.js";
+import {
+  modelsForProvider,
+  nextModelOnProviderChange,
+} from "./logical-model-selection.js";
 
 /** 逻辑模型名合法规则:小写字母开头,可含小写/数字/点/短横线/单下划线(斜杠不许)。 */
 export const NAME_RE = /^[a-z][a-z0-9._-]*$/;
@@ -143,23 +147,30 @@ export function LogicalModelEditor({
    *
    * ⚠️ 值是**裸模型名**而不是 `provider/model` —— 上游模型名本身可能带斜杠,
    * 只拿 model 字段跟选中的 provider 配对,不做任何字符串拆分。
-   * 已选的模型始终在列(即使目录里没有)。
+   *
+   * ⚠️ **不再**把「已选模型始终在列」当作兜底（2026-12-22 用户报的
+   * 「选择器通病」）：那会让切换供应商后右侧下拉仍显示旧 provider 的模型,
+   * 看起来像没刷新。现在只列当前 provider 目录里的模型;换供应商时
+   * `onProviderChange` 会同步清空/改选 model,受控 select 因此总有合法值。
    */
-  function modelsOf(provider: string, cur: string): string[] {
-    const list = catalog.filter((c) => c.provider === provider).map((c) => c.model);
-    if (cur && !list.includes(cur)) list.unshift(cur);
-    return list;
+  function modelsOf(provider: string): string[] {
+    return modelsForProvider(provider, catalog);
   }
 
   function setMember(i: number, patch: Partial<LogicalMember>): void {
     onChangeMembers?.(members.map((m, idx) => (idx === i ? { ...m, ...patch } : m)));
   }
 
-  /** 换供应商后:该 provider 下只有一个模型时直接选上,省一次点击。 */
+  /**
+   * 换供应商:立即按新 provider 重算可选模型。
+   *
+   * 用户 2026-12-22 报「切换左侧供应商时不会刷新右侧模型选择器」——
+   * 旧代码这里只 `setMember(i, { provider })`,model 仍是旧 provider 的,
+   * 再叠加 `modelsOf` 的兜底,右侧就停在旧模型上。
+   * 现在:新 provider 只有一个模型就直接选上,否则清空等用户选。
+   */
   function onProviderChange(i: number, provider: string): void {
-    const same = catalog.filter((c) => c.provider === provider);
-    if (same.length === 1) setMember(i, { provider, model: same[0].model });
-    else setMember(i, { provider });
+    setMember(i, { provider, model: nextModelOnProviderChange(provider, catalog) });
   }
 
   function addMember(): void {
@@ -321,7 +332,7 @@ export function LogicalModelEditor({
                 onChange={(e) => setMember(i, { model: e.target.value })}
               >
                 <option value="">— 选模型 —</option>
-                {modelsOf(m.provider, m.model).map((model) => (
+                {modelsOf(m.provider).map((model) => (
                   <option key={model} value={model}>
                     {model}
                   </option>
