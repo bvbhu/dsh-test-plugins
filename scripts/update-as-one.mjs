@@ -593,6 +593,14 @@ async function main() {
 async function triggerHmr() {
   const homePatch = path.join(os.homedir(), ".dsh", "cordis.patch.yml");
   try {
+    // ⚠️ 先等「最近没有请求活动」再重载（2026-12-22）。
+    //
+    // HMR 重组行的顺序是「先 dispose 旧行、再 apply 新行」。as-one 侧已改成
+    // 「dispose 只标 stale、不注销 adapter」（见 src/llm-adapter-registration.ts），
+    // 空窗期已经消除；但**正在流式输出的那条请求**仍会跑在旧 runtime 上，
+    // 重载后它的后续 chunk 可能撞到已废弃的 core 行。等一个安静窗口再重载，
+    // 能把这种「重载打断在途请求」的概率压到最低。
+    await waitForQuietActivity();
     let lines = ["[]"];
     if (fs.existsSync(homePatch)) {
       const kept = fs
@@ -611,8 +619,51 @@ async function triggerHmr() {
     fs.writeFileSync(homePatch, lines.join("\n") + "\n", "utf8");
     say("  已写入 home patch 触发标记 → DSH HMR 将在 ~2s 内活体重载 host 半");
     await new Promise((r) => setTimeout(r, 3000));
+    say("  重载后应有 `[as-one] llm adapter registered as \"as-one\"`（或「已接管上一代注册」）日志");
   } catch (err) {
     say(`  ⚠️ HMR 触发失败（最坏情况仍需手动重启 DSH）：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/**
+ * 等到 as-one 最近 `quietMs` 毫秒内没有请求落盘再继续（2026-12-22）。
+ *
+ * 判据用 `~/.as-one/logs/requests-YYYYMMDD.jsonl` 的 mtime：每条请求结束都会
+ * 写一行，所以「mtime 长时间不动」= 最近没有请求在收尾。这是**近似**信号
+ * （长流式请求在结束前也不落盘），因此只作为「别在明显活跃时重载」的软闸，
+ * 并设 `budgetMs` 上限 —— 等不到就照常继续，绝不因此卡住部署。
+ *
+ * @param {{quietMs?: number, budgetMs?: number, pollMs?: number}} [opts]
+ */
+async function waitForQuietActivity(opts = {}) {
+  const quietMs = opts.quietMs ?? 3000;
+  const budgetMs = opts.budgetMs ?? 20000;
+  const pollMs = opts.pollMs ?? 500;
+  const logDir = path.join(os.homedir(), ".as-one", "logs");
+  /** 最新一份 requests 日志的 mtime；没有日志就当安静。 */
+  const newestMtimeOf = () => {
+    try {
+      const names = fs
+        .readdirSync(logDir)
+        .filter((n) => /^requests-\d{8}\.jsonl$/.test(n))
+        .sort();
+      const last = names.at(-1);
+      if (!last) return null;
+      return fs.statSync(path.join(logDir, last)).mtimeMs;
+    } catch {
+      return null;
+    }
+  };
+  const startedAt = Date.now();
+  for (;;) {
+    const mtime = newestMtimeOf();
+    const now = Date.now();
+    if (mtime === null || now - mtime >= quietMs) return;
+    if (now - startedAt >= budgetMs) {
+      say(`  ⚠️ 等了 ${Math.round(budgetMs / 1000)}s 仍有请求活动，照常继续重载`);
+      return;
+    }
+    await new Promise((r) => setTimeout(r, pollMs));
   }
 }
 

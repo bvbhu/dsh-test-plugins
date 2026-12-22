@@ -25,6 +25,7 @@ import { createBotSessionViaHost } from "./bot-session-host.js";
 import { seedBundledPersonas } from "./bot-assets.js";
 import { asOneHome } from "./bot-bindings.js";
 import { AS_ONE_PROVIDER, AsOneLlmAdapter } from "./llm-adapter.js";
+import { adapterSlot, takeOverAdapterRegistration } from "./llm-adapter-registration.js";
 import type { DshAttachmentService } from "./llm-types.js";
 import type { Context } from "./context-types.js";
 import type { AsOneCoreService } from "./core-service.js";
@@ -183,15 +184,21 @@ export function apply(ctx: Context): void {
               }
             },
           });
-          let unregister: (() => void) | undefined;
-          try {
-            unregister = child.llm.registerAdapter([AS_ONE_PROVIDER], adapter);
-            child.logger?.info?.(`[as-one] llm adapter registered as "${AS_ONE_PROVIDER}"`);
-          } catch (err) {
-            // 已经有人占了这条路由(比如同宿主装了两个 As One 插件实例):
-            // 记一条日志继续,网关与面板不受影响。
-            child.logger?.warn?.("[as-one] llm adapter registration failed:", err);
-          }
+          // ⚠️ **注册/注销走「跨代接管」**（见 `llm-adapter-registration.ts` 文件头）：
+          // HMR 是「先 dispose 旧行、再 apply 新行」——旧实现把注销放在 dispose 里，
+          // 于是从那一刻到新行 apply 完成（import 新模块 + new adapter，几百 ms~数秒）
+          // 之间，`as-one` 这条 provider 路由在 llm 注册表里**不存在**，期间的请求
+          // 一律撞 `NO_ADAPTER`（用户 2026-12-21 报「本轮运行失败 no adapter
+          // registered for provider "as-one"」）。
+          //
+          // 现在：adapter 先构造好（上面的慢活），换注册落在一次**同步调用**里；
+          // dispose 只标 stale、不注销，等新一代接管或宽限期兜底清理。
+          const registration = takeOverAdapterRegistration({
+            slot: adapterSlot(),
+            provider: AS_ONE_PROVIDER,
+            register: () => child.llm.registerAdapter([AS_ONE_PROVIDER], adapter),
+            log: child.logger,
+          });
 
           // 压缩增强拦截器挂在同一 child 上（它有 llm 服务）。失败只记日志，
           // 宿主原摘要不受影响。
@@ -207,8 +214,10 @@ export function apply(ctx: Context): void {
           }
 
           return () => {
+            // ⚠️ 这里**不直接注销** adapter：`dispose()` 只标 stale 并挂宽限期兜底，
+            // 让重建期间的请求继续命中旧 adapter（理由见 llm-adapter-registration.ts）。
             try {
-              unregister?.();
+              registration.dispose();
             } catch (err) {
               child.logger?.warn?.("[as-one] llm adapter dispose failed:", err);
             }
