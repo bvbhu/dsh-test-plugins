@@ -192,4 +192,32 @@ describe("P1 免费档:provider 级规则(task-65,用户 m19385)", () => {
     expect(a10.reason).not.toContain("降级");
     expect(plan10[0]!.realModelId).toBe("prov/model-a");
   });
+
+  it("⑦ 无到期渠道(codearts/workrally)默认 T3/P3，但 P1 规则命中时照常进免费档 T1（2026-12-23 用户定案：手动设定优先）", () => {
+    const repo = new InMemoryRepo();
+    seedModel(repo, "auto", [
+      ["codearts", "codearts-model"],
+      ["workrally", "workrally-model"],
+    ]);
+    // 展示/调度快照都无 expires_at（放弃插件估算），即与兼容供应商一样的无到期渠道。
+    repo.setQuota("codearts/seat", { fetched_at: Math.floor(at(10, 0)) });
+    repo.setQuota("workrally/seat", { fetched_at: Math.floor(at(10, 0)) });
+
+    // 无 P1 覆盖：两条都落 T3 无到期档。
+    const baseline = new Scheduler(repo).planMembers("auto", { now: at(10, 0) });
+    expect(baseline.every((m) => m.free === false)).toBe(true);
+    expect(baseline.every((m) => m.reason.startsWith("T3 无到期档 "))).toBe(true);
+
+    // 设置页 P1 规则命中 codearts → 手动设定优先，进免费档 T1；
+    // 未命中的 workrally 仍按无到期落 T3。
+    seedP1(repo, [{ provider: "codearts" }]);
+    const plan = new Scheduler(repo).planMembers("auto", { now: at(10, 0) });
+    const c = plan.find((m) => m.realModelId === "codearts/codearts-model")!;
+    const w = plan.find((m) => m.realModelId === "workrally/workrally-model")!;
+    expect(c.free).toBe(true);
+    expect(c.reason).toBe("T1 免费档(名单第 1 位)");
+    expect(w.free).toBe(false);
+    expect(w.reason).toContain("T3");
+    expect(plan[0]!.realModelId).toBe("codearts/codearts-model");
+  });
 });

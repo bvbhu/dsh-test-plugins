@@ -55,17 +55,22 @@ function splitMember(s: string): LogicalMember {
 /**
  * 排序原因 → 档位；只接受 due-first 的稳定原因模板,未知原因不显示徽章。
  * 2026-12-19 定案:least-busy/balanced/random/ordered-fallback 不显示运行档位。
+ *
+ * 2026-12-23 用户定案「Tx x -> Px x,与设置页一致」:面板徽章用 **P1..P4**,
+ * 与设置页的调度优先级徽章同字。⚠️ 只改这层展示映射 —— core 的 reason 模板
+ * 仍是 `T1 免费档(名单第 N 位)` / `T2 到期档 …` / `T3 无到期档 …`,
+ * 那是 plan 文案与调度测试的共同真源,不跟着改(否则两边文案都漂)。
  */
 function tierOfReason(reason: string): string | null {
-  if (reason.startsWith("T1 免费档(名单第 ")) return "T1";
-  if (reason.startsWith("T2 到期档 ")) return "T2";
-  if (reason.startsWith("T3 无到期档 ")) return "T3";
-  if (reason === "命中降级规则(P4 或时段),降至最末") return "T4";
+  if (reason.startsWith("T1 免费档(名单第 ")) return "P1";
+  if (reason.startsWith("T2 到期档 ")) return "P2";
+  if (reason.startsWith("T3 无到期档 ")) return "P3";
+  if (reason === "命中降级规则(P4 或时段),降至最末") return "P4";
   return null;
 }
 
 /**
- * due-first 排序结果 → `provider/model` → “T<n> <档位内位次>”。
+ * due-first 排序结果 → `provider/model` → “P<n> <档位内位次>”。
  * 档位位次按调度返回顺序计数,不是配置行号;原因模板由 core/scheduler
  * 的 due-first 分支稳定生成,未知原因静默跳过。
  */

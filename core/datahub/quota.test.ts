@@ -1,7 +1,5 @@
 import { describe, it, expect, beforeEach } from "vitest";
-import { afterEach, vi } from "vitest";
-import { QuotaHub, quotaRollupOf, SCHEDULER_DAY_END_PROVIDERS } from "./quota.js";
-import { beijingDayEndSecondsOf } from "./day-end.js";
+import { QuotaHub, quotaRollupOf } from "./quota.js";
 import type { QuotaSnapshot } from "../collector/quota.js";
 
 function snap(over: Partial<QuotaSnapshot> & { credentialKey: string }): QuotaSnapshot {
@@ -183,64 +181,41 @@ describe("QuotaHub", () => {
   });
 });
 
-// ── 2026-12-23 用户新定案：展示与调度分离 ──
-// 「放弃插件的估算值，因为上游读不到准确值不如不提供；workrally 也放弃计算
-// 到期时间和积分，调度时视为本日 23:59；未计算时显示 '-' 即可」。
-// 展示快照保持 expires_at/remaining = null；只有调度投影 table() 给
-// codearts/workrally 补本日北京 23:59:59。
-describe("调度投影日界（2026-12-23 新定案）", () => {
-  /** 北京 2026-12-23 20:18:23 = 2026-12-23T12:18:23Z。 */
+// ── 2026-12-23 用户定案：无到期渠道默认 P3，可被设置页优先级覆盖 ──
+// 「可以被设置页的调度优先级设置覆盖，我觉得 p3 最统一；因为兼容供应商默认就是 p3」。
+// 放弃插件估算（展示 null）后，调度表也不补本日 23:59:59 日界 —— 与兼容供应商
+// 一样按「无到期」落 T3/P3，手动 P1/P2/P4 规则照常优先。
+describe("无到期渠道调度投影（2026-12-23 定案）", () => {
   const NOW_MS = Date.parse("2026-12-23T12:18:23Z");
-  const DAY_END_S = Date.parse("2026-12-23T15:59:59Z") / 1000;
 
-  afterEach(() => vi.useRealTimers());
-
-  it("beijingDayEndSecondsOf：UTC 日期 ≠ 北京日期时按北京算", () => {
-    expect(beijingDayEndSecondsOf(Math.floor(NOW_MS / 1000))).toBe(DAY_END_S);
-    expect(beijingDayEndSecondsOf(Date.parse("2026-12-16T17:00:00Z") / 1000)).toBe(
-      Date.parse("2026-12-17T15:59:59Z") / 1000,
-    );
-  });
-
-  it("codearts/workrally 展示快照 null → 调度表逐账号行与 provider 聚合行都是本日 23:59:59", () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date(NOW_MS));
+  it("codearts/workrally 展示快照 null → 调度表逐账号行与 provider 聚合行也都无 expires_at（T3/P3）", () => {
     const hub = new QuotaHub();
-    for (const provider of SCHEDULER_DAY_END_PROVIDERS) {
+    for (const provider of ["codearts", "workrally"]) {
       hub.set(`${provider}/u`, {
         fetchedAtMs: NOW_MS,
         snapshot: snap({ credentialKey: `${provider}/u`, remaining: null, expires_at: null }),
       });
     }
     const t = hub.table();
-    for (const provider of SCHEDULER_DAY_END_PROVIDERS) {
-      expect(t[`${provider}/u`]?.expires_at).toBe(DAY_END_S);
-      expect(t[provider]?.expires_at).toBe(DAY_END_S);
-      // 展示快照一字未动
+    for (const provider of ["codearts", "workrally"]) {
+      expect(t[`${provider}/u`]?.expires_at).toBeUndefined();
+      expect(t[provider]?.expires_at).toBeUndefined();
+      // 展示快照与调度投影一致，都没有假到期/假积分
       expect(hub.get(`${provider}/u`)?.snapshot.expires_at).toBeNull();
       expect(hub.get(`${provider}/u`)?.snapshot.remaining).toBeNull();
     }
-    // 新鲜度/摘要也按调度口径看得到到期（否则每请求都会误判「排序键为空」）
-    expect(hub.snapshotsForFreshness().map((s) => s.expires_at)).toEqual([DAY_END_S, DAY_END_S]);
-    expect(hub.summary(NOW_MS).withExpiry).toBe(2);
+    expect(hub.snapshotsForFreshness().map((s) => s.expires_at ?? null)).toEqual([null, null]);
+    expect(hub.summary(NOW_MS).withExpiry).toBe(0);
   });
 
-  it("普通 provider 与失败快照都不被补日界", () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date(NOW_MS));
+  it("普通 provider 给了真 expires_at 时照常透传，不被抹掉", () => {
     const hub = new QuotaHub();
     hub.set("workbuddy-ai/u", {
       fetchedAtMs: NOW_MS,
       snapshot: snap({ credentialKey: "workbuddy-ai/u", remaining: 7, expires_at: 1_900_000_000 }),
     });
-    hub.set("codearts/failed", {
-      fetchedAtMs: NOW_MS,
-      snapshot: snap({ credentialKey: "codearts/failed", error: "探针失败" }),
-    });
     const t = hub.table();
     expect(t["workbuddy-ai/u"]?.expires_at).toBe(1_900_000_000);
     expect(t["workbuddy-ai"]?.expires_at).toBe(1_900_000_000);
-    expect(t["codearts/failed"]?.expires_at).toBeUndefined();
-    expect(t["codearts"]?.expires_at).toBeUndefined();
   });
 });

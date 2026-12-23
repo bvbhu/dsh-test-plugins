@@ -754,7 +754,7 @@ export function periodEndSecondsOf(value: unknown): number | null {
  *
  * ⚠️ 不能用 `periodEndSecondsOf(今天)`：那是 **UTC** 23:59:59，比北京 23:59:59
  * 晚 8 小时。先取北京日界（`beijingDayKey`，与 mrouter 每日额度同一口径），再减
- * 偏移 —— 与 `panel/channels-sync.ts` 的 `beijingDayEndSecondsOf` 同一换算。
+ * 偏移 —— 北京日界减 8h（与 `beijingDayKey` / `BEIJING_OFFSET_S` 同口径）。
  */
 export function codeartsFallbackExpirySeconds(nowS: number): number {
   const dayEnd = periodEndSecondsOf(beijingDayKey(nowS));

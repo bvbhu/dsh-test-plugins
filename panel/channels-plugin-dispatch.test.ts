@@ -68,8 +68,6 @@ vi.mock("@as-one/core/src/collector/quota.js", async (importOriginal) => {
 });
 
 import { QuotaHub } from "@as-one/core/src/datahub/quota.js";
-import { beijingDayEndSecondsOf, SCHEDULER_DAY_END_PROVIDERS } from "./channels-sync.js";
-import { SCHEDULER_DAY_END_PROVIDERS as HUB_DAY_END_PROVIDERS } from "@as-one/core/src/datahub/quota.js";
 import { NO_CATALOG_CAPABILITY } from "@as-one/core/src/plugin-protocol/login.js";
 import { fetch_codearts_catalog } from "@as-one/core/src/collector/catalog.js";
 import type { PanelContext } from "./context.js";
@@ -395,21 +393,18 @@ describe("原生 minimax 探测回填 opGroupId（task-25）", () => {
   });
 });
 
-// ── 2026-12-23 用户新定案：codearts + workrally 放弃插件估算，展示与调度分离 ──
+// ── 2026-12-23 用户定案：codearts + workrally 放弃插件估算，无到期默认 P3 ──
 // 用户原话：「考虑放弃插件的估算值，因为上游读不到准确值不如不提供；这样，
-// workrally 也放弃计算到期时间和积分，调度时视为本日 23:59；未计算时显示 '-' 即可」。
+// workrally 也放弃计算到期时间和积分，调度时视为本日 23:59；未计算时显示 '-' 即可」；
+// 随后定案调度口径：「可以被设置页的调度优先级设置覆盖，我觉得 p3 最统一；
+// 因为兼容供应商默认就是 p3」⇒ 调度投影也不补本日 23:59:59 日界。
 //
 // 这取代了此前两套展示层策略（2026-12-16 workrally「null 才补」与 2026-12-23
-// codearts「无条件改写」）：展示快照的 expires_at/remaining 一律为 null，
-// 调度表投影（core/datahub/quota.ts）单独补本日北京 23:59:59 到期。
+// codearts「无条件改写」）：展示快照与调度表的 expires_at/remaining 均为 null。
 // ─────────────────────────────────────────────────────────────────────────
-describe("codearts + workrally 放弃插件估算（2026-12-23 新定案）", () => {
+describe("codearts + workrally 放弃插件估算（2026-12-23 定案）", () => {
   /** 北京 2026-12-23 20:18:23 = 2026-12-23T12:18:23Z。 */
   const NOW_MS = Date.parse("2026-12-23T12:18:23Z");
-  /** 当日（北京 12-23）23:59:59 = 2026-12-23T15:59:59Z 的 epoch 秒。 */
-  const DAY_END_S = Date.parse("2026-12-23T15:59:59Z") / 1000;
-  /** 插件相对估算：查询时刻 +24h。 */
-  const PLUGIN_ESTIMATE_S = Math.floor(NOW_MS / 1000) + 86400;
 
   // 前一轮假定时器用例若在 try/finally 外抛错会留下时钟，本轮先复位再跑。
   afterEach(() => vi.useRealTimers());
@@ -425,30 +420,6 @@ describe("codearts + workrally 放弃插件估算（2026-12-23 新定案）", ()
     });
     return { sync, cache };
   };
-
-  it("beijingDayEndSecondsOf：UTC 日期 ≠ 北京日期时按北京算（不写死 UTC+8）", () => {
-    vi.useFakeTimers();
-    try {
-      // 北京 12-16 21:55:16（UTC 12-16）→ 北京当日 23:59:59。
-      expect(beijingDayEndSecondsOf(Math.floor(NOW_MS / 1000))).toBe(DAY_END_S);
-      // 北京 12-17 01:00:00（UTC 12-16 17:00）→ UTC 日期还是 12-16，但北京
-      // 「当日」已是 12-17 —— 用 UTC 日界会把到期错回前一天。
-      expect(beijingDayEndSecondsOf(Date.parse("2026-12-16T17:00:00Z") / 1000)).toBe(
-        Date.parse("2026-12-17T15:59:59Z") / 1000,
-      );
-      // 北京 12-17 00:00:00 整（UTC 12-16 16:00 整）→ 恰在日界上，「当日」= 12-17。
-      expect(beijingDayEndSecondsOf(Date.parse("2026-12-16T16:00:00Z") / 1000)).toBe(
-        Date.parse("2026-12-17T15:59:59Z") / 1000,
-      );
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("展示层与调度层 provider 名单逐字同源（core 不反向依赖 panel）", () => {
-    expect([...HUB_DAY_END_PROVIDERS].sort()).toEqual([...SCHEDULER_DAY_END_PROVIDERS].sort());
-    expect([...HUB_DAY_END_PROVIDERS].sort()).toEqual(["codearts", "workrally"]);
-  });
 
   it("workrally 插件给估算积分/无到期 → 展示 expires_at=null、remaining=null（落库也是 null）", async () => {
     vi.useFakeTimers();
@@ -480,9 +451,9 @@ describe("codearts + workrally 放弃插件估算（2026-12-23 新定案）", ()
       // 展示快照（缓存）没有假 23:59，也没假积分
       expect(cache.get("workrally/u")?.snapshot.expires_at).toBeNull();
       expect(cache.get("workrally/u")?.snapshot.remaining).toBeNull();
-      // 调度表投影才补本日北京 23:59:59
-      expect(cache.table()["workrally/u"]?.expires_at).toBe(DAY_END_S);
-      expect(cache.table()["workrally"]?.expires_at).toBe(DAY_END_S);
+      // 调度表也不补日界（无到期 → T3/P3，可被设置页优先级覆盖）
+      expect(cache.table()["workrally/u"]?.expires_at).toBeUndefined();
+      expect(cache.table()["workrally"]?.expires_at).toBeUndefined();
       expect(cache.get("workrally/u")?.snapshot.expires_at).toBeNull();
     } finally {
       vi.useRealTimers();
@@ -502,7 +473,7 @@ describe("codearts + workrally 放弃插件估算（2026-12-23 新定案）", ()
     expect(snap).toMatchObject({ remaining: 5, expires_at: null });
   });
 
-  it("workrally 自己给了 resetsAt 也一律不采信（展示 null，调度日界）", async () => {
+  it("workrally 自己给了 resetsAt 也一律不采信（展示 null，调度表也不补）", async () => {
     vi.useFakeTimers();
     try {
       vi.setSystemTime(new Date(NOW_MS));
@@ -520,13 +491,13 @@ describe("codearts + workrally 放弃插件估算（2026-12-23 新定案）", ()
       const snap = await sync.chQuotaFetch("workrally", "u");
       expect(snap?.expires_at).toBeNull();
       expect(snap?.remaining).toBeNull();
-      expect(cache.table()["workrally/u"]?.expires_at).toBe(DAY_END_S);
+      expect(cache.table()["workrally/u"]?.expires_at).toBeUndefined();
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it("失败快照不补日界（失败就是失败，不能伪装 written）", async () => {
+  it("失败快照仍无 expires_at（失败就是失败，不能伪装 written）", async () => {
     vi.useFakeTimers();
     try {
       vi.setSystemTime(new Date(NOW_MS));
@@ -550,16 +521,14 @@ describe("codearts + workrally 放弃插件估算（2026-12-23 新定案）", ()
   });
 });
 
-// ── 2026-12-23 用户定案：CodeArts 到期不采信插件的相对估算，展示 '-'，调度本日 23:59 ──
+// ── 2026-12-23 用户定案：CodeArts 到期不采信插件的相对估算，展示 '-'，默认 P3 ──
 // 现场：渠道页显示「最近到期 2026/12/24 20:18:23」，20:18:23 就是当时的查询时刻
 // （插件给的是「查询时刻 +24h」）。上游读不到准确到期时不如不提供这个估算值 ⇒
-// 展示快照 expires_at/remaining 为 null，调度表投影才补当日北京 23:59:59。
+// 展示快照与调度表 expires_at/remaining 都无值（无到期默认 T3/P3）。
 // ─────────────────────────────────────────────────────────────────────────
 describe("codearts 放弃插件估算（2026-12-23 定案）", () => {
   /** 北京 2026-12-23 20:18:23 = 2026-12-23T12:18:23Z。 */
   const NOW_MS = Date.parse("2026-12-23T12:18:23Z");
-  /** 当日（北京 12-23）23:59:59 = 2026-12-23T15:59:59Z 的 epoch 秒。 */
-  const DAY_END_S = Date.parse("2026-12-23T15:59:59Z") / 1000;
   /** 插件相对估算：查询时刻 +24h。 */
   const PLUGIN_ESTIMATE_S = Math.floor(NOW_MS / 1000) + 86400;
 
@@ -574,7 +543,7 @@ describe("codearts 放弃插件估算（2026-12-23 定案）", () => {
     return { sync, cache };
   };
 
-  it("codearts 插件给 now+86400 相对估算 → 展示 null、调度本日北京 23:59:59", async () => {
+  it("codearts 插件给 now+86400 相对估算 → 展示 null、调度表也不补（T3/P3）", async () => {
     vi.useFakeTimers();
     try {
       vi.setSystemTime(new Date(NOW_MS));
@@ -599,14 +568,14 @@ describe("codearts 放弃插件估算（2026-12-23 定案）", () => {
         error: null,
       });
       expect(cache.get("codearts/u")?.snapshot.expires_at).toBeNull();
-      expect(cache.table()["codearts/u"]?.expires_at).toBe(DAY_END_S);
-      expect(cache.table()["codearts"]?.expires_at).toBe(DAY_END_S);
+      expect(cache.table()["codearts/u"]?.expires_at).toBeUndefined();
+      expect(cache.table()["codearts"]?.expires_at).toBeUndefined();
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it("codearts 插件没给 resetsAt 时展示同样为 null、调度仍落本日 23:59:59", async () => {
+  it("codearts 插件没给 resetsAt 时展示同样为 null、调度表也不补", async () => {
     vi.useFakeTimers();
     try {
       vi.setSystemTime(new Date(NOW_MS));
@@ -621,7 +590,7 @@ describe("codearts 放弃插件估算（2026-12-23 定案）", () => {
       const snap = await sync.chQuotaFetch("codearts", "u");
       expect(snap?.expires_at).toBeNull();
       expect(snap?.remaining).toBeNull();
-      expect(cache.table()["codearts/u"]?.expires_at).toBe(DAY_END_S);
+      expect(cache.table()["codearts/u"]?.expires_at).toBeUndefined();
     } finally {
       vi.useRealTimers();
     }
@@ -651,7 +620,7 @@ describe("codearts 放弃插件估算（2026-12-23 定案）", () => {
     }
   });
 
-  it("codearts 失败快照仍无 expires_at，调度投影也不补日界", async () => {
+  it("codearts 失败快照仍无 expires_at，调度投影也不补", async () => {
     vi.useFakeTimers();
     try {
       vi.setSystemTime(new Date(NOW_MS));

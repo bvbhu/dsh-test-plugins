@@ -17,7 +17,7 @@
  * 同一份,不能搬到这里(会失去与网关的共享)。
  */
 
-import { beijingDayEndSecondsOf, quotaHub, type QuotaHub } from "@as-one/core/src/datahub/index.js";
+import { quotaHub, type QuotaHub } from "@as-one/core/src/datahub/index.js";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -28,7 +28,6 @@ import {
   type CatalogResult,
 } from "@as-one/core/src/collector/catalog.js";
 import {
-  periodEndSecondsOf,
   probe_trae_quota,
   probe_workbuddy_quota,
   probe_minimax_quota,
@@ -173,10 +172,13 @@ export function nextDeclaredCapability(
 }
 
 /**
- * 展示层「不采信插件估算」的渠道(用户 2026-12-23 新定案)。
+ * 展示层「不采信插件估算」的渠道(用户 2026-12-23 定案)。
  *
  * 用户原话:「考虑放弃插件的估算值,因为上游读不到准确值不如不提供;这样,
- * workrally 也放弃计算到期时间和积分,调度时视为本日 23:59;未计算时显示 '-' 即可」。
+ * workrally 也放弃计算到期时间和积分,调度时视为本日 23:59;未计算时显示 '-' 即可」;
+ * 随后进一步定案调度口径:「可以被设置页的调度优先级设置覆盖,我觉得 p3 最统一;
+ * 因为兼容供应商默认就是 p3」—— 故撤销调度投影日界,这两家与其它无到期渠道
+ * 一起落 T3/P3,设置页 P1/P2/P4 规则照常以手动设定为准。
  *
  * 历史口径(已被 2026-12-23 定案取代,留作决策依据):
  * - 2026-12-16 为 workrally 建 `FIXED_EXPIRY_PROVIDERS`,语义是「插件没给到期时
@@ -184,28 +186,14 @@ export function nextDeclaredCapability(
  * - 2026-12-23 早些时候为 codearts 建 `DAY_END_EXPIRY_PROVIDERS`,语义是「不管
  *   插件给没给,都改写成当日 23:59:59」(因为插件给的是「查询时刻 +24h」相对估算)。
  *
- * ⚠️ **新定案把两套展示层策略统一成一套,并把「展示」与「调度」彻底分离**:
- * - **展示**(面板/渠道页):两家插件给的到期/积分估算一律不采信 ⇒ 缓存快照里
- *   `expires_at = null`、`remaining = null`(未计算显示 `-`),杜绝把假时间/假积分
- *   展示给用户,也不再靠前端区分「真写的 23:59」与「兜底的 23:59」;
- * - **调度**(due-first):`core/datahub/quota.ts` 的 `QuotaHub.table()` 投影时按
- *   `SCHEDULER_DAY_END_PROVIDERS` 给这两家补「本日北京 23:59:59」到期,让它们
- *   按每日刷新的真实节奏排进 T3 消耗档,而不是沉进「到期未知」末位;
- * - 展示快照不动 = 调度投影只改输出,不改输入(同一份缓存,两份语义)。
+ * **定案**:两家插件给的到期/积分估算一律不采信 ⇒ 缓存快照里 `expires_at = null`、
+ * `remaining = null`(未计算显示 `-`),杜绝把假时间/假积分展示给用户;调度侧
+ * `core/datahub/quota.ts` 不再补日界,无到期即 T3/P3,手动优先级规则优先。
  *
  * 为什么在 as-one 侧改而不改插件:magpie-codearts / magpie-workrally 都是第三方
  * vendored 插件,装在 `~/.as-one/plugins/`(仓库外),不由本仓库构建/分发。
  */
 const DISPLAY_UNTRUSTED_ESTIMATE_PROVIDERS = new Set(["codearts", "workrally"]);
-
-/**
- * 导出给测试核对「展示层抹除名单」与「调度层日界名单」逐字同源 ——
- * core 不反向依赖 panel,两边各持有一份字面常量,由测试钉死一致性。
- */
-export const SCHEDULER_DAY_END_PROVIDERS: ReadonlySet<string> = DISPLAY_UNTRUSTED_ESTIMATE_PROVIDERS;
-
-/** 兼容既有导入点：纯函数实现已下沉到 `core/datahub/day-end.ts`。 */
-export { beijingDayEndSecondsOf };
 
 export function createChannelsSyncDomain(
   ctx: PanelContext,
@@ -336,15 +324,15 @@ export function createChannelsSyncDomain(
         fetchedAt: Math.floor(Date.now() / 1000),
         ...(result.error !== undefined ? { error: result.error } : {}),
       });
-      // ── 丢弃插件估算,展示与调度分离(用户 2026-12-23 新定案)──────────────
+      // ── 丢弃插件估算(用户 2026-12-23 定案)───────────────────────────────
       // 「考虑放弃插件的估算值,因为上游读不到准确值不如不提供;这样,workrally
-      // 也放弃计算到期时间和积分,调度时视为本日 23:59;未计算时显示 '-' 即可」。
+      // 也放弃计算到期时间和积分,调度时视为本日 23:59;未计算时显示 '-' 即可」;
+      // 随后调度口径进一步定为 P3 统一（可被设置页优先级覆盖），故调度表也不补日界。
       //
       // codearts 插件给「查询时刻 +24h」的相对到期,workrally 插件给估算积分:
       // 上游读不到准确值时,这两家一律**不采信插件估算** —— 展示快照的
-      // expires_at / remaining 置 null(渠道页显示 '-'),不写死 23:59 再靠前端
-      // 区分真假。调度侧由 `QuotaHub.table()` 用 `SCHEDULER_DAY_END_PROVIDERS`
-      // 单独投影成本日北京 23:59:59 到期(见 core/datahub/quota.ts)。
+      // expires_at / remaining 置 null(渠道页显示 '-'),调度按无到期 T3/P3
+      // 处理,设置页手动优先级规则可覆盖(见 core/datahub/quota.ts)。
       //
       // 只作用于成功快照:上面 result.ok === false 分支已直接 return,失败快照
       // 不补到期(给失败快照补到期会把「探针失败」伪装成成功/已采集)。
