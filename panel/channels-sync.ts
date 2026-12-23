@@ -17,7 +17,7 @@
  * 同一份,不能搬到这里(会失去与网关的共享)。
  */
 
-import { quotaHub, type QuotaHub } from "@as-one/core/src/datahub/index.js";
+import { beijingDayEndSecondsOf, quotaHub, type QuotaHub } from "@as-one/core/src/datahub/index.js";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -48,7 +48,6 @@ import { NO_CATALOG_CAPABILITY } from "@as-one/core/src/plugin-protocol/login.js
 import { astudioProbeQuota } from "@as-one/core/src/connectors/astudio-usage.js";
 import { parseModelEntries } from "@as-one/core/src/gateway/model-catalog.js";
 import { wallNow } from "@as-one/core/src/scheduler/engine.js";
-import { beijingDayKey, BEIJING_OFFSET_S } from "@as-one/core/src/scheduler/daily-quota.js";
 import {
   CH_QUOTA_PROVIDERS,
   CLIENT_CANDIDATES,
@@ -174,32 +173,39 @@ export function nextDeclaredCapability(
 }
 
 /**
- * 固定到期策略的渠道(用户 2026-12-16 定案:「workrally 可以不写剩余积分,
- * 到期时间固定为北京时间 23:59」)。
+ * 展示层「不采信插件估算」的渠道(用户 2026-12-23 新定案)。
  *
- * 背景:第三方 magpie-workrally 插件(不在本仓库)的 usage 窗口**不带 resetsAt**
- * (2026-12-16 审计实锤:窗口构造 `balanceWindowOf`/`barWindowOf`/`freeQuotaWindowOf`
- * 都没有 resetsAt 字段)⇒ `quotaSnapshotOf` 的 `expires_at` 恒 null ⇒ due-first
- * 永远把它排进「到期未知」档末位,即使它的积分其实是**每日刷新**的。
- * as-one 侧改不了第三方插件 ⇒ 在装配层按 provider 补固定到期。
+ * 用户原话:「考虑放弃插件的估算值,因为上游读不到准确值不如不提供;这样,
+ * workrally 也放弃计算到期时间和积分,调度时视为本日 23:59;未计算时显示 '-' 即可」。
+ *
+ * 历史口径(已被 2026-12-23 定案取代,留作决策依据):
+ * - 2026-12-16 为 workrally 建 `FIXED_EXPIRY_PROVIDERS`,语义是「插件没给到期时
+ *   才补当日北京 23:59:59」(因为它的 usage 窗口不带 resetsAt,expires_at 恒 null);
+ * - 2026-12-23 早些时候为 codearts 建 `DAY_END_EXPIRY_PROVIDERS`,语义是「不管
+ *   插件给没给,都改写成当日 23:59:59」(因为插件给的是「查询时刻 +24h」相对估算)。
+ *
+ * ⚠️ **新定案把两套展示层策略统一成一套,并把「展示」与「调度」彻底分离**:
+ * - **展示**(面板/渠道页):两家插件给的到期/积分估算一律不采信 ⇒ 缓存快照里
+ *   `expires_at = null`、`remaining = null`(未计算显示 `-`),杜绝把假时间/假积分
+ *   展示给用户,也不再靠前端区分「真写的 23:59」与「兜底的 23:59」;
+ * - **调度**(due-first):`core/datahub/quota.ts` 的 `QuotaHub.table()` 投影时按
+ *   `SCHEDULER_DAY_END_PROVIDERS` 给这两家补「本日北京 23:59:59」到期,让它们
+ *   按每日刷新的真实节奏排进 T3 消耗档,而不是沉进「到期未知」末位;
+ * - 展示快照不动 = 调度投影只改输出,不改输入(同一份缓存,两份语义)。
+ *
+ * 为什么在 as-one 侧改而不改插件:magpie-codearts / magpie-workrally 都是第三方
+ * vendored 插件,装在 `~/.as-one/plugins/`(仓库外),不由本仓库构建/分发。
  */
-const FIXED_EXPIRY_PROVIDERS = new Set(["workrally"]);
+const DISPLAY_UNTRUSTED_ESTIMATE_PROVIDERS = new Set(["codearts", "workrally"]);
 
 /**
- * 「当日北京时间 23:59:59」的 epoch 秒(固定到期策略的换算,纯函数)。
- *
- * 为什么不能直接 `periodEndSecondsOf(今天)`:`periodEndSecondsOf` 返回的是
- * **UTC** 23:59:59,比北京 23:59:59 晚 8 小时 —— 直接喂会把到期错后 8 小时
- * (北京 12-16 的 UTC 23:59:59 = 北京 12-17 07:59:59)。所以先取北京日界
- * (`beijingDayKey`,mrouter 每日额度同一口径),再减偏移。
- *
- * 解析失败(理论不可能:beijingDayKey 恒回合法日期)返回 null,调用方按
- * 「未知」处理,不虚报。
+ * 导出给测试核对「展示层抹除名单」与「调度层日界名单」逐字同源 ——
+ * core 不反向依赖 panel,两边各持有一份字面常量,由测试钉死一致性。
  */
-export function beijingDayEndSecondsOf(now: number): number | null {
-  const dayEnd = periodEndSecondsOf(beijingDayKey(now));
-  return dayEnd === null ? null : dayEnd - BEIJING_OFFSET_S;
-}
+export const SCHEDULER_DAY_END_PROVIDERS: ReadonlySet<string> = DISPLAY_UNTRUSTED_ESTIMATE_PROVIDERS;
+
+/** 兼容既有导入点：纯函数实现已下沉到 `core/datahub/day-end.ts`。 */
+export { beijingDayEndSecondsOf };
 
 export function createChannelsSyncDomain(
   ctx: PanelContext,
@@ -330,19 +336,21 @@ export function createChannelsSyncDomain(
         fetchedAt: Math.floor(Date.now() / 1000),
         ...(result.error !== undefined ? { error: result.error } : {}),
       });
-      // ── 固定到期覆盖(用户 2026-12-16 定案)───────────────────────────────
-      // workrally 的插件 usage 窗口不带 resetsAt ⇒ `expires_at` 恒 null。
-      // 到期按「当日北京时间 23:59:59」固定补上,让 due-first 按每日刷新的真实
-      // 节奏排它,而不是沉进「到期未知」档末位。
+      // ── 丢弃插件估算,展示与调度分离(用户 2026-12-23 新定案)──────────────
+      // 「考虑放弃插件的估算值,因为上游读不到准确值不如不提供;这样,workrally
+      // 也放弃计算到期时间和积分,调度时视为本日 23:59;未计算时显示 '-' 即可」。
       //
-      // ⚠️ **只在 null 时覆盖**:插件将来自己给了 resetsAt(真实到期)就尊重它,
-      // 不抢;**失败快照不进这条路径**(上面 result.ok=false 分支直接 return)——
-      // 失败就是失败,给失败快照补到期会把「探针失败」伪装成 written,骗过
-      // `runQuotaSegment` 的「到期时间是必读项」判定。
-      const fixedExpiry =
-        FIXED_EXPIRY_PROVIDERS.has(pid) && mapped.expires_at === null
-          ? beijingDayEndSecondsOf(Math.floor(Date.now() / 1000))
-          : null;
+      // codearts 插件给「查询时刻 +24h」的相对到期,workrally 插件给估算积分:
+      // 上游读不到准确值时,这两家一律**不采信插件估算** —— 展示快照的
+      // expires_at / remaining 置 null(渠道页显示 '-'),不写死 23:59 再靠前端
+      // 区分真假。调度侧由 `QuotaHub.table()` 用 `SCHEDULER_DAY_END_PROVIDERS`
+      // 单独投影成本日北京 23:59:59 到期(见 core/datahub/quota.ts)。
+      //
+      // 只作用于成功快照:上面 result.ok === false 分支已直接 return,失败快照
+      // 不补到期(给失败快照补到期会把「探针失败」伪装成成功/已采集)。
+      // 插件返回的其他真实字段(窗口名、签到/会员信息等)仍由宿主原样透传,
+      // 这里只抹掉展示快照里的 expires_at / remaining 两个估算字段。
+      const untrustedEstimate = DISPLAY_UNTRUSTED_ESTIMATE_PROVIDERS.has(pid);
       // 插件的 usage 不带「积分包」（magpie 契约没有这个结构）→ packs 恒空；
       // error 的缺省口径与原生一致（null = 没出错）。
       // ⚠️ **保留上一轮的 sensenova 分层窗口剩余**(2026-12-15 修「卡头显示
@@ -367,9 +375,9 @@ export function createChannelsSyncDomain(
       }
       const snapshot: QuotaSnapshot = {
         credentialKey: mapped.credentialKey,
-        remaining: mapped.remaining,
+        remaining: untrustedEstimate ? null : mapped.remaining,
         limit: mapped.limit,
-        expires_at: mapped.expires_at ?? fixedExpiry,
+        expires_at: untrustedEstimate ? null : mapped.expires_at,
         fetched_at: mapped.fetched_at,
         packs: [],
         error: mapped.error ?? null,

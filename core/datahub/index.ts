@@ -19,3 +19,4 @@ export {
   type QuotaRollup,
   type PoolRatios,
 } from "./quota.js";
+export { beijingDayEndSecondsOf } from "./day-end.js";

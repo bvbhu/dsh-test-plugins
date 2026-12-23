@@ -30,6 +30,25 @@
 
 import type { QuotaSnapshot } from "../collector/quota.js";
 import type { QuotaSnapshot as SchedulerQuotaSnapshot } from "../scheduler/types.js";
+import { beijingDayEndSecondsOf } from "./day-end.js";
+
+/**
+ * 调度投影里「按本日北京 23:59:59 到期」的渠道(用户 2026-12-23 新定案)。
+ *
+ * 用户原话:「考虑放弃插件的估算值,因为上游读不到准确值不如不提供;这样,
+ * workrally 也放弃计算到期时间和积分,调度时视为本日 23:59;未计算时显示 '-' 即可」。
+ *
+ * **展示与调度分离**:`panel/channels-sync.ts` 已把 codearts/workrally 的插件
+ * 估算到期/积分抹成 null(面板显示 '-'),不写死 23:59 再靠前端区分真假;
+ * 而 due-first 需要知道这两家其实是**每日刷新**的,不能沉进「到期未知」末位,
+ * 所以在 `table()` 投影这一层单独给它们的行补本日北京 23:59:59 到期。
+ * 展示缓存(`quotaHub.get`)一字不动,只有调度表(`quotaHub.table`)看到日界。
+ *
+ * 名单与 `panel/channels-sync.ts` 的 `DISPLAY_UNTRUSTED_ESTIMATE_PROVIDERS`
+ * 逐字同源(刻意各写一份字面常量,避免 core 反向依赖 panel —— 改名单时两处
+ * 必须同步,见对应测试)。
+ */
+export const SCHEDULER_DAY_END_PROVIDERS = new Set(["codearts", "workrally"]);
 
 /** 缓存条目：快照 + 写入时刻（毫秒）。 */
 export interface QuotaEntry {
@@ -173,6 +192,19 @@ export class QuotaHub {
   /* ---------------------------------------------------------- 投影 */
 
   /**
+   * 调度投影专用的到期：`SCHEDULER_DAY_END_PROVIDERS` 用本日北京 23:59:59，
+   * 其余渠道用快照原值；失败快照一律不补。展示缓存本身不动。
+   */
+  private schedulerExpiresAtOf(snapshot: QuotaSnapshot, dayEnd: number | null): number | null {
+    if (snapshot.error) return typeof snapshot.expires_at === "number" ? snapshot.expires_at : null;
+    const provider = typeof snapshot.credentialKey === "string"
+      ? snapshot.credentialKey.split("/")[0] ?? ""
+      : "";
+    if (dayEnd !== null && SCHEDULER_DAY_END_PROVIDERS.has(provider)) return dayEnd;
+    return typeof snapshot.expires_at === "number" ? snapshot.expires_at : null;
+  }
+
+  /**
    * 快照表 → 调度器的额度表（`AppSchedulerRepo.quotas()` 的**唯一**实现）。
    *
    * 包含三段：
@@ -186,16 +218,20 @@ export class QuotaHub {
   table(): Record<string, SchedulerQuotaSnapshot> {
     const out: Record<string, SchedulerQuotaSnapshot> = {};
     const collected: QuotaSnapshot[] = [];
+    const dayEnd = beijingDayEndSecondsOf(Math.floor(Date.now() / 1000));
     for (const { snapshot } of this.store.values()) {
       if (!snapshot || typeof snapshot !== "object") continue;
       const k = snapshot.credentialKey;
       if (typeof k !== "string" || k === "") continue;
       collected.push(snapshot);
+      // 展示层不采信插件估算 ⇒ 缓存里的 expires_at / remaining 是 null；
+      // 调度投影按「本日北京 23:59:59」补到期（失败快照不补），其余字段原样透传。
+      const effectiveExpiresAt = this.schedulerExpiresAtOf(snapshot, dayEnd);
       const row: SchedulerQuotaSnapshot = {};
       if (typeof snapshot.remaining === "number") row.remaining = snapshot.remaining;
       if (typeof snapshot.limit === "number") row.limit = snapshot.limit;
-      if (typeof snapshot.expires_at === "number" && snapshot.expires_at > 0) {
-        row.expires_at = snapshot.expires_at;
+      if (typeof effectiveExpiresAt === "number" && effectiveExpiresAt > 0) {
+        row.expires_at = effectiveExpiresAt;
       }
       if (typeof snapshot.fetched_at === "number") row.fetched_at = snapshot.fetched_at;
       if (snapshot.error !== null) row.error = snapshot.error;
@@ -208,10 +244,18 @@ export class QuotaHub {
       out[k] = row;
     }
     for (const [provider, rollup] of quotaRollupOf(collected)) {
+      // 同一 provider 下只要有成功快照就按日界排；全失败时不补（与逐账号行同纪律）。
+      const hasSuccess = collected.some(
+        (s) => typeof s.credentialKey === "string" && s.credentialKey.split("/")[0] === provider
+          && this.schedulerExpiresAtOf(s, dayEnd) === dayEnd,
+      );
+      const schedulerDayEnd = dayEnd !== null && SCHEDULER_DAY_END_PROVIDERS.has(provider) && hasSuccess
+        ? dayEnd
+        : null;
       out[provider] = {
         remaining: rollup.remaining ?? undefined,
         limit: rollup.limit ?? undefined,
-        expires_at: rollup.expires_at ?? undefined,
+        expires_at: (schedulerDayEnd ?? rollup.expires_at) ?? undefined,
         fetched_at: rollup.fetched_at ?? undefined,
       };
     }
@@ -241,10 +285,11 @@ export class QuotaHub {
    */
   snapshotsForFreshness(): Array<{ expires_at?: number | null; fetched_at?: number | null; error?: string | null }> {
     const out: Array<{ expires_at?: number | null; fetched_at?: number | null; error?: string | null }> = [];
+    const dayEnd = beijingDayEndSecondsOf(Math.floor(Date.now() / 1000));
     for (const { snapshot } of this.store.values()) {
       if (!snapshot || typeof snapshot !== "object") continue;
       out.push({
-        expires_at: snapshot.expires_at,
+        expires_at: this.schedulerExpiresAtOf(snapshot, dayEnd),
         fetched_at: snapshot.fetched_at,
         error: snapshot.error,
       });
@@ -258,8 +303,11 @@ export class QuotaHub {
   summary(now: number): { total: number; withExpiry: number; newestAgeMs: number | null } {
     let withExpiry = 0;
     let newestAtMs: number | null = null;
+    const dayEnd = beijingDayEndSecondsOf(Math.floor(now / 1000));
     for (const entry of this.store.values()) {
-      if (typeof entry.snapshot?.expires_at === "number" && entry.snapshot.expires_at > 0) withExpiry += 1;
+      if (!entry.snapshot) continue;
+      const effectiveExpiresAt = this.schedulerExpiresAtOf(entry.snapshot, dayEnd);
+      if (effectiveExpiresAt !== null && effectiveExpiresAt > 0) withExpiry += 1;
       if (newestAtMs === null || entry.fetchedAtMs > newestAtMs) newestAtMs = entry.fetchedAtMs;
     }
     return {

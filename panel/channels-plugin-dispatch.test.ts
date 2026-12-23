@@ -11,7 +11,7 @@
  * 纪律：零真实网络（探针全部 vi.mock 或走 127.0.0.1:9），零真实插件
  * （`pluginAuth` / `pluginChannelOf` 是本地假实现）。
  */
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 const state = vi.hoisted(() => ({
   traeCalled: 0,
@@ -68,7 +68,8 @@ vi.mock("@as-one/core/src/collector/quota.js", async (importOriginal) => {
 });
 
 import { QuotaHub } from "@as-one/core/src/datahub/quota.js";
-import { beijingDayEndSecondsOf } from "./channels-sync.js";
+import { beijingDayEndSecondsOf, SCHEDULER_DAY_END_PROVIDERS } from "./channels-sync.js";
+import { SCHEDULER_DAY_END_PROVIDERS as HUB_DAY_END_PROVIDERS } from "@as-one/core/src/datahub/quota.js";
 import { NO_CATALOG_CAPABILITY } from "@as-one/core/src/plugin-protocol/login.js";
 import { fetch_codearts_catalog } from "@as-one/core/src/collector/catalog.js";
 import type { PanelContext } from "./context.js";
@@ -123,7 +124,7 @@ const pluginAuthWith = (over: Partial<NonNullable<PanelContext["pluginAuth"]>>):
   }) as NonNullable<PanelContext["pluginAuth"]>;
 
 describe("① 插件渠道 chQuotaFetch → QuotaSnapshot", () => {
-  it("auth.usage 的窗口按 quotaSnapshotOf 映射（剩余/总额/最早到期）", async () => {
+  it("auth.usage 的窗口按 quotaSnapshotOf 映射（amount=已用 ⇒ remaining=limit-amount / 最早到期）", async () => {
     const sync = makeSync(
       makeCtx({
         binding: { pluginProvider: "minimax-code", vendor: "minimax" },
@@ -131,8 +132,9 @@ describe("① 插件渠道 chQuotaFetch → QuotaSnapshot", () => {
           pluginUsage: async (providerId) => ({
             ok: true,
             providerId,
+            // magpie 契约：amount = 已用、limit = 总量（2026-12-23 修）。
             windows: [
-              { name: "5h", used: 25, amount: 750, limit: 1000, unit: "req", resetsAt: 1_900_000_000_000 },
+              { name: "5h", used: 75, amount: 750, limit: 1000, unit: "req", resetsAt: 1_900_000_000_000 },
               { name: "7d", used: 10, amount: 900, limit: 1000, unit: "req", resetsAt: 1_950_000_000_000 },
             ],
           }),
@@ -144,7 +146,8 @@ describe("① 插件渠道 chQuotaFetch → QuotaSnapshot", () => {
     expect(snap).toMatchObject({
       // 账号标识跟**插件 provider id** 走（凭据作用域），不是 vendorId `minimax`。
       credentialKey: "minimax-code/u",
-      remaining: 1650,
+      // (1000-750) + (1000-900) = 350（magpie 契约 amount=已用）。
+      remaining: 350,
       limit: 2000,
       expires_at: 1_900_000_000,
       packs: [],
@@ -392,16 +395,24 @@ describe("原生 minimax 探测回填 opGroupId（task-25）", () => {
   });
 });
 
-// ── 2026-12-16 用户定案：workrally 可以不写剩余积分，到期固定当日北京 23:59 ──
-// 背景：第三方 magpie-workrally（不在本仓库）的 usage 窗口不带 resetsAt
-// （审计实锤），映射出的 expires_at 恒 null → due-first 排「到期未知」档。
-// as-one 侧改不了插件 ⇒ 装配层按 provider 在**落库前**补固定到期。
+// ── 2026-12-23 用户新定案：codearts + workrally 放弃插件估算，展示与调度分离 ──
+// 用户原话：「考虑放弃插件的估算值，因为上游读不到准确值不如不提供；这样，
+// workrally 也放弃计算到期时间和积分，调度时视为本日 23:59；未计算时显示 '-' 即可」。
+//
+// 这取代了此前两套展示层策略（2026-12-16 workrally「null 才补」与 2026-12-23
+// codearts「无条件改写」）：展示快照的 expires_at/remaining 一律为 null，
+// 调度表投影（core/datahub/quota.ts）单独补本日北京 23:59:59 到期。
 // ─────────────────────────────────────────────────────────────────────────
-describe("workrally 固定到期（2026-12-16 定案）", () => {
-  /** 北京 2026-12-16 21:55:16 = 2026-12-16T13:55:16Z。 */
-  const NOW_MS = Date.parse("2026-12-16T13:55:16Z");
-  /** 当日（北京 12-16）23:59:59 = 2026-12-16T15:59:59Z 的 epoch 秒。 */
-  const DAY_END_S = Date.parse("2026-12-16T15:59:59Z") / 1000;
+describe("codearts + workrally 放弃插件估算（2026-12-23 新定案）", () => {
+  /** 北京 2026-12-23 20:18:23 = 2026-12-23T12:18:23Z。 */
+  const NOW_MS = Date.parse("2026-12-23T12:18:23Z");
+  /** 当日（北京 12-23）23:59:59 = 2026-12-23T15:59:59Z 的 epoch 秒。 */
+  const DAY_END_S = Date.parse("2026-12-23T15:59:59Z") / 1000;
+  /** 插件相对估算：查询时刻 +24h。 */
+  const PLUGIN_ESTIMATE_S = Math.floor(NOW_MS / 1000) + 86400;
+
+  // 前一轮假定时器用例若在 try/finally 外抛错会留下时钟，本轮先复位再跑。
+  afterEach(() => vi.useRealTimers());
 
   /** 直接持有 QuotaHub，断言「覆盖在落库前生效」（quotaRollupOf 才读得到）。 */
   const makeSyncWithCache = (ctx: PanelContext) => {
@@ -434,12 +445,15 @@ describe("workrally 固定到期（2026-12-16 定案）", () => {
     }
   });
 
-  it("workrally usage 无 resetsAt → expires_at = 当日北京 23:59:59（含落库值）", async () => {
+  it("展示层与调度层 provider 名单逐字同源（core 不反向依赖 panel）", () => {
+    expect([...HUB_DAY_END_PROVIDERS].sort()).toEqual([...SCHEDULER_DAY_END_PROVIDERS].sort());
+    expect([...HUB_DAY_END_PROVIDERS].sort()).toEqual(["codearts", "workrally"]);
+  });
+
+  it("workrally 插件给估算积分/无到期 → 展示 expires_at=null、remaining=null（落库也是 null）", async () => {
     vi.useFakeTimers();
     try {
       vi.setSystemTime(new Date(NOW_MS));
-      // 真实形状（2026-12-16 审计实测）：今日额度有 amount/limit/used，
-      // 「积分」窗口只有文本 —— 两者都没有 resetsAt。
       const { sync, cache } = makeSyncWithCache(
         makeCtx({
           binding: { pluginProvider: "workrally", vendor: "workrally" },
@@ -447,7 +461,7 @@ describe("workrally 固定到期（2026-12-16 定案）", () => {
             pluginUsage: async () => ({
               ok: true,
               windows: [
-                { name: "今日额度", amount: 60, limit: 100, used: 60 },
+                { name: "今日额度", amount: 60, limit: 100, used: 60 }, // 已用 60 ⇒ 剩余 40
                 { name: "积分", used: 100 },
               ],
             }),
@@ -455,12 +469,21 @@ describe("workrally 固定到期（2026-12-16 定案）", () => {
         }),
       );
       const snap = await sync.chQuotaFetch("workrally", "u");
-      expect(snap).toMatchObject({ credentialKey: "workrally/u", expires_at: DAY_END_S });
-      // 覆盖必须在 chQuotaCache.set 之前生效：quotaRollupOf（provider 聚合）
-      // 读的就是这份缓存 —— 落库值没有到期的话，多账号聚合也拿不到。
-      expect(cache.get("workrally/u")?.snapshot.expires_at).toBe(DAY_END_S);
-      // 剩余积分不动（用户口径「可以不写」= 不特殊处理，插件给什么是什么）。
-      expect(snap?.remaining).toBe(60);
+      expect(snap).toMatchObject({
+        credentialKey: "workrally/u",
+        expires_at: null,
+        remaining: null,
+        // 其他真实字段仍保留
+        limit: 100,
+        error: null,
+      });
+      // 展示快照（缓存）没有假 23:59，也没假积分
+      expect(cache.get("workrally/u")?.snapshot.expires_at).toBeNull();
+      expect(cache.get("workrally/u")?.snapshot.remaining).toBeNull();
+      // 调度表投影才补本日北京 23:59:59
+      expect(cache.table()["workrally/u"]?.expires_at).toBe(DAY_END_S);
+      expect(cache.table()["workrally"]?.expires_at).toBe(DAY_END_S);
+      expect(cache.get("workrally/u")?.snapshot.expires_at).toBeNull();
     } finally {
       vi.useRealTimers();
     }
@@ -479,23 +502,31 @@ describe("workrally 固定到期（2026-12-16 定案）", () => {
     expect(snap).toMatchObject({ remaining: 5, expires_at: null });
   });
 
-  it("workrally 自己给了 resetsAt 时不覆盖（插件真值优先）", async () => {
-    const sync = makeSync(
-      makeCtx({
-        binding: { pluginProvider: "workrally", vendor: "workrally" },
-        pluginAuth: pluginAuthWith({
-          pluginUsage: async () => ({
-            ok: true,
-            windows: [{ name: "额度", used: null, amount: 1, resetsAt: 1_900_000_000 }],
+  it("workrally 自己给了 resetsAt 也一律不采信（展示 null，调度日界）", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date(NOW_MS));
+      const { sync, cache } = makeSyncWithCache(
+        makeCtx({
+          binding: { pluginProvider: "workrally", vendor: "workrally" },
+          pluginAuth: pluginAuthWith({
+            pluginUsage: async () => ({
+              ok: true,
+              windows: [{ name: "额度", used: null, amount: 1, resetsAt: 1_900_000_000 }],
+            }),
           }),
         }),
-      }),
-    );
-    const snap = await sync.chQuotaFetch("workrally", "u");
-    expect(snap?.expires_at).toBe(1_900_000_000);
+      );
+      const snap = await sync.chQuotaFetch("workrally", "u");
+      expect(snap?.expires_at).toBeNull();
+      expect(snap?.remaining).toBeNull();
+      expect(cache.table()["workrally/u"]?.expires_at).toBe(DAY_END_S);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
-  it("失败快照不补固定到期（失败就是失败，不能伪装 written）", async () => {
+  it("失败快照不补日界（失败就是失败，不能伪装 written）", async () => {
     vi.useFakeTimers();
     try {
       vi.setSystemTime(new Date(NOW_MS));
@@ -509,10 +540,135 @@ describe("workrally 固定到期（2026-12-16 定案）", () => {
       );
       const snap = await sync.chQuotaFetch("workrally", "u");
       expect(snap).toMatchObject({ remaining: null, limit: null, error: "登录已失效" });
-      // 固定到期只补「读到了、只是没有 resetsAt」的成功映射；error 态快照
-      // 带到期会把「探针失败」算进 runQuotaSegment 的 written（必读项判定）。
       expect(snap?.expires_at).toBeNull();
       expect(cache.get("workrally/u")?.snapshot.expires_at).toBeNull();
+      expect(cache.table()["workrally/u"]?.expires_at).toBeUndefined();
+      expect(cache.table()["workrally"]?.expires_at).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+// ── 2026-12-23 用户定案：CodeArts 到期不采信插件的相对估算，展示 '-'，调度本日 23:59 ──
+// 现场：渠道页显示「最近到期 2026/12/24 20:18:23」，20:18:23 就是当时的查询时刻
+// （插件给的是「查询时刻 +24h」）。上游读不到准确到期时不如不提供这个估算值 ⇒
+// 展示快照 expires_at/remaining 为 null，调度表投影才补当日北京 23:59:59。
+// ─────────────────────────────────────────────────────────────────────────
+describe("codearts 放弃插件估算（2026-12-23 定案）", () => {
+  /** 北京 2026-12-23 20:18:23 = 2026-12-23T12:18:23Z。 */
+  const NOW_MS = Date.parse("2026-12-23T12:18:23Z");
+  /** 当日（北京 12-23）23:59:59 = 2026-12-23T15:59:59Z 的 epoch 秒。 */
+  const DAY_END_S = Date.parse("2026-12-23T15:59:59Z") / 1000;
+  /** 插件相对估算：查询时刻 +24h。 */
+  const PLUGIN_ESTIMATE_S = Math.floor(NOW_MS / 1000) + 86400;
+
+  const makeSyncWithCache = (ctx: PanelContext) => {
+    const cache = new QuotaHub();
+    const sync = createChannelsSyncDomain(ctx, {
+      stripMemberFromLogicalModels: () => 0,
+      chQuotaCache: cache,
+      chQuotaGate: new Map<string, number>(),
+      chQuotaInflight: new Map(),
+    });
+    return { sync, cache };
+  };
+
+  it("codearts 插件给 now+86400 相对估算 → 展示 null、调度本日北京 23:59:59", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date(NOW_MS));
+      const { sync, cache } = makeSyncWithCache(
+        makeCtx({
+          binding: { pluginProvider: "codearts", vendor: "codearts" },
+          pluginAuth: pluginAuthWith({
+            pluginUsage: async () => ({
+              ok: true,
+              // amount = 已用 50、limit = 总量 4500 ⇒ 插件估算剩余 4450
+              windows: [{ name: "额度", used: null, amount: 50, limit: 4500, resetsAt: PLUGIN_ESTIMATE_S * 1000 }],
+            }),
+          }),
+        }),
+      );
+      const snap = await sync.chQuotaFetch("codearts", "u");
+      expect(snap).toMatchObject({
+        credentialKey: "codearts/u",
+        remaining: null,
+        limit: 4500,
+        expires_at: null,
+        error: null,
+      });
+      expect(cache.get("codearts/u")?.snapshot.expires_at).toBeNull();
+      expect(cache.table()["codearts/u"]?.expires_at).toBe(DAY_END_S);
+      expect(cache.table()["codearts"]?.expires_at).toBe(DAY_END_S);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("codearts 插件没给 resetsAt 时展示同样为 null、调度仍落本日 23:59:59", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date(NOW_MS));
+      const { sync, cache } = makeSyncWithCache(
+        makeCtx({
+          binding: { pluginProvider: "codearts", vendor: "codearts" },
+          pluginAuth: pluginAuthWith({
+            pluginUsage: async () => ({ ok: true, windows: [{ name: "额度", used: 50 }] }),
+          }),
+        }),
+      );
+      const snap = await sync.chQuotaFetch("codearts", "u");
+      expect(snap?.expires_at).toBeNull();
+      expect(snap?.remaining).toBeNull();
+      expect(cache.table()["codearts/u"]?.expires_at).toBe(DAY_END_S);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("普通插件渠道（workbuddy-ai）给真 resetsAt → 快照与投影都不被改写", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date(NOW_MS));
+      const { sync, cache } = makeSyncWithCache(
+        makeCtx({
+          binding: { pluginProvider: "workbuddy-ai", vendor: "workbuddy" },
+          pluginAuth: pluginAuthWith({
+            pluginUsage: async () => ({
+              ok: true,
+              windows: [{ name: "额度", used: null, amount: 7, resetsAt: 1_900_000_000 }],
+            }),
+          }),
+        }),
+      );
+      const snap = await sync.chQuotaFetch("workbuddy-ai", "u");
+      expect(snap?.expires_at).toBe(1_900_000_000);
+      expect(snap?.remaining).toBe(7);
+      expect(cache.table()["workbuddy-ai/u"]?.expires_at).toBe(1_900_000_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("codearts 失败快照仍无 expires_at，调度投影也不补日界", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date(NOW_MS));
+      const { sync, cache } = makeSyncWithCache(
+        makeCtx({
+          binding: { pluginProvider: "codearts", vendor: "codearts" },
+          pluginAuth: pluginAuthWith({
+            pluginUsage: async () => ({ ok: false, error: "探针失败" }),
+          }),
+        }),
+      );
+      const snap = await sync.chQuotaFetch("codearts", "u");
+      expect(snap).toMatchObject({ remaining: null, limit: null, error: "探针失败" });
+      expect(snap?.expires_at).toBeNull();
+      expect(cache.get("codearts/u")?.snapshot.expires_at).toBeNull();
+      expect(cache.table()["codearts/u"]?.expires_at).toBeUndefined();
+      expect(cache.table()["codearts"]?.expires_at).toBeUndefined();
     } finally {
       vi.useRealTimers();
     }
