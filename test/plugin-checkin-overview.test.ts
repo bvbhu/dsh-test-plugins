@@ -144,4 +144,56 @@ describe("checkinOverview / checkinAll 覆盖插件渠道", () => {
       ctx.db.close();
     }
   });
+
+  it("原生渠道已 plugin-bound 时**只有一行**（2026-12-23 现场重复行回归）", async () => {
+    // 线上实测：部署后 `checkinOverview` 返回 10 行 —— 原生五渠道各出现 2 次。
+    // 根因是插件循环没跳过 CHECKIN_PROVIDERS：原生循环已出过行（其 workbuddy 分支
+    // 内部本就会先走 pluginCheckinRowOf），插件循环又对同一批 pid 出了一遍。
+    const { panel, pluginCheckin, ctx } = await makeHost({ provider: "workbuddy" });
+    try {
+      const ov = await panel.checkinOverview();
+      // ① 该 pid 只出现一次。
+      expect(ov.channels.filter((c) => c.provider === "workbuddy")).toHaveLength(1);
+      // ② 整份概览里 pid 不重复（别的渠道也不许因这次改动多出一行）。
+      const pids = ov.channels.map((c) => c.provider);
+      expect(new Set(pids).size).toBe(pids.length);
+      // ③ 重复遍历还会让插件钩子被多打一轮 —— 只读状态应恰好一次。
+      expect(pluginCheckin.mock.calls.filter((c) => c[0] === "workbuddy")).toHaveLength(1);
+    } finally {
+      ctx.db.close();
+    }
+  });
+
+  it("workbuddy-ai 无 auth.checkin 钩子（vendor AI build #47）⇒ 概览无行、全部签到不重复领取", async () => {
+    // 本地实测 `checkinStatus("workbuddy-ai")` 返回
+    // `{supported:false, reason:"插件 workbuddy-ai 不支持签到（无 auth.checkin 钩子）"}`；
+    // 核实 vendor `src/workbuddy/runtime.mjs:3708` 为 `...(site.ai ? {} : {async checkin...})`，
+    // `src/sites.mjs:95` 里 workbuddy-ai 的 `checkin:false` —— AI 站刻意不暴露签到。
+    const { panel, pluginCheckin, ctx } = await makeHost({ provider: "workbuddy-ai", supported: false });
+    try {
+      const ov = await panel.checkinOverview();
+      expect(ov.channels.find((c) => c.provider === "workbuddy-ai")).toBeUndefined();
+      pluginCheckin.mockClear();
+      const r = await panel.checkinAll(true);
+      expect(r.message).not.toContain("workbuddy-ai");
+      // 概览重读时各查一次 profile（claim=false），真正领取分支只调一次（claim=true）
+      // —— pid 去重后不会因「原生集合 ∪ 插件集合」重复领取。
+      expect(pluginCheckin.mock.calls.filter((c) => c[0] === "workbuddy-ai" && c[1] === true)).toHaveLength(1);
+      expect(pluginCheckin.mock.calls.every((c) => c[0] === "workbuddy-ai" && c[2] === "user-1")).toBe(true);
+    } finally {
+      ctx.db.close();
+    }
+  });
+
+  it("checkinAll 对同一渠道只领取一次（pid 去重，不重复点击插件钩子）", async () => {
+    const { panel, pluginCheckin, ctx } = await makeHost({ provider: "workbuddy", statusOutcome: "done" });
+    try {
+      await panel.checkinAll(true);
+      // claim=true 的调用只应有 1 次（去重后不会因「原生集合 ∪ 插件集合」重复领取）。
+      const claims = pluginCheckin.mock.calls.filter((c) => c[0] === "workbuddy" && c[1] === true);
+      expect(claims).toHaveLength(1);
+    } finally {
+      ctx.db.close();
+    }
+  });
 });

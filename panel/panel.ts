@@ -816,13 +816,16 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
     }
 
     // ── 插件渠道（workbuddy-ai / workrally 等，2026-12-23 用户报「签到未接通」）──
-    // ⚠️ **能力判定必须复用 `pluginCheckinRowOf`**（与渠道页明细共用
-    // `aggregatePluginCheckinOf`，且只有 `pluginChannelOf` 命中、插件真的有
-    // `auth.checkin` 钩子时才出行）；与 `checkinAll` 的 `inCheckinScope`
-    // 同口径，不许在这里另写一套能力判定。无签到钩子 → null → 不出行（能力缺失不是失败）。
-    // 连原生五渠道也一起过一遍：`pluginChannelIds()` 里的原生渠道若已绑插件，
-    // `pluginCheckinRowOf` 先命中走插件行，避免上面的原生专段掩盖插件绑定。
+    // ⚠️ **必须跳过 `CHECKIN_PROVIDERS`**（2026-12-23 现场重复行修复）：
+    // 原生五渠道现在也都是 plugin-bound，上面的原生循环已经逐家出过行，并且
+    // `workbuddy` 分支内部第 506 行本就会先走 `pluginCheckinRowOf`（插件派发）。
+    // 若这段再对同一批 pid 遍历一遍，五家渠道各出两行（线上实测 10 行）。
+    // 这里只补原生集合之外的插件渠道；能力判定仍复用 `pluginCheckinRowOf`
+    // （与渠道页明细共用 `aggregatePluginCheckinOf`），与 `checkinAll` 的
+    // `inCheckinScope` 同口径，不另写一套能力判定。
+    const nativeCheckinIds = new Set<string>(CHECKIN_PROVIDERS);
     for (const pid of pluginChannelIds()) {
+      if (nativeCheckinIds.has(pid)) continue;
       const pluginRow = await pluginCheckinRowOf(pid);
       if (pluginRow === null) continue;
       const row = await cachedChannel(pid, async () => pluginRow);
