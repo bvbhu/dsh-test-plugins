@@ -192,8 +192,12 @@ export function nextDeclaredCapability(
  *
  * 为什么在 as-one 侧改而不改插件:magpie-codearts / magpie-workrally 都是第三方
  * vendored 插件,装在 `~/.as-one/plugins/`(仓库外),不由本仓库构建/分发。
+ *
+ * ⚠️ 导出（2026-12-23 渠道页缺陷②）：`panel/panel.ts` 的 `channelOverviewImpl` 用它
+ * 给这两家的渠道卡打 `quota_unavailable: true` —— 卡头据此不再显示「展开刷新后显示」
+ *（刷新也不会有值，那句提示是误导；展示与能力分离，见 ChannelOverviewCard 注释）。
  */
-const DISPLAY_UNTRUSTED_ESTIMATE_PROVIDERS = new Set(["codearts", "workrally"]);
+export const DISPLAY_UNTRUSTED_ESTIMATE_PROVIDERS = new Set(["codearts", "workrally"]);
 
 export function createChannelsSyncDomain(
   ctx: PanelContext,

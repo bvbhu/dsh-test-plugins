@@ -48,6 +48,7 @@ import {
 } from "@as-one/panel/src/checkin-chip-format.js";
 import ChannelPage from "./ChannelPage";
 import { isChannelCardVisible } from "./channel-card-visibility";
+import { checkinChipProvidersOf } from "./channel-checkin-chips";
 /* 2026-11-15 起所有渠道统一走 ChannelPage（无独立子页）。 */
 import SenseNovaPage from "./SenseNovaPage";
 
@@ -71,27 +72,12 @@ const CARDS = [
  */
 const NATIVE_PROVIDER_IDS = new Set<string>(CARDS.map((c) => c.provider));
 
-/**
- * 原生支持签到的渠道(2026-11-07 定案):SenseNova 没有签到概念,chip 都不摆 ——
- * 之前它显示「不支持签到」既误导又占位。加载中的 chip 显示「…」而不是
- * 「不支持签到」(checkinById 未命中 ≠ 不支持)。
- *
- * ⚠️ 2026-11-08:补回 `workbuddy` —— 它一直有签到能力(工作流签到接口,
- * 见 `@as-one/core` 的 `connectors/checkin.ts` `CHECKIN_PROVIDERS`),隐藏期间
- * 只是不显示。签到是用户显式动作,不会自己触发风控。
- *
- * ⚠️ 2026-11-25:补回 `codearts` —— 后端 2026-11-16 已把 B 族 AK/SK 加入
- * `CHECKIN_PROVIDERS`,首页概览和「全部签到」都显示/执行它;渠道页这里漏配
- *
- * ⚠️ 2026-12-12:补入 `astudio` —— 后端 `core/connectors/checkin.ts` 的
- * `CHECKIN_PROVIDERS` 已含 astudio(每日签到实测可领 100 积分),渠道页这里漏配
- * 就会重演「首页有、渠道页没有」的老 bug。
- *
- * ⚠️ 2026-12-23:插件渠道(workbuddy-ai / workrally 等)的 id 运行期才知道,
- * 不硬编码进本集合 —— 由 `checkinById.get(provider) !== undefined`（后端签到概览
- * 真的出了这一行）决定要不要摆 chip,与后端能力判定同源。
- */
-const CHECKIN_PROVIDERS = new Set(["trae", "workbuddy", "minimax", "codearts", "astudio"]);
+// ⚠️ 2026-12-23 渠道页缺陷①：顶部签到 chip **不再用本地渠道集合硬筛** ——
+// 遍历 `allCards`（原生 + 插件），由后端 `checkin` 概览数据驱动
+//（`checkinById.get(provider) !== undefined` 才出）：插件渠道的 id 运行期才知道，
+// 硬编码集合必然漏（workbuddy-ai 就是这么丢的）。SenseNova 无签到概念 ⇒ 后端概览
+// 不给它出行，自然不摆 chip。历史定案（SenseNova 排除、workbuddy/codearts/astudio
+// 曾漏配）都体现在后端 `CHECKIN_PROVIDERS` 与概览里，前端只跟数据走。
 
 
 /**
@@ -221,7 +207,10 @@ function BalanceSummary({ card }: { card: ChannelOverviewCard | undefined }): Re
         </span>
         );
       })}
-      {!collected ? <span className="chx-hint">展开刷新后显示</span> : null}
+      {/* ⚠️ 2026-12-23 渠道页缺陷②：codearts / workrally 按定案「放弃插件估算」永不提供
+          额度估算值（quota_unavailable）—— 再刷新也不会有值，这句提示是误导，予以闭嘴；
+          普通未采集渠道仍如实提示「展开刷新后显示」。collected 判据本身不动。 */}
+      {!collected && !card.quota_unavailable ? <span className="chx-hint">展开刷新后显示</span> : null}
     </span>
   );
 }
@@ -487,23 +476,17 @@ export default function ChannelsPage(): React.JSX.Element {
     <section className="channels-page">
       <div className="channels-checkin">
         <div className="channels-checkin-chips">
-          {visibleCards
-            .filter((spec) => CHECKIN_PROVIDERS.has(spec.provider) || checkinById.get(spec.provider) !== undefined)
-            .filter((spec) => {
-              // ⚠️ **0 账号的渠道不摆 chip**(2026-11-09 用户定案「accounts === 0
-              // 直接隐藏行」):后端已经不返回它了,这里再挡一层 —— 免得将来
-              // 有人把「无账号」也塞回来,页面又冒出一行「无账号」占位。
-              // 加载中(还没拿到状态)照常显示「…」,否则 chip 会在首帧闪一下消失。
-              const c = checkinById.get(spec.provider);
-              if (c === undefined) return checkinLoading;
-              return c.accounts > 0;
-            })
-            .map((spec) => {
-              const chip = checkinChip(checkinById.get(spec.provider), checkinLoading);
+          {checkinChipProvidersOf(allCards, checkinById, checkinLoading).map((provider) => {
+              const status = checkinById.get(provider);
+              const chip = checkinChip(status, checkinLoading);
               return (
-                <span key={spec.provider} className={`chx-chip is-${chip.tone}`} title={`${spec.label} 今日签到`}>
-                  {/* 插件渠道的 chip 文案优先用后端 label(原生渠道仍用 CARDS 里的固定名)。 */}
-                  {checkinById.get(spec.provider)?.label ?? spec.label} {chip.text}
+                <span
+                  key={provider}
+                  className={`chx-chip is-${chip.tone}`}
+                  title={`${status?.label ?? provider} 今日签到`}
+                >
+                  {/* chip 文案一律用后端 label —— 插件渠道的 id 运行期才知道。 */}
+                  {status?.label ?? provider} {chip.text}
                 </span>
               );
             })}

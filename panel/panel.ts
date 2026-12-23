@@ -30,6 +30,9 @@ import { realModelMapOf } from "./modelview.js";
 import type { ModelView } from "./modelview.js";
 import { parseDbMembers, splitRef } from "./utils.js";
 import { createChannelsDomain } from "./channels.js";
+// 「放弃插件估算」渠道名单（channels-sync 导出）：渠道卡据此标 quota_unavailable，
+// 卡头不再提示「展开刷新后显示」（2026-12-23 渠道页缺陷②，展示与能力分离）。
+import { DISPLAY_UNTRUSTED_ESTIMATE_PROVIDERS } from "./channels-sync.js";
 // ⚠️ 逐账号签到聚合：渠道页明细与总览卡**共用**这一个（见函数注释）。
 import { aggregatePluginCheckinOf } from "./channels-methods.js";
 import { createSensenovaDomain } from "./sensenova.js";
@@ -1107,7 +1110,16 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
       });
     }
 
-    return { cards };
+    // ⚠️ 2026-12-23 渠道页缺陷②：codearts / workrally 按定案「放弃插件估算」永不提供
+    // 额度估算值 —— 卡头不能再提示「展开刷新后显示」（刷新也不会有值）。数据层标
+    // `quota_unavailable`，展示层据此闭嘴；其余渠道未采集仍如实提示（展示与能力分离）。
+    return {
+      cards: cards.map((card) =>
+        DISPLAY_UNTRUSTED_ESTIMATE_PROVIDERS.has(card.provider)
+          ? { ...card, quota_unavailable: true }
+          : card,
+      ),
+    };
   };
 
   const panel: Panel = {

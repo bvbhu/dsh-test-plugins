@@ -845,6 +845,16 @@ export interface ChannelOverviewCard {
   accounts: ChannelOverviewAccount[];
   /** 渠道级错误/说明(如 workbuddy 无凭据)。 */
   note: string | null;
+  /**
+   * 该渠道按 2026-12-23 定案「放弃插件估算」**永不提供额度估算值**
+   * （codearts / workrally：插件给的到期/积分估算一律不采信，remaining/expires 恒 null）。
+   *
+   * ⚠️ 为什么单加这个字段（渠道页缺陷②）：卡头对「全都没数也没错」的账号会提示
+   * 「展开刷新后显示」，暗示「刷一下就有」—— 对这两家是错的，再刷新也不会有值。
+   * 展示（显示 `-`）与能力（永不采信估算）分离：数据层据此关掉这句提示。
+   * 未设置 = 普通渠道（未采集仍如实提示「展开刷新后显示」）。
+   */
+  quota_unavailable?: boolean;
 }
 
 export interface ChannelOverview {
