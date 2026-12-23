@@ -149,14 +149,14 @@ describe("① minimax → minimax-code（anthropic 方言）", () => {
     expect(usageChunk?.usage).toMatchObject({ prompt_tokens: 7, completion_tokens: 3, total_tokens: 10 });
   });
 
-  it("usage 窗口换算成调度读的额度快照", () => {
+  it("usage 窗口换算成调度读的额度快照（magpie 契约 amount=已用 ⇒ remaining=limit-amount）", () => {
     const snap = quotaSnapshotOf(
-      [{ name: "M Plan", used: 25, amount: 750, limit: 1000, unit: "credits", resetsAt: 1_800_000_000_000 }],
+      [{ name: "M Plan", used: 75, amount: 750, limit: 1000, unit: "credits", resetsAt: 1_800_000_000_000 }],
       { credentialKey: "minimax-code/user", fetchedAt: 123 },
     );
     expect(snap).toMatchObject({
       credentialKey: "minimax-code/user",
-      remaining: 750,
+      remaining: 250,
       limit: 1000,
       expires_at: 1_800_000_000,
     });
