@@ -1396,7 +1396,12 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             onChunkKind: (kind: "byte" | "content" | "reasoning") => {
               try {
                 const elapsed = Math.round(performance.now() - t0);
-                if (kind === "byte" && firstByteMs === null) firstByteMs = elapsed;
+                if (kind === "byte" && firstByteMs === null) {
+                  firstByteMs = elapsed;
+                  // 2026-12-23 用户定案：首字节一到就在在途行显示 TTFT，
+                  // 不必等请求结束；账本内部只写第一次，这里失手也不打断主流。
+                  router.markFirstByte(leaseId, elapsed);
+                }
                 else if (kind === "content" && firstContentMs === null) firstContentMs = elapsed;
                 else if (kind === "reasoning" && firstReasoningMs === null) firstReasoningMs = elapsed;
               } catch (err) {
@@ -2190,7 +2195,23 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               const created = createdOf();
               // 2026-12-22 用户定案:非流式聚合与 stream() 同口径 —— 响应头后
               // 不设 90s/300s 看门狗,仅由客户端/调用方 signal 控制。
-              const chunks = iterUpstreamChunks(res.body!, wireProtocolOf(protocol), { completionId, created, model: req.model }, item.endpoint.provider, pluginFamilyForOf(runtime, item.endpoint.provider, protocol, item.endpoint.model));
+              const chunks = iterUpstreamChunks(res.body!, wireProtocolOf(protocol), {
+                completionId,
+                created,
+                model: req.model,
+                // 2026-12-23 用户定案：complete() 的非流式 SSE 聚合同样经
+                // iterUpstreamChunks，首字节到达时立刻标记在途 TTFT。
+                // 与 stream() 同在 try 内，诊断写入失败只降级不中断主流。
+                onChunkKind: (kind) => {
+                  try {
+                    if (kind === "byte") {
+                      router.markFirstByte(leaseId, Math.round(performance.now() - t0));
+                    }
+                  } catch (err) {
+                    console.debug(`[as-one] complete 在途 TTFT 写入失败 (${kind}):`, err);
+                  }
+                },
+              }, item.endpoint.provider, pluginFamilyForOf(runtime, item.endpoint.provider, protocol, item.endpoint.model));
               data = await aggregateCompletion(chunks, { model: req.model, completionId, created });
             }
             // 🧮 **按上游口径校准估算**(2026-11-26):同 stream() 口径。

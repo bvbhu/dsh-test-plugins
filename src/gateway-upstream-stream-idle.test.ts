@@ -147,6 +147,35 @@ function stubHealthyFetch(): void {
 }
 
 describe("流式看门狗已移除（2026-12-22 定案）", () => {
+  it("stream() 首次 byte 立刻标记在途 TTFT（2026-12-23 定案）", async () => {
+    vi.useFakeTimers();
+    const { runtime, router } = makeRuntime();
+    const markSpy = vi.spyOn(router, "markFirstByte");
+    stubHealthyFetch();
+
+    const resolve = buildResolveUpstream(runtime);
+    let leaseId: string | undefined;
+    let firstTtft: number | null | undefined;
+    for await (const _c of resolve("logical-model")!.stream({
+      messages: [{ role: "user", content: "hi" }],
+      model: "logical-model",
+      stream: true,
+    })) {
+      // 首个 chunk 到达时，在途租约的 TTFT 已经就绪，不必等请求结束。
+      const detail = router.ledger.detail();
+      expect(detail.length).toBe(1);
+      leaseId = detail[0].leaseId;
+      expect(detail[0].ttftMs).not.toBeNull();
+      firstTtft = detail[0].ttftMs;
+      break;
+    }
+    expect(markSpy).toHaveBeenCalledTimes(1);
+    expect(markSpy).toHaveBeenCalledWith(leaseId, expect.any(Number));
+    // 生成器 break 后 finally 已归还租约；「只写第一次」由账本单测锁死。
+    expect(router.ledger.detail().length).toBe(0);
+    expect(firstTtft).toBeGreaterThanOrEqual(0);
+  });
+
   it("上游挂住超过 300s 不再被网关主动 abort，仍由调用方 signal 控制", async () => {
     vi.useFakeTimers();
     const { runtime, router } = makeRuntime();

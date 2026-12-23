@@ -283,6 +283,7 @@ function lease(over: Partial<InflightLease> & { seq: number }): InflightLease {
     endpoint_id: "ep1",
     stream: true,
     elapsed_s: 3,
+    ttft_ms: null,
     ...over,
   };
 }
@@ -300,6 +301,22 @@ describe("在途区 + 展开记忆", () => {
     // 无 title 无 sid（直连/探针）→ 来源为空，调用方不渲染来源位。
     expect(rows[0].origin).toBe("");
     expect(inflightRows(undefined)).toEqual([]);
+    expect(rows[0].ttftMs).toBeNull();
+    expect(rows[0].elapsedS).toBe(3);
+    expect(rows[1].ttftMs).toBeNull();
+    expect(rows[1].elapsedS).toBe(12);
+  });
+
+  it("在途行映射首字节 TTFT 与实时已耗时（2026-12-23 用户定案）", () => {
+    const rows = inflightRows([
+      lease({ seq: 1, elapsed_s: 46.2, ttft_ms: 730 }),
+      lease({ seq: 2, elapsed_s: 12.5, ttft_ms: null }),
+    ]);
+    expect(rows[0].ttftMs).toBe(730);
+    expect(rows[0].elapsedS).toBe(46.2);
+    expect(rows[0].time).toBe("46s");
+    expect(rows[1].ttftMs).toBeNull();
+    expect(rows[1].elapsedS).toBe(12.5);
   });
 
   it("同一真实模型 2 条在途租约 → 2 行：key 不同、来源同显「—」、各自耗时（2026-12-19 定案）", () => {

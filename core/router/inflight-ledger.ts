@@ -349,6 +349,8 @@ export class InflightLedger {
       startedAt: now,
       expiresAt: now + this.leaseSeconds,
       convNo: this.convNo(opts.sessionId ?? ""),
+      // 2026-12-23 用户定案：在途 TTFT 初始为 null，首字节到达时只写一次。
+      ttftMs: null,
     };
     const capacityKey = this.capacityKeyOf(realModelId, opts.endpointId);
     let bucket = this.leases.get(capacityKey);
@@ -519,6 +521,32 @@ export class InflightLedger {
       return false;
     }
     bucket.set(leaseId, { ...old, expiresAt: now + this.leaseSeconds });
+    return true;
+  }
+
+  /**
+   * 在租约上记下**首次**字节耗时（2026-12-23 用户定案：在途行同时显示 TTFT 与已耗时）。
+   *
+   * 语义与 {@link touch} 一致：不存在 / 空句柄返回 `false`；但**只写第一次** ——
+   * 后到的 chunk 若再次调用不能把 TTFT 续成更大的值，否则首字节口径就被污染了。
+   */
+  markFirstByte(leaseId: string, ttftMs: number): boolean {
+    if (!leaseId) {
+      return false;
+    }
+    const key = this.index.get(leaseId);
+    if (key === undefined) {
+      return false;
+    }
+    const bucket = this.leases.get(key);
+    if (bucket === undefined) {
+      return false;
+    }
+    const old = bucket.get(leaseId);
+    if (old === undefined || old.ttftMs != null) {
+      return false;
+    }
+    bucket.set(leaseId, { ...old, ttftMs });
     return true;
   }
 

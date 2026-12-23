@@ -1175,6 +1175,8 @@ function validateSettingWrites(
           endpoint_id: l.endpointId,
           stream: l.stream,
           elapsed_s: Math.round((monotonic() - l.startedAt) * 10) / 10,
+          // 2026-12-23 用户定案：在途 TTFT 首字节到达即有值，未到为 null。
+          ttft_ms: l.ttftMs ?? null,
         });
       }
       const byLogicalArray = [...byLogical.entries()]

@@ -104,6 +104,20 @@ describe("InflightLedger 容量核算(2026-11-08:按凭据/端点计)", () => {
     // 过期租约被清掉后,句柄不再有效。
     expect(ledger.touch(id)).toBe(false);
   });
+
+  it("markFirstByte 只写第一次，不存在/空句柄返回 false（2026-12-23 定案）", () => {
+    const ledger = new InflightLedger({ leaseSeconds: 600, clock: mutableClock() });
+    const id = ledger.acquire(KEY, {});
+    expect(ledger.detail()[0].ttftMs).toBeNull();
+    expect(ledger.markFirstByte("", 100)).toBe(false);
+    expect(ledger.markFirstByte("not-exist", 100)).toBe(false);
+    expect(ledger.markFirstByte(id, 730)).toBe(true);
+    // 后到 chunk 不能把首字节 TTFT 越续越大。
+    expect(ledger.markFirstByte(id, 1300)).toBe(false);
+    expect(ledger.detail()[0].ttftMs).toBe(730);
+    ledger.release(id);
+    expect(ledger.markFirstByte(id, 2000)).toBe(false);
+  });
 });
 
 describe("InflightLedger 租约生命周期", () => {

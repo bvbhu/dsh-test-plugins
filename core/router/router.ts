@@ -683,6 +683,11 @@ export class Router {
     return this.ledger.touch(leaseId);
   }
 
+  /** 在途租约首字节 TTFT 只写一次(2026-12-23 用户定案)。不存在返回 `false`。 */
+  markFirstByte(leaseId: string, ttftMs: number): boolean {
+    return this.ledger.markFirstByte(leaseId, ttftMs);
+  }
+
   /**
    * 请求结束:**释放在途租约** + 记成败;失败时额外解除会话 pin + 端点熔断。
    *

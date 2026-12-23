@@ -555,22 +555,23 @@ export default function OverviewPage(): React.JSX.Element {
                     <th>逻辑模型</th>
                     <th>供应商/真实模型</th>
                     <th>状态</th>
-                    <th title="TTFT 首字延迟（首块口径）">TTFT</th>
-                    <th title="耗时(端到端)">耗时</th>
+                    <th title="TTFT 首字延迟（首块口径；在途 = 首字节后显示）">TTFT</th>
+                    <th title="耗时(端到端；在途 = 已耗时)">耗时</th>
                     <th title="输出速率(生成阶段 tok/s)">TPS</th>
                     <th title="输入 / 输出 / 缓存命中率（缓存命中 token ÷ 输入 token）">token</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {/* 在途区:固定顶部,只用现有 lease 字段,缺失格 —。 */}
+                  {/* 在途区:固定顶部。2026-12-23 用户定案：TTFT 首字节到达即显示、
+                      耗时显示实时已耗时（随 1s 轮询增长）；TPS/token 后端没有仍 —。 */}
                   {inflightRowList.map((l) => (
                     <tr key={l.key} className="ov-logLive">
                       <td className="ov-num ov-dim" title="开始时间">{fmtFinishedClock(l.elapsedS)}</td>
                       <td className={`ov-mono ov-logLm${l.logicalModel === DIRECT_LABEL ? " direct" : ""}`}>{l.logicalModel}</td>
                       <td><RealModelCell id={l.realModel} /></td>
                       <td><span className="ov-badge live">进行中{l.stream ? " · 流式" : ""}</span></td>
-                      <td className="ov-dim">—</td>
-                      <td className="ov-dim">—</td>
+                      <td className={`ov-num${l.ttftMs == null ? " ov-dim" : ""}`}>{fmtMs(l.ttftMs)}</td>
+                      <td className="ov-num">{fmtMs(l.elapsedS * 1000)}</td>
                       <td className="ov-dim">—</td>
                       <td className="ov-dim">—</td>
                     </tr>

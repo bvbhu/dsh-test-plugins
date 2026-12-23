@@ -506,9 +506,10 @@ export function sortRecentGroups(groups: RecentGroup[]): RecentGroup[] {
 }
 
 /**
- * 在途行（用户 2026-12-10 定案）：**一条租约一行**，固定顶部、不可折叠，
- * 只用现有 InflightLease 字段。状态只显示「进行中」；TTFT/首字节/派单/缓存/
- * tok/s 等后端尚无的字段留 —。
+ * 在途行（用户 2026-12-10 定案）：**一条租约一行**，固定顶部、不可折叠。
+ * 状态只显示「进行中」；首字节/派单/缓存/tok/s 等后端尚无的字段留 —。
+ * 2026-12-23 用户定案：在途行同时显示实时已耗时（elapsedS）与首字节到达后的
+ * TTFT（ttftMs），与已结束行的 TTFT/耗时两列同口径对齐。
  *
  * 「运行中」卡片与「实时日志」顶部共用本函数（2026-12-19 用户定案「面板必须
  * 反映真实请求情况，2 条在途就显示 2 条」）：绝不按真实模型折叠计数，同模型
@@ -525,6 +526,8 @@ export interface InflightRow {
   status: string;
   stream: boolean;
   elapsedS: number;
+  /** 首字节耗时毫秒；null = 首字节未到（2026-12-23 用户定案）。 */
+  ttftMs: number | null;
   /** 会话来源标签（leaseOriginLabel：bill 压缩 / 标题 / 「—」；空 = 直连/探针）。 */
   origin: string;
 }
@@ -540,6 +543,7 @@ export function inflightRows(leases: InflightLease[] | undefined): InflightRow[]
     status: "进行中",
     stream: l.stream,
     elapsedS: l.elapsed_s,
+    ttftMs: l.ttft_ms ?? null,
     origin: leaseOriginLabel(l),
   }));
 }

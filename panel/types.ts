@@ -73,6 +73,11 @@ export interface InflightLease {
   endpoint_id: string;
   stream: boolean;
   elapsed_s: number;
+  /**
+   * 首字节耗时毫秒（2026-12-23 用户定案：在途行同时显示 TTFT 与已耗时）。
+   * null = 首字节还没到；到达后由账本一次性写入，直到请求结束。
+   */
+  ttft_ms: number | null;
 }
 
 export interface RecentRequest {

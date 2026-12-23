@@ -520,6 +520,15 @@ export interface InflightLease {
    * 缺省 / `false` = 普通逻辑成员占用。
    */
   direct?: boolean;
+  /**
+   * 首字节耗时毫秒（2026-12-23 用户定案：在途行同时显示 TTFT 与已耗时）。
+   *
+   * 首字节到达时由 `InflightLedger.markFirstByte` 一次性写入；此前为 `null`。
+   * 可选字段：兼容既有构造点与旧快照，面板读取时用 `?? null` 兜底。
+   * 为什么放在在途内存账本而不是 DB：请求还没结束，本就没有已结束行那样的
+   * outcome 记录，TTFT 只能在首字节到达的那一刻就地记下。
+   */
+  ttftMs?: number | null;
 }
 
 /**
