@@ -99,6 +99,45 @@
 
 > **`LIB_MIN_FILES` 从 44 下调到 32 的依据**（2026-12-20，`893b58f` 六插件迁出）：6 个内置 magpie 插件（trae/sensenova/workbuddy/minimax/codearts/astudio）迁到 `~/.as-one/plugins/magpie-<name>/` 独立目录后，`lib/` 不再产出 6 个 `*-magpie-plugin.mjs`，**clean build 实测 38 个文件**。32 留 6 个余量，仍远高于事故形态的 4 件。
 
+## 插件安装与热重载（本项目技能）
+
+> **分工**：通用技能 `dsh-plugin-hot-install`（`~/.dsh/skills/`）只覆盖「从 GitHub/npm 装 DSH bundle 插件 + 触发 DSH HMR」，跨项目通用；
+> 本节写 as-one 自己的两条线（magpie 渠道插件、as-one 本体）。两条线都**不重启 DSH**。
+
+### ① magpie 渠道插件（下载 → 放目录 → 注册 → pluginReload）
+
+1. **下载到临时目录再拷进来**，别直接 clone 进正在使用的目录；升级前备份：
+
+   ```powershell
+   $Plugins = Join-Path $env:USERPROFILE ".as-one\plugins"
+   $Target  = Join-Path $Plugins "magpie-<id>"
+   $tmp = Join-Path $env:TEMP "magpie-<id>-dl"
+   if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
+   git clone --depth 1 <repo-url> $tmp
+   if (Test-Path $Target) { Copy-Item $Target "$Target.bak-$(Get-Date -Format yyyyMMdd-HHmmss)" -Recurse }
+   New-Item -ItemType Directory -Force $Plugins | Out-Null
+   Copy-Item $tmp $Target -Recurse -Force
+   Remove-Item $tmp -Recurse -Force
+   ```
+
+2. **注册到 setting `plugin.providers`**（`panel/constants.ts`，kind=json；值是整段 JSON 字符串 `{ "<provider-id>": { "spec": "<绝对路径>", "runtime": "node" } }`）。走面板 RPC：`getSettings` 读 → 合并（**不要覆盖已有条目**）→ `saveSettings` 写回；不要手改 DB。
+3. **热重载**：`POST http://127.0.0.1:<面板端口>/as-one/api/pluginReload`，body `[]`；期望 `{ok:true, value:{ok:true, loaded:[...], failed:{}}}`，`failed` 必须为空。
+4. **验证**：`getProviderPage("<provider-id>")` 看账号/模型/credits；有签到钩子的用 `checkinStatus`/`checkinOverview`；日志看 `[as-one]` 报错。
+5. 渠道行 `protocol` 必须是 `plugin` 才会走插件派发（`src/setup.ts` 的 `pluginChannelOf`）；插件未加载会**回落原生**（不报错，别误判成插件生效）。
+
+实测坑：
+
+- magpie 插件由宿主 `import()` 加载，**改完必须 `pluginReload`**（它带 `?t=<时间戳>` cache-bust），否则命中的是旧模块。
+- 薄包装入口（如 `magpie-workbuddy-ai/index.mjs`）只具名导出原本的插件工厂：`resolveHooks` 会把入口**每个具名导出函数**都当工厂调用。
+- vendor 包（`magpie-*-vendor`）在仓库外，不改第三方代码；改包装入口并把理由写进注释。
+- 现有 8 个插件：`workrally / trae / minimax / codearts / sensenova / workbuddy / astudio / workbuddy-ai`。
+
+### ② as-one 本体（源码 → 安装态 → 自动热载）
+
+- `node scripts/update-as-one.mjs`：构建 → 推送核对 → 备份 → 替换安装态 → 自检 → **自动往 `~/.dsh/cordis.patch.yml` 写 `# dev-reload <ISO>` 触发 DSH `reconcileProfile()`**；看到 `UPDATE_OK` 后等 3~10 秒即可，**不要重启/杀进程**。
+- 只改 client 半（`panel-ui/`、`lib/client.js`）：刷新浏览器即可；host 半（`lib/index.js` 等）才需要 HMR 重组。
+- 源码与 `lib/` 分开提交（见「Git 工作流」）；`pnpm check:hygiene` 会拦残缺 `lib/`。
+
 ## 边界
 
 **✅ Always do**
@@ -129,6 +168,7 @@
 | 任务 | 入口 |
 |---|---|
 | 更新安装态（手工） | `scripts/update-as-one.mjs`（构建 → 推送核对 → 备份 → 直接替换安装态 → 自检 → **自动触发 HMR 热载**）；仅 client 半变更刷新浏览器即可，host 半变更由脚本自动写 home patch 触发 DSH `reconcileProfile()` 活体重载，**无需手动重启**（2026-12-12 起；HMR 失败才需要兜底重启） |
+| 安装/升级 magpie 渠道插件（含热重载） | 见「插件安装与热重载（本项目技能）」§①；跨项目的 DSH bundle 插件安装用用户技能 `dsh-plugin-hot-install` |
 | 签到 + 免费模型扫描 | `scripts/checkin-free-scan.mjs`（签到 → 6 渠道目录刷新 → 筛免费模型；需 DSH 在运行） |
 | 改 QQ 绑定 / 一键建会话 / 两段提示词 / 文件库 | `~/.as-one/bot-bindings.json`、`src/bot-bindings.ts`、`src/bot-assets.ts`、`src/bot-session-host.ts`、`src/panel-host.ts` |
 | 迁移 SnowLuma / Yunzai 运行目录 | 已完成（2026-11-30 → `~/.as-one/runtimes/`），一次性事件记录在 `docs/runtimes-migration.md`（内部文档） |
