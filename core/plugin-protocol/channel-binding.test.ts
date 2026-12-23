@@ -230,16 +230,19 @@ describe("钩子面收窄与丢失能力清单", () => {
 });
 
 describe("插件 usage → QuotaSnapshot", () => {
-  it("amount/limit 数字对累加，expires_at 取最早 resetsAt", () => {
+  it("amount=已用 / limit=总量 ⇒ remaining=limit-amount 同单位累加，expires_at 取最早 resetsAt（2026-12-23 修）", () => {
+    // magpie 契约原文（HOOKS.md:1038-1039）：`amount: 2131.63, // 已用` / `limit: 3400, // 总量`。
+    // 用户报障：workbuddy-ai 显示「剩余积分 0.01」而官方页 399.99 —— 旧实现把已用当剩余。
     const snap = quotaSnapshotOf(
       [
-        { name: "5h", used: 40, amount: 60, limit: 100, unit: "req", resetsAt: "2026-12-14T10:00:00Z" },
-        { name: "7d", used: 10, amount: 900, limit: 1000, unit: "req", resetsAt: "2026-12-18T00:00:00Z" },
+        { name: "5h", used: 40, amount: 40, limit: 100, unit: "req", resetsAt: "2026-12-14T10:00:00Z" },
+        { name: "7d", used: 10, amount: 100, limit: 1000, unit: "req", resetsAt: "2026-12-18T00:00:00Z" },
       ],
       { credentialKey: "minimax/user", fetchedAt: 1000 },
     );
     expect(snap).toMatchObject({
       credentialKey: "minimax/user",
+      // (100 - 40) + (1000 - 100)
       remaining: 960,
       limit: 1100,
       fetched_at: 1000,
@@ -247,6 +250,16 @@ describe("插件 usage → QuotaSnapshot", () => {
     });
     // 最早那个窗口的到期时刻（秒）。
     expect(snap.expires_at).toBe(Math.floor(Date.parse("2026-12-14T10:00:00Z") / 1000));
+  });
+
+  it("workbuddy-ai 实测形态：amount=已用 0.01 / limit=400 ⇒ remaining=399.99", () => {
+    const snap = quotaSnapshotOf(
+      [{ name: "积分", used: 0.0025, amount: 0.01, limit: 400, unit: "credit", resetsAt: 1_800_000_000 }],
+      { credentialKey: "workbuddy-ai/user", fetchedAt: 1 },
+    );
+    expect(snap.remaining).toBeCloseTo(399.99, 6);
+    expect(snap.limit).toBe(400);
+    expect(snap.expires_at).toBe(1_800_000_000);
   });
 
   it("只有百分比时折算成 0-100，取最紧的水位（used 是已用）", () => {
@@ -264,7 +277,7 @@ describe("插件 usage → QuotaSnapshot", () => {
 
   it("used=null（插件明确说不知道）不参与，且不伪造数字", () => {
     const snap = quotaSnapshotOf(
-      [{ name: "wallet", used: null, amount: 12.5, limit: 20, unit: "CNY" }],
+      [{ name: "wallet", used: null, amount: 7.5, limit: 20, unit: "CNY" }],
       { credentialKey: "k", fetchedAt: 1 },
     );
     expect(snap).toMatchObject({ remaining: 12.5, limit: 20 });
@@ -273,8 +286,8 @@ describe("插件 usage → QuotaSnapshot", () => {
   it("单位不一致不混算（宁可不给总额，也不显示假的）", () => {
     const snap = quotaSnapshotOf(
       [
-        { name: "a", used: null, amount: 5, limit: 10, unit: "CNY" },
-        { name: "b", used: null, amount: 100, limit: 200, unit: "req" },
+        { name: "a", used: null, amount: 5, limit: 10, unit: "CNY" }, // 剩余 5
+        { name: "b", used: null, amount: 100, limit: 200, unit: "req" }, // 剩余 100
       ],
       { credentialKey: "k", fetchedAt: 1 },
     );
@@ -310,13 +323,13 @@ describe("插件 usage → QuotaSnapshot", () => {
   it("成对窗口与「只有 amount」窗口混排：remaining 同单位累加，limit 只累加已知部分", () => {
     const snap = quotaSnapshotOf(
       [
-        { name: "a", used: null, amount: 60, limit: 100, unit: "req" },
-        { name: "b", used: null, amount: 40, unit: "req" },
+        { name: "a", used: null, amount: 60, limit: 100, unit: "req" }, // 已用 60 ⇒ 剩余 40
+        { name: "b", used: null, amount: 40, unit: "req" }, // 兼容兜底：amount 即剩余 40
       ],
       { credentialKey: "k", fetchedAt: 1 },
     );
-    // remaining = 60 + 40（都是已知余额）；limit 只记已知的 100（b 的总额未知，不猜）。
-    expect(snap.remaining).toBe(100);
+    // remaining = (100 - 60) + 40 = 80；limit 只记已知的 100（b 的总额未知，不猜）。
+    expect(snap.remaining).toBe(80);
     expect(snap.limit).toBe(100);
   });
 

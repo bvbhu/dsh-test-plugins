@@ -815,6 +815,20 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
       if (row !== null) channels.push(row);
     }
 
+    // ── 插件渠道（workbuddy-ai / workrally 等，2026-12-23 用户报「签到未接通」）──
+    // ⚠️ **能力判定必须复用 `pluginCheckinRowOf`**（与渠道页明细共用
+    // `aggregatePluginCheckinOf`，且只有 `pluginChannelOf` 命中、插件真的有
+    // `auth.checkin` 钩子时才出行）；与 `checkinAll` 的 `inCheckinScope`
+    // 同口径，不许在这里另写一套能力判定。无签到钩子 → null → 不出行（能力缺失不是失败）。
+    // 连原生五渠道也一起过一遍：`pluginChannelIds()` 里的原生渠道若已绑插件，
+    // `pluginCheckinRowOf` 先命中走插件行，避免上面的原生专段掩盖插件绑定。
+    for (const pid of pluginChannelIds()) {
+      const pluginRow = await pluginCheckinRowOf(pid);
+      if (pluginRow === null) continue;
+      const row = await cachedChannel(pid, async () => pluginRow);
+      if (row !== null) channels.push(row);
+    }
+
     return { channels };
   };
 
@@ -1158,8 +1172,16 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
       /** 失败**明细**:渠道 + 原因。用户 2026-11 定案「失败一定要输出完整信息」。 */
       const failedDetails: string[] = [];
 
-      // trae / workbuddy
-      for (const pid of CHECKIN_PROVIDERS) {
+      // 原生五渠道 + 插件渠道（2026-12-23 用户报「workbuddy-ai 签到未接通」）。
+      // ⚠️ 插件渠道的能力判定**必须复用** `inCheckinScope`（其 `pluginBound`
+      // 分支已覆盖插件绑定），与 `checkinOverviewImpl` 的 `pluginCheckinRowOf`
+      // 保持同一口径；不要在这里另写一套能力判定。真正领取仍走
+      // `checkinClaim` 的插件分支（`pluginCheckinClaimOf`），没有 signin 钩子的
+      // 返回 `unsupported` 被下方跳过。
+      // ⚠️ 用 `pluginChannelIds()` 并上 native（而不是只遍历 CHECKIN_PROVIDERS）：
+      // 原生渠道若已绑插件，也由 `inCheckinScope` 的 `pluginBound` 分支接管
+      // （2026-12-14 修的插件化原生渠道签到回归不能丢）。
+      for (const pid of [...new Set([...CHECKIN_PROVIDERS, ...pluginChannelIds()])]) {
         const pdef = ctx.registry.getProvider(pid);
         const protocol = pdef?.protocol?.toLowerCase() ?? "";
         // ⚠️ 插件渠道必须**先于** `checkinSupported(protocol)` 判定(2026-12-15 修)。

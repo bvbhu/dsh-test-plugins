@@ -405,9 +405,18 @@ export function epochSecondsOf(resetsAt: string | number | undefined): number | 
  * 口径（为什么这么定）：
  * - `expires_at` 取**最早**的 `resetsAt`：due-first 按「到期最近」排，取最晚会让
  *   已重置的窗口把账号钉在队尾。
- * - `remaining`/`limit` 取**同单位**的窗口聚合：优先 `amount/limit` 数字对
- *   （多数插件给「剩余/总额」），没有就看 `used` 百分比反推。单位不一致时
- *   宁可不给（null）也不混算 —— 混算会让面板显示一个假的总额。
+ * - `remaining`/`limit` 取**同单位**的窗口聚合：
+ *   ⚠️ 2026-12-23 用户报障「workbuddy-ai 显示剩余积分 0.01，官方页 399.99」
+ *   已核实 magpie 契约 **`amount` = 已用、`limit` = 总量**（vendor 包
+ *   `~/.as-one/plugins/magpie-workbuddy-ai-vendor/HOOKS.md:1038-1039` 原文
+ *   `amount: 2131.63, // 已用` / `limit: 3400, // 总量`；vendor `src/quota.mjs`
+ *   的 `usageWindow()` 也是 `used = amount/limit*100`）。旧实现把 `amount` 当成
+ *   剩余累加 ⇒ 把「已用 0.01」显示成「剩余 0.01」。所以 `amount + limit` 成对时
+ *   `remaining = limit - amount`（同单位才累加）。
+ *   - `used` 百分比分支（`100 - used`）不变；
+ *   - **只有 amount 没有 limit**：契约上不合规的历史兼容兜底，仍按「amount 即
+ *     剩余」累加（minimax/astudio/workbuddy 等上游无总额概念，见下方注释）；
+ *   - 单位不一致宁可不给（null）也不混算 —— 混算会让面板显示一个假的总额。
  * - `used === null` 的窗口不参与（插件明确说「不知道」）。
  */
 export function quotaSnapshotOf(
@@ -431,7 +440,9 @@ export function quotaSnapshotOf(
       const unit = w.unit ?? "";
       if (percentUnit === "") percentUnit = unit;
       if (unit === percentUnit) {
-        remaining = (remaining ?? 0) + amount;
+        // amount = 已用、limit = 总量 ⇒ 本窗口剩余 = limit - amount（2026-12-23 修）。
+        // 反算不截断到 0：上游可能给超额用量的负数，如实呈现而不是掩盖。
+        remaining = (remaining ?? 0) + (total - amount);
         limit = (limit ?? 0) + total;
       }
       continue;
@@ -443,6 +454,8 @@ export function quotaSnapshotOf(
     // remaining ⇒ 这几家 remaining 恒 null ⇒ 面板额度判定记「无密钥」⇒
     // 「刷新不完整」+ 行内「未采集」。现在：只有 amount 也产出 remaining
     // （limit 保持 null），聚合口径与成对分支一致（同单位才累加）。
+    // ⚠️ 2026-12-23 注：这一支是「契约上不合规但历史上就这么回」的兼容兜底，
+    // 仍按 amount = 剩余处理，**不要**跟着成对分支改成 limit - amount（没有 limit）。
     if (amount !== undefined) {
       const unit = w.unit ?? "";
       if (percentUnit === "") percentUnit = unit;

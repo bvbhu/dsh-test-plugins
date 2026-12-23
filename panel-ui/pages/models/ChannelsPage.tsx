@@ -12,7 +12,9 @@
  *
  * 版式:
  *   - 卡头**常显余额**(读 channelOverview 的运行期缓存,绝不为卡头打上游);
- *     没采集过显示「未采集」。
+ *     **没读过额度显示 `-`**(2026-12-23 用户定案:「未计算时显示 '-' 即可」,
+ *     包括 sensenova 未开启登录、codearts/workrally 放弃估算);
+ *     **有错误仍优先显示错误短标签**(登录失效/超时,2026-12-16 定案)。
  *   - 展开 = 复用现有页面组件原样渲染(SenseNovaPage / ChannelPage),
  *     模型目录与配置区随之折叠。
  *   - ⚠️ 2026-11-08 刷新语义**彻底拆开**(用户定案),三个入口各管一件事:
@@ -36,7 +38,7 @@
  *   风控仍由网关侧的执行逻辑处理(11140 → 删凭据 + 熔断),只是不在界面上常驻告知。
  */
 import React from "react";
-import { shortChannelErrorLabel } from "./channel-card-error-label.js";
+import { channelBalanceTextOf } from "./channel-card-error-label.js";
 import { rendererApi } from "../../api";
 import type { ChannelOverview, ChannelOverviewCard, CheckinChannelStatus, CheckinOverview } from "../../api";
 import {
@@ -70,7 +72,7 @@ const CARDS = [
 const NATIVE_PROVIDER_IDS = new Set<string>(CARDS.map((c) => c.provider));
 
 /**
- * 支持签到的渠道(2026-11-07 定案):SenseNova 没有签到概念,chip 都不摆 ——
+ * 原生支持签到的渠道(2026-11-07 定案):SenseNova 没有签到概念,chip 都不摆 ——
  * 之前它显示「不支持签到」既误导又占位。加载中的 chip 显示「…」而不是
  * 「不支持签到」(checkinById 未命中 ≠ 不支持)。
  *
@@ -84,6 +86,10 @@ const NATIVE_PROVIDER_IDS = new Set<string>(CARDS.map((c) => c.provider));
  * ⚠️ 2026-12-12:补入 `astudio` —— 后端 `core/connectors/checkin.ts` 的
  * `CHECKIN_PROVIDERS` 已含 astudio(每日签到实测可领 100 积分),渠道页这里漏配
  * 就会重演「首页有、渠道页没有」的老 bug。
+ *
+ * ⚠️ 2026-12-23:插件渠道(workbuddy-ai / workrally 等)的 id 运行期才知道,
+ * 不硬编码进本集合 —— 由 `checkinById.get(provider) !== undefined`（后端签到概览
+ * 真的出了这一行）决定要不要摆 chip,与后端能力判定同源。
  */
 const CHECKIN_PROVIDERS = new Set(["trae", "workbuddy", "minimax", "codearts", "astudio"]);
 
@@ -114,11 +120,6 @@ function fmtExpiry(ms: number | null): string {
   const mi = pad(d.getMinutes());
   const within24h = ms - Date.now() <= 24 * 3600 * 1000 && ms >= Date.now();
   return within24h ? `${hh}:${mi}` : `${mm}-${dd}`;
-}
-
-function n(value: number | null | undefined): string {
-  if (value === null || value === undefined) return "—";
-  return Math.round(value).toLocaleString("en-US");
 }
 
 /**
@@ -170,7 +171,7 @@ function checkinChip(
 }
 
 
-/** 卡头右侧的余额摘要(常显;缓存里没有就是「未采集」)。 */
+/** 卡头右侧的余额摘要(常显;没读数显示 `-`,有错误优先显示错误短标签)。 */
 function BalanceSummary({ card }: { card: ChannelOverviewCard | undefined }): React.JSX.Element {
   if (!card || card.accounts.length === 0) {
     return <span className="chx-balance none">未接入账号</span>;
@@ -182,8 +183,8 @@ function BalanceSummary({ card }: { card: ChannelOverviewCard | undefined }): Re
       {card.accounts.map((a) => {
         const err = a.error ?? null;
         // ⚠️ 2026-12-21 用户定案:SenseNova 的「是否登录」改成开关放渠道页,冻结文案
-        // (「登录已冻结：上游风控中，暂不自动登录…」)不再当余额显示 —— 冻结造成的
-        // 读不到额度按「未采集」摆,原因由旁边的登录开关表达。
+        // (「登录已冻结：上游风控中，暂不自动登录…」)不再当余额显示 —— 2026-12-23
+        // 用户定案：读不到额度统一显示 `-`，原因由旁边的登录开关表达。
         const frozenLogin = /登录已冻结/.test(err ?? "");
         return (
         <span
@@ -200,22 +201,23 @@ function BalanceSummary({ card }: { card: ChannelOverviewCard | undefined }): Re
           }
         >
           <b>{a.label}</b>{" "}
-          {frozenLogin ? (
-            <span className="chx-none">未采集</span>
-          ) : err !== null && a.left === null ? (
-            // ⚠️ **错误优先于「未采集」**（2026-12-16）:探测失败时 remaining 也是
-            // null ⇒ 旧渲染一律说「未采集」,用户会去点刷新;实际是「登录失效」,
-            // 该去重新授权。完整原文在 title（hover 可见）。
-            <span className="chx-error">{shortChannelErrorLabel(err)}</span>
-          ) : a.left === null ? (
-            <span className="chx-none">未采集</span>
-          ) : (
-            <>
-              {n(a.left)}
-              {/* 2026-12-21 用户定案:没有到期时间也显式摆 `-`(不再留空)。 */}
-              <em className="chx-expiry">{fmtExpiry(a.expiresAtMs)}</em>
-            </>
-          )}
+          {(() => {
+            // 2026-12-23 用户定案「未计算时显示 '-' 即可」+「sensenova 未开启登录时，
+            // 也显示 -」；**错误优先**（2026-12-16 定案）仍由纯函数保证。
+            const text = channelBalanceTextOf({ left: a.left, error: err, frozenLogin });
+            const isError = !frozenLogin && err !== null && a.left === null;
+            return isError ? (
+              <span className="chx-error">{text}</span>
+            ) : a.left === null ? (
+              <span className="chx-none">{text}</span>
+            ) : (
+              <>
+                {text}
+                {/* 2026-12-21 用户定案:没有到期时间也显式摆 `-`(不再留空)。 */}
+                <em className="chx-expiry">{fmtExpiry(a.expiresAtMs)}</em>
+              </>
+            );
+          })()}
         </span>
         );
       })}
@@ -485,7 +487,8 @@ export default function ChannelsPage(): React.JSX.Element {
     <section className="channels-page">
       <div className="channels-checkin">
         <div className="channels-checkin-chips">
-          {visibleCards.filter((spec) => CHECKIN_PROVIDERS.has(spec.provider))
+          {visibleCards
+            .filter((spec) => CHECKIN_PROVIDERS.has(spec.provider) || checkinById.get(spec.provider) !== undefined)
             .filter((spec) => {
               // ⚠️ **0 账号的渠道不摆 chip**(2026-11-09 用户定案「accounts === 0
               // 直接隐藏行」):后端已经不返回它了,这里再挡一层 —— 免得将来
@@ -499,7 +502,8 @@ export default function ChannelsPage(): React.JSX.Element {
               const chip = checkinChip(checkinById.get(spec.provider), checkinLoading);
               return (
                 <span key={spec.provider} className={`chx-chip is-${chip.tone}`} title={`${spec.label} 今日签到`}>
-                  {spec.label} {chip.text}
+                  {/* 插件渠道的 chip 文案优先用后端 label(原生渠道仍用 CARDS 里的固定名)。 */}
+                  {checkinById.get(spec.provider)?.label ?? spec.label} {chip.text}
                 </span>
               );
             })}

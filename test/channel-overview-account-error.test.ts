@@ -97,7 +97,7 @@ describe("channelOverview：探测失败的账号带 error（不再只是「未�
     rt.dispose();
   });
 
-  it("没有快照（真·未采过）⇒ error 为 null（保持「未采集」口径）", async () => {
+  it("没有快照（真·未采过）⇒ error 为 null（卡头按 2026-12-23 定案显示 `-`）", async () => {
     const dbPath = join(makeTmpDir(), "as-one.db");
     seedMinimax(dbPath, ["1118"]);
     const rt = await setupAsOne({ dbPath, env: {} });
@@ -106,7 +106,7 @@ describe("channelOverview：探测失败的账号带 error（不再只是「未�
     const ov = await host.panel.channelOverview();
     const card = ov.cards.find((c) => c.provider === "minimax");
     const a = card?.accounts.find((x) => x.label === "1118");
-    // 缓存里没有这个号 ⇒ 既没数也没错 ⇒ 视图层仍显示「未采集」（正确的）。
+    // 缓存里没有这个号 ⇒ 既没数也没错 ⇒ 视图层按新定案显示 `-`（不是「未采集」）。
     expect(a?.left).toBeNull();
     expect(a?.error ?? null).toBeNull();
 

@@ -16,7 +16,10 @@
  */
 import { describe, expect, it } from "vitest";
 
-import { shortChannelErrorLabel } from "../panel-ui/pages/models/channel-card-error-label.js";
+import {
+  channelBalanceTextOf,
+  shortChannelErrorLabel,
+} from "../panel-ui/pages/models/channel-card-error-label.js";
 
 describe("shortChannelErrorLabel：卡头短标签", () => {
   it("鉴权失败（实测 7565 的完整原文）⇒ 「登录失效」", () => {
@@ -48,5 +51,31 @@ describe("shortChannelErrorLabel：卡头短标签", () => {
     expect(shortChannelErrorLabel("错误: 这是一段很长很长的说明文字").length).toBe(8);
     // 全是空白 ⇒ 兜底文案（绝不给空串，那会显示成「7565 」看起来像没渲染）。
     expect(shortChannelErrorLabel("   ")).toBe("读取失败");
+  });
+});
+
+describe("channelBalanceTextOf：卡头占位与错误优先（2026-12-23 用户定案）", () => {
+  it("sensenova 未开启登录（frozenLogin）⇒ `-`，不显示「未采集」", () => {
+    expect(
+      channelBalanceTextOf({ left: null, error: "登录已冻结：上游风控中，暂不自动登录", frozenLogin: true }),
+    ).toBe("-");
+  });
+
+  it("left=null 且无错误（codearts / workrally 放弃估算、未计算）⇒ `-`", () => {
+    expect(channelBalanceTextOf({ left: null, error: null, frozenLogin: false })).toBe("-");
+  });
+
+  it("有 error 且 left=null ⇒ 仍显示错误短标签（错误优先，不被 `-` 覆盖）", () => {
+    expect(
+      channelBalanceTextOf({ left: null, error: "minimax credit 鉴权失败(HTTP 401):凭据可能已过期", frozenLogin: false }),
+    ).toBe("登录失效");
+    expect(
+      channelBalanceTextOf({ left: null, error: "minimax 额度查询超时(30000ms)", frozenLogin: false }),
+    ).toBe("超时");
+  });
+
+  it("有读数 ⇒ 千分位取整（正常数字不受占位改动影响）", () => {
+    expect(channelBalanceTextOf({ left: 399.99, error: null, frozenLogin: false })).toBe("400");
+    expect(channelBalanceTextOf({ left: 4635.19, error: "旧错误", frozenLogin: false })).toBe("4,635");
   });
 });

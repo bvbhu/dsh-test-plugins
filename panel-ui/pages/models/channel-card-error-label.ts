@@ -28,3 +28,27 @@ export function shortChannelErrorLabel(error: string): string {
   const head = body.slice(0, 8);
   return head.length > 0 ? head : "读取失败";
 }
+
+/**
+ * 卡头账号余额的**占位/错误文本**（2026-12-23 用户定案「未计算时显示 '-' 即可」）。
+ *
+ * 判据顺序（错误优先的既有纪律不能破）：
+ * 1. 登录冻结（sensenova 未开启「是否登录」）→ `-`（原因由旁边的开关表达，原文留 title）；
+ * 2. 有 error 且 left=null → `shortChannelErrorLabel(error)`（登录失效 / 超时）；
+ * 3. left=null 且无 error（codearts / workrally 放弃估算、未计算）→ `-`；
+ * 4. 有 left → 千分位取整（由调用方拼接到期时间）。
+ *
+ * 纯函数单独成文件以便单测：无 jsdom / React 渲染测试基建。
+ */
+export function channelBalanceTextOf(account: {
+  left: number | null;
+  error: string | null;
+  frozenLogin: boolean;
+}): string {
+  if (account.frozenLogin) return "-";
+  if (account.error !== null && account.left === null) {
+    return shortChannelErrorLabel(account.error);
+  }
+  if (account.left === null) return "-";
+  return Math.round(account.left).toLocaleString("en-US");
+}
