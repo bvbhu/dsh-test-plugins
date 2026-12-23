@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 刷新语义拆分回归(用户 2026-11-07 定案:「拆分原来合并的刷新语义……签到仍然是手动」)。
  *
  * 用 spy 把三段**互不越界**锁死:
@@ -362,5 +362,92 @@ describe("CH_QUOTA_PROVIDERS 覆盖(2026-12-12)", () => {
 
   it("含 astudio —— 每日积分需要随 syncAllQuota 刷新", () => {
     expect(CH_QUOTA_PROVIDERS.has("astudio")).toBe(true);
+  });
+});
+
+/**
+ * 回归（2026-12-23）：插件渠道的额度能力不能只看 `CH_QUOTA_PROVIDERS`。
+ *
+ * 用户报「workbuddy-ai 没有接通剩余额度读取和到期时间」：卡头「未采集」、账号行
+ * 没有「剩余额度 / 最近到期」。根因是 runQuotaSegment / getProviderPage / 账号行 /
+ * message 四处门禁只认 `CH_QUOTA_PROVIDERS`，而插件渠道（workbuddy-ai / workrally
+ * 等运行期才知道 id）永远走不到 `chQuotaFetch` 的 plugin 分支（auth.usage）。
+ *
+ * 修法：`quotaCapable(pid)` = 内置额度集合 ∪ 已绑定插件渠道；插件没有 auth.usage
+ * 时由 `pluginQuotaSnapshotOf` 记真实失败原因，不伪造数字。
+ */
+describe("插件渠道额度能力（2026-12-23 修 workbuddy-ai「未采集」）", () => {
+  function ctxWithPlugin(pid: string): PanelContext {
+    return {
+      ...makeCtx(),
+      pluginChannelOf: (p: string) => (p === pid ? { pluginProvider: pid } : undefined),
+    } as unknown as PanelContext;
+  }
+
+  it("插件渠道 workbuddy-ai 不在 CH_QUOTA_PROVIDERS，syncChannelQuota 仍走额度探针", async () => {
+    const chAwaitQuota = vi.fn(async () => ({ ...quotaSnap, credentialKey: "workbuddy-ai/workbuddy-ai" }));
+    const methods = createChannelsMethods(
+      ctxWithPlugin("workbuddy-ai"),
+      makeDeps({ chAwaitQuota, refreshAccountsOf: vi.fn(async () => [fakeAccount("workbuddy-ai")]) }),
+    );
+
+    const r = await methods.syncChannelQuota("workbuddy-ai");
+
+    expect(chAwaitQuota).toHaveBeenCalledWith("workbuddy-ai", "workbuddy-ai", true);
+    expect(r.ok).toBe(true);
+    expect(r.missing).toEqual([]);
+    expect(r.quota).toMatchObject({ status: "ok" });
+  });
+
+  it("非插件且不在 CH_QUOTA_PROVIDERS → 仍判 missing（原门禁不放开）", async () => {
+    const chAwaitQuota = vi.fn(async () => null);
+    const methods = createChannelsMethods(
+      makeCtx(),
+      makeDeps({ chAwaitQuota, refreshAccountsOf: vi.fn(async () => [fakeAccount("u")]) }),
+    );
+
+    const r = await methods.syncChannelQuota("openrouter");
+
+    expect(chAwaitQuota).not.toHaveBeenCalled();
+    expect((r.quota as { status: string }).status).toBe("missing");
+    expect(r.missing).toEqual(["quota"]);
+  });
+
+  it("getProviderPage 对插件渠道返回 credits 与逐账号额度（不再 not_applicable）", async () => {
+    const chQuotaCache = new Map([
+      [
+        "workbuddy-ai/workbuddy-ai",
+        {
+          fetchedAtMs: 1_800_000_000_000,
+          snapshot: { ...quotaSnap, credentialKey: "workbuddy-ai/workbuddy-ai" },
+        },
+      ],
+    ]);
+    const chCreditsOf = vi.fn((snap: QuotaSnapshot) => ({
+      left: snap.remaining,
+      expires_at_ms: (snap.expires_at ?? 0) * 1000,
+    }));
+    const chMaybeFetchQuota = vi.fn(() => undefined);
+    const methods = createChannelsMethods(
+      ctxWithPlugin("workbuddy-ai"),
+      makeDeps({
+        chQuotaCache,
+        chCreditsOf,
+        chMaybeFetchQuota,
+        accountsWithKey: vi.fn(async () => [{ hasKey: true, username: "workbuddy-ai" }]),
+        channelAccountsOf: vi.fn(async () => [
+          { label: "workbuddy-ai", credential_key: "workbuddy-ai/workbuddy-ai" },
+        ]),
+        mergedChannelModels: vi.fn(() => []),
+        getClientPathsImpl: vi.fn(async () => ({ channels: [] })),
+      }),
+    );
+
+    const page = await methods.getProviderPage("workbuddy-ai");
+
+    expect(page.credits?.not_applicable).not.toBe(true);
+    expect(chCreditsOf).toHaveBeenCalled();
+    expect((page.accounts[0] as { credits?: unknown }).credits).not.toBeNull();
+    expect(chMaybeFetchQuota).toHaveBeenCalledWith("workbuddy-ai", "workbuddy-ai", false);
   });
 });

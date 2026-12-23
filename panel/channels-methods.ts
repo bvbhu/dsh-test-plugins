@@ -661,7 +661,11 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
     const errors: Record<string, string> = {};
     // ⚠️ `errors` 是**账号级 map**(`"<provider>/<username>" → 原因`),
     // 同一形状:页面据此逐条报「哪个账号为什么没采到」,而不是甩一句汇总。
-    if (!CH_QUOTA_PROVIDERS.has(pid)) {
+    // 2026-12-23 修：额度能力 = 内置额度协议集合 **或** 已绑定插件渠道（走 auth.usage）。
+    // 之前只认 CH_QUOTA_PROVIDERS，插件渠道（workbuddy-ai / workrally 等）的额度
+    // 探针分支（chQuotaFetch 的 plugin 分支）永远走不到 → 卡头「未采集」、账号行
+    // 没有「剩余额度 / 最近到期」。
+    if (!quotaCapable(pid)) {
       return {
         probed: 0,
         written: 0,
@@ -746,6 +750,22 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
       return undefined;
     }
   };
+
+  /**
+   * 该渠道是否具备额度读取能力（2026-12-23 修 workbuddy-ai「未采集」）。
+   *
+   * 判据 = 内置额度协议集合（trae/workbuddy/minimax/codearts/sensenova/astudio），
+   * **或**已绑定且加载成功的插件渠道（额度走 `auth.usage` → `chQuotaFetch` 的
+   * plugin 分支 → `quotaSnapshotOf`）。插件渠道的 provider id 是运行期才知道的
+   * （workbuddy-ai / workrally / 第三方 minimax-code 等），不能靠把 id 写进
+   * `CH_QUOTA_PROVIDERS` 解决 —— 那样每接一个新插件都要改一次常量。
+   *
+   * 之前 runQuotaSegment / getProviderPage / 账号行 / message 四处门禁只认
+   * `CH_QUOTA_PROVIDERS`，插件渠道即使插件有 `auth.usage` 钩子也永远不探 →
+   * 卡头「未采集」、账号行没有「剩余额度 + 最近到期」。
+   */
+  const quotaCapable = (pid: string): boolean =>
+    CH_QUOTA_PROVIDERS.has(pid) || pluginBindingOf(pid) !== undefined;
 
   /**
    * 插件渠道的签到状态 → `ChannelCheckin`（只读）。
@@ -1382,7 +1402,7 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
       // 2026-10-30:账号行改成「一行一个账号」后,`credits` 只够第一把账号用,
       // 故逐账号再带一份自己的快照(见下方 accountsWithCredits)—— 多账号时三行不能全摆同一份数字。
       let credits: ChannelCredits;
-      if (CH_QUOTA_PROVIDERS.has(pid)) {
+      if (quotaCapable(pid)) {
         const primary = withKey.find((a) => a.hasKey);
         if (!primary) {
           credits = {
@@ -1409,7 +1429,7 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
       }
       // 账号行各带自己的额度快照(无额度子系统的渠道恒 null,渲染层就不摆右侧徽章)。
       // ⚠️ 按 `credential_key`(完整 "provider/username")查,不能用 label(裸用户名)。
-      const accountsWithCredits: ChannelAccount[] = CH_QUOTA_PROVIDERS.has(pid)
+      const accountsWithCredits: ChannelAccount[] = quotaCapable(pid)
         ? accounts.map((a) => {
             const cached = chQuotaCache.get(a.credential_key);
             return {
@@ -1449,7 +1469,7 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
         models_count: models.length,
         message: [
           adoptMsg ? `${adoptMsg};` : "",
-          CH_QUOTA_PROVIDERS.has(pid)
+          quotaCapable(pid)
             ? ""
             : "该渠道无额度子系统,已展示该渠道的凭据与模型配置;签到经 checkinStatus/checkinClaim 调用",
         ]
