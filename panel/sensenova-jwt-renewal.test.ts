@@ -245,7 +245,11 @@ describe("getSensenovaStatus 的 JWT 续期绕过额度冷却", () => {
     expect(calls.n).toBeGreaterThan(afterFirst);
   });
 
-  it("JWT 在 5 分钟提前量内（快过期但还没过期）-> 也续期", async () => {
+  it("JWT 在 5 分钟提前量内（快过期但还没过期）→ 续期是 no-op，额度端点守冷却", async () => {
+    // 2026-12-24 定案（续期与额度端点解耦）：快到期但**仍有效**的 JWT 无需续期
+    // （snRenewConsoleJwt 见未过期直接原样返回，零网络）；额度端点由周期闸决定 ——
+    // 首次拉取已写缓存，周期内不再打。旧实现此场景会「绕过冷却」顺带查池，
+    // 那正是「1h 内重打上游」的违规形态。
     const username = "renew-soon";
     const calls = { n: 0 };
     stubFetch(calls);
@@ -258,8 +262,8 @@ describe("getSensenovaStatus 的 JWT 续期绕过额度冷却", () => {
     const afterFirst = calls.n;
     await delay(200);
     await domain.methods.getSensenovaStatus();
-    await waitCallsAtLeast(calls, afterFirst + 1);
-    expect(calls.n).toBeGreaterThan(afterFirst);
+    await delay(300);
+    expect(calls.n).toBe(afterFirst); // 续期 no-op + 额度守冷却 ⇒ 无新增请求
   });
 
   it("无 JWT 且无 refresh_token -> 不打上游，但失败原因进 last_error（失败可见）", async () => {

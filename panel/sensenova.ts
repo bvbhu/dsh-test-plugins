@@ -123,7 +123,7 @@ export interface SensenovaDomain {
   methods: {
     getSensenovaAccounts(): Promise<{ accounts: SensenovaAccountRow[]; count: number }>;
     getSensenovaStatus(): Promise<SensenovaStatus>;
-    sensenovaRefresh(_force?: boolean): Promise<ApiResult>;
+    sensenovaRefresh(_force?: boolean, _segments?: { catalog?: boolean; quota?: boolean }): Promise<ApiResult>;
     getSensenovaModels(): Promise<SensenovaCatalogRow[]>;
     setSensenovaExposure(provider: string, model: string, exposed: boolean): Promise<ApiResult>;
     sensenovaLogin(account: string, username: string | null, password: string, fetchKey?: boolean): Promise<ApiResult>;
@@ -735,16 +735,29 @@ const snQuotaError = new Map<string, string>();
 const SN_JWT_RENEW_FAIL_BACKOFF_MS = 5 * 60_000;
 const snJwtRenewFailGate = new Map<string, number>();
 
-/** 单账号拉积分池:JWT 未过期直接用;过期但有存密码 → 串行免登录换新 JWT 并落库;
- *  换不到(没密码/登录失败)→ null;拉取失败 → null(绝不抛)。
- *  上线前已知上游接口需要控制台 JWT(有效约 3h),这是它的唯一入口。 */
-const snQuotaFetch = async (username: string): Promise<SensenovaQuota | null> => {
+/** 记下失败原因并如实返回 null（绝不抛、也绝不伪造成功）。 */
+const snBail = (username: string, reason: string): null => {
+  snQuotaError.set(username, reason);
+  return null;
+};
+
+/**
+ * **只续期控制台 JWT，不查积分池**（2026-12-24 用户定案「打开页面时，有 1h 内
+ * 的数据不重新请求上游」）。
+ *
+ * 为什么要拆：控制台 JWT 约 3h 寿命，而额度冷却默认 5h（用户可设 1h）——
+ * 旧实现把续期绑死在 `snQuotaFetch` 里，续期轮**顺带查池**，于是周期 1h 时
+ * JWT 每到续期点就把几分钟前刚查过的积分池再打一遍（违反「1h 内不重打」）。
+ * 拆开后语义是：**额度端点遵守 external_refresh.interval_hours 周期；JWT
+ * 续期不受周期约束**（不然 JWT 3h 一过、冷却 5h，自动续期永远轮不上，
+ * 面板只能显示「读不到额度」—— 2026-12-17 修过的老故障）。
+ *
+ * 成功 = 拿到可用 JWT（含 flow，查池要用）；失败 = null（原因已写 snQuotaError）。
+ */
+const snRenewConsoleJwt = async (username: string): Promise<
+  { jwt: string; flow: SensenovaAuthFlow } | null
+> => {
   const account = `sensenova/${username}`;
-  /** 记下失败原因并如实返回 null(绝不抛,也绝不伪造成功)。 */
-  const bail = (reason: string): null => {
-    snQuotaError.set(username, reason);
-    return null;
-  };
   const cred = await snCred(username);
   const rawJwt = cred?.raw?.console_jwt;
   const rawRefresh = cred?.raw?.console_refresh_token;
@@ -758,7 +771,7 @@ const snQuotaFetch = async (username: string): Promise<SensenovaQuota | null> =>
   // JWT 仍有效时只读 pool-usage，不属于登录尝试，不受此闸约束；畸形 JWT
   // （读不出 exp）按「不知道过期」处理，与 jwtNeedsRenewal 同口径，也不闸。
   if (SENSENOVA_LOGIN_STATE.frozen && (expired || typeof rawJwt !== "string" || rawJwt === "")) {
-    return bail("登录已冻结：上游风控中，暂不自动登录 —— 等网页端能正常登录后解冻（把 SENSENOVA_LOGIN_STATE.frozen 改回 false）");
+    return snBail(username, "登录已冻结：上游风控中，暂不自动登录 —— 等网页端能正常登录后解冻（把 SENSENOVA_LOGIN_STATE.frozen 改回 false）");
   }
   if (typeof rawJwt !== "string" || rawJwt === "") {
     // ⚠️ 有 refresh_token 就能**不用密码**换一个 JWT —— 别在这里就劝用户输密码。
@@ -768,15 +781,16 @@ const snQuotaFetch = async (username: string): Promise<SensenovaQuota | null> =>
         const fresh = await f.refreshConsoleJwt(account, rawRefresh);
         await snStoreConsoleJwt(username, fresh);
         await snStoreFlowRefreshToken(username, f); // 上游若给了新 refresh_token，一并落库
-        return fetchPoolWith(f, fresh);
+        return { jwt: fresh, flow: f };
       } catch (err) {
-        return bail(
+        return snBail(
+          username,
           `没有控制台令牌,自动续期也失败:${err instanceof Error ? err.message : String(err)}` +
             " —— 请在下方「登录并抓 key」重新登录一次",
         );
       }
     }
-    return bail("没有控制台令牌 —— 请在下方「登录并抓 key」"); // 无 JWT,查不了
+    return snBail(username, "没有控制台令牌 —— 请在下方「登录并抓 key」"); // 无 JWT,查不了
   }
   let flow = new SensenovaAuthFlow();
   let jwt: string | undefined = expired ? undefined : rawJwt;
@@ -799,7 +813,8 @@ const snQuotaFetch = async (username: string): Promise<SensenovaQuota | null> =>
     if (!jwt) {
       const pwd = cred?.refreshSecret ?? null;
       if (!pwd) {
-        return bail(
+        return snBail(
+          username,
           `控制台令牌已于 ${exp !== null ? new Date(exp * 1000).toLocaleString() : "?"} 过期` +
             ",且没有可用的续期凭证或已保存密码 —— 请「登录并抓 key」或「只保存密码」",
         );
@@ -814,22 +829,26 @@ const snQuotaFetch = async (username: string): Promise<SensenovaQuota | null> =>
         if (jwt) await snStoreConsoleJwt(username, jwt); // 续期落库,下次免登录
         await snStoreFlowRefreshToken(username, flow); // 密码重登也可能下发 refresh_token
       } catch (err) {
-        return bail(
+        return snBail(
+          username,
           `控制台令牌已过期,自动续期失败:${err instanceof Error ? err.message : String(err)}` +
             " —— 请在下方「登录并抓 key」重新登录一次",
         );
       }
     }
   }
-  if (!jwt) return bail("拿不到控制台令牌");
-  return fetchPoolWith(flow, jwt);
+  if (!jwt) return snBail(username, "拿不到控制台令牌");
+  return { jwt, flow };
+};
 
-  /** 拿 JWT 打积分池接口并解析(成功 → 快照;失败 → 如实报错)。 */
-  async function fetchPoolWith(
-    f: SensenovaAuthFlow,
-    token: string,
-  ): Promise<SensenovaQuota | null> {
-    try {
+/** 拿 JWT 打积分池接口并解析(成功 → 快照;失败 → 如实报错)。 */
+const fetchPoolWith = async (
+  username: string,
+  f: SensenovaAuthFlow,
+  token: string,
+): Promise<SensenovaQuota | null> => {
+  const account = `sensenova/${username}`;
+  try {
     const raw = await f.fetch_pool_usage(account, token);
     const parsed = parse_pool_usage(raw);
     const quota: SensenovaQuota = {
@@ -940,54 +959,103 @@ const snQuotaFetch = async (username: string): Promise<SensenovaQuota | null> =>
       snQuotaError.delete(username);
       return quota;
     } catch (err) {
-      return bail(`拉取积分池失败:${err instanceof Error ? err.message : String(err)}`);
+      return snBail(username, `拉取积分池失败:${err instanceof Error ? err.message : String(err)}`);
     }
+};
+
+/**
+ * 单账号拉积分池（续期 + 查池）。续期失败 → null（原因已写 snQuotaError）；
+ * 查池失败 → null。绝不抛、绝不伪造成功。上线前已知上游接口需要控制台 JWT
+ * （有效约 3h），这是它的唯一入口。
+ */
+const snQuotaFetch = async (username: string): Promise<SensenovaQuota | null> => {
+  const renewed = await snRenewConsoleJwt(username);
+  if (renewed === null) return null;
+  return fetchPoolWith(username, renewed.flow, renewed.jwt);
+};
+
+/**
+ * 冷却闸门拉取并等待（force 语义与 channels-sync 的 chAwaitQuota 同构）：
+ * `force=true` 绕过冷却（显式刷新）；`force=false` 缓存新鲜 → 直接回缓存，
+ * 不打上游（2026-12-24 用户定案「打开页面时，有 1h 内的数据不重新请求上游」），
+ * 周期外才真拉。冷却内且无缓存 → 等待在途单飞，没有则如实回 null。
+ */
+const snAwaitQuota = async (username: string, force: boolean): Promise<SensenovaQuota | null> => {
+  const now = Date.now();
+  const cd = snQuotaCooldownMs();
+  const cached = snQuotaCache.get(username);
+  if (!force && cached && now - cached.fetchedAtMs < cd) return cached.quota;
+  if (!force && now - (snQuotaGate.get(username) ?? 0) < cd) {
+    if (cached) return cached.quota;
+    const inflight = snQuotaInflight.get(username);
+    if (inflight) return inflight;
+    return null;
   }
+  snQuotaGate.set(username, now);
+  const p = snQuotaFetch(username).finally(() => snQuotaInflight.delete(username));
+  snQuotaInflight.set(username, p);
+  return p;
 };
 
 /** 冷却闸门拉取(单飞):冷却期内只试一次;status 轮询不重复打上游。
   *  冷却时长随设置 external_refresh.interval_hours(见 {@link snQuotaCooldownMs})。
   *
-  * ⚠️ **JWT 续期不归额度缓存的冷却管**（2026-12-17 用户报「jwt到期没有更新」）：
-  * 控制台 JWT 约 3h 寿命，而额度冷却默认 5h —— 旧实现把 JWT 续期绑死在
-  * `snQuotaFetch` 里，又被下面两道 5h 闸门拦住 ⇒ 过期后约 2h 内没有任何
-  * 自动续期，面板只能显示「读不到额度」。现在先判该账号的 `console_jwt`
-  * 是否快到期（{@link jwtNeedsRenewal}，5 分钟提前量）：是就**绕过两道冷却**
-  * 立即走 `snQuotaFetch`（它内部会 refresh_token → 密码重登并落库）；
-  * 否才走原来的额度冷却。
+  * ⚠️ **续期与额度端点解耦**（2026-12-17 用户报「jwt到期没有更新」拆出续期绕过，
+  * 2026-12-24 用户定案「1h 内不重新请求上游」再拆额度端点）：
+  * 控制台 JWT 约 3h 寿命，而额度冷却默认 5h（用户可设 1h）。旧实现把续期绑死在
+  * `snQuotaFetch` 里，续期轮**顺带查积分池**，于是周期 1h 时 JWT 每到续期点就把
+  * 几分钟前刚查过的池再打一遍。现在：
+  *   ① JWT 快到期（{@link jwtNeedsRenewal}，5 分钟提前量）→ **只续期**
+  *     （{@link snRenewConsoleJwt}：refresh_token → 密码重登并落库），
+  *     **额度端点打不打由下面的周期闸决定**（缓存新鲜就不打）；
+  *   ② JWT 健康 → 走额度数据冷却（external_refresh.interval_hours）。
+  * 续期仍**不受周期约束**（不然 JWT 3h 一过、冷却 5h，自动续期永远轮不上，
+  * 面板只能显示「读不到额度」—— 2026-12-17 修过的老故障）。
   *
-   * 防抖仍靠 `snQuotaInflight` 单飞：3 个账号状态轮询同时命中也不会并发登录
-   * 同一个号；密码登录本身再走 `snSerialized` 全局串行（避免风控）。
-   *
-   * ⚠️ **续期失败要退避**（2026-12-17 追加）：`snSerialized` 只防并发、防不了
-   * 高频（风控看频率）。续期失败时 JWT 仍过期 ⇒ 每轮 status 都命中
-   * `jwtNeedsRenewal` ⇒ 每轮一次密码登录。所以失败后 `snJwtRenewFailGate`
-   * 记下时刻，`SN_JWT_RENEW_FAIL_BACKOFF_MS`（5 分钟）内不再尝试；续期成功
-   * 则清掉退避。退避期间不发请求，但 `snQuotaError` 仍保留上次失败原因
-   * （状态里的 `last_error` 照样能看到）。
-   *
-   * ⚠️ 这是 fire-and-forget（调用方不 await）：内部异步读凭据，续期/拉取都吞
-   * 异常（snQuotaFetch 承诺不抛），绝不让状态轮询 500。 */
+  * 防抖仍靠 `snQuotaInflight` 单飞：3 个账号状态轮询同时命中也不会并发登录
+  * 同一个号；密码登录本身再走 `snSerialized` 全局串行（避免风控）。
+  *
+  * ⚠️ **续期失败要退避**（2026-12-17 追加）：`snSerialized` 只防并发、防不了
+  * 高频（风控看频率）。续期失败时 JWT 仍过期 ⇒ 每轮 status 都命中
+  * `jwtNeedsRenewal` ⇒ 每轮一次密码登录。所以失败后 `snJwtRenewFailGate`
+  * 记下时刻，`SN_JWT_RENEW_FAIL_BACKOFF_MS`（5 分钟）内不再尝试；续期成功
+  * 则清掉退避。退避期间不发请求，但 `snQuotaError` 仍保留上次失败原因
+  * （状态里的 `last_error` 照样能看到）。
+  *
+  * ⚠️ 这是 fire-and-forget（调用方不 await）：内部异步读凭据，续期/拉取都吞
+  * 异常（snQuotaFetch 承诺不抛），绝不让状态轮询 500。 */
 const snMaybeFetchQuota = (username: string): void => {
   const run = async (): Promise<void> => {
     const now = Date.now();
     const cooldownMs = snQuotaCooldownMs();
     const cached = snQuotaCache.get(username);
-    // ① 先判 JWT：快到期/已到期 ⇒ 这是**续期**请求，不受额度冷却约束。
+    // ① 先判 JWT：快到期/已到期 ⇒ 这是**续期**请求。
     const cred = await snCred(username).catch(() => null);
     const rawJwt = cred?.raw?.console_jwt;
     const jwtForCheck = typeof rawJwt === "string" ? rawJwt : null;
     const needsRenewal = jwtNeedsRenewal(jwtForCheck, Math.floor(now / 1000));
-    // ③ 续期失败的退避：窗口内不再尝试（这是给「续期路径」单独加的闸，
-    //    与下面 ② 的额度冷却互不影响 —— 续期失败不等于额度数据有问题）。
+    // ② 续期失败的退避：窗口内不再尝试（这是给「续期路径」单独加的闸，
+    //    与下面 ③ 的额度冷却互不影响 —— 续期失败不等于额度数据有问题）。
     if (needsRenewal) {
       const failedAt = snJwtRenewFailGate.get(username) ?? 0;
       if (now - failedAt < SN_JWT_RENEW_FAIL_BACKOFF_MS) return;
+      // 2026-12-24 用户定案：**只续期、不查额度端点**。续期成功（或本就无需
+      // 续期）就落到下面的额度冷却按周期决定打不打池；续期失败则本轮到此为止
+      //（额度端点也不打，失败原因已在 snQuotaError 里）。
+      const renewed = await snRenewConsoleJwt(username).catch(() => null);
+      if (renewed === null) {
+        snJwtRenewFailGate.set(username, Date.now());
+        return;
+      }
+      snJwtRenewFailGate.delete(username);
     }
-    if (!needsRenewal) {
-      // ② JWT 健康才走原来的额度数据冷却（5h）。
-      if (cached && now - cached.fetchedAtMs < cooldownMs) return;
-      if (now - (snQuotaGate.get(username) ?? 0) < cooldownMs) return;
+    // ③ 额度端点冷却（external_refresh.interval_hours）：缓存新鲜就不打上游。
+    if (cached && now - cached.fetchedAtMs < cooldownMs) return;
+    if (now - (snQuotaGate.get(username) ?? 0) < cooldownMs) {
+      if (cached) return;
+      const inflight = snQuotaInflight.get(username);
+      if (inflight) return;
+      return;
     }
     snQuotaGate.set(username, now);
     if (!snQuotaInflight.has(username)) {
@@ -1259,7 +1327,9 @@ const snLogin = async (
      * SenseNova「刷新」—— 页面那个按钮以前只 `load()` 本地库(所以「刷了没反应」)。
      * 现在真干两件事(都是**不烧额度**的元数据/控制台接口):
      *   ① 上游模型目录:`token.sensenova.cn/v1/models`(API key 认证)→ 落 db.real_model;
-     *   ② 积分池:清空冷却闸门重拉(JWT 过期且已存密码 → 串行免登录续期再拉)。
+     *   ② 积分池:force=true 清空冷却闸门重拉(JWT 过期且已存密码 → 串行免登录
+     *      续期再拉);force=false(打开页面的自动路径)守 external_refresh.interval_hours
+     *      周期 —— 缓存新鲜就回缓存、不打上游(2026-12-24 用户定案)。
      */
     async sensenovaRefresh(
       _force?: boolean,
@@ -1371,16 +1441,21 @@ const snLogin = async (
               catalogErrs.push(`${username}:${detail}`);
             }
           }
-          // ② 积分池(force:绕过冷却闸门)—— force=True 的语义:
-          // 用户点了刷新,冷却只该约束自动刷新,不能拦手动的。
-          // ⚠️ 同样逐账号兜住:`snQuotaFetch` 自己承诺不抛,但它的**调用方**(落库、
-          //    读凭据)会;一个账号炸掉不该连累剩下的账号与整轮回执。
-          // ⚠️ `{ quota: false }`(页面「刷新模型列表」)时整段跳过。
+          // ② 积分池（force 决定守不守冷却闸门）。
+          //   - force=true（用户点「全部刷新」）：清闸门真拉 —— 冷却只该约束
+          //     自动刷新，不能拦手动的。
+          //   - force=false（打开渠道页 / 展开的 auto 路径）：**冷却闸内直接回
+          //     缓存快照，不打上游**（2026-12-24 用户定案「打开页面时，有 1h 内
+          //     的数据不重新请求上游」）—— 旧实现这里无视 force，每轮都清闸
+          //     重打积分池。
+          // ⚠️ 同样逐账号兜住：`snQuotaFetch` 自己承诺不抛，但它的**调用方**（落库、
+          //    读凭据）会;一个账号炸掉不该连累剩下的账号与整轮回执。
+          // ⚠️ `{ quota: false }`（页面「刷新模型列表」）时整段跳过。
           let quota: SensenovaQuota | null = null;
           if (wantQuota) {
             try {
-              snQuotaGate.delete(username);
-              quota = await snQuotaFetch(username);
+              if (force) snQuotaGate.delete(username);
+              quota = await snAwaitQuota(username, force);
               if (quota === null) quotaErrs.push(`${username}:${snQuotaError.get(username) ?? "未拉取到"}`);
             } catch (err) {
               const detail = err instanceof Error ? err.message : String(err);

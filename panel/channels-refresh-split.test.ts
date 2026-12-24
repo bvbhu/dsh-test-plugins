@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 刷新语义拆分回归(用户 2026-11-07 定案:「拆分原来合并的刷新语义……签到仍然是手动」)。
  *
  * 用 spy 把三段**互不越界**锁死:
@@ -99,13 +99,27 @@ describe("syncChannelQuota:打开页/点刷新只刷额度", () => {
     const r = await methods.syncChannelQuota("trae");
 
     expect(refreshAccountsOf).toHaveBeenCalledWith("trae");
-    expect(chAwaitQuota).toHaveBeenCalledWith("trae", "u1", true);
+    // ⚠️ 2026-12-24 用户定案:自动路径（不传 force）守「外部数据刷新时间」周期
+    // —— syncChannelQuota 收到 false,chAwaitQuota 冷却闸内直接回缓存、不打上游。
+    expect(chAwaitQuota).toHaveBeenCalledWith("trae", "u1", false);
     expect(chAwaitCatalog).not.toHaveBeenCalled();
     expect(checkinAccountsOf).not.toHaveBeenCalled();
     expect(r.ok).toBe(true);
     expect(r.missing).toEqual([]);
     expect(r.errors).toMatchObject({});
     expect(r.quota).toMatchObject({ status: "ok" });
+  });
+
+  it("显式 force=true（用户手点）→ chAwaitQuota 收到 true（绕过冷却）", async () => {
+    const chAwaitQuota = vi.fn(async () => quotaSnap);
+    const methods = createChannelsMethods(
+      makeCtx(),
+      makeDeps({ chAwaitQuota, refreshAccountsOf: vi.fn(async () => [fakeAccount("u1")]) }),
+    );
+
+    await methods.syncChannelQuota("trae", true);
+
+    expect(chAwaitQuota).toHaveBeenCalledWith("trae", "u1", true);
   });
 
   it("额度打不到 → ok=false 且逐账号记 errors", async () => {
@@ -256,7 +270,8 @@ describe("syncAllQuota:打开渠道页则对每个额度渠道各刷一次", () 
     expect(r.probed).toBe(CH_QUOTA_PROVIDERS.size);
     expect(r.written).toBe(CH_QUOTA_PROVIDERS.size);
     for (const pid of CH_QUOTA_PROVIDERS) {
-      expect(chAwaitQuota).toHaveBeenCalledWith(pid, `${pid}-u`, true);
+      // ⚠️ 2026-12-24:自动路径（不传 force）守周期 —— chAwaitQuota 收到 false。
+      expect(chAwaitQuota).toHaveBeenCalledWith(pid, `${pid}-u`, false);
     }
     expect(chAwaitCatalog).not.toHaveBeenCalled();
     expect(checkinAccountsOf).not.toHaveBeenCalled();
@@ -393,7 +408,9 @@ describe("插件渠道额度能力（2026-12-23 修 workbuddy-ai「未采集」�
 
     const r = await methods.syncChannelQuota("workbuddy-ai");
 
-    expect(chAwaitQuota).toHaveBeenCalledWith("workbuddy-ai", "workbuddy-ai", true);
+    // ⚠️ 2026-12-24 用户定案：不传 force = 守周期（false），探针照走、只是冷却闸
+    // 内回缓存不打上游 —— 本用例验的是「插件渠道走额度探针」这条通路本身。
+    expect(chAwaitQuota).toHaveBeenCalledWith("workbuddy-ai", "workbuddy-ai", false);
     expect(r.ok).toBe(true);
     expect(r.missing).toEqual([]);
     expect(r.quota).toMatchObject({ status: "ok" });

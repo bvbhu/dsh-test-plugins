@@ -1979,10 +1979,15 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
      * ⚠️ 模型目录一律不拉(展开渠道卡片才拉),签到一律不跑(只有点「全部签到」才签)。
      * 返回口径:`quota.status` = ok / partial / failed / missing / skipped;
      * `errors` 为账号级 map(`"provider/username" → 原因`),成功时为空。
+     *
+     * ⚠️ **force 语义**(2026-12-24 用户定案「打开页面时,有 1h 内的数据不重新
+     * 请求上游」):`force === true` 才强制刷新(用户手点);**不传 / false 都守
+     * `external_refresh.interval_hours` 周期** —— 周期内 `chAwaitQuota` 直接回
+     * 缓存快照、不打上游,页面照常显示上次数据。
      */
     async syncChannelQuota(provider: string, force?: boolean): Promise<ApiResult> {
       const pid = String(provider ?? "");
-      const forced = force !== false;
+      const forced = force === true;
       const accounts = await refreshAccountsOf(pid);
       const quota = await runQuotaSegment(pid, forced, accounts);
       return {
@@ -2025,9 +2030,14 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
      * ⚠️ 逐渠道串行:每渠道内部的 per-account 探针共享 `chQuotaCache` 的冷却与单飞,
      * 上游压力与逐个调 `syncChannelQuota` 完全一致,只是把 N 次 IPC 收敛成 1 次。
      * 不拉模型目录、不签到 —— 这是「打开页面直接更新积分」的唯一含义。
+     *
+     * ⚠️ **force 语义**(2026-12-24 用户定案):`force === true`(用户手点「全部
+     * 刷新」)才强制;**不传 / false(打开页面的自动路径)守 `external_refresh.
+     * interval_hours` 周期** —— 周期内 `chAwaitQuota` 回缓存快照,`written`
+     * 照计(缓存快照带 expires_at),`ok` 口径不变,不会误报「部分未刷新」。
      */
     async syncAllQuota(force?: boolean): Promise<ApiResult> {
-      const forced = force !== false;
+      const forced = force === true;
       const rows: Array<Record<string, unknown>> = [];
       const errorsAll: Record<string, string> = {};
       const missingAll = new Set<string>();

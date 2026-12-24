@@ -25,8 +25,11 @@
  *       ③ 「刷新模型列表」= **各卡片模型目录自己的按钮**(内嵌页里),只拉目录落库。
  *     展开卡片**不再**自动拉目录 —— 那会让「我只是想看看」也打一轮上游。
  *     ⚠️ 2026-12-21 用户定案(新):**展开渠道时自动刷新额度** —— 只跑
- *     `syncChannelQuota(provider, true)`(额度段,不拉目录、不签到),完成后重读
+ *     `syncChannelQuota(provider, force)`(额度段,不拉目录、不签到),完成后重读
  *     卡头并重挂内嵌页;模型列表**仍只由表头按钮手动拉取**。
+ *     ⚠️ 2026-12-24 用户定案(新):自动路径一律 force=false,守「外部数据刷新
+ *     时间(小时)」周期 —— 周期内展开只回缓存、不打上游;周期外才重探。
+ *     显式 force 只在用户手点「全部刷新」时发生。
  *   - ⚠️ 2026-12-21:插件渠道卡头从「N 个账号」改成 `BalanceSummary`(逐账号余额 +
  *     到期,没有到期显示 `-`);SenseNova 卡头放「是否登录」开关(`.signin-toggle`,
  *     键 `sensenova.login_enabled`),取代原「上游风控中，暂不…」文案。
@@ -383,10 +386,13 @@ export default function ChannelsPage(): React.JSX.Element {
       // ⚠️ 2026-12-21 用户定案(新):**展开渠道时自动刷新额度** —— 只跑额度段
       // (`syncChannelQuota` 只探额度,不拉目录、不签到),完成后重读卡头并给内嵌页
       // 换 key 重挂一次(它读的是本地缓存,不重挂还是旧数)。
+      // ⚠️ 2026-12-24 用户定案(新):**自动路径一律守「外部数据刷新时间」周期** ——
+      // 传 force=false,后端冷却闸内直接回缓存、不打上游;周期到了才重探。
+      // 显式 force 只在用户手点「全部刷新」时发生(见 refreshAll)。
       if (opening) {
         void (async () => {
           try {
-            await rendererApi.syncChannelQuota(provider, true);
+            await rendererApi.syncChannelQuota(provider, false);
           } catch {
             /* 刷额度失败不挡展开:卡头/内嵌页会如实显示失败原因 */
           }

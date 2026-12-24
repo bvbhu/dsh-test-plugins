@@ -110,6 +110,13 @@ export interface PluginLoginHostDeps {
   ensureProvider: (provider: string) => void;
   /** 超时注入（测试用毫秒级值跑超时分支；缺省为分钟级默认值）。 */
   timeouts?: PluginLoginTimeouts;
+  /**
+   * 「外部数据刷新时间（小时）」的当前值（2026-12-24 用户定案：渠道页自动
+   * 路径守周期）。宿主半不读 as-one.db（分层），由 setup 注入现读闭包 ——
+   * 每次判断都取当前 setting 值，改设置立即生效。缺省 "5"（与 constants.ts
+   * 的 def 同口径）。
+   */
+  refreshIntervalHours?: () => number;
 }
 
 // ===========================================================================
@@ -244,8 +251,13 @@ export interface PluginLoginHost {
   pluginLoginCancel(sessionId: string): Promise<PluginLoginResult>;
   /** 调 provider.models 列模型。可选账号参数（2026-12-14 task-24）：传 secret/username 精确匹配，不传取第一条。 */
   pluginModels(providerId: string, account?: string): Promise<PluginModelsResult>;
-  /** 调 auth.usage 取额度窗口与动作按钮（L2；面板链路）。可选账号参数同上。 */
-  pluginUsage(providerId: string, account?: string): Promise<PluginUsageResult>;
+  /**
+   * 调 auth.usage 取额度窗口与动作按钮（L2；面板链路）。可选账号参数同上。
+   *
+   * ⚠️ `force`（2026-12-24 用户定案）：false/不传 = 守 external_refresh.
+   * interval_hours 周期（周期内回缓存、不打插件）；true = 显式刷新绕过缓存。
+   */
+  pluginUsage(providerId: string, account?: string, force?: boolean): Promise<PluginUsageResult>;
   /** 调 auth.action 执行额度卡上的动作（L3）。可选账号参数同上。 */
   pluginAction(
     providerId: string,
@@ -491,6 +503,20 @@ export function notifyCredentialChanged(provider: string, username: string): voi
 export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHost {
   /** 只保存「等用户动作」与在途的会话；终态会话随响应返回后即删，Map 不会膨胀。 */
   const sessions = new Map<string, SessionRecord>();
+  /**
+   * 插件 usage 结果缓存（2026-12-24 用户定案「打开页面时，有 1h 内的数据不
+   * 重新请求上游」）：ChannelPage 展开插件渠道时自动调 pluginUsage，旧实现每次
+   * 都真打插件 auth.usage（workbuddy-ai / workrally / codearts / astudio 等每
+   * 展开一次打一次上游）。现在周期内直接回缓存、不调插件；周期外才真探。纯内存
+   * Map、不落库（与 chQuotaCache / snQuotaCache 同口径），挂在宿主实例上 ——
+   * 插件热重载会重建宿主，缓存随之失效。
+   *
+   * 缓存的是**完整返回值**（含 error / signIn 字段）—— 周期内连「上次为什么读
+   * 不全」也一并复用，免得页面因一次失败反复重探（重探本身也是打上游）。
+   */
+  const usageCache = new Map<string, { fetchedAtMs: number; value: PluginUsageResult }>();
+  /** usage 调用在途单飞（同 key 并发只真打一次）。 */
+  const usageInflight = new Map<string, Promise<PluginUsageResult>>();
   // 超时值（可注入；缺省用默认常量 —— 测试注入毫秒级值跑超时分支）。
   const t = {
     authorizeMs: deps.timeouts?.authorizeMs ?? AUTHORIZE_TIMEOUT_MS,
@@ -1255,15 +1281,39 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
      * ⚠️ Bun 子进程插件走不到这里：那条路只伪造了 loader 钩子（src/plugin-host.ts
      * 的 loadOne），usage/action 钩子只活在子进程里、当前没有对应 RPC ——
      * 如实报「不支持」，不假装读到了额度。
+     *
+     * ⚠️ **周期缓存**（2026-12-24 用户定案「打开页面时，有 1h 内的数据不重新
+     * 请求上游」）：ChannelPage 展开插件渠道时自动调本方法 —— 旧实现每次都真打
+     * 插件 auth.usage（workbuddy-ai / workrally / codearts / astudio 等每展开
+     * 一次打一次上游）。现在 `force=false`（自动路径）时，external_refresh.
+     * interval_hours 周期内直接回缓存、不调插件；周期外才真探。缓存含
+     * error/signIn —— 周期内连「上次为什么读不全」也一并复用，免得页面因一次
+     * 失败反复重探（重探本身也是打上游）。`force=true`（显式刷新）绕过缓存。
      */
     async pluginUsage(
       providerId: string,
       account?: string,
+      force?: boolean,
     ): Promise<PluginUsageResult> {
       if (!providerId) return { ok: false, error: "providerId 不能为空" };
       if (deps.bunHostOf?.(providerId)) {
         return { ok: false, providerId, error: "该插件运行在 Bun 子进程里，额度查询暂不支持" };
       }
+      // ── 周期缓存闸（force=false 才守；force=true 清缓存强制真探）──────────
+      const key = `${providerId}|${account ?? ""}`;
+      if (!force) {
+        const now = Date.now();
+        // 周期（毫秒）：读注入的现读闭包（宿主半不碰 DB）；缺省 5h 与 constants.ts 同口径。
+        const hours = deps.refreshIntervalHours?.();
+        const cdMs = Number.isFinite(hours) && hours! > 0 ? hours! * 3_600_000 : 5 * 3_600_000;
+        const cached = usageCache.get(key);
+        if (cached && now - cached.fetchedAtMs < cdMs) return cached.value;
+        const inflight = usageInflight.get(key);
+        if (inflight) return inflight;
+      } else {
+        usageCache.delete(key);
+      }
+      const p = (async (): Promise<PluginUsageResult> => {
       const hooks = deps.hooksOf(providerId);
       const authHooks = hooks?.auth as { usage?: unknown } | undefined;
       const usageFn = typeof authHooks?.usage === "function" ? authHooks.usage : null;
@@ -1397,6 +1447,19 @@ export function createPluginLoginHost(deps: PluginLoginHostDeps): PluginLoginHos
         ...(error ? { error } : {}),
         ...(signIn ? { signIn } : {}),
       };
+      })();
+      // 单飞登记 + 在途结束清理 + 无论成败都写缓存（失败快照也缓存，避免周期内反复重探）。
+      // 例外：「插件未加载 / 没有 auth.usage 钩子」是**能力可用性**状态不是数据 ——
+      // 插件热重载后刚加载成功就该立即可见，缓存它会把「还没加载」钉一个周期。
+      const tracked = p.finally(() => usageInflight.delete(key));
+      usageInflight.set(key, tracked);
+      void tracked
+        .then((v) => {
+          if (v.error?.includes("未加载或没有 auth.usage 钩子")) return;
+          usageCache.set(key, { fetchedAtMs: Date.now(), value: v });
+        })
+        .catch(() => undefined);
+      return tracked;
     },
 
     /**

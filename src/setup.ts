@@ -1242,6 +1242,17 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
       if (db.provider.get(provider)) return;
       db.provider.insert({ id: provider, base_url: null, protocol: "plugin", env_prefix: null });
     },
+    /**
+     * 「外部数据刷新时间（小时）」现读闭包（2026-12-24 用户定案：渠道页自动
+     * 路径守周期 —— 打开页面/展开卡片时，周期内有数据就不重新请求上游）。宿主半
+     * 不直接读 as-one.db（分层），由这里注入现读；每次判断取当前 setting 值，
+     * 改设置立即生效，不启动时缓存死。缺省 "5" 与 constants.ts 的 def 同口径。
+     */
+    refreshIntervalHours: () => {
+      const raw = settingOf(db, "external_refresh.interval_hours");
+      const n = raw === null || raw === "" ? NaN : Number(raw);
+      return Number.isFinite(n) && n > 0 ? n : 5;
+    },
   });
 
   /**

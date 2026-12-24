@@ -8,7 +8,7 @@
  *
  * 用空账号池 / 无令牌账号来走这些路径,全程**不打上游**(没有网络、没有登录)。
  */
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { tmpdir } from "node:os";
 
 import { openDatabase, type AsOneDatabase } from "@as-one/core/src/db/database.js";
@@ -94,6 +94,48 @@ function accountsOf(r: ApiResult): { username: string; status: string }[] {
   return (r["accounts"] ?? []) as { username: string; status: string }[];
 }
 
+/** 造一个 payload 带指定 exp 的标准三段 JWT（假上游用例用）。 */
+function jwtWithExp(exp: number): string {
+  const h = Buffer.from(JSON.stringify({ alg: "HS256" })).toString("base64url");
+  const p = Buffer.from(JSON.stringify({ exp })).toString("base64url");
+  return h + "." + p + ".sig";
+}
+
+/** 假上游：记录 fetch 调用次数，回一个最简 pool-usage 报文（不打真实网络）。 */
+function stubFetch(calls: { n: number }): void {
+  const now = Math.floor(Date.now() / 1000);
+  const pool = {
+    plan: { name: "Free" },
+    pools: [
+      {
+        name: "通用池",
+        pool_type: "default",
+        grant_balance: "0",
+        window_5h: { limit: "120000", used: "1000", remaining: "119000", reset_at: String(now + 3600) },
+        window_7d: { limit: "1200000", used: "1000", remaining: "1199000", reset_at: String(now + 86400) },
+      },
+    ],
+  };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => {
+      calls.n += 1;
+      return new Response(JSON.stringify(pool), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }),
+  );
+}
+
+/** 等计数达到 atLeast（轮询等待而非固定 sleep）。 */
+async function waitCallsAtLeast(calls: { n: number }, atLeast: number): Promise<void> {
+  for (let i = 0; i < 200; i++) {
+    if (calls.n >= atLeast) return;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
 describe("sensenova 刷新:每条出口都要留回执", () => {
   it("账号池为空:返回失败并写账,页面不会停在「没有回执」", async () => {
     const domain = createSensenovaDomain(makeCtx([]), makeDeps());
@@ -145,5 +187,105 @@ describe("sensenova 刷新:每条出口都要留回执", () => {
     const domain = createSensenovaDomain(makeCtx([]), makeDeps());
     const refresh = refreshOf(await domain.methods.getSensenovaStatus());
     expect(refresh.result).toBeNull();
+  });
+});
+
+/**
+ * force 语义（2026-12-24 用户定案「打开页面时，有 1h 内的数据不重新请求上游」）：
+ * sensenovaRefresh 的 force=false（打开渠道页 / 展开的自动路径）守
+ * external_refresh.interval_hours 周期 —— 积分池缓存新鲜就回缓存、不打上游；
+ * force=true（用户手点「全部刷新」）清闸门强制重拉。
+ */
+/** 单账号 ctx（可带 raw 字段：console_jwt / refresh_token 等，供 force 语义用例）。 */
+function makeCtxWithCred(
+  username: string,
+  raw: Record<string, unknown> = {},
+): PanelContext {
+  const base = makeCtx([{ username }]);
+  return {
+    ...base,
+    vault: {
+      ...(base.vault as unknown as Record<string, unknown>),
+      get: async (_p: string, u: string) =>
+        u === username
+          ? {
+              provider: "sensenova",
+              username: u,
+              secret: "sk-fake",
+              refreshSecret: null,
+              raw,
+            }
+          : null,
+    },
+  } as unknown as PanelContext;
+}
+
+describe("sensenovaRefresh 的 force 语义（自动路径守周期）", () => {
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  it("force=false：周期内第二次刷新不打积分池（守默认 5h 周期）", async () => {
+    const username = "force-auto";
+    const calls = { n: 0 };
+    stubFetch(calls);
+    const domain = createSensenovaDomain(
+      makeCtxWithCred(username, { console_jwt: jwtWithExp(Math.floor(Date.now() / 1000) + 7200) }),
+      makeDeps(),
+    );
+
+    const first = await domain.methods.sensenovaRefresh(false, { catalog: false });
+    await waitCallsAtLeast(calls, 1);
+    expect(first.ok).toBe(true);
+    const afterFirst = calls.n;
+
+    // 周期内再刷（模拟「1h 内再次打开页面」）：积分池缓存新鲜 → 不打上游。
+    const second = await domain.methods.sensenovaRefresh(false, { catalog: false });
+    expect(second.ok).toBe(true);
+    expect(calls.n).toBe(afterFirst);
+  });
+
+  it("force=true：清闸门强制重拉（用户手点「全部刷新」不受周期约束）", async () => {
+    const username = "force-manual";
+    const calls = { n: 0 };
+    stubFetch(calls);
+    const domain = createSensenovaDomain(
+      makeCtxWithCred(username, { console_jwt: jwtWithExp(Math.floor(Date.now() / 1000) + 7200) }),
+      makeDeps(),
+    );
+
+    await domain.methods.sensenovaRefresh(true, { catalog: false });
+    await waitCallsAtLeast(calls, 1);
+    const afterFirst = calls.n;
+
+    // 手点刷新：即使周期内也要真打（清闸门）。
+    await domain.methods.sensenovaRefresh(true, { catalog: false });
+    await waitCallsAtLeast(calls, afterFirst + 1);
+    expect(calls.n).toBeGreaterThan(afterFirst);
+  });
+
+  it("周期外（设置周期改小 + 时钟推进）force=false 允许重拉", async () => {
+    // external_refresh.interval_hours = 0.001 小时 ≈ 3.6s：周期内不重打，
+    // 推进 4s 后（周期外）自动路径允许重新请求上游。
+    db.setting.set("external_refresh.interval_hours", "0.001");
+    const username = "force-expire";
+    const calls = { n: 0 };
+    stubFetch(calls);
+    const domain = createSensenovaDomain(
+      makeCtxWithCred(username, { console_jwt: jwtWithExp(Math.floor(Date.now() / 1000) + 7200) }),
+      makeDeps(),
+    );
+
+    await domain.methods.sensenovaRefresh(false, { catalog: false });
+    await waitCallsAtLeast(calls, 1);
+    const afterFirst = calls.n;
+
+    // 周期内：缓存新鲜，不打。
+    await domain.methods.sensenovaRefresh(false, { catalog: false });
+    expect(calls.n).toBe(afterFirst);
+
+    // 周期外（>3.6s）：允许重拉。
+    await sleep(4000);
+    await domain.methods.sensenovaRefresh(false, { catalog: false });
+    await waitCallsAtLeast(calls, afterFirst + 1);
+    expect(calls.n).toBeGreaterThan(afterFirst);
   });
 });

@@ -13,7 +13,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { describe, expect, it, afterEach } from "vitest";
+import { describe, expect, it, afterEach, vi } from "vitest";
 
 import { MemoryCredentialBackend, CredentialVault } from "@as-one/core/src/config/credentials.js";
 import type { PluginBridgeHooks } from "@as-one/core/src/connectors/plugin-bridge.js";
@@ -138,6 +138,8 @@ function makeFixture(
     timeouts?: PluginLoginTimeouts;
     /** 凭据变更通知替身（2026-12-19 额度缓存失效触发点的断言口）。 */
     onCredentialChanged?: (provider: string, username: string) => void;
+    /** 「外部数据刷新时间（小时）」现读闭包替身（2026-12-24 周期缓存用例）。 */
+    refreshIntervalHours?: () => number;
   } = {},
 ): Fixture {
   const vault = new CredentialVault(new MemoryCredentialBackend());
@@ -172,6 +174,7 @@ function makeFixture(
       if (pid === providerId) ensureProviderCalls.push(pid);
     },
     ...(overrides.onCredentialChanged ? { onCredentialChanged: overrides.onCredentialChanged } : {}),
+    ...(overrides.refreshIntervalHours ? { refreshIntervalHours: overrides.refreshIntervalHours } : {}),
     timeouts: overrides.timeouts ?? { authorizeMs: 60, callbackMs: 60, modelsMs: 500, authMethodsMs: 500 },
   });
   return {
@@ -1632,5 +1635,102 @@ describe("pluginUsage：上游账号身份回填（task-25）", () => {
     });
     await g.host.pluginUsage("demo", "demo");
     expect((await g.vault.get("demo", "demo"))?.raw?.opGroupId).toBeUndefined();
+  });
+});
+
+/**
+ * pluginUsage 周期缓存（2026-12-24 用户定案「打开页面时，有 1h 内的数据不重新
+ * 请求上游」）：ChannelPage 展开插件渠道自动调 pluginUsage —— 旧实现每次都真打
+ * 插件 auth.usage；现在 force=false 守 external_refresh.interval_hours 周期，
+ * 周期内回缓存、不调插件；force=true（显式刷新）绕过。
+ */
+describe("pluginUsage：自动路径守「外部数据刷新时间」周期", () => {
+  it("force=false：周期内第二次调用不再打插件（回缓存）", async () => {
+    let calls = 0;
+    const f = makeFixture("demo", {
+      hooks: usageHooks(() => {
+        calls += 1;
+        return { windows: [{ name: "额度", used: 10, amount: 100 }] };
+      }),
+    });
+    await seedCredential(f.vault, {
+      provider: "demo", username: "demo", secret: "sk-x", raw: {},
+    });
+
+    const first = await f.host.pluginUsage("demo", undefined, false);
+    expect(first.ok).toBe(true);
+    expect(calls).toBe(1);
+    // 周期内再调（模拟「1h 内再次展开同一渠道」）：回缓存，插件钩子不再被调。
+    const second = await f.host.pluginUsage("demo", undefined, false);
+    expect(second).toEqual(first);
+    expect(calls).toBe(1);
+  });
+
+  it("force=true：显式刷新绕过缓存，插件钩子再被打一次", async () => {
+    let calls = 0;
+    const f = makeFixture("demo", {
+      hooks: usageHooks(() => {
+        calls += 1;
+        return { windows: [{ name: "额度", used: 20, amount: 200 }] };
+      }),
+    });
+    await seedCredential(f.vault, {
+      provider: "demo", username: "demo", secret: "sk-x", raw: {},
+    });
+
+    await f.host.pluginUsage("demo", undefined, false);
+    expect(calls).toBe(1);
+    // 手点刷新：周期内也强制真探。
+    const forced = await f.host.pluginUsage("demo", undefined, true);
+    expect(forced.ok).toBe(true);
+    expect(calls).toBe(2);
+  });
+
+  it("周期外（设置周期 0.001h + 时钟推进 4s）force=false 允许重新探", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-24T00:00:00Z"));
+    try {
+      let calls = 0;
+      const f = makeFixture("demo", {
+        refreshIntervalHours: () => 0.001, // ≈3.6s
+        hooks: usageHooks(() => {
+          calls += 1;
+          return { windows: [{ name: "额度", used: 30, amount: 300 }] };
+        }),
+      });
+      await seedCredential(f.vault, {
+        provider: "demo", username: "demo", secret: "sk-x", raw: {},
+      });
+
+      await f.host.pluginUsage("demo", undefined, false);
+      expect(calls).toBe(1);
+      // 周期内（<3.6s）：不重探。
+      await vi.advanceTimersByTimeAsync(2000);
+      await f.host.pluginUsage("demo", undefined, false);
+      expect(calls).toBe(1);
+      // 周期外（累计 >3.6s）：允许重探。
+      await vi.advanceTimersByTimeAsync(3000);
+      await f.host.pluginUsage("demo", undefined, false);
+      expect(calls).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("未注入 refreshIntervalHours → 缺省 5h 周期（周期内不重探）", async () => {
+    let calls = 0;
+    const f = makeFixture("demo", {
+      hooks: usageHooks(() => {
+        calls += 1;
+        return { windows: [{ name: "额度", used: 40, amount: 400 }] };
+      }),
+    });
+    await seedCredential(f.vault, {
+      provider: "demo", username: "demo", secret: "sk-x", raw: {},
+    });
+
+    await f.host.pluginUsage("demo", undefined, false);
+    await f.host.pluginUsage("demo", undefined, false);
+    expect(calls).toBe(1); // 缺省 5h：第二次调用仍回缓存
   });
 });
