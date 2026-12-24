@@ -169,6 +169,7 @@
 |---|---|
 | 更新安装态（手工） | `scripts/update-as-one.mjs`（构建 → 推送核对 → 备份 → 直接替换安装态 → 自检 → **自动触发 HMR 热载**）；仅 client 半变更刷新浏览器即可，host 半变更由脚本自动写 home patch 触发 DSH `reconcileProfile()` 活体重载，**无需手动重启**（2026-12-12 起；HMR 失败才需要兜底重启） |
 | 安装/升级 magpie 渠道插件（含热重载） | 见「插件安装与热重载（本项目技能）」§①；跨项目的 DSH bundle 插件安装用用户技能 `dsh-plugin-hot-install` |
+| DSH 升级前自检 | `node scripts/dsh-compat-check.mjs <target>`（无参数时自动取 npm `alpha`/`next` 标签）→ 看版本门禁 / 升级指南命中 / 窄口探针，再按命中的升级指南核对改码 → `pnpm verify` → `pnpm build` → `scripts/update-as-one.mjs` 部署（HMR 活体，不重启 DSH）；脚本只读、不进 `verify`（要访问 npm registry） |
 | 签到 + 免费模型扫描 | `scripts/checkin-free-scan.mjs`（签到 → 6 渠道目录刷新 → 筛免费模型；需 DSH 在运行） |
 | 改 QQ 绑定 / 一键建会话 / 两段提示词 / 文件库 | `~/.as-one/bot-bindings.json`、`src/bot-bindings.ts`、`src/bot-assets.ts`、`src/bot-session-host.ts`、`src/panel-host.ts` |
 | 迁移 SnowLuma / Yunzai 运行目录 | 已完成（2026-11-30 → `~/.as-one/runtimes/`），一次性事件记录在 `docs/runtimes-migration.md`（内部文档） |

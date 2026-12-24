@@ -39,6 +39,7 @@
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run",
     "check:install-source": "node scripts/check-install-source.mjs --self",
+    "check:dsh-compat": "node scripts/dsh-compat-check.mjs",
     "check:hygiene": "node scripts/check-repo-hygiene.mjs",
     "verify": "npm run typecheck && npm run test && npm run check:install-source && npm run check:hygiene"
   },
