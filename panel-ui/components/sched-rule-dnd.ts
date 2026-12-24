@@ -76,6 +76,19 @@ export function previewOrderOf(
   return out;
 }
 
+/**
+ * 指针 Y → **起始视口坐标系**(与拖动开始时快照的 `items[i].top` 同一坐标系)。
+ *
+ * ⚠️ 不能减 `ulRect.top`:快照 top 是「拖动开始那一刻的视口坐标」,不是相对
+ * ul 的局部坐标;页面滚动 Δ = scrollYNow - scrollY0 后,项的当前视口 top 变成
+ * `item.top - Δ`,指针相对项 = `clientY - (item.top - Δ)`,所以等价于把
+ * `clientY + Δ` 与 `item.top` 比较。v2 初版减了 ulRect.top(≈250px)才把插入槽
+ * 算到指针上方好几行。
+ */
+export function pointerYInStartViewport(clientY: number, scrollYNow: number, scrollY0: number): number {
+  return clientY + (scrollYNow - scrollY0);
+}
+
 /** 扁平流里的一个顶层项(段分隔条或规则行),几何来自拖动开始时的静态快照。 */
 export interface FlatItem {
   /** 实测高度(px;带 .rule-err 的行更高,绝不能写死)。 */

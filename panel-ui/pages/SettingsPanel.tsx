@@ -42,6 +42,7 @@ import type { RuleGroups, TierRule, WindowProfileRow } from "./settings-rules";
 import { moveItemTo, insertIndexAt, outsideRect } from "../components/logical-model-dnd.js";
 import {
   flatItemDeltas,
+  pointerYInStartViewport,
   slotTopOf,
 } from "../components/sched-rule-dnd.js";
 import { sanitizeBoundedInt, BOT_SETTING_FIELDS } from "../../panel/constants.js";
@@ -1902,7 +1903,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     startX: number;
     startY: number;
     ul: HTMLElement;
-    ulRect: DOMRect;
     scrollY0: number;
     gap: number;
     items: SchedDragItem[];
@@ -1967,7 +1967,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
       startX: e.clientX,
       startY: e.clientY,
       ul: root,
-      ulRect: root.getBoundingClientRect(),
       scrollY0: window.scrollY,
       gap: measureSchedGap(items),
       items,
@@ -2014,13 +2013,13 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     setDragActive(true);
   }
 
-  /** 指针布局 Y:换算到「起始滚动位置」下的 ul 局部坐标(支持拖动中滚动)。 */
-  function layoutYOf(d: SchedDragState, clientY: number): number {
-    return clientY - d.ulRect.top + (window.scrollY - d.scrollY0);
-  }
-
-  /** 落点属于哪一段、插在哪条缝隙(全部用静态快照;sep 归属其下方那段)。 */
-  function tierInsertAt(d: SchedDragState, layoutY: number): { tier: TierKey; insertAt: number } {
+  /**
+   * 落点属于哪一段、插在哪条缝隙(全部用静态快照;sep 归属其下方那段)。
+   * ⚠️ `pointerY` 必须是**起始视口坐标系**(pointerYInStartViewport 给出),与
+   * `d.items[i].top`/`sep.top` 同一坐标系;混用 ul 局部坐标会把插入槽算到
+   * 指针上方好几行(用户 22:10 截图「错位」的根因)。
+   */
+  function tierInsertAt(d: SchedDragState, pointerY: number): { tier: TierKey; insertAt: number } {
     const tiers = ["free", "expiry", "degrade", "disabled"] as const;
     let hit: { tier: TierKey; insertAt: number } | null = null;
     let lastStartTier: TierKey | null = null;
@@ -2032,17 +2031,17 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
         sep !== undefined
           ? Math.max(sep.bottom, rows[rows.length - 1]?.bottom ?? sep.bottom)
           : rows[rows.length - 1]?.bottom ?? -Infinity;
-      if (layoutY >= start && layoutY <= end) {
+      if (pointerY >= start && pointerY <= end) {
         hit = {
           tier: key,
           insertAt: insertIndexAt(
             rows.map((it) => ({ top: it.top, bottom: it.top + it.height })),
-            layoutY,
+            pointerY,
           ),
         };
         break;
       }
-      if (layoutY >= start) lastStartTier = key;
+      if (pointerY >= start) lastStartTier = key;
     }
     if (hit !== null) return hit;
     // 指针在首段标题之上 → 首段头部;段间空隙/末段之下 → 最后一个 start 在指针上方的段。
@@ -2052,7 +2051,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
         tier: lastStartTier,
         insertAt: insertIndexAt(
           rows.map((it) => ({ top: it.top, bottom: it.top + it.height })),
-          layoutY,
+          pointerY,
         ),
       };
     }
@@ -2094,7 +2093,8 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
       startSchedDrag(d);
     }
     e.preventDefault();
-    d.target = tierInsertAt(d, layoutYOf(d, e.clientY));
+    // 指针 Y 换算到「起始视口坐标系」(与快照 items.top 同系;支持拖动中滚动)。
+    d.target = tierInsertAt(d, pointerYInStartViewport(e.clientY, window.scrollY, d.scrollY0));
     writeFlatDeltas(d);
     // 克隆跟手。
     if (d.clone !== null) {

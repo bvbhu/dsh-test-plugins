@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import { moveItemTo } from "../panel-ui/components/logical-model-dnd.js";
 import {
   flatItemDeltas,
+  pointerYInStartViewport,
   previewOrderOf,
   slotTopOf,
   type FlatItem,
@@ -181,6 +182,19 @@ describe("slotTopOf:合拢后坐标(单测直接调)", () => {
     expect(slotTopOf(rows, -5, 100, 8, 0, 48)).toBe(52);
     expect(slotTopOf([], 0, 300, 8, 0, 48)).toBe(252);
     expect(slotTopOf([], 0, 300, 8, 500, 48)).toBe(300);
+  });
+});
+
+describe("pointerYInStartViewport:指针 Y → 起始视口坐标系(与快照 items.top 同系)", () => {
+  it("不滚动时等于 clientY", () => {
+    expect(pointerYInStartViewport(300, 0, 0)).toBe(300);
+    expect(pointerYInStartViewport(300, 120, 120)).toBe(300);
+  });
+
+  it("向下滚动 100px 时等于 clientY + 100(项相对指针上移)", () => {
+    expect(pointerYInStartViewport(300, 100, 0)).toBe(400);
+    // 反向滚动:内容下移,同一 clientY 对应起始视口里更小的 Y。
+    expect(pointerYInStartViewport(300, 0, 100)).toBe(200);
   });
 });
 
