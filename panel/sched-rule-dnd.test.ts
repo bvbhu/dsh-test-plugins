@@ -224,3 +224,72 @@ describe("previewOrderOf:预览顺序与落定后真实顺序一致(保留)", ()
     expect(previewOrderOf(GROUPS, { tier: "free", index: 9 }, { tier: "free", insertAt: 0 })).toBeNull();
   });
 });
+
+/**
+ * 逻辑模型档链(LogicalModelEditor)单列场景:gap=6、行高 28(可传变高),
+ * 末尾还有一个「＋ 添加档位」按钮参与快照。复刻组件 writeFlatDeltas 序列
+ * (含 insertAtAdj)。返回扁平下标 → 非零 delta;行下标 0..n-1,按钮在 n。
+ */
+function nodeColumnDeltas(
+  srcIndex: number,
+  insertAt: number,
+  heights: number[] = [28, 28, 28],
+  withButton = true,
+): Map<number, number> {
+  const gap = 6;
+  const items: FlatItem[] = [];
+  let y = 0;
+  heights.forEach((h, i) => {
+    items.push({ top: y, height: h, rowIndex: i });
+    y += h + gap;
+  });
+  const buttonFlat = withButton ? items.length : -1;
+  if (withButton) items.push({ top: y, height: 28 }); // addModelButton
+  const srcFlat = srcIndex; // 行从下标 0 开始(无 sep)
+  const srcTop = items[srcFlat]!.top;
+  const occupy = items[srcFlat]!.height + gap;
+  const rowItems = items.filter((it) => it.rowIndex !== undefined);
+  const rowsExSrc = rowItems.filter((it) => it.rowIndex !== srcIndex);
+  const tierStartY = rowItems[0]?.top ?? 0;
+  const insertAtAdj = insertAt > srcIndex ? insertAt - 1 : insertAt;
+  const slotTop = slotTopOf(rowsExSrc, insertAtAdj, tierStartY, gap, srcTop, occupy);
+  const deltas = flatItemDeltas(items, srcTop, slotTop, occupy);
+  // 组件跳过 srcFlat;按钮在流末,公式下净位移为 0(由最后一行让位贴合)。
+  deltas.delete(srcFlat);
+  void buttonFlat;
+  return deltas;
+}
+
+describe("逻辑模型档链:单列扁平让位(含末尾添加按钮)", () => {
+  it("首行下移一格:r1 -34(→0),r2/按钮 0", () => {
+    expect(deltaRecord(nodeColumnDeltas(0, 2))).toEqual({ 1: -34 });
+  });
+
+  it("末行上移:r1 +34(下移补源槽),r0/按钮 0", () => {
+    expect(deltaRecord(nodeColumnDeltas(2, 1))).toEqual({ 1: 34 });
+  });
+
+  it("首行拖到段末:r1/r2 各 -34,按钮净 0(贴在新末行之后)", () => {
+    expect(deltaRecord(nodeColumnDeltas(0, 3))).toEqual({ 1: -34, 2: -34 });
+  });
+
+  it("中间行拖到末位:只有 r2 -34(合拢上移),按钮不动", () => {
+    expect(deltaRecord(nodeColumnDeltas(1, 3))).toEqual({ 2: -34 });
+  });
+
+  it("落回原位(insertAt=srcIndex 或 srcIndex+1):Map 为空", () => {
+    expect(nodeColumnDeltas(0, 0).size).toBe(0);
+    expect(nodeColumnDeltas(0, 1).size).toBe(0);
+    expect(nodeColumnDeltas(2, 2).size).toBe(0);
+  });
+
+  it("变行高(中间行 h44):首行下移时 r1 仍 -34 上移到 0,后续净 0", () => {
+    // r0=0,h28;r1=34,h44(错误/冷却行更高);r2=84,h28
+    const d = nodeColumnDeltas(0, 2, [28, 44, 28]);
+    expect(deltaRecord(d)).toEqual({ 1: -34 });
+  });
+
+  it("无按钮时同样成立(空 catalog 不渲染添加按钮的边界由调用方决定)", () => {
+    expect(deltaRecord(nodeColumnDeltas(0, 2, [28, 28, 28], false))).toEqual({ 1: -34 });
+  });
+});

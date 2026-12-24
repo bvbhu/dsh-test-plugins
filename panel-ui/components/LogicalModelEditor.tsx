@@ -9,12 +9,27 @@
  *   列表描红并把提示改成「松手即删除该档」,避免误操作;
  * - 不再摆 ↑↓✕ 三个按钮;按用户定案**不保留键盘调序/删除**,档链只走拖拽。
  *
+ * 2026-12-24 拖拽同步为「指针版 v3」(用户:调度优先级这版可以,同步到逻辑模型档链):
+ * - pointer 事件 + 按下即 setPointerCapture,移动 >4px 才起拖,不再用 HTML5 DnD
+ *   (无原生拖影/无克隆卡);
+ * - 拖动开始时一次性快照所有顶层项(行 + 末尾「＋ 添加档位」按钮)的几何,
+ *   拖动期间不再读 DOM(避免 transition 中 rect 的反馈回路);
+ * - 源行 `<li>` 本身 transform 即时跟手(transition:none),其它行与按钮按
+ *   「扁平让位」160ms 滑开/合拢 —— 复用 sched-rule-dnd.ts 的已验收几何函数;
+ * - Escape / pointercancel / 窗口失焦 → 取消不提交;拖出列表松手 = 删除该档。
+ *
  * 受控组件:name/strategy/members 由页面持有,变更经回调回写;保存/取消由页面代理。
  * 档链 members 的**数组顺序就是优先级**(前端原样提交,后端不排序)。
  * 名字输入对齐 v-model.trim 语义:输入即时去首尾空白。
  */
 import React from "react";
 import { insertIndexAt, moveItemTo, outsideRect } from "./logical-model-dnd.js";
+import {
+  flatItemDeltas,
+  pointerYInStartViewport,
+  slotTopOf,
+  type FlatItem,
+} from "./sched-rule-dnd.js";
 import {
   modelsForProvider,
   nextModelOnProviderChange,
@@ -109,38 +124,224 @@ export function LogicalModelEditor({
   /** 全部可登记的真实模型按 provider 去重后的清单。 */
   const providers = [...new Set(catalog.map((c) => c.provider))];
 
-  // ── 拖拽状态 ────────────────────────────────────────────────────────────
+  // ── 拖拽状态(指针版 v3,同调度优先级) ─────────────────────────────────
+  /**
+   * 顶层项快照:`.nodeList` 的直接子元素 —— `.nodeRow`(带 rowIndex)与末尾
+   * 「＋ 添加档位」按钮(rowIndex 为空)。按钮也参与扁平让位(拖到末尾时给它
+   * 腾位),但落点计算只认行。
+   */
+  interface NodeDragItem {
+    top: number;
+    bottom: number;
+    height: number;
+    /** 行下标;按钮为 undefined(落点只认行)。 */
+    rowIndex?: number;
+  }
+  interface NodeDragState {
+    pointerId: number;
+    srcIndex: number;
+    srcFlat: number;
+    srcTop: number;
+    srcHeight: number;
+    started: boolean;
+    startX: number;
+    startY: number;
+    list: HTMLElement;
+    scrollY0: number;
+    gap: number;
+    items: NodeDragItem[];
+    els: HTMLElement[];
+    lastDeltas: Map<number, number>;
+    target: { insertAt: number } | null;
+    outside: boolean;
+  }
   const listRef = React.useRef<HTMLDivElement | null>(null);
-  const rowRefs = React.useRef<Array<HTMLDivElement | null>>([]);
-  /** 源下标 + drop 是否已处理(已重排的档不能在 dragEnd 里再被当成「拖出删除」)。 */
-  const dragRef = React.useRef<{ from: number; handled: boolean } | null>(null);
-  /** 最后的指针位置:个别浏览器 dragend 的 clientX/Y 会归零,用它兜底。 */
-  const lastPointRef = React.useRef<{ x: number; y: number } | null>(null);
-  const [dragFrom, setDragFrom] = React.useState<number | null>(null);
-  const [dropAt, setDropAt] = React.useState<number | null>(null);
+  const dragRef = React.useRef<NodeDragState | null>(null);
+  /** 只驱动 Escape/blur 取消的 effect;每帧位移走 DOM 直写,不进 React state。 */
+  const [dragActive, setDragActive] = React.useState(false);
   const [outside, setOutside] = React.useState(false);
 
-  /** document 级 dragover:指针出了 nodeList 后,列表自己的事件就不再触发了。 */
-  React.useEffect(() => {
-    if (dragFrom === null) return;
-    const onDocDragOver = (e: DragEvent): void => {
-      lastPointRef.current = { x: e.clientX, y: e.clientY };
-      const rect = listRef.current?.getBoundingClientRect();
-      setOutside(rect ? outsideRect(rect, e.clientX, e.clientY, DROP_MARGIN) : false);
-    };
-    document.addEventListener("dragover", onDocDragOver);
-    return () => document.removeEventListener("dragover", onDocDragOver);
-  }, [dragFrom]);
-
-  function rowBands(): Array<{ top: number; bottom: number }> {
-    return rowRefs.current
-      .slice(0, members.length)
-      .filter((el): el is HTMLDivElement => el !== null)
-      .map((el) => {
-        const r = el.getBoundingClientRect();
-        return { top: r.top, bottom: r.bottom };
-      });
+  /** 顶层项之间的间距(gap):实测第一处正间距,取不到用 6(与 .nodeList 一致)。 */
+  function measureGap(items: readonly NodeDragItem[]): number {
+    for (let i = 0; i + 1 < items.length; i += 1) {
+      const gap = items[i + 1]!.top - (items[i]!.top + items[i]!.height);
+      if (gap > 0) return gap;
+    }
+    return 6;
   }
+
+  function onHandlePointerDown(i: number, e: React.PointerEvent<HTMLSpanElement>): void {
+    if (e.button !== 0 || dragRef.current !== null) return;
+    const list = listRef.current;
+    if (list === null) return;
+    e.preventDefault();
+    // ⚠️ 按下就捕获指针:等移动 >4px 再捕获的话,小把手一滑出就收不到 pointermove。
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      /* 捕获失败不影响:pointermove/up 在把手上仍会派发 */
+    }
+    // 静态快照:此刻无任何 transform,测一次就够(dnd-kit 同款:拖动期间不读 DOM)。
+    const els = [...list.children] as HTMLElement[];
+    if (els.length === 0) return;
+    const items: NodeDragItem[] = els.map((el) => {
+      const r = el.getBoundingClientRect();
+      return {
+        top: r.top,
+        bottom: r.bottom,
+        height: r.height,
+        rowIndex: el.dataset.index !== undefined ? Number(el.dataset.index) : undefined,
+      };
+    });
+    const srcFlat = items.findIndex((it) => it.rowIndex === i);
+    if (srcFlat < 0) return;
+    dragRef.current = {
+      pointerId: e.pointerId,
+      srcIndex: i,
+      srcFlat,
+      srcTop: items[srcFlat]!.top,
+      srcHeight: items[srcFlat]!.height,
+      started: false,
+      startX: e.clientX,
+      startY: e.clientY,
+      list,
+      scrollY0: window.scrollY,
+      gap: measureGap(items),
+      items,
+      els,
+      lastDeltas: new Map<number, number>(),
+      target: null,
+      outside: false,
+    };
+  }
+
+  /** 移动超过 4px 才算起拖(点把手不误触发)。不克隆节点:源行 `<li>` 直接跟手。 */
+  function startDrag(d: NodeDragState): void {
+    d.started = true;
+    d.els[d.srcFlat]!.classList.add("isDragSource");
+    d.list.classList.add("isDragging");
+    setDragActive(true);
+  }
+
+  /** 指针起始视口 Y → 落点缝隙下标(只认含 rowIndex 的行;按钮不参与落点)。 */
+  function insertAtOf(d: NodeDragState, pointerY: number): number {
+    const rows = d.items.filter((it): it is NodeDragItem & { rowIndex: number } => it.rowIndex !== undefined);
+    return insertIndexAt(
+      rows.map((it) => ({ top: it.top, bottom: it.top + it.height })),
+      pointerY,
+    );
+  }
+
+  /** 扁平让位:位移直写各顶层项(行 + 按钮),只在 delta 变化时写。 */
+  function writeFlatDeltas(d: NodeDragState): void {
+    if (d.target === null) return;
+    const rowItems = d.items.filter((it) => it.rowIndex !== undefined);
+    const rowsExSrc = rowItems.filter((it) => it.rowIndex !== d.srcIndex);
+    const occupy = d.srcHeight + d.gap;
+    // tierStartY 取该列原始首行 top(含源行):源行移走后后面的行滑上来占住它。
+    const tierStartY = rowItems[0]?.top ?? 0;
+    // insertAt 是**含源行**数组的缝隙下标(moveItemTo 同语义);rowsExSrc 去掉
+    // 源行后,源行下方的缝隙下标要减 1,否则槽位偏后一行(同调度版 insertAtAdj)。
+    const insertAtAdj = d.target.insertAt > d.srcIndex ? d.target.insertAt - 1 : d.target.insertAt;
+    const slotTop = slotTopOf(rowsExSrc, insertAtAdj, tierStartY, d.gap, d.srcTop, occupy);
+    const deltas = flatItemDeltas(d.items as FlatItem[], d.srcTop, slotTop, occupy);
+    d.items.forEach((_, idx) => {
+      if (idx === d.srcFlat) return; // 源行即时跟手,不走让位 delta
+      const delta = deltas.get(idx) ?? 0;
+      if (d.lastDeltas.get(idx) === delta) return; // 只在变化时写
+      d.lastDeltas.set(idx, delta);
+      d.els[idx]!.style.transform = delta === 0 ? "" : `translateY(${delta}px)`;
+    });
+  }
+
+  function onHandlePointerMove(e: React.PointerEvent<HTMLSpanElement>): void {
+    const d = dragRef.current;
+    if (d === null || d.pointerId !== e.pointerId) return;
+    if (!d.started) {
+      if (Math.hypot(e.clientX - d.startX, e.clientY - d.startY) < 4) return;
+      startDrag(d);
+    }
+    e.preventDefault();
+    // 视口边缘自动滚动先做:本帧后续读到的 scrollY 已含本次滚动,Δ 才准。
+    if (e.clientY < 80) window.scrollBy(0, -12);
+    else if (e.clientY > window.innerHeight - 80) window.scrollBy(0, 12);
+    const scrollDelta = window.scrollY - d.scrollY0;
+    d.target = { insertAt: insertAtOf(d, pointerYInStartViewport(e.clientY, window.scrollY, d.scrollY0)) };
+    writeFlatDeltas(d);
+    // 源行本身即时跟手(无过渡,见 CSS .isDragSource);纵向补偿 window 滚动 Δ。
+    const dx = e.clientX - d.startX;
+    const dy = e.clientY - d.startY + scrollDelta;
+    d.els[d.srcFlat]!.style.transform = `translate(${dx}px, ${dy}px) scale(1.01)`;
+    // list 自身无 transform,读它的实时 rect 不构成反馈回路;滚动后提示才准。
+    const isOutside = outsideRect(d.list.getBoundingClientRect(), e.clientX, e.clientY, DROP_MARGIN);
+    if (isOutside !== d.outside) {
+      d.outside = isOutside;
+      setOutside(isOutside); // 只在翻转时 setState
+    }
+  }
+
+  /** 清 DOM 侧拖拽痕迹(class/inline transform;源行也在 els 内会被清)。 */
+  function cleanupDragDom(d: NodeDragState): void {
+    d.list.classList.remove("isDragging");
+    d.els[d.srcFlat]?.classList.remove("isDragSource");
+    for (const el of d.els) el.style.transform = "";
+    d.lastDeltas.clear();
+  }
+
+  function onHandlePointerUp(e: React.PointerEvent<HTMLSpanElement>): void {
+    const d = dragRef.current;
+    dragRef.current = null;
+    if (d === null || !d.started) return;
+    // 拖动中可能滚动了页面 → 用实时 rect 判「拖出」(不参与拖动中的反馈回路)。
+    const isOutside = outsideRect(d.list.getBoundingClientRect(), e.clientX, e.clientY, DROP_MARGIN);
+    // 先清 DOM 位移再提交:新顺序 == 预览位置,同帧渲染无跳变。
+    cleanupDragDom(d);
+    if (isOutside) {
+      removeMember(d.srcIndex); // 拖出列表 = 删除该档
+    } else if (d.target !== null) {
+      onChangeMembers?.(moveItemTo(members, d.srcIndex, d.target.insertAt));
+    }
+    setOutside(false);
+    setDragActive(false);
+  }
+
+  function onHandlePointerCancel(e: React.PointerEvent<HTMLSpanElement>): void {
+    const d = dragRef.current;
+    dragRef.current = null;
+    if (d !== null && d.started) cleanupDragDom(d);
+    setOutside(false);
+    setDragActive(false);
+  }
+
+  React.useEffect(() => {
+    if (!dragActive) return;
+    const cancel = (): void => {
+      const d = dragRef.current;
+      dragRef.current = null;
+      if (d !== null) cleanupDragDom(d);
+      setOutside(false);
+      setDragActive(false);
+    };
+    const onKey = (ev: KeyboardEvent): void => {
+      if (ev.key === "Escape") cancel(); // Escape 取消,不提交
+    };
+    const onBlur = (): void => cancel(); // 窗口失焦兜底
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [dragActive]);
+
+  // 组件卸载时兜底:拖动中途切走/卸载,class/inline transform 不能残留在行上。
+  React.useEffect(() => {
+    return () => {
+      const d = dragRef.current;
+      dragRef.current = null;
+      if (d !== null) cleanupDragDom(d);
+    };
+  }, []);
 
   /**
    * 当前供应商下的可选模型名。
@@ -180,49 +381,6 @@ export function LogicalModelEditor({
 
   function removeMember(i: number): void {
     onChangeMembers?.(members.filter((_, idx) => idx !== i));
-  }
-
-  function onHandleDragStart(i: number, e: React.DragEvent<HTMLSpanElement>): void {
-    dragRef.current = { from: i, handled: false };
-    lastPointRef.current = { x: e.clientX, y: e.clientY };
-    setDragFrom(i);
-    setDropAt(null);
-    setOutside(false);
-    e.dataTransfer.effectAllowed = "move";
-    // Firefox 要求 dragstart 里必须 setData,否则后续 dragover/drop 不派发。
-    e.dataTransfer.setData("text/plain", String(i));
-  }
-
-  function onListDragOver(e: React.DragEvent<HTMLDivElement>): void {
-    if (dragRef.current === null) return;
-    e.preventDefault(); // 不 preventDefault 浏览器就不会派发 drop
-    e.dataTransfer.dropEffect = "move";
-    setDropAt(insertIndexAt(rowBands(), e.clientY));
-  }
-
-  function onListDrop(e: React.DragEvent<HTMLDivElement>): void {
-    e.preventDefault();
-    const d = dragRef.current;
-    if (d === null) return;
-    d.handled = true;
-    onChangeMembers?.(moveItemTo(members, d.from, insertIndexAt(rowBands(), e.clientY)));
-  }
-
-  function onHandleDragEnd(e: React.DragEvent<HTMLSpanElement>): void {
-    const d = dragRef.current;
-    dragRef.current = null;
-    setDragFrom(null);
-    setDropAt(null);
-    setOutside(false);
-    if (d === null || d.handled) return;
-    // 没在列表内落点 → 只有确实越界才删;拖回原处松手什么都不做。
-    const rect = listRef.current?.getBoundingClientRect();
-    if (!rect) return;
-    const p =
-      e.clientX !== 0 || e.clientY !== 0
-        ? { x: e.clientX, y: e.clientY }
-        : (lastPointRef.current ?? { x: e.clientX, y: e.clientY });
-    if (outsideRect(rect, p.x, p.y, DROP_MARGIN)) removeMember(d.from);
   }
 
   return (
@@ -289,61 +447,55 @@ export function LogicalModelEditor({
       <div
         ref={listRef}
         className={`nodeList${outside ? " nodeListOutside" : ""}`}
-        onDragOver={onListDragOver}
-        onDrop={onListDrop}
       >
         {members.map((m, i) => (
-          <React.Fragment key={i}>
-            {dropAt === i ? <div className="dropMarker" aria-hidden="true" /> : null}
-            <div
-              ref={(el) => {
-                rowRefs.current[i] = el;
-              }}
-              className={`nodeRow${dragFrom === i ? " nodeRowDragging" : ""}`}
+          <div
+            key={i}
+            className="nodeRow"
+            data-index={i}
+          >
+            <span
+              className="dragHandle"
+              title="拖动排序 · 拖出档链区域即删除"
+              aria-label={`第 ${i + 1} 档的拖动手柄`}
+              onPointerDown={(e) => onHandlePointerDown(i, e)}
+              onPointerMove={onHandlePointerMove}
+              onPointerUp={onHandlePointerUp}
+              onPointerCancel={onHandlePointerCancel}
             >
-              <span
-                className="dragHandle"
-                draggable
-                title="拖动排序 · 拖出档链区域即删除"
-                aria-label={`第 ${i + 1} 档的拖动手柄`}
-                onDragStart={(e) => onHandleDragStart(i, e)}
-                onDragEnd={onHandleDragEnd}
-              >
-                ⠿
-              </span>
-              <select
-                className="input nodeProvider"
-                value={m.provider}
-                aria-label={`第 ${i + 1} 档的供应商`}
-                onChange={(e) => onProviderChange(i, e.target.value)}
-              >
-                <option value="">— 选供应商 —</option>
-                {providers.map((p) => (
-                  <option key={p} value={p}>
-                    {p}
-                  </option>
-                ))}
-              </select>
-              <select
-                className="input nodeSelect"
-                value={m.model}
-                disabled={!m.provider}
-                aria-label={`第 ${i + 1} 档的模型`}
-                onChange={(e) => setMember(i, { model: e.target.value })}
-              >
-                <option value="">— 选模型 —</option>
-                {modelsOf(m.provider).map((model) => (
-                  <option key={model} value={model}>
-                    {model}
-                  </option>
-                ))}
-              </select>
-              {tierPosition?.(m) ? <span className="pill info" title="调度运行顺序中的档位及档内位次">{tierPosition(m)}</span> : null}
-              {coolingOf?.(m) ? <span className="pill alert" title={coolingOf(m)?.title}>{coolingOf(m)?.text}</span> : null}
-            </div>
-          </React.Fragment>
+              ⠿
+            </span>
+            <select
+              className="input nodeProvider"
+              value={m.provider}
+              aria-label={`第 ${i + 1} 档的供应商`}
+              onChange={(e) => onProviderChange(i, e.target.value)}
+            >
+              <option value="">— 选供应商 —</option>
+              {providers.map((p) => (
+                <option key={p} value={p}>
+                  {p}
+                </option>
+              ))}
+            </select>
+            <select
+              className="input nodeSelect"
+              value={m.model}
+              disabled={!m.provider}
+              aria-label={`第 ${i + 1} 档的模型`}
+              onChange={(e) => setMember(i, { model: e.target.value })}
+            >
+              <option value="">— 选模型 —</option>
+              {modelsOf(m.provider).map((model) => (
+                <option key={model} value={model}>
+                  {model}
+                </option>
+              ))}
+            </select>
+            {tierPosition?.(m) ? <span className="pill info" title="调度运行顺序中的档位及档内位次">{tierPosition(m)}</span> : null}
+            {coolingOf?.(m) ? <span className="pill alert" title={coolingOf(m)?.title}>{coolingOf(m)?.text}</span> : null}
+          </div>
         ))}
-        {dropAt === members.length ? <div className="dropMarker" aria-hidden="true" /> : null}
         <button
           type="button"
           className="addModelButton"

@@ -890,12 +890,26 @@ body {
   gap: 6px;
 }
 
-/* 拖拽源行半透明,让落点更好判断 */
-.nodeRow.nodeRowDragging {
-  opacity: 0.4;
+/* 指针版拖拽(2026-12-24 v3,与调度优先级同一套):过渡只给非源行与末尾
+ * 「＋ 添加档位」按钮 —— 让位动画 160ms;源行本身即时跟手(transition:none)。 */
+.nodeList.isDragging > .nodeRow:not(.isDragSource),
+.nodeList.isDragging > .addModelButton {
+  transition: transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  will-change: transform;
+}
+/* 源行 = 被拖动的真实 .nodeRow(类直接加在行上):浮起、不透明、无过渡。 */
+.nodeList.isDragging > .nodeRow.isDragSource {
+  position: relative;
+  z-index: 6;
+  opacity: 0.98;
+  transition: none;
+  will-change: transform;
+  border-radius: 10px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.22);
+  cursor: grabbing;
 }
 
-/* 行首拖动手柄:只在手柄上 draggable,避免 <select> 吞掉 mousedown */
+/* 行首拖动手柄:只在手柄上 pointer 起拖,避免 <select> 吞掉按下事件 */
 .dragHandle {
   display: inline-flex;
   align-items: center;
@@ -908,6 +922,7 @@ body {
   line-height: 1;
   cursor: grab;
   user-select: none;
+  touch-action: none;
   border-radius: 4px;
 }
 
@@ -918,15 +933,6 @@ body {
 
 .dragHandle:active {
   cursor: grabbing;
-}
-
-/* 插入位置指示线（逻辑模型档链用：细线，不是列表项）。
- * ⚠️ 调度优先级列表 2026-12-24 起不再用它 —— 改成让位预览(见 sched-rule-dnd.ts)。 */
-.dropMarker {
-  height: 2px;
-  margin: 0 2px;
-  border-radius: 2px;
-  background: var(--accent);
 }
 
 .nodeProvider {
