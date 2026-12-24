@@ -186,18 +186,39 @@ export function nextDeclaredCapability(
  * - 2026-12-23 早些时候为 codearts 建 `DAY_END_EXPIRY_PROVIDERS`,语义是「不管
  *   插件给没给,都改写成当日 23:59:59」(因为插件给的是「查询时刻 +24h」相对估算)。
  *
- * **定案**:两家插件给的到期/积分估算一律不采信 ⇒ 缓存快照里 `expires_at = null`、
- * `remaining = null`(未计算显示 `-`),杜绝把假时间/假积分展示给用户;调度侧
- * `core/datahub/quota.ts` 不再补日界,无到期即 T3/P3,手动优先级规则优先。
+ * **定案**（2026-12-23）：两家插件给的到期/积分估算一律不采信 ⇒ 缓存快照里
+ * `expires_at = null`、`remaining = null`(未计算显示 `-`),杜绝把假时间/假积分
+ * 展示给用户;调度侧 `core/datahub/quota.ts` 不再补日界,无到期即 T3/P3,手动
+ * 优先级规则优先。
+ *
+ * **修订**（2026-12-24 用户「codearts 需要读取剩余积分数值」）：codearts 的
+ * `remaining` 是上游 `package/overview` 的**真实值**（`package_credit_remain`，
+ * lead 真机探测 = 50，不是估算）⇒ **放行展示**；只有 `expires_at`（插件给的
+ * 「查询时刻 +24h」相对估算）仍不采信、保持 null。workrally 的积分同样是估算
+ * ⇒ 维持全抹。调度口径不变：codearts 无到期仍默认 P3 / 用户优先级规则覆盖。
  *
  * 为什么在 as-one 侧改而不改插件:magpie-codearts / magpie-workrally 都是第三方
  * vendored 插件,装在 `~/.as-one/plugins/`(仓库外),不由本仓库构建/分发。
  *
- * ⚠️ 导出（2026-12-23 渠道页缺陷②）：`panel/panel.ts` 的 `channelOverviewImpl` 用它
- * 给这两家的渠道卡打 `quota_unavailable: true` —— 卡头据此不再显示「展开刷新后显示」
- *（刷新也不会有值，那句提示是误导；展示与能力分离，见 ChannelOverviewCard 注释）。
+ * ⚠️ 导出（2026-12-23 渠道页缺陷②）：`panel/panel.ts` 的 `channelOverviewImpl`
+ * 用 `DISPLAY_UNTRUSTED_ESTIMATE_PROVIDERS` 给**彻底无值**的渠道卡打
+ * `quota_unavailable: true` —— 卡头据此不再显示「展开刷新后显示」（刷新也不会
+ * 有值，那句提示是误导；展示与能力分离，见 ChannelOverviewCard 注释）。
+ * codearts 已能展示 remaining ⇒ 不再标（2026-12-24 修订）。
  */
-export const DISPLAY_UNTRUSTED_ESTIMATE_PROVIDERS = new Set(["codearts", "workrally"]);
+export const DISPLAY_UNTRUSTED_ESTIMATE_PROVIDERS = new Set(["workrally"]);
+
+/**
+ * 「到期是插件相对估算、**不采信**」的渠道（2026-12-24 从上面的集合拆出）：
+ * codearts 插件给「查询时刻 +24h」的相对到期，展示与调度表一律置 null
+ * （「最近到期 -」、无到期默认 P3），但它的 `remaining` 是上游真实值、
+ * **照常展示**（见上方 2026-12-24 修订）。
+ *
+ * runQuotaSegment（channels-methods.ts）据此把「读到 remaining、缺到期」
+ * 计为已读到（只展示剩余、不采信到期），不让 syncAllQuota 因到期未知误报
+ * 不完整。
+ */
+export const EXPIRY_UNTRUSTED_PROVIDERS = new Set(["codearts"]);
 
 export function createChannelsSyncDomain(
   ctx: PanelContext,
@@ -323,26 +344,46 @@ export function createChannelsSyncDomain(
         chQuotaCache.set(key, { fetchedAtMs: Date.now(), snapshot: failed });
         return failed;
       }
-      const mapped = quotaSnapshotOf(result.windows ?? [], {
+      // ── codearts 窗口局部映射（2026-12-24 用户「需要读取剩余积分数值」）──────
+      // magpie-codearts 插件把**剩余值塞进 `amount`**（与 magpie 契约 amount=已用
+      // 相反，lead 真机探测：usage 回 `{amount: remaining(50), limit: 50}`）。
+      // 直接交给 quotaSnapshotOf 会走成对分支算成 `limit - amount = 50-50 = 0`。
+      // 第三方插件（~/.as-one/plugins，仓库外）不改 ⇒ 在 as-one 侧局部映射：
+      // 去掉 `limit`，让窗口走 quotaSnapshotOf 的「只有 amount → 按剩余处理」分支
+      //（该分支注释明确这是契约不合规的历史兼容口径）。到期（查询时刻+24h 相对
+      // 估算）由下面的 EXPIRY_UNTRUSTED_PROVIDERS 统一抹掉。
+      const windowsForSnapshot = EXPIRY_UNTRUSTED_PROVIDERS.has(pid)
+        ? (result.windows ?? []).map((w) => ({
+            name: w.name,
+            used: w.used,
+            ...(w.amount !== undefined ? { amount: w.amount } : {}),
+            ...(w.unit !== undefined ? { unit: w.unit } : {}),
+            ...(w.resetsAt !== undefined ? { resetsAt: w.resetsAt } : {}),
+          }))
+        : (result.windows ?? []);
+      const mapped = quotaSnapshotOf(windowsForSnapshot, {
         credentialKey: key,
         fetchedAt: Math.floor(Date.now() / 1000),
         ...(result.error !== undefined ? { error: result.error } : {}),
       });
-      // ── 丢弃插件估算(用户 2026-12-23 定案)───────────────────────────────
+      // ── 丢弃插件估算(用户 2026-12-23 定案，2026-12-24 修订 codearts)────────
       // 「考虑放弃插件的估算值,因为上游读不到准确值不如不提供;这样,workrally
       // 也放弃计算到期时间和积分,调度时视为本日 23:59;未计算时显示 '-' 即可」;
       // 随后调度口径进一步定为 P3 统一（可被设置页优先级覆盖），故调度表也不补日界。
       //
-      // codearts 插件给「查询时刻 +24h」的相对到期,workrally 插件给估算积分:
-      // 上游读不到准确值时,这两家一律**不采信插件估算** —— 展示快照的
-      // expires_at / remaining 置 null(渠道页显示 '-'),调度按无到期 T3/P3
-      // 处理,设置页手动优先级规则可覆盖(见 core/datahub/quota.ts)。
+      // codearts 插件给「查询时刻 +24h」的相对到期 → 到期一律不采信（展示与
+      // 调度表 expires_at 置 null，「最近到期 -」，无到期默认 P3）；但它的
+      // remaining 是上游 package_credit_remain 真实值（lead 真机探测 = 50）
+      // → **照常展示**（2026-12-24 用户「codearts 需要读取剩余积分数值」）。
+      // workrally 的积分同样是估算 → remaining 也抹（维持 2026-12-23 定案）。
       //
       // 只作用于成功快照:上面 result.ok === false 分支已直接 return,失败快照
       // 不补到期(给失败快照补到期会把「探针失败」伪装成成功/已采集)。
       // 插件返回的其他真实字段(窗口名、签到/会员信息等)仍由宿主原样透传,
-      // 这里只抹掉展示快照里的 expires_at / remaining 两个估算字段。
+      // 这里只抹掉展示快照里的 expires_at（codearts）/ remaining+expires_at
+      //（workrally）两个估算字段。
       const untrustedEstimate = DISPLAY_UNTRUSTED_ESTIMATE_PROVIDERS.has(pid);
+      const expiryUntrusted = EXPIRY_UNTRUSTED_PROVIDERS.has(pid);
       // 插件的 usage 不带「积分包」（magpie 契约没有这个结构）→ packs 恒空；
       // error 的缺省口径与原生一致（null = 没出错）。
       // ⚠️ **保留上一轮的 sensenova 分层窗口剩余**(2026-12-15 修「卡头显示
@@ -367,9 +408,11 @@ export function createChannelsSyncDomain(
       }
       const snapshot: QuotaSnapshot = {
         credentialKey: mapped.credentialKey,
+        // workrally：积分是估算 → null；codearts：上游真实值 → 照常展示。
         remaining: untrustedEstimate ? null : mapped.remaining,
         limit: mapped.limit,
-        expires_at: untrustedEstimate ? null : mapped.expires_at,
+        // 两家到期都是「查询时刻+24h」相对估算 → 一律 null（不采信假到期）。
+        expires_at: untrustedEstimate || expiryUntrusted ? null : mapped.expires_at,
         fetched_at: mapped.fetched_at,
         packs: [],
         error: mapped.error ?? null,

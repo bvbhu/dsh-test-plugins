@@ -1110,9 +1110,11 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
       });
     }
 
-    // ⚠️ 2026-12-23 渠道页缺陷②：codearts / workrally 按定案「放弃插件估算」永不提供
-    // 额度估算值 —— 卡头不能再提示「展开刷新后显示」（刷新也不会有值）。数据层标
-    // `quota_unavailable`，展示层据此闭嘴；其余渠道未采集仍如实提示（展示与能力分离）。
+    // ⚠️ 2026-12-23 渠道页缺陷②：workrally 按定案「放弃插件估算」永不提供额度估算值
+    // —— 卡头不能再提示「展开刷新后显示」（刷新也不会有值）。数据层标 `quota_unavailable`，
+    // 展示层据此闭嘴；其余渠道未采集仍如实提示（展示与能力分离）。
+    // ⚠️ 2026-12-24 修订：codearts 的 remaining 是上游真实值（package_credit_remain），
+    // 已放行展示 ⇒ 不再标（只有到期是估算不采信）。codearts 未采集时仍如实提示。
     return {
       cards: cards.map((card) =>
         DISPLAY_UNTRUSTED_ESTIMATE_PROVIDERS.has(card.provider)

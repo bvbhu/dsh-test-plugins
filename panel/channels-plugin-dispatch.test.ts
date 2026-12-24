@@ -521,12 +521,13 @@ describe("codearts + workrally 放弃插件估算（2026-12-23 定案）", () =>
   });
 });
 
-// ── 2026-12-23 用户定案：CodeArts 到期不采信插件的相对估算，展示 '-'，默认 P3 ──
-// 现场：渠道页显示「最近到期 2026/12/24 20:18:23」，20:18:23 就是当时的查询时刻
-// （插件给的是「查询时刻 +24h」）。上游读不到准确到期时不如不提供这个估算值 ⇒
-// 展示快照与调度表 expires_at/remaining 都无值（无到期默认 T3/P3）。
+// ── 2026-12-24 用户定案：CodeArts 放行剩余积分（上游真实值），到期仍不采信 ──
+// 用户原话：「codeartrts 需要读取剩余积分数值」。lead 真机探测：上游
+// package/overview 的 package_credit_remain = 50（真实值）；插件 usage 把剩余
+// 塞进 amount（与 magpie 契约 amount=已用相反）。到期（查询时刻+24h 相对估算）
+// 仍一律不采信 ⇒ expires_at null、调度表不补（无到期默认 T3/P3）。
 // ─────────────────────────────────────────────────────────────────────────
-describe("codearts 放弃插件估算（2026-12-23 定案）", () => {
+describe("codearts 放行剩余积分、到期仍不采信（2026-12-24 定案）", () => {
   /** 北京 2026-12-23 20:18:23 = 2026-12-23T12:18:23Z。 */
   const NOW_MS = Date.parse("2026-12-23T12:18:23Z");
   /** 插件相对估算：查询时刻 +24h。 */
@@ -543,7 +544,7 @@ describe("codearts 放弃插件估算（2026-12-23 定案）", () => {
     return { sync, cache };
   };
 
-  it("codearts 插件给 now+86400 相对估算 → 展示 null、调度表也不补（T3/P3）", async () => {
+  it("codearts 插件给 amount=剩余 50（limit 50）→ remaining 展示 50、expires_at null（调度表不补）", async () => {
     vi.useFakeTimers();
     try {
       vi.setSystemTime(new Date(NOW_MS));
@@ -553,8 +554,8 @@ describe("codearts 放弃插件估算（2026-12-23 定案）", () => {
           pluginAuth: pluginAuthWith({
             pluginUsage: async () => ({
               ok: true,
-              // amount = 已用 50、limit = 总量 4500 ⇒ 插件估算剩余 4450
-              windows: [{ name: "额度", used: null, amount: 50, limit: 4500, resetsAt: PLUGIN_ESTIMATE_S * 1000 }],
+              // 插件实测形态：amount = 剩余 50、limit = 总量 50、resetsAt = 查询时刻+24h
+              windows: [{ name: "额度", used: null, amount: 50, limit: 50, resetsAt: PLUGIN_ESTIMATE_S * 1000 }],
             }),
           }),
         }),
@@ -562,12 +563,17 @@ describe("codearts 放弃插件估算（2026-12-23 定案）", () => {
       const snap = await sync.chQuotaFetch("codearts", "u");
       expect(snap).toMatchObject({
         credentialKey: "codearts/u",
-        remaining: null,
-        limit: 4500,
+        // remaining 是上游真实值 ⇒ 放行展示（旧定案抹 null 已修订）
+        remaining: 50,
+        // limit 被局部映射去掉（amount=剩余 走「只有 amount」分支，不进成对 limit-amount）
+        limit: null,
+        // 到期是「查询时刻+24h」相对估算 ⇒ 仍不采信
         expires_at: null,
         error: null,
       });
+      expect(cache.get("codearts/u")?.snapshot.remaining).toBe(50);
       expect(cache.get("codearts/u")?.snapshot.expires_at).toBeNull();
+      // 调度表也不补日界（无到期 → T3/P3，可被设置页优先级覆盖）
       expect(cache.table()["codearts/u"]?.expires_at).toBeUndefined();
       expect(cache.table()["codearts"]?.expires_at).toBeUndefined();
     } finally {
@@ -575,7 +581,7 @@ describe("codearts 放弃插件估算（2026-12-23 定案）", () => {
     }
   });
 
-  it("codearts 插件没给 resetsAt 时展示同样为 null、调度表也不补", async () => {
+  it("codearts 只给 amount 无 limit（历史形态）→ 同样按剩余读、到期 null", async () => {
     vi.useFakeTimers();
     try {
       vi.setSystemTime(new Date(NOW_MS));
@@ -583,13 +589,38 @@ describe("codearts 放弃插件估算（2026-12-23 定案）", () => {
         makeCtx({
           binding: { pluginProvider: "codearts", vendor: "codearts" },
           pluginAuth: pluginAuthWith({
-            pluginUsage: async () => ({ ok: true, windows: [{ name: "额度", used: 50 }] }),
+            pluginUsage: async () => ({
+              ok: true,
+              windows: [{ name: "额度", used: null, amount: 50 }],
+            }),
+          }),
+        }),
+      );
+      const snap = await sync.chQuotaFetch("codearts", "u");
+      expect(snap?.remaining).toBe(50);
+      expect(snap?.limit).toBeNull();
+      expect(snap?.expires_at).toBeNull();
+      expect(cache.table()["codearts/u"]?.expires_at).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("codearts 插件没给 resetsAt 时到期同样为 null（剩余照常展示）", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date(NOW_MS));
+      const { sync, cache } = makeSyncWithCache(
+        makeCtx({
+          binding: { pluginProvider: "codearts", vendor: "codearts" },
+          pluginAuth: pluginAuthWith({
+            pluginUsage: async () => ({ ok: true, windows: [{ name: "额度", used: null, amount: 50, limit: 50 }] }),
           }),
         }),
       );
       const snap = await sync.chQuotaFetch("codearts", "u");
       expect(snap?.expires_at).toBeNull();
-      expect(snap?.remaining).toBeNull();
+      expect(snap?.remaining).toBe(50);
       expect(cache.table()["codearts/u"]?.expires_at).toBeUndefined();
     } finally {
       vi.useRealTimers();

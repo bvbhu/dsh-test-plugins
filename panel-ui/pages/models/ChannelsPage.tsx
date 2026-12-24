@@ -210,9 +210,11 @@ function BalanceSummary({ card }: { card: ChannelOverviewCard | undefined }): Re
         </span>
         );
       })}
-      {/* ⚠️ 2026-12-23 渠道页缺陷②：codearts / workrally 按定案「放弃插件估算」永不提供
-          额度估算值（quota_unavailable）—— 再刷新也不会有值，这句提示是误导，予以闭嘴；
-          普通未采集渠道仍如实提示「展开刷新后显示」。collected 判据本身不动。 */}
+      {/* ⚠️ 2026-12-23 渠道页缺陷②：workrally 按定案「放弃插件估算」永不提供额度
+          估算值（quota_unavailable）—— 再刷新也不会有值，这句提示是误导，予以闭嘴；
+          2026-12-24 修订：codearts 的剩余积分是上游真实值，已放行展示（到期仍是
+          估算不采信），不再标 quota_unavailable；普通未采集渠道仍如实提示
+          「展开刷新后显示」。collected 判据本身不动。 */}
       {!collected && !card.quota_unavailable ? <span className="chx-hint">展开刷新后显示</span> : null}
     </span>
   );

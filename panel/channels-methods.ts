@@ -35,6 +35,7 @@ import {
 } from "@as-one/core/src/connectors/checkin.js";
 import type { ChannelPluginBinding } from "@as-one/core/src/plugin-protocol/channel-binding.js";
 import { invalidateCheckinCache } from "./checkin-cache.js";
+import { EXPIRY_UNTRUSTED_PROVIDERS } from "./channels-sync.js";
 import { claimTargetsOf, pickRepresentativeAccount } from "./checkin-select.js";
 import { codeartsIdeCheckin } from "@as-one/core/src/connectors/codearts-ide.js";
 import { astudioCheckin } from "@as-one/core/src/connectors/astudio-usage.js";
@@ -689,6 +690,11 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
     let written = 0;
     /** 拿到了快照、但**没有到期时间**的账号（用户 2026-11-16 定案：不算成功）。 */
     let noExpiry = 0;
+    // codearts（2026-12-24 用户「需要读取剩余积分数值」）：只展示剩余、不采信到期
+    //（插件给「查询时刻+24h」相对估算，展示与调度表 expires_at 一律 null）→ 读到
+    // remaining 即算「读到」，到期未知只在回执 reason 里说明，不记 error、不让
+    // syncAllQuota 因「到期未知」误报 ok:false。调度侧仍无 expires_at（默认 P3）。
+    const expiryUntrusted = EXPIRY_UNTRUSTED_PROVIDERS.has(pid);
     for (const acc of accounts) {
       const snap = await chAwaitQuota(pid, acc.cred.username, forced);
       // ⚠️ **到期时间是必读项**（2026-11-16 用户定案：「syncAllQuota，对于非 openai
@@ -702,14 +708,16 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
       //
       // 所以这里把「到期」提升为硬性成功口径：没有 `expires_at` 就当这条**没读到**，
       // 记进 errors 让页面能看见到底缺什么，而不是把它算进 `written` 骗过上层。
+      // 例外只有 codearts（见上）：它的 remaining 是上游真实值、到期是估算不采信。
       const hasExpiry =
         snap !== null &&
         snap !== undefined &&
         typeof (snap as { expires_at?: number | null }).expires_at === "number" &&
         (snap as { expires_at: number }).expires_at > 0;
       if (snap && snap.error === null && snap.remaining !== null) {
-        if (hasExpiry) {
+        if (hasExpiry || expiryUntrusted) {
           written += 1;
+          if (!hasExpiry) noExpiry += 1; // 到期未知：仅统计，回执 reason 里说明
         } else {
           noExpiry += 1;
           errors[credentialKey(pid, acc.cred.username)] = "已取到额度但缺到期时间(到期未知)";
@@ -720,8 +728,10 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
     }
     // `ok` 的口径是**全部账号都读到了额度且读到了到期**。少一个都不算 ok ——
     // 上层 `syncAllQuota` 的 `ok` 与预热门的重试判定都依赖这个严格口径。
+    // codearts 例外（见上）：读到剩余即算读到。
+    const expiryUnknownNote = expiryUntrusted && noExpiry > 0 ? "（到期未知，按无到期 P3 处理）" : "";
     const quota = written === probed
-      ? { status: "ok", reason: `已刷新 ${written} 个账号额度` }
+      ? { status: "ok", reason: `已刷新 ${written} 个账号额度${expiryUnknownNote}` }
       : {
           status: written === 0 ? "failed" : "partial",
           reason:

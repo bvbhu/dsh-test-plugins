@@ -280,8 +280,12 @@ describe("syncAllQuota:打开渠道页则对每个额度渠道各刷一次", () 
 
   it("缺到期时间 → 不算成功(2026-11-16 定案:非 openai 渠道必须全部读到)", async () => {
     // 有额度数字、但没有 expires_at —— 正是启动后 due-first 失效的那种快照。
+    // ⚠️ codearts 除外（2026-12-24 定案：它的 remaining 是上游真实值、到期是估算
+    // 不采信，读到剩余即算读到）—— 它给正常快照，不参与本用例的「缺到期」场景。
     const noExpiry = { ...quotaSnap, expires_at: null };
-    const chAwaitQuota = vi.fn(async (pid: string) => ({ ...noExpiry, credentialKey: `${pid}/u` }));
+    const chAwaitQuota = vi.fn(async (pid: string) =>
+      pid === "codearts" ? { ...quotaSnap, credentialKey: "codearts/u" } : { ...noExpiry, credentialKey: `${pid}/u` },
+    );
     const refreshAccountsOf = vi.fn(async (pid: string) => [fakeAccount(`${pid}-u`)]);
     const methods = createChannelsMethods(
       makeCtx(),
@@ -290,10 +294,15 @@ describe("syncAllQuota:打开渠道页则对每个额度渠道各刷一次", () 
 
     const r = await methods.syncAllQuota();
 
-    // 一个账号都没算成功：有额度但缺到期 = 没读到。
-    expect(r.written).toBe(0);
+    // 除 codearts（2026-12-24 例外：remaining 真实、读到即算读到）外，有额度但
+    // 缺到期 = 没读到 ⇒ 整体仍不完整、ok=false（codearts 单独算成功）。
+    expect(r.written).toBe(1);
     expect(r.ok).toBe(false);
     expect(String(r.message)).toContain("不完整");
+    const codeartsRow = ((r as { channels?: Array<{ provider: string; written: number }> }).channels ?? []).find(
+      (c) => c.provider === "codearts",
+    );
+    expect(codeartsRow?.written).toBe(1);
   });
 
   it("非 openai 渠道只要有一个没全部读到 → 整体 ok=false", async () => {
@@ -414,6 +423,28 @@ describe("插件渠道额度能力（2026-12-23 修 workbuddy-ai「未采集」�
     expect(r.ok).toBe(true);
     expect(r.missing).toEqual([]);
     expect(r.quota).toMatchObject({ status: "ok" });
+  });
+
+  it("codearts 读到剩余但无到期（2026-12-24 定案）→ 算读到、ok=true、不记 error", async () => {
+    // codearts 的 remaining 是上游真实值（package_credit_remain）、到期是插件
+    // 相对估算不采信（expires_at 恒 null）⇒ runQuotaSegment 例外：读到剩余即算
+    // 读到，到期未知只在回执 reason 里说明 —— 不让 syncAllQuota 误报「部分未刷新」。
+    const noExpirySnap = { ...quotaSnap, credentialKey: "codearts/u", expires_at: null };
+    const methods = createChannelsMethods(
+      ctxWithPlugin("codearts"),
+      makeDeps({
+        chAwaitQuota: vi.fn(async () => noExpirySnap),
+        refreshAccountsOf: vi.fn(async () => [fakeAccount("u")]),
+      }),
+    );
+
+    const r = await methods.syncChannelQuota("codearts");
+
+    expect(r.ok).toBe(true);
+    expect(r.errors).toMatchObject({});
+    expect(r.quota).toMatchObject({ status: "ok" });
+    // 到期未知在回执 reason 里说明（不影响 ok 口径）
+    expect(String((r.quota as { reason?: string }).reason ?? "")).toContain("到期未知");
   });
 
   it("非插件且不在 CH_QUOTA_PROVIDERS → 仍判 missing（原门禁不放开）", async () => {
