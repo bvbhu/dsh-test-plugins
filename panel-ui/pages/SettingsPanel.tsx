@@ -1990,7 +1990,24 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     clone.style.left = `${r.left}px`;
     clone.style.top = `${r.top}px`;
     clone.style.width = `${r.width}px`;
-    document.body.appendChild(clone);
+    // ⚠️ 必须挂进 .asone-panel 作用域内,不能挂 document.body:面板 CSS 经
+    // scripts/scope-panel-css.mjs 给每条选择器加了 .asone-panel 前缀(只有
+    // portal 弹层白名单是全局)。挂 body 会让 .schedDragClone / .ruleRowCard
+    // 全部不命中 → 克隆卡变成 body 末尾的无样式裸元素(左下角),inline left/top
+    // 对 static 也无效,看起来就是「错位」。.asone-panel 自身无 transform/filter/
+    // contain,其内部 position:fixed 仍相对视口,left/top 按视口坐标正确。
+    const host = d.ul.closest(".asone-panel");
+    if (host !== null) {
+      host.appendChild(clone);
+    } else {
+      // 兜底(理论上不会走到):不在 .asone-panel 里时仍挂 body,但补 inline
+      // 基本样式,至少保证 fixed 跟手且不吃事件(作用域样式仍会缺失)。
+      clone.style.position = "fixed";
+      clone.style.zIndex = "1000";
+      clone.style.pointerEvents = "none";
+      clone.style.opacity = "0.95";
+      document.body.appendChild(clone);
+    }
     d.clone = clone;
     srcLi.classList.add("isDragSource");
     d.ul.classList.add("isDragging");
