@@ -41,9 +41,10 @@ function reposition(
  *  Escape/Tab/点外关闭；滚动、缩放和内容尺寸变化时重新定位。 */
 export function PopoverField(props: {
   open: boolean;
-  anchorRef: React.RefObject<HTMLElement>;
+  /** React 19 起 useRef<T>() 返回 RefObject<T | null>（可空），故类型放宽为可空。 */
+  anchorRef: React.RefObject<HTMLElement | null>;
   /** 输入框与浏览按钮组成的完整热区；否则点自己的箭头会先被当作外点关闭，再被 click 重开。 */
-  anchorContainerRef?: React.RefObject<HTMLElement>;
+  anchorContainerRef?: React.RefObject<HTMLElement | null>;
   labelId: string;
   labelledBy?: string;
   ariaLabel?: string;
@@ -55,7 +56,7 @@ export function PopoverField(props: {
   /** true（默认）时 Tab 关闭弹层；表单弹层传 false，让 Tab 在字段间移动。 */
   closeOnTab?: boolean;
   /** 打开后聚焦的标题/首个字段；表单弹层用于保证键盘可达。 */
-  initialFocusRef?: React.RefObject<HTMLElement>;
+  initialFocusRef?: React.RefObject<HTMLElement | null>;
   minWidth?: number;
   maxHeight?: number;
   children: React.ReactNode;

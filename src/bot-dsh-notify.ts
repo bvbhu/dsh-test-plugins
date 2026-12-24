@@ -355,10 +355,12 @@ function projectionVal(value: unknown): string {
 /** 会话标题：宿主实时投影 → 磁盘投影缓存 → session 自身字段（三级回退，同旧桥）。 */
 function sessionTitleOf(ctx: Context, session: unknown, sessionId: string): string {
 	try {
+		// DSH 0.2.3 起 registry.snapshot 标记废弃（转调 getProjections），
+		// 0.3.0-rc.4 仍保留但按升级指南改用现行 getProjections；返回形状相同。
 		const projections = (ctx as unknown as {
-			sessionProjections?: { snapshot?: (s: unknown, keys: string[]) => { values?: Record<string, unknown> } | undefined };
+			sessionProjections?: { getProjections?: (s: unknown, keys: string[]) => { values?: Record<string, unknown> } | undefined };
 		}).sessionProjections;
-		const snap = projections?.snapshot?.(session, ["title"]);
+		const snap = projections?.getProjections?.(session, ["title"]);
 		const raw = projectionVal(snap?.values?.title);
 		if (raw.trim() !== "") return clip(raw, 80);
 	} catch { /* 宿主版本差异，继续往下找 */ }
