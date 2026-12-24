@@ -2503,10 +2503,25 @@ body {
 }
 .schedRowOuter {
   list-style: none;
-  /* 让位预览(2026-12-24):拖动期间各行按 translateY 平移,160ms 平滑让位;
-   * 松手后 inline style 被清掉,transition 无目标可动,不会残留动画。 */
+}
+/* 指针版拖动(2026-12-24 v2):只有拖动中的 ul 才启用 transform 过渡 ——
+ * 让位动画 160ms,松手清 inline style 后 transition 无目标可动,不残留。 */
+ul.sched-rows.isDragging > li {
   transition: transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
   will-change: transform;
+}
+/* 源行透明占位(空间保留,克隆卡跟手)——不再有原生 drag image 双份。 */
+.schedRowOuter.isDragSource {
+  opacity: 0;
+}
+/* 拖动克隆卡:fixed 跟手,不吃事件。 */
+.schedDragClone {
+  position: fixed;
+  z-index: 1000;
+  pointer-events: none;
+  opacity: 0.95;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
+  transform-origin: top left;
 }
 .sched-rows {
   /* 与 .rows 对齐:去掉默认 padding,靠 gap 分隔。 */
@@ -2517,20 +2532,19 @@ body {
   gap: 8px;
   list-style: none;
 }
-/* 拖动把手:与逻辑模型档链同款。 */
+/* 拖动把手:与逻辑模型档链同款。touch-action:none —— 触摸拖动时不让
+ * 浏览器把 pointer 序列转成页面滚动(指针版拖动的前提)。 */
 .ruleRowCard .dragHandle {
   flex: none;
   color: var(--dim);
   cursor: grab;
   user-select: none;
+  touch-action: none;
   font-size: 13px;
   line-height: 1;
 }
 .ruleRowCard .dragHandle:active {
   cursor: grabbing;
-}
-.ruleRowCard.nodeRowDragging {
-  opacity: 0.45;
 }
 .schedRowsOutside {
   outline: 1px dashed var(--bad);

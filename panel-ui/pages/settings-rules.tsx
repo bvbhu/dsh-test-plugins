@@ -732,9 +732,10 @@ function RuleRow(props: {
   profiles: WindowProfileRow[];
   providerOptions: string[];
   modelOptions: string[];
-  dragging: boolean;
-  onDragStart: (e: React.DragEvent<HTMLSpanElement>) => void;
-  onDragEnd: (e: React.DragEvent<HTMLSpanElement>) => void;
+  onHandlePointerDown: (e: React.PointerEvent<HTMLSpanElement>) => void;
+  onHandlePointerMove: (e: React.PointerEvent<HTMLSpanElement>) => void;
+  onHandlePointerUp: (e: React.PointerEvent<HTMLSpanElement>) => void;
+  onHandlePointerCancel: (e: React.PointerEvent<HTMLSpanElement>) => void;
   onPatch: (patch: Partial<TierRule>) => void;
   onRemove: () => void;
 }): React.JSX.Element {
@@ -744,16 +745,18 @@ function RuleRow(props: {
   return (
     // ⚠️ 必须是 div 而不是 li:外层 <li className="schedRowOuter"> 已经占用了列表项,
     // li 嵌 li 是非法 HTML,浏览器会把内层 li 拆出去,导致拖动落点/ref 全面错位。
-    // 落点不再画插入蓝线(2026-12-24 改为让位预览),行卡内不再需要 dropMarker。
-    <div className={"rowCard ruleRowCard" + (props.dragging ? " nodeRowDragging" : "")}>
+    // 落点不再画插入蓝线(2026-12-24 改为占位让位),行卡内不再需要 dropMarker;
+    // 拖动走 pointer 事件(见 SettingsPanel 的指针版实现),把手不再用 HTML5 draggable。
+    <div className="rowCard ruleRowCard">
       <div className="ruleRowLine">
         <span
           className="dragHandle"
-          draggable
           title="拖动排序 · 拖到别的段即改优先级 · 拖出列表即删除"
           aria-label="拖动这条规则"
-          onDragStart={props.onDragStart}
-          onDragEnd={props.onDragEnd}
+          onPointerDown={props.onHandlePointerDown}
+          onPointerMove={props.onHandlePointerMove}
+          onPointerUp={props.onHandlePointerUp}
+          onPointerCancel={props.onHandlePointerCancel}
         >
           ⠿
         </span>

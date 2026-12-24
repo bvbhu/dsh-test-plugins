@@ -1,266 +1,162 @@
 /**
- * 调度优先级「让位预览」的纯逻辑契约 —— 预览顺序必须与 dragMoveRule 落定后的
- * 真实顺序一致,位移按实测行高算,否则松手会跳变。
+ * 调度优先级「扁平让位」的纯逻辑契约(v2)—— 几何全部来自拖动开始时的静态
+ * 快照,拖动期间不读 DOM;整条 ul 当一个流,sep 也让位。
  */
 import { describe, expect, it } from "vitest";
 import { moveItemTo } from "../panel-ui/components/logical-model-dnd.js";
 import {
+  flatItemDeltas,
   previewOrderOf,
-  slotDeltasOf,
-  type PlacedRow,
+  slotTopOf,
+  type FlatItem,
   type SchedDropTarget,
   type SchedDragSrc,
 } from "../panel-ui/components/sched-rule-dnd.js";
 
-/** 三段各三条规则(均匀高 40,gap 8);源行 = free:1。 */
-const GROUPS: Record<string, readonly unknown[]> = {
-  free: ["a", "b", "c"],
-  expiry: ["d", "e", "f"],
-  degrade: ["g", "h", "i"],
-};
-const SRC: SchedDragSrc = { tier: "free", index: 1 };
+/** 三段各两条行 + 三个分隔条,行高 40、gap 8(与 CSS .sched-rows 一致)。 */
+const FLAT: FlatItem[] = [
+  { top: 0, height: 30 }, // 0 sep P1
+  { top: 38, height: 40 }, // 1 P1 r0
+  { top: 86, height: 40 }, // 2 P1 r1
+  { top: 134, height: 30 }, // 3 sep P2
+  { top: 172, height: 40 }, // 4 P2 r0(源行)
+  { top: 220, height: 40 }, // 5 P2 r1
+  { top: 268, height: 30 }, // 6 sep P4
+  { top: 306, height: 40 }, // 7 P4 r0
+  { top: 354, height: 60 }, // 8 P4 r1(带 .rule-err,更高)
+];
+const SRC_TOP = 172; // P2 r0
+const OCCUPY = 48; // 40 + 8
 
-/** 按 GROUPS 顺序生成占槽行:段内 40 高 + 8 gap 累加,段与段之间也连续累加。 */
-function placedOf(): Record<string, PlacedRow[]> {
-  const out: Record<string, PlacedRow[]> = {};
-  let top = 0;
-  for (const tier of Object.keys(GROUPS)) {
-    out[tier] = GROUPS[tier]!.map((_, i) => {
-      const row = { tier, index: i, height: 40, origTop: top };
-      top += 40 + 8;
-      return row;
-    });
-  }
+function deltasOf(srcTop: number, slotTop: number): Record<number, number> {
+  const m = flatItemDeltas(FLAT, srcTop, slotTop, OCCUPY);
+  // map 只装非零位移;断言「净位移 0」= 缺项,补零再比。
+  const out: Record<number, number> = {};
+  FLAT.forEach((_, i) => (out[i] = 0));
+  for (const [i, d] of m) out[i] = d;
   return out;
 }
 
-/** 段起始 Y = 该段首行的 origTop(未变换)。 */
-function startYOf(placed: Record<string, PlacedRow[]>): Record<string, number> {
-  const out: Record<string, number> = {};
-  for (const tier of Object.keys(GROUPS)) out[tier] = placed[tier]![0]!.origTop;
-  return out;
-}
-
-function deltaMap(deltas: { row: { tier: string; index: number }; delta: number }[]): Record<string, number> {
-  const out: Record<string, number> = {};
-  for (const d of deltas) out[`${d.row.tier}:${d.row.index}`] = d.delta;
-  return out;
-}
-
-/** 按 ref **自身所在段**取规则项(跨段时 src ref 的 tier 是源段,不能按目标段映射)。 */
-function itemsOf(
-  orders: Record<string, readonly { tier: string; index: number }[]>,
-  groups: Record<string, readonly unknown[]>,
-): Record<string, unknown[]> {
-  const out: Record<string, unknown[]> = {};
-  for (const tier of Object.keys(orders)) {
-    out[tier] = orders[tier]!.map((r) => groups[r.tier]![r.index]);
-  }
-  return out;
-}
-
-/** free 段槽位:a=0,b=48,c=96;expiry 段:d=168,e=216,f=264;degrade:g=312,h=360,i=408。 */
-const UNIFORM = {
-  "free:0": 0,
-  "free:1": 0,
-  "free:2": 0,
-  "expiry:0": 0,
-  "expiry:1": 0,
-  "expiry:2": 0,
-  "degrade:0": 0,
-  "degrade:1": 0,
-  "degrade:2": 0,
-};
-
-describe("previewOrderOf:预览顺序与落定后真实顺序一致", () => {
-  it("同段缝隙=自身(insertAt=from):顺序不变,delta 全 0", () => {
-    const tgt: SchedDropTarget = { tier: "free", insertAt: 1 };
-    const orders = previewOrderOf(GROUPS, SRC, tgt)!;
-    expect(orders.free.map((r) => GROUPS.free![r.index])).toEqual(["a", "b", "c"]);
-    expect(orders.free.map((r) => GROUPS.free![r.index])).toEqual(moveItemTo(["a", "b", "c"], 1, 1));
-    const placed = placedOf();
-    const deltas = slotDeltasOf(orders, placed, startYOf(placed), 8);
-    expect(deltas.every((d) => d.delta === 0)).toBe(true);
+describe("flatItemDeltas:扁平流让位(sep 也让位)", () => {
+  it("跨段上移(P2r0 → P1 头部):中间项下移让开,插入点之后净位移 0", () => {
+    // slotTop = P1 段首 = 38
+    const d = deltasOf(SRC_TOP, 38);
+    expect(d[1]).toBe(48); // P1 r0 下移
+    expect(d[2]).toBe(48); // P1 r1 下移
+    expect(d[3]).toBe(48); // sep P2 下移(sep 也参与让位)
+    expect(d[4]).toBe(48); // 源行自身命中「让开」——调用方跳过不写(透明占位)
+    expect(d[5]).toBe(0); // P2 r1:合拢 -48 + 让开 +48 = 0
+    expect(d[6]).toBe(0); // sep P4:净位移 0
+    expect(d[7]).toBe(0);
+    expect(d[8]).toBe(0);
+    expect(d[0]).toBe(0); // sep P1 不动
   });
 
-  it("同段上移(跨多行):b 插到 a 前,c 仍跟在 b 后", () => {
-    const tgt: SchedDropTarget = { tier: "free", insertAt: 0 };
-    const orders = previewOrderOf(GROUPS, SRC, tgt)!;
-    expect(orders.free.map((r) => GROUPS.free![r.index])).toEqual(["b", "a", "c"]);
-    expect(orders.free.map((r) => GROUPS.free![r.index])).toEqual(moveItemTo(["a", "b", "c"], 1, 0));
+  it("跨段下移(P2r0 → P4 末尾):源洞合拢,插入点在最末无「让开」项", () => {
+    // slotTop = P4 最后一行 bottom + gap = 354+60+8 = 422
+    const d = deltasOf(SRC_TOP, 422);
+    expect(d[5]).toBe(-48); // P2 r1 上移合拢
+    expect(d[6]).toBe(-48); // sep P4 上移合拢
+    expect(d[7]).toBe(-48); // P4 r0 上移合拢
+    expect(d[8]).toBe(-48); // P4 r1 上移合拢(插入点在它之后)
+    expect(d[3]).toBe(0); // sep P2:插入点之前,不动
   });
 
-  it("同段下移(跨多行):b 插到 c 之后(缝隙 3),a 不动、c 上移让位", () => {
-    const tgt: SchedDropTarget = { tier: "free", insertAt: 3 };
-    const orders = previewOrderOf(GROUPS, SRC, tgt)!;
-    expect(orders.free.map((r) => GROUPS.free![r.index])).toEqual(["a", "c", "b"]);
-    expect(orders.free.map((r) => GROUPS.free![r.index])).toEqual(moveItemTo(["a", "b", "c"], 1, 3));
+  it("同段下移跨多行(P2r0 → P2r1 之后):被跨过的行上移,之后净位移 0", () => {
+    // slotTop = P2r1 bottom + gap = 220+40+8 = 268
+    const d = deltasOf(SRC_TOP, 268);
+    expect(d[5]).toBe(-48); // P2 r1 上移合拢
+    expect(d[6]).toBe(0); // sep P4:合拢 -48 + 让开 +48 = 0
+    expect(d[7]).toBe(0);
+    expect(d[8]).toBe(0);
+    expect(d[1]).toBe(0);
+    expect(d[2]).toBe(0);
   });
 
-  it("同段末位缝隙:与原位等价,delta 全 0", () => {
-    const tgt: SchedDropTarget = { tier: "free", insertAt: 2 };
-    const orders = previewOrderOf(GROUPS, SRC, tgt)!;
-    expect(orders.free.map((r) => GROUPS.free![r.index])).toEqual(["a", "b", "c"]);
-    const placed = placedOf();
-    const deltas = slotDeltasOf(orders, placed, startYOf(placed), 8);
-    expect(deltas.every((d) => d.delta === 0)).toBe(true);
+  it("同段上移跨多行(P4r1 → P4 头部):中间项下移让开", () => {
+    const d = deltasOf(354, 306);
+    expect(d[7]).toBe(48); // P4 r0 下移
+    expect(d[8]).toBe(48); // 源行自身(调用方跳过)
+    expect(d[6]).toBe(0); // sep P4 之前不动
+    expect(d[5]).toBe(0);
   });
 
-  it("跨段到非空段:free 去掉 b 合拢,expiry 在缝隙 1 插入", () => {
-    const tgt: SchedDropTarget = { tier: "expiry", insertAt: 1 };
-    const orders = previewOrderOf(GROUPS, SRC, tgt)!;
-    // 与 dragMoveRule 跨段分支逐段一致:目标段 splice(insertAt,0,rule)。
+  it("落回原位:map 为空(全 0 不写)", () => {
+    // 同段去掉源行后 rows=[P2r1],insertAt=0 → tierStartY=220
+    expect(flatItemDeltas(FLAT, SRC_TOP, 220, OCCUPY).size).toBe(0);
+  });
+
+  it("变行高:occupy 按源行实测高度算(60 高的错误行)", () => {
+    const d = flatItemDeltas(FLAT, 354, 306, 68); // occupy = 60 + 8
+    expect(d.get(7)).toBe(68);
+  });
+
+  it("同段下移一行(P1r0 → P1r1 之后):被跨过的行上移,sep 净位移 0", () => {
+    const d = deltasOf(38, 134); // slotTop = 86+40+8
+    expect(d[2]).toBe(-48); // P1 r1 上移
+    expect(d[3]).toBe(0); // sep P2:合拢 + 让开 = 0
+    expect(d[4]).toBe(0); // 源行:两项都命中 = 0
+    expect(d[5]).toBe(0);
+  });
+});
+
+describe("slotTopOf:插入槽几何", () => {
+  const rows = [
+    { top: 100, height: 40 },
+    { top: 148, height: 40 },
+    { top: 196, height: 60 },
+  ];
+
+  it("段首 → tierStartY", () => {
+    expect(slotTopOf(rows, 0, 100, 8)).toBe(100);
+  });
+
+  it("中间缝隙 = 前一行 bottom + gap", () => {
+    expect(slotTopOf(rows, 1, 100, 8)).toBe(148);
+    expect(slotTopOf(rows, 2, 100, 8)).toBe(196);
+  });
+
+  it("末位 = 最后一行 bottom + gap;越界夹到 [0,len]", () => {
+    expect(slotTopOf(rows, 3, 100, 8)).toBe(264);
+    expect(slotTopOf(rows, 99, 100, 8)).toBe(264);
+    expect(slotTopOf(rows, -5, 100, 8)).toBe(100);
+  });
+
+  it("空段:rows 为空 → tierStartY(调用方给 sep.bottom + gap)", () => {
+    expect(slotTopOf([], 0, 300, 8)).toBe(300);
+  });
+});
+
+describe("previewOrderOf:预览顺序与落定后真实顺序一致(v1 保留的断言)", () => {
+  const GROUPS: Record<string, readonly unknown[]> = {
+    free: ["a", "b", "c"],
+    expiry: ["d", "e", "f"],
+    degrade: ["g", "h", "i"],
+  };
+  const SRC: SchedDragSrc = { tier: "free", index: 1 };
+
+  it("同段/跨段顺序与 moveItemTo / splice 一致", () => {
+    const same = previewOrderOf(GROUPS, SRC, { tier: "free", insertAt: 0 })!;
+    expect(same.free.map((r) => GROUPS.free![r.index])).toEqual(moveItemTo(["a", "b", "c"], 1, 0));
+    const cross = previewOrderOf(GROUPS, SRC, { tier: "expiry", insertAt: 1 })!;
+    // 跨段时 src ref 的 tier 是**源段**,必须按 ref 自身段取项。
+    const itemsOf = (orders: Record<string, readonly { tier: string; index: number }[]>) =>
+      Object.fromEntries(
+        Object.entries(orders).map(([tier, refs]) => [
+          tier,
+          refs.map((r) => GROUPS[r.tier]![r.index]),
+        ]),
+      );
     const real = [...GROUPS.expiry];
     real.splice(1, 0, GROUPS.free![SRC.index]);
-    expect(itemsOf(orders, GROUPS)).toEqual({
+    expect(itemsOf(cross)).toEqual({
       free: ["a", "c"],
       expiry: real,
       degrade: ["g", "h", "i"],
     });
   });
 
-  it("跨段到空段:规则落进只有分隔条的段,占位滑到分隔条下方", () => {
-    const empty: Record<string, readonly unknown[]> = {
-      free: ["a", "b", "c"],
-      expiry: [],
-      degrade: ["g", "h", "i"],
-    };
-    const tgt: SchedDropTarget = { tier: "expiry", insertAt: 0 };
-    const orders = previewOrderOf(empty, SRC, tgt)!;
-    expect(orders.expiry).toEqual([{ tier: "free", index: 1 }]);
-    expect(orders.free).toEqual([
-      { tier: "free", index: 0 },
-      { tier: "free", index: 2 },
-    ]);
-    // 空段起始 Y 由调用方给(分隔条 bottom + gap),这里直接给 100。
-    const placed: Record<string, PlacedRow[]> = {
-      free: empty.free.map((_, i) => ({
-        tier: "free",
-        index: i,
-        height: 40,
-        origTop: i * 48,
-      })),
-      expiry: [],
-      degrade: empty.degrade.map((_, i) => ({
-        tier: "degrade",
-        index: i,
-        height: 40,
-        origTop: 200 + i * 48,
-      })),
-    };
-    const deltas = slotDeltasOf(orders, placed, { free: 0, expiry: 100, degrade: 200 }, 8);
-    // b 从 free 槽 48 滑到空段槽 100;c 上移合拢(-48);其余不动。
-    expect(deltaMap(deltas)).toEqual({
-      "free:0": 0,
-      "free:1": 52,
-      "free:2": -48,
-      "degrade:0": 0,
-      "degrade:1": 0,
-      "degrade:2": 0,
-    });
-  });
-
-  it("insertAt 越界(负/超长)夹到 [0,len],与落定一致", () => {
-    for (const insertAt of [-3, 99]) {
-      const tgt: SchedDropTarget = { tier: "expiry", insertAt };
-      const orders = previewOrderOf(GROUPS, SRC, tgt)!;
-      // 与 dragMoveRule 同口径夹到 [0,len]:负 → 头部,超长 → 末尾。
-      const real = [...GROUPS.expiry];
-      const at = Math.max(0, Math.min(real.length, insertAt));
-      real.splice(at, 0, GROUPS.free![SRC.index]);
-      expect(itemsOf(orders, GROUPS)).toEqual({
-        free: ["a", "c"],
-        expiry: real,
-        degrade: ["g", "h", "i"],
-      });
-    }
-  });
-
-  it("源 index 越界 / 段不存在 → null(不画预览)", () => {
+  it("源 index 越界 → null", () => {
     expect(previewOrderOf(GROUPS, { tier: "free", index: 9 }, { tier: "free", insertAt: 0 })).toBeNull();
-    expect(previewOrderOf(GROUPS, { tier: "nope", index: 0 }, { tier: "free", insertAt: 0 })).toBeNull();
-    expect(previewOrderOf(GROUPS, SRC, { tier: "nope", insertAt: 0 })).toBeNull();
-  });
-});
-
-describe("slotDeltasOf:按实测行高让位", () => {
-  it("同段下移跨多行:b 滑到原 c 的槽(+48),c 上移一个槽(-48)", () => {
-    const tgt: SchedDropTarget = { tier: "free", insertAt: 3 };
-    const orders = previewOrderOf(GROUPS, SRC, tgt)!;
-    const placed = placedOf();
-    const deltas = slotDeltasOf(orders, placed, startYOf(placed), 8);
-    expect(deltaMap(deltas)).toEqual({
-      ...UNIFORM,
-      "free:1": 48,
-      "free:2": -48,
-    });
-  });
-
-  it("同段上移跨多行:b 滑到 a 槽(-48),a/c 下移让位", () => {
-    const tgt: SchedDropTarget = { tier: "free", insertAt: 0 };
-    const orders = previewOrderOf(GROUPS, SRC, tgt)!;
-    const placed = placedOf();
-    const deltas = slotDeltasOf(orders, placed, startYOf(placed), 8);
-    // 槽:b=0,a=48,c=96 → b -48、a +48、c 0。
-    expect(deltaMap(deltas)).toEqual({
-      ...UNIFORM,
-      "free:0": 48,
-      "free:1": -48,
-    });
-  });
-
-  it("变行高:带 .rule-err 的行更高,槽位按实测累加", () => {
-    // free 段:c 是 60 高的错误行;把 b 拖到末尾(缝隙 3)。
-    const groups: Record<string, readonly unknown[]> = { free: ["a", "b", "c"] };
-    const tgt: SchedDropTarget = { tier: "free", insertAt: 3 };
-    const orders = previewOrderOf(groups, { tier: "free", index: 1 }, tgt)!;
-    const placed: Record<string, PlacedRow[]> = {
-      free: [
-        { tier: "free", index: 0, height: 40, origTop: 0 },
-        { tier: "free", index: 1, height: 40, origTop: 48 },
-        { tier: "free", index: 2, height: 60, origTop: 96 },
-      ],
-    };
-    const deltas = slotDeltasOf(orders, placed, { free: 0 }, 8);
-    // 槽:a=0,c=48,b=48+60+8=116 → a 0、c -48、b +68(不是写死的 48)。
-    expect(deltaMap(deltas)).toEqual({
-      "free:0": 0,
-      "free:1": 68,
-      "free:2": -48,
-    });
-  });
-
-  it("跨段到非空段:源段合拢,目标段插入点之后的行整体下移一个槽", () => {
-    const tgt: SchedDropTarget = { tier: "expiry", insertAt: 1 };
-    const orders = previewOrderOf(GROUPS, SRC, tgt)!;
-    const placed = placedOf();
-    const deltas = slotDeltasOf(orders, placed, startYOf(placed), 8);
-    // free 槽:a=0,c=48 → a 不动、c -48;b 滑到 expiry 槽 192(+144)。
-    // expiry 槽:d=144,b=192,e=240,f=288 → d 0、e +48、f +48。
-    expect(deltaMap(deltas)).toEqual({
-      ...UNIFORM,
-      "free:1": 144,
-      "free:2": -48,
-      "expiry:1": 48,
-      "expiry:2": 48,
-    });
-  });
-
-  it("落回原位:delta 全 0", () => {
-    const tgt: SchedDropTarget = { tier: "free", insertAt: 1 };
-    const orders = previewOrderOf(GROUPS, SRC, tgt)!;
-    const placed = placedOf();
-    const deltas = slotDeltasOf(orders, placed, startYOf(placed), 8);
-    expect(deltas.every((d) => d.delta === 0)).toBe(true);
-  });
-
-  it("preview 里源行的下标 == 落定 splice 后的下标(松手无跳变的保证)", () => {
-    const tgt: SchedDropTarget = { tier: "degrade", insertAt: 1 };
-    const orders = previewOrderOf(GROUPS, SRC, tgt)!;
-    const real = [...GROUPS.degrade];
-    real.splice(1, 0, GROUPS.free![SRC.index]);
-    const realIdx = real.indexOf(GROUPS.free![SRC.index]);
-    const previewIdx = orders.degrade.findIndex((r) => r.index === SRC.index);
-    expect(previewIdx).toBe(realIdx);
   });
 });
