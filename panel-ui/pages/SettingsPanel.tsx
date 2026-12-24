@@ -1932,6 +1932,14 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     const root = schedListRef.current;
     if (root === null) return;
     e.preventDefault();
+    // ⚠️ 按下就捕获指针:等移动 >4px 再捕获的话,小把手(约 13px)一滑出就收不到
+    // pointermove → 永远起不了拖(症状就是「拖不动」)。捕获后 pointermove/up
+    // 都发到把手;未起拖就松手只是点击,不提交。
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      /* 捕获失败不影响:pointerup/pointermove 在把手上仍会派发 */
+    }
     const liEls = [...root.children] as HTMLElement[];
     if (liEls.length === 0) return;
     // 静态快照:此刻无任何 transform,测一次就够(dnd-kit 同款:drag 期间不读 DOM)。
@@ -1971,14 +1979,9 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     };
   }
 
-  /** 移动超过 4px 才算起拖(点把手不误触发)。 */
-  function startSchedDrag(d: SchedDragState, e: React.PointerEvent<HTMLSpanElement>): void {
+  /** 移动超过 4px 才算起拖(点把手不误触发)。指针捕获已在 pointerdown 时设好。 */
+  function startSchedDrag(d: SchedDragState): void {
     d.started = true;
-    try {
-      e.currentTarget.setPointerCapture(d.pointerId);
-    } catch {
-      /* 捕获失败不影响:pointerup 仍会派发到把手 */
-    }
     const srcLi = d.liEls[d.srcFlat]!;
     // 克隆源行:fixed 跟手(取代原生 drag image —— 不再双份)。
     const clone = srcLi.cloneNode(true) as HTMLElement;
@@ -2043,14 +2046,20 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   function writeFlatDeltas(d: SchedDragState): void {
     const t = d.target;
     if (t === null) return;
-    const rows = d.items.filter((it) => it.tier === t.tier);
-    // 同段先去掉源行(与 moveItemTo 的 insertAt 口径对齐)。
-    const rowsSrcFree = t.tier === d.srcTier ? rows.filter((_, i) => i !== d.srcFlat) : rows;
+    const tierRows = d.items.filter((it) => it.tier === t.tier);
+    // ⚠️ 按**行身份**排除源行,不能拿 d.srcFlat(扁平下标)去 filter 段内行下标:
+    // 那会删错行(段前有 sep → 首行 srcFlat=1 误删第 2 行),症状是「首行拖不动」。
+    const rowsExSrc =
+      t.tier === d.srcTier
+        ? tierRows.filter((it) => !(it.tier === d.srcTier && it.rowIndex === d.srcIndex))
+        : tierRows;
     const sep = d.items.find((it) => it.sepTier === t.tier);
-    const tierStartY = rowsSrcFree[0]?.top ?? (sep !== undefined ? sep.top + sep.height + d.gap : 0);
+    // tierStartY 取该段**原始**首行 top(含源行):源行移走后后面的行滑上来占住它。
+    const tierStartY = tierRows[0]?.top ?? (sep !== undefined ? sep.top + sep.height + d.gap : 0);
     const insertAtAdj = t.tier === d.srcTier && t.insertAt > d.srcIndex ? t.insertAt - 1 : t.insertAt;
-    const slotTop = slotTopOf(rowsSrcFree, insertAtAdj, tierStartY, d.gap);
-    const deltas = flatItemDeltas(d.items, d.srcTop, slotTop, d.srcHeight + d.gap);
+    const occupy = d.srcHeight + d.gap;
+    const slotTop = slotTopOf(rowsExSrc, insertAtAdj, tierStartY, d.gap, d.srcTop, occupy);
+    const deltas = flatItemDeltas(d.items, d.srcTop, slotTop, occupy);
     d.items.forEach((_, i) => {
       if (i === d.srcFlat) return; // 源行透明占位,不写 transform
       const delta = deltas.get(i) ?? 0;
@@ -2065,7 +2074,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     if (d === null || d.pointerId !== e.pointerId) return;
     if (!d.started) {
       if (Math.hypot(e.clientX - d.startX, e.clientY - d.startY) < 4) return;
-      startSchedDrag(d, e);
+      startSchedDrag(d);
     }
     e.preventDefault();
     d.target = tierInsertAt(d, layoutYOf(d, e.clientY));

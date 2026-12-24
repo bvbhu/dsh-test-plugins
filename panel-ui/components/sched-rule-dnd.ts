@@ -82,19 +82,27 @@ export interface FlatItem {
   height: number;
   /** 未变换的 top(px,视口坐标,拖动开始时测;拖动期间不再读 DOM)。 */
   top: number;
+  /** 规则行属哪个段(段分隔条无此字段,用 sepTier)。 */
+  tier?: string;
+  /** 分隔条属哪个段。 */
+  sepTier?: string;
+  /** 规则行在该段的原始下标。 */
+  rowIndex?: number;
 }
 
 /**
  * 扁平让位:整条 `<ul>` 当一个流,输出每个顶层项的 translateY。
  *
- * 两条规则叠加(occupy = 源行高 + gap):
- * - `top > srcTop` 的项上移 occupy —— 源位腾出的洞合拢;
- * - `top >= slotTop` 的项下移 occupy —— 插入位让出洞。
- * 「插入点之后」两项都命中 → 净位移 0(列表整体平移,中间项上移一槽)。
- * 源行本身不写 transform(调用方跳过;它 opacity:0 透明占位,克隆卡跟手)。
+ * ⚠️ 坐标系必须统一到「**源洞合拢后**」:源行下方的项先上移 occupy(合拢),
+ * 合拢后的位置 post = top - close;再用 post 与 slotTop 比较是否「在插入槽
+ * 之下」→ 让开 +occupy。v2 初版拿原始 top 与 slotTop 比,会把「刚好在插入点
+ * 前一行」的项多推一格(跨段时目标段首行 s0 会错 +occupy)。
  *
- * ⚠️ sep(段分隔条)也是顶层项,同样参与让位 —— v1 只平移段内行,才会
- * 出现「目标段最后一行压到下一个段标题」的错误空位。
+ * - 源行自身(|top - srcTop| ≤ 0.5)不写 transform(调用方也跳过)。
+ * - 「插入点之后」两项都命中 → 净位移 0(列表整体平移,中间项上移一槽)。
+ * - sep(段分隔条)也是顶层项,同样参与让位。
+ *
+ * slotTop = 目标段插入槽在「合拢后坐标」里的 top(由 slotTopOf 给出)。
  */
 export function flatItemDeltas(
   items: readonly FlatItem[],
@@ -104,30 +112,37 @@ export function flatItemDeltas(
 ): Map<number, number> {
   const out = new Map<number, number>();
   items.forEach((it, i) => {
-    const closeHole = it.top > srcTop + 0.5 ? occupy : 0; // 源位合拢
-    const openHole = it.top >= slotTop - 0.5 ? occupy : 0; // 插入位让开
-    const delta = openHole - closeHole;
+    if (Math.abs(it.top - srcTop) <= 0.5) return; // 源行自身:不参与让位
+    const close = it.top > srcTop + 0.5 ? occupy : 0; // 源洞合拢
+    const post = it.top - close; // 合拢后的 top
+    const open = post >= slotTop - 0.5 ? occupy : 0; // 在插入槽之下 → 让开
+    const delta = open - close;
     if (delta !== 0) out.set(i, delta);
   });
   return out;
 }
 
 /**
- * 目标段的插入槽 top(px)。
+ * 目标段的插入槽 top(px),**合拢后坐标系**。
  *
- * rows = 目标段**不含源行**的行(同段拖动时调用方先去掉源行,与 moveItemTo 的
- * insertAt 语义对齐:insertAt 是搬移前数组的缝隙下标);insertAt 已按同一口径
- * 换算。槽 = 插入点之前那行的 bottom + gap;插到段首 → tierStartY
- * (空段时 = 该段 sep.bottom + gap,由调用方给)。
+ * rows = 目标段**不含源行**的原始行({top,height});insertAt 已换算成该数组
+ * 的缝隙下标(同段拖动时调用方先去掉源行,与 moveItemTo 的 insertAt 语义对齐)。
+ * - 插到段首(at=0):tierStartY(该段**原始**首行 top;空段 = sep.bottom+gap);
+ *   目标段在源行下方时整段已上移 occupy → 减掉;同段且源行是首行时
+ *   tierStartY == srcTop → 不减 → slotTop = srcTop ✓。
+ * - 否则:插入点前一行合拢后的 bottom + gap。
  */
 export function slotTopOf(
   rows: readonly { top: number; height: number }[],
   insertAt: number,
   tierStartY: number,
   gap: number,
+  srcTop: number,
+  occupy: number,
 ): number {
   const at = Math.max(0, Math.min(rows.length, insertAt));
-  if (at === 0) return tierStartY;
+  if (at === 0) return tierStartY - (tierStartY > srcTop + 0.5 ? occupy : 0);
   const prev = rows[at - 1]!;
-  return prev.top + prev.height + gap;
+  const prevPostBottom = prev.top + prev.height - (prev.top > srcTop + 0.5 ? occupy : 0);
+  return prevPostBottom + gap;
 }

@@ -1,6 +1,7 @@
 /**
- * 调度优先级「扁平让位」的纯逻辑契约(v2)—— 几何全部来自拖动开始时的静态
- * 快照,拖动期间不读 DOM;整条 ul 当一个流,sep 也让位。
+ * 调度优先级「扁平让位」的纯逻辑契约(v2 修复版)—— 几何全部来自拖动开始时
+ * 的静态快照,拖动期间不读 DOM;整条 ul 当一个流,sep 也让位;坐标系统一到
+ * 「源洞合拢后」。下面 9 例为 task-78 手工验证过的数值样例。
  */
 import { describe, expect, it } from "vitest";
 import { moveItemTo } from "../panel-ui/components/logical-model-dnd.js";
@@ -9,125 +10,181 @@ import {
   previewOrderOf,
   slotTopOf,
   type FlatItem,
-  type SchedDropTarget,
   type SchedDragSrc,
 } from "../panel-ui/components/sched-rule-dnd.js";
 
-/** 三段各两条行 + 三个分隔条,行高 40、gap 8(与 CSS .sched-rows 一致)。 */
-const FLAT: FlatItem[] = [
-  { top: 0, height: 30 }, // 0 sep P1
-  { top: 38, height: 40 }, // 1 P1 r0
-  { top: 86, height: 40 }, // 2 P1 r1
-  { top: 134, height: 30 }, // 3 sep P2
-  { top: 172, height: 40 }, // 4 P2 r0(源行)
-  { top: 220, height: 40 }, // 5 P2 r1
-  { top: 268, height: 30 }, // 6 sep P4
-  { top: 306, height: 40 }, // 7 P4 r0
-  { top: 354, height: 60 }, // 8 P4 r1(带 .rule-err,更高)
-];
-const SRC_TOP = 172; // P2 r0
-const OCCUPY = 48; // 40 + 8
+const GAP = 8;
 
-function deltasOf(srcTop: number, slotTop: number): Record<number, number> {
-  const m = flatItemDeltas(FLAT, srcTop, slotTop, OCCUPY);
-  // map 只装非零位移;断言「净位移 0」= 缺项,补零再比。
+/** 顶层项下标 → 期望 delta;只放非零项(map 里也只有非零项)。 */
+function deltaRecord(m: Map<number, number>): Record<number, number> {
   const out: Record<number, number> = {};
-  FLAT.forEach((_, i) => (out[i] = 0));
   for (const [i, d] of m) out[i] = d;
   return out;
 }
 
-describe("flatItemDeltas:扁平流让位(sep 也让位)", () => {
-  it("跨段上移(P2r0 → P1 头部):中间项下移让开,插入点之后净位移 0", () => {
-    // slotTop = P1 段首 = 38
-    const d = deltasOf(SRC_TOP, 38);
-    expect(d[1]).toBe(48); // P1 r0 下移
-    expect(d[2]).toBe(48); // P1 r1 下移
-    expect(d[3]).toBe(48); // sep P2 下移(sep 也参与让位)
-    expect(d[4]).toBe(48); // 源行自身命中「让开」——调用方跳过不写(透明占位)
-    expect(d[5]).toBe(0); // P2 r1:合拢 -48 + 让开 +48 = 0
-    expect(d[6]).toBe(0); // sep P4:净位移 0
-    expect(d[7]).toBe(0);
-    expect(d[8]).toBe(0);
-    expect(d[0]).toBe(0); // sep P1 不动
+/**
+ * 复刻 SettingsPanel.writeFlatDeltas 的调用序列(纯几何部分):
+ * tierRows(含源行) → tierStartY 取原始首行 top → 按行身份去掉源行 → slotTopOf
+ * → flatItemDeltas。保持与页面实现同一口径,单测才算真回归。
+ */
+function pageDeltas(
+  items: readonly FlatItem[],
+  src: { tier: string; index: number },
+  target: { tier: string; insertAt: number },
+  sepOf: Record<string, number>,
+): Map<number, number> {
+  const srcFlat = items.findIndex((it) => it.tier === src.tier && it.rowIndex === src.index);
+  const srcTop = items[srcFlat]!.top;
+  const occupy = items[srcFlat]!.height + GAP;
+  const tierRows = items.filter((it) => it.tier === target.tier);
+  const rowsExSrc =
+    target.tier === src.tier
+      ? tierRows.filter((it) => !(it.tier === src.tier && it.rowIndex === src.index))
+      : tierRows;
+  const sepIdx = sepOf[target.tier];
+  const sep = sepIdx !== undefined ? items[sepIdx] : undefined;
+  const tierStartY = tierRows[0]?.top ?? (sep !== undefined ? sep.top + sep.height + GAP : 0);
+  const insertAtAdj = target.tier === src.tier && target.insertAt > src.index ? target.insertAt - 1 : target.insertAt;
+  const slotTop = slotTopOf(rowsExSrc, insertAtAdj, tierStartY, GAP, srcTop, occupy);
+  return flatItemDeltas(items, srcTop, slotTop, occupy);
+}
+
+/** 自由段(前面有 sep)四行各 40 高,行 top 0/48/96/144。 */
+function fourRows(heights: number[] = [40, 40, 40, 40]): FlatItem[] {
+  const out: FlatItem[] = [];
+  let y = 0;
+  heights.forEach((h, i) => {
+    out.push({ top: y, height: h, tier: "free", rowIndex: i });
+    y += h + GAP;
+  });
+  return out;
+}
+
+describe("flatItemDeltas + slotTopOf:task-78 的 9 个数值样例", () => {
+  it("1. 同段首行下移一格:r1 -48(→0),r2/r3 0 —— 不是全 0(bug① 回归)", () => {
+    const rows = fourRows();
+    const d = pageDeltas(rows, { tier: "free", index: 0 }, { tier: "free", insertAt: 2 }, {});
+    expect(deltaRecord(d)).toEqual({ 1: -48 });
+    // 源槽 48..88:r1 滑到 0 占住原首行位置。
+    expect(rows[1]!.top + (d.get(1) ?? 0)).toBe(0);
   });
 
-  it("跨段下移(P2r0 → P4 末尾):源洞合拢,插入点在最末无「让开」项", () => {
-    // slotTop = P4 最后一行 bottom + gap = 354+60+8 = 422
-    const d = deltasOf(SRC_TOP, 422);
-    expect(d[5]).toBe(-48); // P2 r1 上移合拢
-    expect(d[6]).toBe(-48); // sep P4 上移合拢
-    expect(d[7]).toBe(-48); // P4 r0 上移合拢
-    expect(d[8]).toBe(-48); // P4 r1 上移合拢(插入点在它之后)
-    expect(d[3]).toBe(0); // sep P2:插入点之前,不动
+  it("2. 同段首行拖到段末(insertAt=4):r1/r2/r3 全 -48", () => {
+    const d = pageDeltas(fourRows(), { tier: "free", index: 0 }, { tier: "free", insertAt: 4 }, {});
+    expect(deltaRecord(d)).toEqual({ 1: -48, 2: -48, 3: -48 });
   });
 
-  it("同段下移跨多行(P2r0 → P2r1 之后):被跨过的行上移,之后净位移 0", () => {
-    // slotTop = P2r1 bottom + gap = 220+40+8 = 268
-    const d = deltasOf(SRC_TOP, 268);
-    expect(d[5]).toBe(-48); // P2 r1 上移合拢
-    expect(d[6]).toBe(0); // sep P4:合拢 -48 + 让开 +48 = 0
-    expect(d[7]).toBe(0);
-    expect(d[8]).toBe(0);
-    expect(d[1]).toBe(0);
-    expect(d[2]).toBe(0);
+  it("3. 同段下移跨变高行(源行 h60):r1 -68(→0),r2/r3 0", () => {
+    const rows = fourRows([60, 40, 40, 40]);
+    expect(rows.map((r) => r.top)).toEqual([0, 68, 116, 164]);
+    const d = pageDeltas(rows, { tier: "free", index: 0 }, { tier: "free", insertAt: 2 }, {});
+    expect(deltaRecord(d)).toEqual({ 1: -68 });
+    expect(rows[1]!.top + (d.get(1) ?? 0)).toBe(0); // r1 → 0 占住原首行位置
   });
 
-  it("同段上移跨多行(P4r1 → P4 头部):中间项下移让开", () => {
-    const d = deltasOf(354, 306);
-    expect(d[7]).toBe(48); // P4 r0 下移
-    expect(d[8]).toBe(48); // 源行自身(调用方跳过)
-    expect(d[6]).toBe(0); // sep P4 之前不动
-    expect(d[5]).toBe(0);
+  it("4. 同段最后一行上移(insertAt=1):r0 0,r1/r2 +48", () => {
+    const d = pageDeltas(fourRows(), { tier: "free", index: 3 }, { tier: "free", insertAt: 1 }, {});
+    expect(deltaRecord(d)).toEqual({ 1: 48, 2: 48 });
   });
 
-  it("落回原位:map 为空(全 0 不写)", () => {
-    // 同段去掉源行后 rows=[P2r1],insertAt=0 → tierStartY=220
-    expect(flatItemDeltas(FLAT, SRC_TOP, 220, OCCUPY).size).toBe(0);
+  it("5. 跨段下移(含 sep):s0 不应 +occupy(bug③ 回归)", () => {
+    // tier1 r0(0,h40) r1(48,h40);sep2(96,h30);tier2 s0(134,h40) s1(182,h40)
+    const items: FlatItem[] = [
+      { top: 0, height: 40, tier: "free", rowIndex: 0 }, // 0 r0(源)
+      { top: 48, height: 40, tier: "free", rowIndex: 1 }, // 1 r1
+      { top: 96, height: 30, sepTier: "expiry" }, // 2 sep2
+      { top: 134, height: 40, tier: "expiry", rowIndex: 0 }, // 3 s0
+      { top: 182, height: 40, tier: "expiry", rowIndex: 1 }, // 4 s1
+    ];
+    const d = pageDeltas(items, { tier: "free", index: 0 }, { tier: "expiry", insertAt: 1 }, { expiry: 2 });
+    expect(deltaRecord(d)).toEqual({ 1: -48, 2: -48, 3: -48 });
+    // 合拢后:s0 134-48=86 < slotTop 134 → 不加 occupy;s1 182 保持。
+    // 槽在 s0 合拢后的 bottom(86+40=126)+gap=134。
+    expect(134 - 48).toBe(86);
+    expect(d.get(3)).toBe(-48);
+    expect(d.get(4)).toBeUndefined();
   });
 
-  it("变行高:occupy 按源行实测高度算(60 高的错误行)", () => {
-    const d = flatItemDeltas(FLAT, 354, 306, 68); // occupy = 60 + 8
-    expect(d.get(7)).toBe(68);
+  it("6. 跨段到空段:sep2 -48(新 bottom 78,+8=86=slot),后续净 0", () => {
+    // tier1 r0(0,h40) r1(48,h40);sep2(96,h30);tier2 无行 → tierStartY=134;slot=134-48=86
+    const items: FlatItem[] = [
+      { top: 0, height: 40, tier: "free", rowIndex: 0 }, // 0 r0(源)
+      { top: 48, height: 40, tier: "free", rowIndex: 1 }, // 1 r1
+      { top: 96, height: 30, sepTier: "expiry" }, // 2 sep2
+    ];
+    const d = pageDeltas(items, { tier: "free", index: 0 }, { tier: "expiry", insertAt: 0 }, { expiry: 2 });
+    expect(deltaRecord(d)).toEqual({ 1: -48, 2: -48 });
+    expect(96 - 48 + 30 + GAP).toBe(86); // sep 新 bottom + gap = slotTop
   });
 
-  it("同段下移一行(P1r0 → P1r1 之后):被跨过的行上移,sep 净位移 0", () => {
-    const d = deltasOf(38, 134); // slotTop = 86+40+8
-    expect(d[2]).toBe(-48); // P1 r1 上移
-    expect(d[3]).toBe(0); // sep P2:合拢 + 让开 = 0
-    expect(d[4]).toBe(0); // 源行:两项都命中 = 0
-    expect(d[5]).toBe(0);
+  it("7. 跨段上移(源是 target 段最后一项):a0 0、源跳过、后续净 0", () => {
+    // a0(0,h40),a1(48,h40),sep2(96,h30),b0(134,h40)【源】,b1(182,h40)
+    const items: FlatItem[] = [
+      { top: 0, height: 40, tier: "free", rowIndex: 0 }, // 0 a0
+      { top: 48, height: 40, tier: "free", rowIndex: 1 }, // 1 a1
+      { top: 96, height: 30, sepTier: "expiry" }, // 2 sep2
+      { top: 134, height: 40, tier: "expiry", rowIndex: 0 }, // 3 b0(源)
+      { top: 182, height: 40, tier: "expiry", rowIndex: 1 }, // 4 b1
+    ];
+    const d = pageDeltas(items, { tier: "expiry", index: 0 }, { tier: "free", insertAt: 1 }, { expiry: 2 });
+    // 目标段首行 a0 不在源下方 → postBottom=40 → slotTop=48;a0 0;a1 让开 +48;其后 close -48 + open +48 = 0。
+    // sep2 的 top 96 不在源下方 → close 0,post 96 ≥ slot 48 → 也让开 +48(它夹在插入槽与源之间)。
+    expect(deltaRecord(d)).toEqual({ 1: 48, 2: 48 });
+    expect(d.get(3)).toBeUndefined(); // 源行跳过
+    expect(d.get(4)).toBeUndefined(); // b1 净 0
+  });
+
+  it("8. 落回原位(同段 insertAt=srcIndex / srcIndex+1):Map 为空(全 0 不写)", () => {
+    const rows = fourRows();
+    expect(pageDeltas(rows, { tier: "free", index: 0 }, { tier: "free", insertAt: 0 }, {}).size).toBe(0);
+    expect(pageDeltas(rows, { tier: "free", index: 0 }, { tier: "free", insertAt: 1 }, {}).size).toBe(0);
+    expect(pageDeltas(rows, { tier: "free", index: 2 }, { tier: "free", insertAt: 2 }, {}).size).toBe(0);
+  });
+
+  it("9. sep 与行同为顶层项;变行高 occupy=srcHeight+gap", () => {
+    // 变高源行(h60, occupy 68):跨段上移,sep 也参与让位。
+    const items: FlatItem[] = [
+      { top: 0, height: 30, sepTier: "free" }, // 0 sep1
+      { top: 38, height: 40, tier: "free", rowIndex: 0 }, // 1 a0
+      { top: 86, height: 30, sepTier: "expiry" }, // 2 sep2
+      { top: 124, height: 60, tier: "expiry", rowIndex: 0 }, // 3 b0(源,h60)
+      { top: 192, height: 40, tier: "expiry", rowIndex: 1 }, // 4 b1
+    ];
+    const d = pageDeltas(items, { tier: "expiry", index: 0 }, { tier: "free", insertAt: 1 }, { expiry: 2 });
+    // 插到 a0 之后:slotTop=86;a0 不动(在槽上方);sep2 让开 +68;b1 净 0。
+    expect(deltaRecord(d)).toEqual({ 2: 68 });
   });
 });
 
-describe("slotTopOf:插入槽几何", () => {
+describe("slotTopOf:合拢后坐标(单测直接调)", () => {
   const rows = [
     { top: 100, height: 40 },
     { top: 148, height: 40 },
     { top: 196, height: 60 },
   ];
 
-  it("段首 → tierStartY", () => {
-    expect(slotTopOf(rows, 0, 100, 8)).toBe(100);
+  it("源行在目标段上方时:段首 / 中间 / 末位都减 occupy", () => {
+    expect(slotTopOf(rows, 0, 100, 8, 0, 48)).toBe(52); // 目标段已上移 48 → 100-48
+    expect(slotTopOf(rows, 1, 100, 8, 0, 48)).toBe(100); // 前一行 100 合拢到 52,bottom 92,+8
+    expect(slotTopOf(rows, 2, 100, 8, 0, 48)).toBe(148); // 前一行 148 合拢到 100,bottom 140,+8
+    expect(slotTopOf(rows, 3, 100, 8, 0, 48)).toBe(196 - 48 + 60 + 8);
   });
 
-  it("中间缝隙 = 前一行 bottom + gap", () => {
-    expect(slotTopOf(rows, 1, 100, 8)).toBe(148);
-    expect(slotTopOf(rows, 2, 100, 8)).toBe(196);
+  it("源行在目标段下方时:原始坐标(不减 occupy)", () => {
+    expect(slotTopOf(rows, 0, 100, 8, 500, 48)).toBe(100);
+    expect(slotTopOf(rows, 1, 100, 8, 500, 48)).toBe(148);
+    expect(slotTopOf(rows, 2, 100, 8, 500, 48)).toBe(196);
   });
 
-  it("末位 = 最后一行 bottom + gap;越界夹到 [0,len]", () => {
-    expect(slotTopOf(rows, 3, 100, 8)).toBe(264);
-    expect(slotTopOf(rows, 99, 100, 8)).toBe(264);
-    expect(slotTopOf(rows, -5, 100, 8)).toBe(100);
-  });
-
-  it("空段:rows 为空 → tierStartY(调用方给 sep.bottom + gap)", () => {
-    expect(slotTopOf([], 0, 300, 8)).toBe(300);
+  it("越界夹到 [0,len];空段 → tierStartY - (下方 ? occupy : 0)", () => {
+    expect(slotTopOf(rows, 99, 100, 8, 0, 48)).toBe(196 - 48 + 60 + 8);
+    expect(slotTopOf(rows, -5, 100, 8, 0, 48)).toBe(52);
+    expect(slotTopOf([], 0, 300, 8, 0, 48)).toBe(252);
+    expect(slotTopOf([], 0, 300, 8, 500, 48)).toBe(300);
   });
 });
 
-describe("previewOrderOf:预览顺序与落定后真实顺序一致(v1 保留的断言)", () => {
+describe("previewOrderOf:预览顺序与落定后真实顺序一致(保留)", () => {
   const GROUPS: Record<string, readonly unknown[]> = {
     free: ["a", "b", "c"],
     expiry: ["d", "e", "f"],
@@ -139,21 +196,14 @@ describe("previewOrderOf:预览顺序与落定后真实顺序一致(v1 保留的
     const same = previewOrderOf(GROUPS, SRC, { tier: "free", insertAt: 0 })!;
     expect(same.free.map((r) => GROUPS.free![r.index])).toEqual(moveItemTo(["a", "b", "c"], 1, 0));
     const cross = previewOrderOf(GROUPS, SRC, { tier: "expiry", insertAt: 1 })!;
-    // 跨段时 src ref 的 tier 是**源段**,必须按 ref 自身段取项。
+    // 跨段时 src ref 的 tier 是源段,必须按 ref 自身段取项。
     const itemsOf = (orders: Record<string, readonly { tier: string; index: number }[]>) =>
       Object.fromEntries(
-        Object.entries(orders).map(([tier, refs]) => [
-          tier,
-          refs.map((r) => GROUPS[r.tier]![r.index]),
-        ]),
+        Object.entries(orders).map(([tier, refs]) => [tier, refs.map((r) => GROUPS[r.tier]![r.index])]),
       );
     const real = [...GROUPS.expiry];
     real.splice(1, 0, GROUPS.free![SRC.index]);
-    expect(itemsOf(cross)).toEqual({
-      free: ["a", "c"],
-      expiry: real,
-      degrade: ["g", "h", "i"],
-    });
+    expect(itemsOf(cross)).toEqual({ free: ["a", "c"], expiry: real, degrade: ["g", "h", "i"] });
   });
 
   it("源 index 越界 → null", () => {
