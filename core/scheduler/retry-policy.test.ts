@@ -826,6 +826,22 @@ describe("策略选择与参数解析", () => {
     expect(parseResetEpochFromMessage("请求过于频繁")).toBeNull();
     expect(parseResetEpochFromMessage("")).toBeNull();
   });
+
+  // 2026-12-25 wb-ai(国际版)实测:上游给的是**英文**文案「will reset at … UTC+8」,
+  // 旧实现只认中文「将在 … 重置」→ 解析不出 → cooldownFromMessage 落空。
+  it("parseResetEpochFromMessage:英文 will reset at(UTC+8 / UTC+08:00 / 无时区)", () => {
+    // 与上游结构化 resetAt 逐字一致(1798140475 = 2026-12-25 03:27:55 UTC+8)。
+    expect(parseResetEpochFromMessage("will reset at 2026-12-25 03:27:55 UTC+8")).toBe(1_798_140_475);
+    expect(parseResetEpochFromMessage("will reset at 2026-12-25 03:27:55 UTC+08:00")).toBe(1_798_140_475);
+    // 大小写不敏感(上游文案大小写不稳)。
+    expect(parseResetEpochFromMessage("Will Reset At 2026-12-25 03:27:55 UTC+8")).toBe(1_798_140_475);
+    // 不留时区 → 按本机时区。
+    expect(parseResetEpochFromMessage("will reset at 2026-12-25 03:27:55")).toBe(
+      Date.parse("2026-12-25T03:27:55") / 1000,
+    );
+    // 英文无 reset 字样也不误匹配(「reset」单独出现不算)。
+    expect(parseResetEpochFromMessage("usage will reset eventually")).toBeNull();
+  });
 });
 
 // ---------------------------------------------------------------------------

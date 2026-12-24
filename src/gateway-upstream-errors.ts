@@ -25,6 +25,7 @@ import {
   type CompiledProviderRetryPolicy,
   type RetryDecision,
 } from "@as-one/core/src/scheduler/retry-policy.js";
+import type { UpstreamRawResponse } from "@as-one/core/src/gateway/types.js";
 
 /**
  * 连接器错误 kind → 网关错误 kind。
@@ -182,6 +183,50 @@ export function cooldownUntilOf(
     ? maxHonoredRetryAfterS
     : MAX_HONORED_RETRY_AFTER_S;
   return Date.now() / 1000 + Math.min(secs, cap);
+}
+
+/**
+ * 从上游错误原件(`UpstreamRawResponse`)里取**结构化**的绝对重置时刻
+ * (epoch 秒) —— workbuddy(-ai) 6004 / 额度耗尽这类错误体里
+ * `"resetAt": 1798140475`(或嵌套在 `extra.resetAt`)。
+ *
+ * 为什么需要它(2026-12-25 用户报「wb-ai 6004 用量限制要按 resetAt 冷却」):
+ * 上游把恢复时刻以**结构化字段**给在 body 里,而文案(wb 国际版是英文
+ * 「will reset at … UTC+8」)只是它的自然语言投影。结构化字段不依赖措辞,
+ * 优先级高于文案解析;`cooldownFromMessage` 分支先读它、再回落文案解析,
+ * 两条路互为双保险。
+ *
+ * 判据(与 `core/connectors/workbuddy.ts` 的 `workbuddyResetAfter` 同口径):
+ * - `>= 1e9` 视为 epoch 秒(2001-09-09 之后;实际上游给的都是近期时刻);
+ * - **只取未来时刻**:过期的当「没给」(上游说「已重置」,没有可冷却的窗口)。
+ *
+ * @returns 绝对 epoch 秒;`raw` 缺失 / 无字段 / 已过期 → `undefined`
+ */
+export function resetAtFromRawJson(
+  raw: UpstreamRawResponse | undefined,
+  nowSec: number = Date.now() / 1000,
+): number | undefined {
+  if (!raw) return undefined;
+  // json 优先(调用方已解析过);解析失败/缺失时回落 raw.text 再 parse 一次。
+  let body: unknown = raw.json;
+  if (body === undefined && typeof raw.text === "string" && raw.text.trim() !== "") {
+    try {
+      body = JSON.parse(raw.text);
+    } catch {
+      return undefined;
+    }
+  }
+  if (body === null || typeof body !== "object" || Array.isArray(body)) return undefined;
+  const o = body as Record<string, unknown>;
+  const candidates = [o["resetAt"], (o["extra"] as Record<string, unknown> | undefined)?.["resetAt"]];
+  for (const candidate of candidates) {
+    if (typeof candidate !== "number" && typeof candidate !== "string") continue;
+    const n = typeof candidate === "number" ? candidate : Number(String(candidate).trim());
+    if (!Number.isFinite(n) || n < 1e9) continue; // 相对秒数不是「绝对时刻」
+    if (n <= nowSec) continue; // 已过期 = 上游说「已重置」,没有可冷却的窗口
+    return Math.floor(n);
+  }
+  return undefined;
 }
 
 /**
@@ -377,11 +422,26 @@ export function engineCooldownOptsOf(
   if (isLocalNetworkFailure(gerr)) return { cooldown: "none" };
   if (ed.matchedRule === null) return retryAfterCooldownOpts(gerr, opts.maxHonoredRetryAfterS);
   if (ed.action.cooldownFromMessage === true) {
-    // workbuddy 6004 那种:上游在文案里明说了「将在 <时刻> 重置」——
-    // 这是上游给的**绝对**时刻,标 "upstream" 才有资格压过瞬时豁免。
+    // workbuddy 6004 那种:上游明说了重置时刻 —— 这是上游给的**绝对**时刻,
+    // 标 "upstream" 才有资格压过瞬时豁免。取值优先级(2026-12-25 wb-ai 定案):
+    //   ① `gerr.resetAt`(连接器已读到的窗口重置,如 sensenova 的 header 读数);
+    //   ② `resetAtFromRawJson(gerr.raw)` —— 上游错误体里的**结构化** `resetAt`
+    //      字段(wb(-ai) 6004 给的是 `"resetAt":1798140475`;不依赖文案措辞);
+    //   ③ `parseResetEpochFromMessage(text)` —— 文案解析(中文「将在 … 重置」+
+    //      英文「will reset at … UTC+8」,互为双保险)。
+    // 结构化字段 > 文案:上游改措辞不会影响 ②,而 ③ 兜底文案格式变化。
     const text = failureMessageOf({ detail: gerr.detail, rawText: gerr.raw?.text });
-    const until = parseResetEpochFromMessage(text);
-    if (until !== null) return { cooldownUntil: until, cooldownUntilSource: "upstream" };
+    const structured =
+      typeof gerr.resetAt === "number" && Number.isFinite(gerr.resetAt) && gerr.resetAt > 0
+        ? gerr.resetAt
+        : resetAtFromRawJson(gerr.raw);
+    const until =
+      structured !== undefined && structured > Date.now() / 1000
+        ? structured
+        : parseResetEpochFromMessage(text);
+    if (until !== null && until !== undefined) {
+      return { cooldownUntil: until, cooldownUntilSource: "upstream" };
+    }
   }
   // ⚠️ `resetAt`（连接器读到的窗口重置）**先于** `cooldown` 档位（见上方注释
   // 的优先级说明）：精确的绝对时刻 > 粗粒度档位。

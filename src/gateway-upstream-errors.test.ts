@@ -20,6 +20,7 @@ import {
   failoverDecision,
   isLocalNetworkFailure,
   providerDecisionOf,
+  resetAtFromRawJson,
   toGatewayError,
 } from "./gateway-upstream-errors.js";
 
@@ -207,5 +208,152 @@ describe("toGatewayError 保留断网原文", () => {
     const gerr = connectionError("getaddrinfo ENOTFOUND api.x.com");
     const ed = providerDecisionOf(gerr, "some-provider");
     expect(engineCooldownOptsOf(ed, gerr)).toEqual({ cooldown: "none" });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// wb-ai 6004 用量限制:按上游结构化 resetAt 精确冷却(2026-12-25 用户定案)
+// ---------------------------------------------------------------------------
+
+/** wb-ai 6004 的上游错误原件(逐字现场体)。 */
+const WB_AI_6004_TEXT = JSON.stringify({
+  code: 6004,
+  msg:
+    "usage exceeds frequency limit, but don't worry, your usage will reset at 2026-12-25 03:27:55 UTC+8, alternatively, you can switch to the other models to continue using it.",
+  requestId: "1e49820cd852a2d4e03a0c6ccb8729a0",
+  displayType: "LIMIT_AUTHORIZE",
+  resetAt: 1798140475,
+  extra: { resetAt: 1798140475 },
+});
+
+const WB_AI_6004_UNTIL = 1798140475; // 2026-12-25 03:27:55 UTC+8
+
+/** 6004 → rate_limit + 原件。resetAt 顶层字段可缺省(extra 里也有)。 */
+function wbAi6004Error(topLevelResetAt?: number): UpstreamError {
+  const body = JSON.parse(WB_AI_6004_TEXT) as Record<string, unknown>;
+  if (topLevelResetAt !== undefined) body.resetAt = topLevelResetAt;
+  return new UpstreamError(UpstreamErrorKind.RateLimit, "上游限流", {
+    statusCode: 429,
+    raw: { text: WB_AI_6004_TEXT, json: body, status: 429 },
+  });
+}
+
+/** 用户规则:6004 → retry:false + cooldownFromMessage(面板 saveSettings 落库的同款)。 */
+function wbAi6004Decision(): RetryDecision {
+  const policies = parseProviderRetryPolicies(
+    JSON.stringify([
+      {
+        provider: "workbuddy-ai",
+        rules: [
+          {
+            match: { message: "6004|usage exceeds frequency limit" },
+            action: { retry: false, cooldownFromMessage: true },
+          },
+        ],
+      },
+    ]),
+  );
+  if (policies.length === 0) throw new Error("测试策略解析失败: no policies");
+  return decideRetry(
+    {
+      provider: "workbuddy-ai",
+      kind: UpstreamErrorKind.RateLimit,
+      status: 429,
+      detail: "usage exceeds frequency limit, but don't worry, your usage will reset at 2026-12-25 03:27:55 UTC+8, alternatively, you can switch to the other models to continue using it.",
+    },
+    { policies },
+  );
+}
+
+describe("resetAtFromRawJson(结构化 resetAt 提取)", () => {
+  it("顶层 resetAt / extra.resetAt 都取,>=1e9 视为 epoch 秒", () => {
+    expect(resetAtFromRawJson({ text: WB_AI_6004_TEXT, json: undefined, status: 429 })).toBe(WB_AI_6004_UNTIL);
+    const onlyExtra = JSON.parse(WB_AI_6004_TEXT) as Record<string, unknown>;
+    delete onlyExtra.resetAt;
+    expect(
+      resetAtFromRawJson({ text: WB_AI_6004_TEXT, json: onlyExtra, status: 429 }),
+    ).toBe(WB_AI_6004_UNTIL);
+    // json 缺失时回落 raw.text 再 parse。
+    expect(resetAtFromRawJson({ text: WB_AI_6004_TEXT, status: 429 })).toBe(WB_AI_6004_UNTIL);
+  });
+
+  it("过期时刻当没给;相对秒数(<1e9)不当绝对时刻;坏输入 undefined", () => {
+    const rel = { code: 6004, resetAt: 1_000_000 }; // 相对秒数 → 不是绝对时刻
+    expect(resetAtFromRawJson({ text: JSON.stringify(rel), json: rel, status: 429 })).toBeUndefined();
+    const expired = JSON.parse(WB_AI_6004_TEXT) as Record<string, unknown>;
+    expired.resetAt = 1_700_000_000; // 2023-11-14,已过去
+    expect(
+      resetAtFromRawJson({ text: WB_AI_6004_TEXT, json: expired, status: 429 }, 1_800_000_000),
+    ).toBeUndefined();
+    expect(resetAtFromRawJson(undefined)).toBeUndefined();
+    expect(resetAtFromRawJson({ text: "not json", json: undefined, status: 429 })).toBeUndefined();
+  });
+});
+
+describe("engineCooldownOptsOf:6004 按 resetAt 精确冷却(2026-12-25)", () => {
+  it("raw.json.resetAt ⇒ 冷到 1798140475,标 upstream", () => {
+    const ed = wbAi6004Decision();
+    expect(ed.action.cooldownFromMessage).toBe(true);
+    const opts = engineCooldownOptsOf(ed, wbAi6004Error());
+    expect(opts).toEqual({ cooldownUntil: WB_AI_6004_UNTIL, cooldownUntilSource: "upstream" });
+  });
+
+  it("顶层 gerr.resetAt 已存在时与 raw.json 一致(连接器读数优先)", () => {
+    const ed = wbAi6004Decision();
+    const opts = engineCooldownOptsOf(ed, wbAi6004Error(WB_AI_6004_UNTIL));
+    expect(opts).toEqual({ cooldownUntil: WB_AI_6004_UNTIL, cooldownUntilSource: "upstream" });
+  });
+
+  it("结构化 resetAt 缺失时回落英文文案解析(双保险)", () => {
+    const policies = parseProviderRetryPolicies(
+      JSON.stringify([
+        {
+          provider: "workbuddy-ai",
+          rules: [
+            {
+              match: { message: "usage exceeds frequency limit" },
+              action: { retry: false, cooldownFromMessage: true },
+            },
+          ],
+        },
+      ]),
+    );
+    const ed = decideRetry(
+      {
+        provider: "workbuddy-ai",
+        kind: UpstreamErrorKind.RateLimit,
+        status: 429,
+        detail: "usage exceeds frequency limit, but don't worry, your usage will reset at 2026-12-25 03:27:55 UTC+8, alternatively, you can switch to the other models to continue using it.",
+      },
+      { policies },
+    );
+    // 原件里没有结构化 resetAt → 走英文文案解析,同值。
+    const gerr = new UpstreamError(UpstreamErrorKind.RateLimit, "上游限流", {
+      statusCode: 429,
+      raw: {
+        text: JSON.stringify({ code: 6004, msg: "usage exceeds frequency limit, but don't worry, your usage will reset at 2026-12-25 03:27:55 UTC+8, alternatively, you can switch to the other models to continue using it." }),
+        json: { code: 6004, msg: "usage exceeds frequency limit, but don't worry, your usage will reset at 2026-12-25 03:27:55 UTC+8, alternatively, you can switch to the other models to continue using it." },
+        status: 429,
+      },
+    });
+    expect(engineCooldownOptsOf(ed, gerr)).toEqual({
+      cooldownUntil: WB_AI_6004_UNTIL,
+      cooldownUntilSource: "upstream",
+    });
+  });
+
+  it("retry:false 规则 ⇒ failoverDecision 不重试(直连路径)", () => {
+    const ed = wbAi6004Decision();
+    const d = failoverDecision({
+      gerr: wbAi6004Error(),
+      provider: "workbuddy-ai",
+      direct: true,
+      policy: policy(),
+      attempt: 1,
+      alternativeChannel: false,
+      engineDecision: ed,
+    });
+    // 规则终审 retry:false ⇒ 不换档(不重试、不换端点)。
+    expect(d.allowed).toBe(false);
   });
 });

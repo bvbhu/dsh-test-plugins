@@ -1133,22 +1133,31 @@ export function resolveRetryProfile(
 // ---------------------------------------------------------------------------
 
 /**
- * 「将在 `<YYYY-MM-DD HH:MM:SS>` [`UTC±H[:MM]`] 重置」→ 绝对 epoch 秒。
+ * 「将在 `<YYYY-MM-DD HH:MM:SS>` [`UTC±H[:MM]`] 重置」/ 英文「will reset at
+ * `<YYYY-MM-DD HH:MM:SS>` [`UTC±H[:MM]`]」→ 绝对 epoch 秒。
  *
  * 与 `core/connectors/workbuddy.ts` 的 `workbuddyResetAfter` 文案分支同源
  * (实测报文:`{"code":6004,"msg":"您的使用量已超出频率限制，将在 2026-12-13
- * 01:01:40 UTC+8 重置，您也可以切换其他模型继续使用。","resetAt":1797094900}`)。
+ * 01:01:40 UTC+8 重置，您也可以切换其他模型继续使用。","resetAt":1797094900}`;
+ * 2026-12-25 wb-ai 国际版实测:`"...your usage will reset at 2026-12-25
+ * 03:27:55 UTC+8, ..."`)。
  *
  * - 带时区后缀 → 按该时区解析;
  * - 不带时区 → 按本机时区(上游「本地重置时刻」语义,与现有实现一致);
  * - 解析不出 → null(调用方回落到常规冷却);
  * - 返回的是**绝对时刻**,不是「距今秒数」—— 由冷却接线按 `deadline - now`
  *   自行收尾(包括「已过期 → 0」的口径)。
+ *
+ * ⚠️ 英文分支是 2026-12-25 补的:wb-ai(国际版)给的是英文文案,旧实现只认
+ * 中文「将在 … 重置」→ 解析不出 → 用户规则 `cooldownFromMessage` 落空,
+ * 6004 反复出现却冷不到上游给的重置时刻。中英文共用同一套时区拼接逻辑。
  */
 export function parseResetEpochFromMessage(text: string): number | null {
   if (typeof text !== "string" || text === "") return null;
+  // 中文「将在 <时刻> 重置」与英文「will reset at <时刻>」共用同一套分组:
+  // 1-6 = 年月日时分秒,7 = 时区符号(UTC±H),8 = 时区分钟。
   const match =
-    /将在\s*(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})\s*(?:UTC([+-]\d{1,2})(?::(\d{2}))?)?\s*重置/.exec(
+    /(?:将在|will reset at)\s*(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})\s*(?:UTC([+-]\d{1,2})(?::(\d{2}))?)?\s*(?:重置|)/i.exec(
       text,
     );
   if (match === null) return null;
