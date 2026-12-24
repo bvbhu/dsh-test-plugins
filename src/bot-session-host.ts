@@ -21,6 +21,74 @@ export interface BotWorkspaceEntry {
   path: string;
 }
 
+/**
+ * registry 列表元素的宿主时代形状（窄口，只读本模块用到的字段）。
+ *
+ * DSH 0.3：Workspace 直接带 `path`（realpath 规范路径）。
+ * DSH 0.4（workspace 存储域 v3）：`Workspace.path` 被移除，改由
+ * `defaultEnvironmentId` + `registry.environments.mainDirectory(id)` 读主目录
+ * （升级指南 v0.4.0-alpha.1/workspace-environment）。两种字段都做成可选，
+ * 运行时给了哪个用哪个。
+ */
+export interface HostWorkspaceShape {
+  id: string;
+  title: string;
+  /** 0.3 的直接路径；0.4 下不存在（若运行时仍带则兼容优先）。 */
+  path?: string;
+  /** 0.4 的默认环境 id。 */
+  defaultEnvironmentId?: string;
+}
+
+/** environments 服务窄口（0.4 的 EnvironmentStore.mainDirectory）。0.3 下没有该属性。 */
+export interface HostEnvironmentsShape {
+  mainDirectory?(id: string): string;
+}
+
+/**
+ * 工作区主目录解析（0.3/0.4 双兼容，不抛）：
+ * 1. 优先 `ws.path`（0.3 有；0.4 运行时若仍带该属性也兼容）；
+ * 2. 否则 `environments.mainDirectory(ws.defaultEnvironmentId)`（0.4 读法）；
+ * 3. 两者都取不到 → `undefined`（调用方跳过该条目），绝不抛错。
+ *
+ * 为什么不抛：0.3 宿主没有 `environments` 属性、0.4 主目录取不到（环境记录
+ * 缺失）都不该让整个工作区列表/路径解析崩掉 —— 跳过一条劣化数据即可。
+ */
+export function workspaceMainDirectoryOf(
+  ws: HostWorkspaceShape,
+  environments?: HostEnvironmentsShape,
+): string | undefined {
+  const direct = typeof ws.path === "string" ? ws.path.trim() : "";
+  if (direct !== "") return direct;
+  const envId = ws.defaultEnvironmentId;
+  if (typeof envId === "string" && envId !== "" && environments && typeof environments.mainDirectory === "function") {
+    try {
+      const dir = environments.mainDirectory(envId);
+      if (typeof dir === "string" && dir.trim() !== "") return dir;
+    } catch {
+      // 0.3 下无 environments / 0.4 下环境记录缺失或主目录取不到 → 跳过该条。
+    }
+  }
+  return undefined;
+}
+
+/**
+ * registry.list() → BotWorkspaceEntry[]（0.3/0.4 双兼容）。
+ * 主目录取不到的条目**跳过**（不抛、不冒充）——0.4 下整列都取不到时返回空表，
+ * 调用方按「工作区能力不可用」如实报错（createBotSessionViaHost 已有该分支）。
+ */
+export function listWorkspaceEntries(
+  list: () => HostWorkspaceShape[],
+  environments?: HostEnvironmentsShape,
+): BotWorkspaceEntry[] {
+  const out: BotWorkspaceEntry[] = [];
+  for (const ws of list()) {
+    const path = workspaceMainDirectoryOf(ws, environments);
+    if (path === undefined) continue;
+    out.push({ id: ws.id, name: ws.title, path });
+  }
+  return out;
+}
+
 /** 宿主注入的 DSH 会话服务窄口（与具体宿主服务一一对应，便于测试替身）。 */
 export interface HostSessionDeps {
   /**

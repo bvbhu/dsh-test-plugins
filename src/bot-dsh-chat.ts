@@ -30,7 +30,7 @@ import {
 	writeAutoSessionsFile,
 } from "./bot-chat-workspace.js";
 import type { ChatSessionBot } from "./bot-chat-workspace.js";
-import { createBotSessionViaHost } from "./bot-session-host.js";
+import { createBotSessionViaHost, workspaceMainDirectoryOf } from "./bot-session-host.js";
 import type { HostSessionDeps } from "./bot-session-host.js";
 import { applyDefaultChatModel, parseDefaultChatModel } from "./bot-chat-default-model.js";
 // 「回复通知」等待窗口（2026-12-16）：通知行打开的窗口期内，本行让出入站帧，
@@ -192,7 +192,11 @@ export function applyChatAssembly(
 					  }
 					| undefined;
 				const ws = child.get("workspaceRegistry") as
-					| { list: () => Array<{ id: string; title: string; path: string }> }
+					| {
+							list: () => Array<{ id: string; title: string; path?: string; defaultEnvironmentId?: string }>;
+							/** DSH 0.4 的 environments 服务（mainDirectory 读主目录）；0.3 下没有该属性。 */
+							environments?: { mainDirectory(id: string): string };
+					  }
 					| undefined;
 				if (sc && typeof sc.create === "function") {
 					hostSessionDeps.createSession = async (a) => {
@@ -232,8 +236,12 @@ export function applyChatAssembly(
 				if (ws && typeof ws.list === "function") {
 					hostSessionDeps.findWorkspaceByPath = (path) => {
 						const norm = (p: string) => p.replace(/[\\/]+/g, "/").replace(/\/+$/, "").toLowerCase();
+						// 0.3 读 entry.path / 0.4 读 environments.mainDirectory(defaultEnvironmentId)，
+						// 取不到的条目跳过（详见 bot-session-host.ts 的 workspaceMainDirectoryOf）。
 						for (const entry of ws.list()) {
-							if (norm(entry.path) === norm(path)) return { id: entry.id, name: entry.title, path: entry.path };
+							const resolved = workspaceMainDirectoryOf(entry, ws.environments);
+							if (resolved === undefined) continue;
+							if (norm(resolved) === norm(path)) return { id: entry.id, name: entry.title, path: resolved };
 						}
 						return undefined;
 					};

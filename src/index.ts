@@ -21,7 +21,7 @@
 import { warmupDeepseekTokenizer } from "@as-one/core/src/tokenizer/deepseek.js";
 
 import { buildPanelRoutes } from "./panel-routes.js";
-import { createBotSessionViaHost } from "./bot-session-host.js";
+import { createBotSessionViaHost, listWorkspaceEntries, workspaceMainDirectoryOf } from "./bot-session-host.js";
 import { seedBundledPersonas } from "./bot-assets.js";
 import { asOneHome } from "./bot-bindings.js";
 import { AS_ONE_PROVIDER, AsOneLlmAdapter } from "./llm-adapter.js";
@@ -116,7 +116,11 @@ export function apply(ctx: Context): void {
             }
           | undefined;
         const workspaceRegistry = child.get("workspaceRegistry") as
-          | { list: () => Array<{ id: string; title: string; path: string }> }
+          | {
+              list: () => Array<{ id: string; title: string; path?: string; defaultEnvironmentId?: string }>;
+              /** DSH 0.4 的 environments 服务（mainDirectory 读主目录）；0.3 下没有该属性。 */
+              environments?: { mainDirectory(id: string): string };
+            }
           | undefined;
         if (sessionController) {
           hostDeps.createSession = async (a) => {
@@ -137,14 +141,21 @@ export function apply(ctx: Context): void {
           };
         }
         if (workspaceRegistry) {
+          // 0.3 读 ws.path / 0.4 读 environments.mainDirectory(defaultEnvironmentId)，
+          // 取不到的条目跳过（详见 bot-session-host.ts 的 workspaceMainDirectoryOf）。
           hostDeps.findWorkspaceByPath = (path) => {
             for (const ws of workspaceRegistry.list()) {
-              if (resolve(ws.path) === resolve(path)) return { id: ws.id, name: ws.title, path: ws.path };
+              const resolved = workspaceMainDirectoryOf(ws, workspaceRegistry.environments);
+              if (resolved === undefined) continue;
+              if (resolve(resolved) === resolve(path)) return { id: ws.id, name: ws.title, path: resolved };
             }
             return undefined;
           };
           hostDeps.listWorkspaces = () =>
-            workspaceRegistry.list().map((ws) => ({ id: ws.id, name: ws.title, path: ws.path }));
+            listWorkspaceEntries(
+              () => workspaceRegistry.list(),
+              workspaceRegistry.environments,
+            );
         }
       });
       // 面板要先建出来 —— 预热门要借它的 `syncAllQuota(true)` 打真实探针。

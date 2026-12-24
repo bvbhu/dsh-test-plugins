@@ -9,8 +9,8 @@ import { describe, expect, it } from "vitest";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createBotSessionViaHost } from "./bot-session-host.js";
-import type { BotWorkspaceEntry, HostSessionDeps } from "./bot-session-host.js";
+import { createBotSessionViaHost, listWorkspaceEntries, workspaceMainDirectoryOf } from "./bot-session-host.js";
+import type { BotWorkspaceEntry, HostSessionDeps, HostWorkspaceShape } from "./bot-session-host.js";
 
 const dirs: string[] = [];
 function mkDir(): string {
@@ -186,5 +186,67 @@ describe("createBotSessionViaHost", () => {
 			expect("agentPreset" in args).toBe(false);
 		}
 		cleanup();
+	});
+});
+
+// 工作区主目录解析（DSH 0.3/0.4 双兼容，v0.4.0-alpha.1/workspace-environment）：
+// 0.3 的 Workspace.path 直接读；0.4 移除 path，改读 environments.mainDirectory(defaultEnvironmentId)；
+// 两者都取不到 → undefined（跳过该条），任何分支都不抛。
+describe("workspaceMainDirectoryOf / listWorkspaceEntries", () => {
+	it("0.3 形状：直接读 ws.path（environments 缺席也不影响）", () => {
+		expect(workspaceMainDirectoryOf({ id: "ws-1", title: "t", path: "D:\\ws" })).toBe("D:\\ws");
+		expect(workspaceMainDirectoryOf({ id: "ws-1", title: "t", path: "D:\\ws" }, undefined)).toBe("D:\\ws");
+	});
+
+	it("0.4 形状：无 path 时读 environments.mainDirectory(defaultEnvironmentId)", () => {
+		const ws: HostWorkspaceShape = { id: "ws-1", title: "t", defaultEnvironmentId: "env-1" };
+		const environments = { mainDirectory: (id: string) => (id === "env-1" ? "D:\\ws\\main" : "D:\\other") };
+		expect(workspaceMainDirectoryOf(ws, environments)).toBe("D:\\ws\\main");
+	});
+
+	it("0.3 优先：path 与 environments 同时存在时 path 胜出（运行时仍带 path 则兼容优先）", () => {
+		const ws: HostWorkspaceShape = { id: "ws-1", title: "t", path: "D:\\ws", defaultEnvironmentId: "env-1" };
+		const environments = { mainDirectory: () => "D:\\ws\\main" };
+		expect(workspaceMainDirectoryOf(ws, environments)).toBe("D:\\ws");
+	});
+
+	it("0.4 主目录取不到（mainDirectory 抛错 / 返回空）→ undefined，不抛", () => {
+		const ws: HostWorkspaceShape = { id: "ws-1", title: "t", defaultEnvironmentId: "env-1" };
+		expect(workspaceMainDirectoryOf(ws, { mainDirectory: () => { throw new Error("EnvironmentUnknownError"); } })).toBeUndefined();
+		expect(workspaceMainDirectoryOf(ws, { mainDirectory: () => "  " })).toBeUndefined();
+		expect(workspaceMainDirectoryOf(ws, undefined)).toBeUndefined();
+		expect(workspaceMainDirectoryOf({ id: "ws-1", title: "t", path: "", defaultEnvironmentId: "env-1" }, { mainDirectory: () => "D:\\ws" })).toBe("D:\\ws");
+	});
+
+	it("listWorkspaceEntries：0.3 形状整列映射；0.4 形状按 mainDirectory 映射", () => {
+		const v3 = [
+			{ id: "ws-1", title: "a", path: "D:\\a" },
+			{ id: "ws-2", title: "b", path: "D:\\b" },
+		];
+		expect(listWorkspaceEntries(() => v3)).toEqual([
+			{ id: "ws-1", name: "a", path: "D:\\a" },
+			{ id: "ws-2", name: "b", path: "D:\\b" },
+		]);
+
+		const v4 = [
+			{ id: "ws-1", title: "a", defaultEnvironmentId: "e1" },
+			{ id: "ws-2", title: "b", defaultEnvironmentId: "e2" },
+			{ id: "ws-3", title: "坏条目", defaultEnvironmentId: "missing" }, // mainDirectory 抛错 → 跳过
+		];
+		const environments = {
+			mainDirectory: (id: string) => {
+				if (id === "e1") return "D:\\a";
+				if (id === "e2") return "D:\\b";
+				throw new Error("EnvironmentUnknownError");
+			},
+		};
+		expect(listWorkspaceEntries(() => v4, environments)).toEqual([
+			{ id: "ws-1", name: "a", path: "D:\\a" },
+			{ id: "ws-2", name: "b", path: "D:\\b" },
+		]);
+	});
+
+	it("listWorkspaceEntries：整列都取不到 → 空表（调用方按能力缺失如实报错，不抛）", () => {
+		expect(listWorkspaceEntries(() => [{ id: "ws-1", title: "a", defaultEnvironmentId: "e1" }], undefined)).toEqual([]);
 	});
 });
