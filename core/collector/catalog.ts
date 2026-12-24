@@ -1024,6 +1024,37 @@ export async function fetch_minimax_catalog(
 // ---------------------------------------------------------------------------
 
 /**
+ * CodeArts 上游「积分消耗速度/倍率」→ float（纯函数）。
+ *
+ * 来源是 `credit[].ratio_display`（形如 "0.7x" / "0.18x" / "0.08x~0.18x"），是上游
+ * 对外展示的倍率（notice 原文直接引用 0.18x/0.12x）。⚠️ **不用 `credit[].ratio`**
+ * （0.0486/0.0365）——那是内部积分系数，量纲与倍率不同（2026-12-24 lead 真机探测样例）。
+ *
+ * 取舍：
+ * - `credit` 数组优先 `time_slot_id === "default"` 那条，没有就取第一条；
+ * - `ratio_display` 若是区间（"0.08x~0.18x"），**取最大值**——区间表示不同 speed 档，
+ *   宁高不低，展示给用户看的是「最高消耗档」；
+ * - 缺失 / 不可解析 / credit 非数组 / 空数组 → null（绝不回退内部 ratio）。
+ */
+export function codearts_credit_rate(value: unknown): number | null {
+  const raw = record(value);
+  const credit = is_list(raw["credit"]);
+  if (credit.length === 0) return null;
+  const slot = credit.find((c) => nonempty_str(record(c)["time_slot_id"]).toLowerCase() === "default");
+  const entry = slot ?? credit[0];
+  const display = nonempty_str(record(entry)["ratio_display"]);
+  if (display === "") return null;
+  const matches = display.match(/(\d+(?:\.\d+)?)\s*[xX]/g);
+  if (matches === null) return null;
+  let max: number | null = null;
+  for (const m of matches) {
+    const n = number_of(m.replace(/\s*[xX]$/i, ""));
+    if (n !== null && Number.isFinite(n) && (max === null || n > max)) max = n;
+  }
+  return max;
+}
+
+/**
  * CodeArts `GET /v1/model/builtin` 单行 → 目录行(纯函数)。
  *
  * 实测 200 响应行(2026-11-16):
@@ -1038,6 +1069,8 @@ export async function fetch_minimax_catalog(
  *
  * `enable === false` 或 `display_enabled === false` 的模型留着但标 `callable:false`
  * (不藏用户自己的模型,与 trae remote 同口径)。
+ *
+ * 倍率来源：上游 `credit[].ratio_display`（见 {@link codearts_credit_rate}）。
  */
 export function parse_codearts_model(value: unknown): CatalogEntry | null {
   const raw = record(value);
@@ -1049,7 +1082,7 @@ export function parse_codearts_model(value: unknown): CatalogEntry | null {
     vision: raw["supports_images"] === true,
     context_window: positive_int(raw["context_window"]),
     max_output: positive_int(raw["max_tokens"]),
-    rate: null,
+    rate: codearts_credit_rate(raw),
     origin: "remote",
     callable: raw["enable"] !== false && raw["display_enabled"] !== false,
     // 上游目录不思考档位/可否关思考字段 → 未知(null),网关不拦。
@@ -1157,6 +1190,17 @@ export async function fetch_codearts_catalog(
  *   只有 `["text"]` → AStudio 侧只有一个模型能吃图片；
  * - `context_window`：多数 1048576，`astronclaw-auto` 是 262144；
  * - `max_output_tokens`：多数 100000，`spark-x2.6-4b` 是 110000。
+ *
+ * 倍率（`rate`）上游模型列表接口**确实没有**：2026-12-24 lead 真机只读探测
+ * `GET /api/v1/model-manager/models`（10 个模型、199786 bytes）每行 30+ 字段里
+ * 没有任何 rate/price/credit/multiplier/points/cost/tier 金额字段，只有空的
+ * `service_tiers: []` / `default_service_tier: null` / `additional_speed_tiers: []`；
+ * `?include=price` 返回同一份 payload；`/api/v1/model-manager/{pricing,model-pricing,
+ * prices,rates,model-rates,config,model-configs,models/{slug}}` 全 404；
+ * `/api/v1/billing/model-prices` 与 `/api/v1/points/model-rates` 需 HMAC apikey，
+ * 用 modelBearerToken 得 401 `HMAC signature cannot be verified: apikey not found`。
+ * as-one 只有 modelBearerToken，**拿不到**倍率来源 → `rate: null` 是诚实行为，
+ * **不是解析漏了**（防止以后被误判为「解析漏了」）。
  */
 export function parse_astudio_model(value: unknown): CatalogEntry | null {
   const raw = record(value);

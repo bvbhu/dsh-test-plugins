@@ -1,4 +1,4 @@
-﻿/**
+/**
  * catalog.ts 单测 —— 零真实上游(fetch 全程注入假实现)。
  *
  * 覆盖三类最容易静默出错的地方:
@@ -13,6 +13,7 @@ import {
   CATALOG_PROVIDERS,
   CatalogError,
   catalog_supported,
+  codearts_credit_rate,
   fetch_astudio_catalog,
   fetch_catalog,
   fetch_codearts_catalog,
@@ -413,6 +414,62 @@ describe("parse_codearts_model", () => {
     expect(e.context_window).toBeNull();
     expect(e.max_output).toBeNull();
   });
+  it("带 credit 的整行 → rate 取 ratio_display(default 优先、区间取 max)", () => {
+    const entry = parse_codearts_model({
+      model_id: "deepseek-v4.1-flash-1017",
+      model_name: "DeepSeek V4.1 Flash",
+      credit: [
+        { time_slot_id: "default", ratio: "0.0486", ratio_display: "0.18x" },
+        { time_slot_id: "off_peak", ratio: "0.0365", ratio_display: "0.12x" },
+      ],
+    })!;
+    expect(entry!.rate).toBe(0.18);
+  });
+  it("无 credit → rate=null(不藏模型)", () => {
+    expect(parse_codearts_model({ model_id: "m" })!.rate).toBeNull();
+  });
+});
+
+describe("codearts_credit_rate", () => {
+  it("default 优先于 off_peak(deepseek-v4.1-flash 夹具 → 0.18 而非 0.12)", () => {
+    expect(
+      codearts_credit_rate({
+        credit: [
+          { time_slot_id: "off_peak", ratio: "0.0365", ratio_display: "0.12x" },
+          { time_slot_id: "default", ratio: "0.0486", ratio_display: "0.18x" },
+        ],
+      }),
+    ).toBe(0.18);
+  });
+  it("无 default 取第一条(off_peak 单档 → 0.12)", () => {
+    expect(
+      codearts_credit_rate({ credit: [{ time_slot_id: "off_peak", ratio_display: "0.12x" }] }),
+    ).toBe(0.12);
+  });
+  it("区间 \"0.08x~0.18x\" → 0.18(宁高不低)", () => {
+    expect(codearts_credit_rate({ credit: [{ ratio_display: "0.08x~0.18x" }] })).toBe(0.18);
+  });
+  it("区间 \"0.08x~0.12x\" → 0.12", () => {
+    expect(codearts_credit_rate({ credit: [{ ratio_display: "0.08x~0.12x" }] })).toBe(0.12);
+  });
+  it("\"0.7x\" → 0.7;\"2.38x\" → 2.38", () => {
+    expect(codearts_credit_rate({ credit: [{ ratio_display: "0.7x" }] })).toBe(0.7);
+    expect(codearts_credit_rate({ credit: [{ ratio_display: "2.38x" }] })).toBe(2.38);
+  });
+  it("credit 缺失 / 非数组 / 空数组 → null", () => {
+    expect(codearts_credit_rate({ model_id: "m" })).toBeNull();
+    expect(codearts_credit_rate({ credit: "nope" })).toBeNull();
+    expect(codearts_credit_rate({ credit: [] })).toBeNull();
+    expect(codearts_credit_rate({ credit: null })).toBeNull();
+  });
+  it("无 ratio_display / 不可解析 → null(绝不回退内部 ratio)", () => {
+    expect(codearts_credit_rate({ credit: [{ ratio: "0.0486" }] })).toBeNull();
+    expect(codearts_credit_rate({ credit: [{ ratio_display: "" }] })).toBeNull();
+    expect(codearts_credit_rate({ credit: [{ ratio_display: "abc" }] })).toBeNull();
+  });
+  it("数字是字符串(实测 string)能转", () => {
+    expect(codearts_credit_rate({ credit: [{ ratio_display: "0.05x" }] })).toBe(0.05);
+  });
 });
 
 describe("fetch_codearts_catalog", () => {
@@ -425,8 +482,29 @@ describe("fetch_codearts_catalog", () => {
   const BODY = {
     count: 2,
     builtinModels: [
-      { model_id: "GLM-5.2", model_name: "GLM-5.2", enable: true, display_enabled: true, supports_images: false, max_tokens: 65536, context_window: 202752 },
-      { model_id: "deepseek-v4.1-flash-1017", model_name: "DeepSeek V4.1 Flash", enable: true, display_enabled: true, supports_images: true, max_tokens: 32768, context_window: 131072 },
+      {
+        model_id: "GLM-5.2",
+        model_name: "GLM-5.2",
+        enable: true,
+        display_enabled: true,
+        supports_images: false,
+        max_tokens: 65536,
+        context_window: 202752,
+        credit: [{ time_slot_id: "default", ratio: "0.05", ratio_display: "0.7x" }],
+      },
+      {
+        model_id: "deepseek-v4.1-flash-1017",
+        model_name: "DeepSeek V4.1 Flash",
+        enable: true,
+        display_enabled: true,
+        supports_images: true,
+        max_tokens: 32768,
+        context_window: 131072,
+        credit: [
+          { time_slot_id: "default", ratio: "0.0486", ratio_display: "0.18x" },
+          { time_slot_id: "off_peak", ratio: "0.0365", ratio_display: "0.12x" },
+        ],
+      },
     ],
   };
 
@@ -437,6 +515,9 @@ describe("fetch_codearts_catalog", () => {
     expect(res.source).toBe("api");
     expect(res.entries.map((e) => e.id)).toEqual(["GLM-5.2", "deepseek-v4.1-flash-1017"]);
     expect(res.entries[1].vision).toBe(true);
+    // 倍率取 credit[].ratio_display(default 优先、区间取 max)
+    expect(res.entries[0].rate).toBe(0.7);
+    expect(res.entries[1].rate).toBe(0.18);
     expect(res.warnings).toEqual([]);
     expect(String(fetchFn.mock.calls[0][0])).toBe(
       "https://snap-access.cn-north-4.myhuaweicloud.com/v1/model/builtin",
