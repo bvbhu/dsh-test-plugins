@@ -16,6 +16,7 @@ import {
   type RetryDecision,
 } from "@as-one/core/src/scheduler/retry-policy.js";
 import {
+  isRequestTooLargeError,
   engineCooldownOptsOf,
   failoverDecision,
   isLocalNetworkFailure,
@@ -215,18 +216,27 @@ describe("toGatewayError 保留断网原文", () => {
 // wb-ai 6004 用量限制:按上游结构化 resetAt 精确冷却(2026-12-25 用户定案)
 // ---------------------------------------------------------------------------
 
-/** wb-ai 6004 的上游错误原件(逐字现场体)。 */
+/**
+ * wb-ai 6004 的上游错误原件(逐字现场体,时间取**动态未来**)。
+ *
+ * 现场体是 `resetAt: 1798140475` = `2026-12-25 03:27:55 UTC+8`;这里按同一
+ * 格式生成 +2h 的未来时刻,避免测试在当天稍后跑时因「已过期」而假红。
+ */
+const WB_AI_6004_UNTIL = Math.floor(Date.now() / 1000) + 7200;
+const WB_AI_6004_RESET_TIME_UTC8 = new Date((WB_AI_6004_UNTIL + 8 * 3600) * 1000)
+  .toISOString()
+  .slice(0, 19)
+  .replace("T", " ");
+const WB_AI_6004_MSG =
+  `usage exceeds frequency limit, but don't worry, your usage will reset at ${WB_AI_6004_RESET_TIME_UTC8} UTC+8, alternatively, you can switch to the other models to continue using it.`;
 const WB_AI_6004_TEXT = JSON.stringify({
   code: 6004,
-  msg:
-    "usage exceeds frequency limit, but don't worry, your usage will reset at 2026-12-25 03:27:55 UTC+8, alternatively, you can switch to the other models to continue using it.",
+  msg: WB_AI_6004_MSG,
   requestId: "1e49820cd852a2d4e03a0c6ccb8729a0",
   displayType: "LIMIT_AUTHORIZE",
-  resetAt: 1798140475,
-  extra: { resetAt: 1798140475 },
+  resetAt: WB_AI_6004_UNTIL,
+  extra: { resetAt: WB_AI_6004_UNTIL },
 });
-
-const WB_AI_6004_UNTIL = 1798140475; // 2026-12-25 03:27:55 UTC+8
 
 /** 6004 → rate_limit + 原件。resetAt 顶层字段可缺省(extra 里也有)。 */
 function wbAi6004Error(topLevelResetAt?: number): UpstreamError {
@@ -259,7 +269,7 @@ function wbAi6004Decision(): RetryDecision {
       provider: "workbuddy-ai",
       kind: UpstreamErrorKind.RateLimit,
       status: 429,
-      detail: "usage exceeds frequency limit, but don't worry, your usage will reset at 2026-12-25 03:27:55 UTC+8, alternatively, you can switch to the other models to continue using it.",
+      detail: WB_AI_6004_MSG,
     },
     { policies },
   );
@@ -323,16 +333,17 @@ describe("engineCooldownOptsOf:6004 按 resetAt 精确冷却(2026-12-25)", () =>
         provider: "workbuddy-ai",
         kind: UpstreamErrorKind.RateLimit,
         status: 429,
-        detail: "usage exceeds frequency limit, but don't worry, your usage will reset at 2026-12-25 03:27:55 UTC+8, alternatively, you can switch to the other models to continue using it.",
+        detail: WB_AI_6004_MSG,
       },
       { policies },
     );
     // 原件里没有结构化 resetAt → 走英文文案解析,同值。
+    const textNoResetAt = JSON.stringify({ code: 6004, msg: WB_AI_6004_MSG });
     const gerr = new UpstreamError(UpstreamErrorKind.RateLimit, "上游限流", {
       statusCode: 429,
       raw: {
-        text: JSON.stringify({ code: 6004, msg: "usage exceeds frequency limit, but don't worry, your usage will reset at 2026-12-25 03:27:55 UTC+8, alternatively, you can switch to the other models to continue using it." }),
-        json: { code: 6004, msg: "usage exceeds frequency limit, but don't worry, your usage will reset at 2026-12-25 03:27:55 UTC+8, alternatively, you can switch to the other models to continue using it." },
+        text: textNoResetAt,
+        json: { code: 6004, msg: WB_AI_6004_MSG },
         status: 429,
       },
     });
@@ -355,5 +366,63 @@ describe("engineCooldownOptsOf:6004 按 resetAt 精确冷却(2026-12-25)", () =>
     });
     // 规则终审 retry:false ⇒ 不换档(不重试、不换端点)。
     expect(d.allowed).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// HTTP 413 请求体过大:换档且不冷却(2026-12-25 用户定案)
+// ---------------------------------------------------------------------------
+
+describe("isRequestTooLargeError + failoverDecision:413 换档", () => {
+  const tooLarge = (detail = "请求体过大", statusCode = 413) =>
+    new UpstreamError(UpstreamErrorKind.Upstream, detail, { statusCode });
+
+  it("判据:413 状态或请求体过大文案 → true;400/429/500 → false", () => {
+    expect(isRequestTooLargeError(tooLarge())).toBe(true);
+    expect(isRequestTooLargeError(new UpstreamError(UpstreamErrorKind.BadRequest, "x", { statusCode: 413 }))).toBe(true);
+    for (const text of ["请求体过大", "Request Entity Too Large", "payload too large"]) {
+      expect(isRequestTooLargeError(new UpstreamError(UpstreamErrorKind.Upstream, text, { statusCode: 502 })), text).toBe(true);
+    }
+    for (const code of [400, 429, 500]) {
+      expect(isRequestTooLargeError(tooLarge("普通错误", code)), String(code)).toBe(false);
+    }
+  });
+
+  it("413 立即换档(delayS:0),不受 retry.codes 与 provider rule retry:false 影响", () => {
+    const gerr = tooLarge();
+    const rule = parseProviderRetryPolicies(
+      JSON.stringify([
+        {
+          provider: "workbuddy-ai",
+          rules: [{ match: { message: ".*" }, action: { retry: false, cooldown: "long" } }],
+        },
+      ]),
+    );
+    const ed = decideRetry(
+      { provider: "workbuddy-ai", kind: UpstreamErrorKind.Upstream, status: 413, detail: "请求体过大" },
+      { policies: rule },
+    );
+    // 413 是端点侧请求大小问题,不是端点故障 —— 直接换下一个未试成员/端点。
+    expect(failoverDecision({
+      gerr, provider: "workbuddy-ai", direct: true, policy: policy(),
+      attempt: 1, alternativeChannel: false, engineDecision: ed,
+    })).toEqual({ allowed: true, delayS: 0 });
+    expect(failoverDecision({
+      gerr, provider: "workbuddy-ai", direct: false, policy: policy(),
+      attempt: 1, alternativeChannel: false, engineDecision: ed,
+    })).toEqual({ allowed: true, delayS: 0 });
+    // 对照组:400/500 仍按原语义(不在 retry.codes 里 → 不换;500 在 → 换)。
+    const plainEd = decideRetry(
+      { provider: "workbuddy-ai", kind: UpstreamErrorKind.Upstream, status: 500, detail: "server error" },
+    );
+    expect(failoverDecision({
+      gerr: new UpstreamError(UpstreamErrorKind.BadRequest, "bad request", { statusCode: 400 }),
+      provider: "workbuddy-ai", direct: true,
+      policy: policy(), attempt: 1, alternativeChannel: false, engineDecision: plainEd,
+    }).allowed).toBe(false);
+    expect(failoverDecision({
+      gerr: tooLarge("server error", 500), provider: "workbuddy-ai", direct: true,
+      policy: policy(), attempt: 1, alternativeChannel: false, engineDecision: plainEd,
+    }).allowed).toBe(true);
   });
 });

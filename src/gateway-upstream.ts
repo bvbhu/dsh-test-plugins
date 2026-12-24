@@ -625,6 +625,7 @@ import {
   failoverDecision,
   httpStatusOf,
   isReasoningEffortRejection,
+  isRequestTooLargeError,
   isWorkbuddyChannelReject,
   providerDecisionOf,
   toGatewayError,
@@ -1614,6 +1615,9 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             // 端点失败会让这个账号吃 15 分钟冷却,下一个**无关**请求就被无辜拖下水。
             // 所以这一轮按 `voidAttempt` 收尾:只释放租约,不记失败、不冷却、不动粘性。
             const channelReject = !firstChunkEmitted && isWorkbuddyChannelReject(gerr, item.endpoint.protocol);
+            // 🖼️ 413 请求体过大(2026-12-25):端点侧请求大小上限问题,不是端点故障 ——
+            // 换下一个成员/端点,同时按 voidAttempt 收尾(不冷却、不记失败、不动粘性)。
+            const requestTooLarge = !firstChunkEmitted && isRequestTooLargeError(gerr);
             // 🔌 **引擎裁决**(2026-12-15 接线,任务卡 §6.1):每供应商重试/冷却
             // 策略对本条失败**一次性**判定 —— 下面的丢参重试、finish 的冷却、
             // failoverDecision 的换挡、trae 续期通知共用同一份裁决,不会两处
@@ -1666,9 +1670,9 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               ...(req.requestSource ?? {}),
               leaseId,
               ok: firstChunkEmitted, // 首块已发则不算上游失败(客户端断开属正常)
-              // 上下文超窗且压到底仍被拒 / 11128 渠道校验拦截 → 不记失败
-              // (见上面的 `overflow` / `channelReject` 说明:端点没做错)。
-              voidAttempt: (overflow && !firstChunkEmitted) || channelReject,
+              // 上下文超窗且压到底仍被拒 / 11128 渠道校验拦截 / 413 请求体过大 → 不记失败
+              // (见上面的 `overflow` / `channelReject` / `requestTooLarge` 说明:端点没做错)。
+              voidAttempt: (overflow && !firstChunkEmitted) || channelReject || requestTooLarge,
               status: firstChunkEmitted ? 200 : httpStatusOf(gerr),
               error: firstChunkEmitted ? undefined : gerr.detail,
               kind: firstChunkEmitted ? undefined : gerr.kind,
@@ -1678,7 +1682,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               // 档位时 `cooldownUntil` 不出现,由 router 按 provider 覆盖/全局 floor
               // 解析;引擎给绝对时刻时(重置文案/Retry-After)标 `"upstream"` ——
               // 上游明说的时刻才有资格压过瞬时故障豁免。
-              ...(firstChunkEmitted || overflow || channelReject
+              ...(firstChunkEmitted || overflow || channelReject || requestTooLarge
                 ? {}
                 : engineCooldown),
             });
@@ -1686,7 +1690,7 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             // ⚠️ 2026-12-21 task-58:通知紧跟 router.finish（失败已真实结算），
             // 且在下面所有早退分支之前 —— 丢参重试/超窗/预算耗尽都不能吞掉 attempt。
             // finish 里 voidAttempt / 首块已发的分支不通知（端点没做错/流已开）。
-            if (!firstChunkEmitted && !overflow && !channelReject) {
+            if (!firstChunkEmitted && !overflow && !channelReject && !requestTooLarge) {
               notifyAttemptFailure({ runtime, model, req, item, err: gerr, t0, stream: true });
             }
             // ⚠️ **凭据类失败 → 通知装配层后台换 key**(用户 m16528)。
@@ -2314,6 +2318,8 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
             if (overflow) noteContextOverflow(item.endpoint.endpointId, sentPromptTokens);
             // 🛡️ 11128 渠道校验拦截不罚账号(同 stream() 口径,见那里的说明)。
             const channelReject = isWorkbuddyChannelReject(gerr, item.endpoint.protocol);
+            // 🖼️ 413 请求体过大(同 stream() 口径):换端点、不冷却、不记失败。
+            const requestTooLarge = isRequestTooLargeError(gerr);
             // 🔌 引擎裁决(同 stream() 口径):一次判定,丢参/冷却/换挡/续期共用。
             const ed = providerDecisionOf(gerr, item.endpoint.provider, {
               model: item.endpoint.model,
@@ -2352,21 +2358,21 @@ export function buildResolveUpstream(runtime: UpstreamRuntime): (model: string) 
               ...(req.requestSource ?? {}),
               leaseId,
               ok: false,
-              // 上下文超窗压到底仍被拒 / 11128 渠道校验拦截 → 不记失败
-              // (端点没做错:前者是我们发得太长,后者是内容没过渠道校验)。
-              voidAttempt: overflow || channelReject,
+              // 上下文超窗压到底仍被拒 / 11128 渠道校验拦截 / 413 请求体过大 → 不记失败
+              // (端点没做错:前者是我们发得太长,后者是内容没过渠道校验/请求大小上限)。
+              voidAttempt: overflow || channelReject || requestTooLarge,
               status: httpStatusOf(gerr),
               error: gerr.detail,
               kind: gerr.kind,
               latencyMs: Math.round(performance.now() - t0),
               // 🔌 冷却 = 引擎裁决(三档与 stream() 同口径:网关自造错误 /
               // 用户规则优先 / 无规则回落 Retry-After 现口径)。
-              ...(overflow || channelReject ? {} : engineCooldown),
+              ...(overflow || channelReject || requestTooLarge ? {} : engineCooldown),
             });
             // ⚠️ 2026-12-21 task-58:同 stream() —— 通知紧跟 router.finish 且在
             // maskedOverflow / overflow / 总预算耗尽的 throw 之前，避免结算成功
             // 却没写 attempt 行（面板 ×2、JSONL 0 的缺口）。
-            if (!overflow && !channelReject) {
+            if (!overflow && !channelReject && !requestTooLarge) {
               notifyAttemptFailure({ runtime, model, req, item, err: gerr, t0, stream: false });
             }
             // ⚠️ 与 stream() 同口径:凭据类失败 → 后台换 key(不阻塞)。

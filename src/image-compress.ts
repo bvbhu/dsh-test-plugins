@@ -11,16 +11,18 @@
  * ## 固定流程
  * 1. 解码（png / jpeg / bmp / webp）
  * 2. **PNG/BMP/WebP → JPEG**（固定流程；本来就是 JPEG 的只重压，不改格式）
- * 3. fit-inside 缩放到最长边 ≤ `maxDim`（缺省 1568，与主流视觉模型推荐一致）
+ * 3. **绝不降分辨率**（用户 2026-12-25 定案「坐标按截图像素算，分辨率不可变」）：
+ *    CUA 按原始截图像素坐标操作，缩放会让坐标错位；`maxDim` 为
+ *    `Number.MAX_SAFE_INTEGER`（永不触发 fit-inside），输出宽高与原图完全一致
  * 4. JPEG 质量阶梯 [0.85, 0.7, 0.55, 0.4]，逐步试到「更小」为止
  * 5. **只保留更小的**：不省 20% 以上就原样返回（避免小图反而变大）
  * 6. 任何失败 → 原样返回 + warn 一次（**fail-open**，绝不阻断请求）
  *
  * ## 字节预算
  * 压完所有图若总量仍 > `IMAGE_COMPRESS_DEFAULTS.maxTotalBytes`（写死 6 MiB，比 bili
- * 的 8 MiB 留余量）：按**图片体积降序**继续压（降 maxDim 到 1024、质量到 0.4），
- * 直到达标或到底；到底仍超 → warn 并放行（bili 会拒，但至少尽力）。
- * **不做**图片删除/占位（用户定案不做折叠）。
+ * 的 8 MiB 留余量）：按**图片体积降序**继续压，**只允许降 JPEG 质量**
+ * （同分辨率 0.4 → 0.3 → 0.25），直到达标或到底；到底仍超 → warn 并放行
+ * （bili 会拒，但至少尽力）。**绝不降尺寸、不删图、不占位**（用户定案）。
  *
  * ## 依赖
  * 不新增 npm 依赖：编码器走**依赖注入**，生产环境动态 import 宿主 profile 里
@@ -32,7 +34,7 @@ import { CODEARTS_IMAGE_COMPRESS } from "@as-one/core/src/connectors/codearts.js
 /** 一次压缩任务里单个图片的编解码能力（可注入，便于测试）。 */
 export interface ImageCodec {
   /**
-   * 解码 → 缩放到最长边 ≤ maxDim → 编码 JPEG。
+   * 解码 → 同分辨率编码 JPEG（不降分辨率，maxDim 保留作接口兼容）。
    * 返回 null 表示该格式不支持/解码失败（调用方 fail-open 原样返回）。
    */
   transcodeToJpeg(
@@ -46,7 +48,7 @@ export interface ImageCodec {
 export interface ImageCompressOptions {
   /** 编码器；`null` = 明确禁用（测试/降级），`undefined` = 走动态 import。 */
   codec?: ImageCodec | null;
-  /** 最长边上限（缺省 1568）。 */
+  /** 最长边上限（缺省 Number.MAX_SAFE_INTEGER = 永不缩放）。 */
   maxDim?: number;
   /** 单次请求图片总量预算（字节，缺省 6 MiB）。 */
   maxTotalBytes?: number;
@@ -56,7 +58,7 @@ export interface ImageCompressOptions {
 
 /** 缺省参数（与 docs/image-compress-task.md 对齐）。 */
 export const IMAGE_COMPRESS_DEFAULTS = {
-  /** 最长边（主流视觉模型推荐 1568）—— 取自 CodeArts 连接器常量。 */
+  /** 永不缩放（2026-12-25 用户定案：坐标按截图像素算，分辨率不可变）。 */
   maxDim: CODEARTS_IMAGE_COMPRESS.maxDim,
   /** 质量阶梯：从好到差逐个试。 */
   qualities: [0.85, 0.7, 0.55, 0.4] as const,
@@ -64,9 +66,8 @@ export const IMAGE_COMPRESS_DEFAULTS = {
   maxTotalBytes: CODEARTS_IMAGE_COMPRESS.maxTotalBytes,
   /** 省不到 20% 就不换（避免小图变大 / 无意义的质量损失）。 */
   minSavingRatio: 0.2,
-  /** 预算超限后的二次压缩档位：先降尺寸，再降质量。 */
-  tightDims: [1024, 768] as const,
-  tightQuality: 0.4,
+  /** 预算超限后的二次压缩档位：**只降 JPEG 质量，同分辨率**（绝不降尺寸）。 */
+  tightQualities: [0.4, 0.3, 0.25] as const,
 };
 
 /**
@@ -121,7 +122,7 @@ export function imageCompressDefaults(): { maxDim: number; maxTotalBytes: number
   };
 }
 
-/** fit-inside：最长边缩到 ≤ maxDim（不放大）。 */
+/** fit-inside：最长边缩到 ≤ maxDim（不放大；缺省 maxDim 为 MAX_SAFE_INTEGER，永不缩放）。 */
 export function fitInside(
   width: number,
   height: number,
@@ -182,6 +183,8 @@ export function jimpCodecFromModule(mod: Record<string, unknown> | undefined): I
         const w = Number(image.bitmap?.width ?? 0);
         const h = Number(image.bitmap?.height ?? 0);
         if (w <= 0 || h <= 0) return null;
+        // 2026-12-25 定案：绝不降分辨率，仅当调用方显式给出小于原图最长边的
+        // maxDim 时才 resize（生产默认 MAX_SAFE_INTEGER，恒不触发）。
         const target = fitInside(w, h, opts.maxDim);
         const out =
           target.scaled && typeof image.resize === "function"
@@ -202,8 +205,8 @@ export function jimpCodecFromModule(mod: Record<string, unknown> | undefined): I
         if (outBytes.byteLength === 0) return null;
         return {
           bytes: outBytes,
-          width: Number(out.bitmap?.width ?? target.width),
-          height: Number(out.bitmap?.height ?? target.height),
+          width: Number(out.bitmap?.width ?? w),
+          height: Number(out.bitmap?.height ?? h),
         };
       } catch {
         // 单个格式解码失败（如 bmp 插件缺失）→ null，调用方原样返回。
@@ -369,8 +372,9 @@ function warnJimpUnavailableOnce(logger: ImageCompressOptions["logger"]): void {
 /**
  * 压缩请求里的所有内联图片（**就地替换**），并按字节预算做二次压缩。
  *
- * 预算细节：压完仍超 `maxTotalBytes` → 按当前体积降序再压（maxDim 1024/768、
- * 质量 0.4），每轮重算总量，达标即停；到底仍超 → warn 一次后放行。
+ * 预算细节：压完仍超 `maxTotalBytes` → 按当前体积降序再压，**只降 JPEG 质量**
+ * （同分辨率 0.4 → 0.3 → 0.25），每轮重算总量，达标即停；到底仍超 → warn 一次后放行。
+ * 2026-12-25 用户定案「坐标按截图像素算，分辨率不可变」：绝不降尺寸。
  */
 export async function compressRequestImages<T>(
   request: T,
@@ -422,7 +426,7 @@ export async function compressRequestImages<T>(
   };
 
   try {
-    // ── 第一轮：默认 maxDim + 质量阶梯 ──
+    // ── 第一轮：同分辨率 + 质量阶梯 ──
     for (const entry of current) {
       const result = await compressOnce(entry.originalUrl, maxDim);
       if (result.compressed) {
@@ -431,19 +435,19 @@ export async function compressRequestImages<T>(
       }
     }
 
-    // ── 预算二次压缩：按当前体积降序，降尺寸 + 降质量，达标即停 ──
+    // ── 预算二次压缩：按当前体积降序，**只降质量不降尺寸**，达标即停 ──
     let total = current.reduce((sum, c) => sum + c.bytes, 0);
     if (total > maxTotalBytes) {
       const order = [...current].sort((a, b) => b.bytes - a.bytes);
-      for (const dim of IMAGE_COMPRESS_DEFAULTS.tightDims) {
+      for (const quality of IMAGE_COMPRESS_DEFAULTS.tightQualities) {
         if (total <= maxTotalBytes) break;
         for (const entry of order) {
           if (total <= maxTotalBytes) break;
           // 二次压缩始终从**原图**重压（对已压过的图再压会累积画质损失）。
           const extra = await compressWith(entry.originalUrl, {
             codec,
-            maxDim: dim,
-            quality: IMAGE_COMPRESS_DEFAULTS.tightQuality,
+            maxDim,
+            quality,
           });
           if (!extra.compressed || extra.afterBytes >= entry.bytes) continue;
           entry.slot.apply(extra.url);

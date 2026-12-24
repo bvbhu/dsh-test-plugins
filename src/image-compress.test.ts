@@ -51,9 +51,9 @@ function fakeCodec(
       if (opts.emptyResult) return null;
       // 质量越低体积越小；PNG 等格式转 JPEG 自带约 0.4 的格式红利。
       const formatGain = mimeType === "image/jpeg" ? 0.95 : 0.4;
-      const dimFactor = o.maxDim >= 1568 ? 1 : o.maxDim >= 1024 ? 0.7 : 0.5;
-      const size = Math.max(1, Math.floor(bytes.byteLength * formatGain * (o.quality / 0.85) * dimFactor));
-      return { bytes: new Uint8Array(size), width: 100, height: 100 };
+      // 2026-12-25 定案：绝不降分辨率，宽度/高度恒等于原图。
+      const size = Math.max(1, Math.floor(bytes.byteLength * formatGain * (o.quality / 0.85)));
+      return { bytes: new Uint8Array(size), width: 1920, height: 1080 };
     },
   };
 }
@@ -123,8 +123,12 @@ describe("channelEnabled / imageCompressDefaults", () => {
     expect(channelEnabled("")).toBe(false);
   });
 
-  it("参数写死：1568 / 6MiB（不再从设置表读）", () => {
-    expect(imageCompressDefaults()).toEqual({ maxDim: 1568, maxTotalBytes: 6 * 1024 * 1024 });
+  it("参数写死：永不缩放 / 6MiB（不再从设置表读）", () => {
+    expect(imageCompressDefaults()).toEqual({
+      maxDim: Number.MAX_SAFE_INTEGER,
+      maxTotalBytes: 6 * 1024 * 1024,
+    });
+    expect(IMAGE_COMPRESS_DEFAULTS.tightQualities).toEqual([0.4, 0.3, 0.25]);
   });
 });
 
@@ -330,35 +334,38 @@ describe("compressRequestImages", () => {
     }
   });
 
-  it("超预算 → 按体积降序继续压，达标即停", async () => {
+  it("超预算 → 按体积降序只降质量继续压（不降分辨率），达标即停", async () => {
     const big = pngDataUrl(60_000);
     const small = pngDataUrl(20_000);
     const req = request([small, big]);
     const log: Array<{ quality: number; maxDim: number }> = [];
     const { request: out, stats } = await compressRequestImages(req, {
       codec: fakeCodec({ callLog: log }),
-      // 首轮压完约 (60k+20k)*0.4=32k，预算 8k → 逼出二次压缩
-      maxTotalBytes: 8_000,
+      // 首轮压完约 (60k+20k)*0.4=32k，预算 9k → 逼出二次压缩到 0.25/0.3 档（只降质量）
+      maxTotalBytes: 9_500,
     });
-    // 二次压缩用了更低的 maxDim
-    expect(log.some((x) => x.maxDim < IMAGE_COMPRESS_DEFAULTS.maxDim)).toBe(true);
-    expect(stats.after).toBeLessThanOrEqual(8_000);
+    // 二次压缩只降质量，maxDim 恒为永不缩放
+    expect(log.some((x) => x.quality <= 0.3)).toBe(true);
+    expect(log.every((x) => x.maxDim === IMAGE_COMPRESS_DEFAULTS.maxDim)).toBe(true);
+    expect(stats.after).toBeLessThanOrEqual(9_500);
     for (const url of imagesOf(out)) expect(url.startsWith("data:image/jpeg;base64,")).toBe(true);
   });
 
-  it("到底仍超预算 → warn 后放行（不删图）", async () => {
+  it("到底仍超预算 → warn 后放行（不删图、不降尺寸）", async () => {
     const huge = pngDataUrl(200_000);
     const req = request([huge]);
     const warn = vi.fn();
+    const log: Array<{ quality: number; maxDim: number }> = [];
     const { request: out, stats } = await compressRequestImages(req, {
-      // 假编码器最低档也只到 0.4*0.5=20% → 仍有 40KB，预算 1KB 必然超。
-      codec: fakeCodec(),
+      // 假编码器最低档 0.25*0.4/0.85 ≈ 12% → 仍有 24KB，预算 1KB 必然超。
+      codec: fakeCodec({ callLog: log }),
       maxTotalBytes: 1000,
       logger: { warn },
     });
     expect(stats.count).toBe(1); // 还是压了，只是没达标
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("仍超预算"));
     expect(imagesOf(out)).toHaveLength(1); // 不删图（用户定案不做折叠/占位）
+    expect(log.every((x) => x.maxDim === IMAGE_COMPRESS_DEFAULTS.maxDim)).toBe(true);
   });
 
   it("info 日志一次一条（N 张 before→after）", async () => {
@@ -431,38 +438,29 @@ describe("字节统计自洽", () => {
   });
 });
 
-describe("maxDim / maxTotalBytes 真的生效（build-verify B 缺陷）", () => {
-  /** 记录 maxDim 的编码器，输出体积随 maxDim 变小（模拟 fit-inside 收益）。 */
-  function dimSensitiveCodec(log: number[]): ImageCodec {
+describe("maxTotalBytes 真的生效（2026-12-25：只降质量不降尺寸）", () => {
+  /** 记录质量的编码器，输出体积随质量变小（模拟 JPEG 质量阶梯收益）。 */
+  function qualitySensitiveCodec(log: number[]): ImageCodec {
     return {
       async transcodeToJpeg(bytes, _m, o) {
-        log.push(o.maxDim);
-        const gain = o.maxDim >= 1568 ? 0.4 : o.maxDim >= 1024 ? 0.25 : 0.1;
-        return { bytes: new Uint8Array(Math.max(1, Math.floor(bytes.byteLength * gain))), width: 1, height: 1 };
+        log.push(o.quality);
+        const gain = o.quality >= 0.85 ? 0.4 : o.quality >= 0.4 ? 0.25 : 0.1;
+        return { bytes: new Uint8Array(Math.max(1, Math.floor(bytes.byteLength * gain))), width: 1920, height: 1080 };
       },
     };
   }
 
-  it("maxDim 透传到编码器（改小后压缩更狠）", async () => {
-    const log: number[] = [];
-    const url = pngDataUrl(10_000);
-    const big = await compressDataUrl(url, { codec: dimSensitiveCodec(log), maxDim: 1568 });
-    const small = await compressDataUrl(url, { codec: dimSensitiveCodec(log), maxDim: 512 });
-    expect(log).toEqual([1568, 512]);
-    expect(small.afterBytes).toBeLessThan(big.afterBytes);
-  });
-
-  it("maxTotalBytes 透传：预算越小，二次压缩档位越狠", async () => {
+  it("maxTotalBytes 透传：预算越小，二次压缩质量档越低（分辨率始终不变）", async () => {
     const req = { model: "m", messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: pngDataUrl(50_000) } }] }] };
     const log: number[] = [];
     // 宽预算 → 首轮即达标，不进二次压缩
-    await compressRequestImages(req, { codec: dimSensitiveCodec(log), maxTotalBytes: 10_000_000 });
-    expect(log).toEqual([1568]);
+    await compressRequestImages(req, { codec: qualitySensitiveCodec(log), maxTotalBytes: 10_000_000 });
+    expect(log).toEqual([0.85]);
     // 紧预算 → 进二次压缩（出现更小的 maxDim）
     const log2: number[] = [];
     const req2 = { model: "m", messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: pngDataUrl(50_000) } }] }] };
-    await compressRequestImages(req2, { codec: dimSensitiveCodec(log2), maxTotalBytes: 1000 });
-    expect(log2.some((d) => d < 1568)).toBe(true);
+    await compressRequestImages(req2, { codec: qualitySensitiveCodec(log2), maxTotalBytes: 1000 });
+    expect(log2.some((q) => q < 0.85)).toBe(true);
   });
 });
 
@@ -485,11 +483,12 @@ describe("jimp v1 / v2 API 分派（build-verify C 缺陷）", () => {
       { Jimp: fakeJimpCtor(async () => v1Image) },
       { jpeg: "image/jpeg" },
     );
-    const out = await codec!.transcodeToJpeg(new Uint8Array(20_000), "image/png", { maxDim: 800, quality: 0.55 });
+    const out = await codec!.transcodeToJpeg(new Uint8Array(20_000), "image/png", { maxDim: Number.MAX_SAFE_INTEGER, quality: 0.55 });
     expect(out?.bytes.byteLength).toBe(1000);
     expect(calls).toEqual([{ mode: "getBuffer", quality: 55, mime: "image/jpeg" }]);
-    // resize 用了 maxDim=800 → 长边 800
-    expect(out?.width).toBe(800);
+    // 2026-12-25:默认 maxDim=MAX_SAFE_INTEGER → 不调 resize,宽高原样 2000×1000
+    expect(out?.width).toBe(2000);
+    expect(out?.height).toBe(1000);
   });
 
   it("v2 形态：没有 getBuffer、有 getBufferAsync+quality → 走旧路", async () => {
@@ -509,7 +508,7 @@ describe("jimp v1 / v2 API 分派（build-verify C 缺陷）", () => {
       { Jimp: fakeJimpCtor(async () => v2Image, "image/jpeg") },
       undefined,
     );
-    const out = await codec!.transcodeToJpeg(new Uint8Array(20_000), "image/png", { maxDim: 1568, quality: 0.7 });
+    const out = await codec!.transcodeToJpeg(new Uint8Array(20_000), "image/png", { maxDim: Number.MAX_SAFE_INTEGER, quality: 0.7 });
     expect(out?.bytes.byteLength).toBe(500);
     expect(calls).toEqual(["quality:70", "getBufferAsync:image/jpeg"]);
   });

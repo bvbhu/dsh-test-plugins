@@ -73,6 +73,29 @@ export const AS_ONE_PROVIDER = "as-one";
 /** 选择器里显示的组名。 */
 export const AS_ONE_PROVIDER_NAME = "As One · 合一";
 
+/**
+ * 宿主 `attachments.readImageRequest(ref, target)` 的**软字节目标**(2026-12-25 用户定案)。
+ *
+ * ⚠️ 用户定案「坐标按截图像素算，分辨率不可变」—— CUA 按原始截图像素坐标操作,
+ * 任何缩放都会让坐标错位。所以 **width/height 原样返回、maxImageBytes 不超过原图
+ * 字节**,只用 `imageTargetBytes` 给宿主一个软目标(512 KiB):DSH 契约文档明说
+ * "exceeding only this target does not reduce resolution" —— 超过这个软目标只允许
+ * 不达标(或换更省的编码),**绝不降分辨率**。
+ *
+ * 图片总量控制交给 6 MiB 预算 + `IMAGE_OFFLOAD_REQUIRED` 最旧优先省略整张图,
+ * 以及 CodeArts 同分辨率 JPEG 质量阶梯。
+ */
+export const AS_ONE_IMAGE_TARGET_BYTES = 512 * 1024; // 512 KiB 软目标(不降分辨率)
+
+/**
+ * 单次请求序列化图片总预算(6 MiB base64 字符,2026-12-25 用户定案)。
+ *
+ * 与 CodeArts 6MiB 口径一致,远低于实测 26 张全尺寸 PNG 的 >100MB;保证单请求
+ * 图片总量可控,加上文本/工具仍能低于 workbuddy-ai 等上游的 413 阈值。超出时
+ * 抛 `IMAGE_OFFLOAD_REQUIRED` 让宿主 image-offload 标最旧 N 张并自动重试。
+ */
+export const AS_ONE_REQUEST_IMAGE_BUDGET_BYTES = 6 * 1024 * 1024;
+
 // ---------------------------------------------------------------------------
 // 错误
 // ---------------------------------------------------------------------------
@@ -92,7 +115,12 @@ export class AsOneLlmError extends Error {
   constructor(
     message: string,
     code: string,
-    extra: { status?: number; providerRetryAfterMs?: number; requestId?: string } = {},
+    extra: {
+      status?: number;
+      providerRetryAfterMs?: number;
+      requestId?: string;
+      offloadImages?: number;
+    } = {},
   ) {
     super(message);
     this.name = "LlmError";
@@ -115,6 +143,15 @@ export class AsOneLlmError extends Error {
     }
     if (typeof extra.requestId === "string" && extra.requestId.length > 0) {
       failure.requestId = extra.requestId;
+    }
+    // 2026-12-25 接 DSH 图片 offload 契约:宿主 `dsh-compaction-image-offload`
+    // 只认正安全整数的 `failure.offloadImages`,坏值宁可不写(写了会让整份 failure 作废)。
+    if (
+      typeof extra.offloadImages === "number" &&
+      Number.isSafeInteger(extra.offloadImages) &&
+      extra.offloadImages > 0
+    ) {
+      failure.offloadImages = extra.offloadImages;
     }
     this.failure = Object.freeze(failure) as unknown as DshFailure;
   }
@@ -189,14 +226,29 @@ export function toLlmError(err: unknown, fallbackMessage: string): AsOneLlmError
     if (capacity !== undefined) {
       return new AsOneLlmError(capacity.message, CAPACITY_CODE, { status: capacity.status });
     }
+    // 2026-12-25:本地固定端口网关的 `413 {"detail":"请求体过大"}` 同样按溢出处理 ——
+    // 让 dsh-compaction-basic 尝试一次摘要压缩后重试(与官方 pi-ai 同口径)。
+    if (err.status === 413) {
+      const detail = (err.body as { detail?: unknown } | undefined)?.detail;
+      const message = typeof detail === "string" && detail.length > 0 ? detail : err.message;
+      return new AsOneLlmError(message, "CONTEXT_WINDOW_EXCEEDED", { status: 413 });
+    }
   }
   if (err instanceof UpstreamError) {
     const code = KIND_TO_CODE[err.kind] ?? "SERVER";
-    const status = typeof err.statusCode === "number" ? err.statusCode : undefined;
+    const status = typeof err.statusCode === "number"
+      ? err.statusCode
+      : typeof err.httpStatus === "number"
+        ? err.httpStatus
+        : undefined;
     // 有原件就带上游原文:分类器为了「人能读懂」重写过 detail,但调用方想看的是
     // 上游到底回了什么(与网关对外「原样透传」同一条定案)。
     const message = err.raw?.text?.trim() || err.detail || err.kind;
-    return new AsOneLlmError(message, code, {
+    // 与 DSH 官方 pi-ai adapter 同口径:HTTP 413 视为上下文溢出(而非普通 SERVER),
+    // 让 dsh-compaction-basic 的 overflow 恢复路径做一次摘要压缩并重试。
+    // 不映射成 IMAGE_OFFLOAD_REQUIRED —— 图片预算由 stream() 里的主动检查负责。
+    const failureCode = status === 413 ? "CONTEXT_WINDOW_EXCEEDED" : code;
+    return new AsOneLlmError(message, failureCode, {
       status,
       requestId: requestIdFromUpstream(err),
       providerRetryAfterMs:
@@ -481,6 +533,34 @@ function imageUnreadableBlock(reason: string): DshContentBlock {
 }
 
 /**
+ * DSH `offloaded:true` 图片块的**确定性文字占位**(2026-12-25 接官方 offload 契约)。
+ *
+ * 等价 DSH 宿主 `projectOffloadedImages` + `offloadedImageText`(as-one 不 import 宿主,
+ * 所以在此按同一语义实现):保留 attachmentId / mediaType / 宽高 / bytes 等身份信息,
+ * 说明图片已被省略以适配请求大小上限、原图仍在会话附件里可按 id 找回或重发。
+ * 同一张图恒得同一文案(不含轮次/时间戳),块数保持不变 —— 宿主 image-offload
+ * 插件按模型请求顺序标最旧 N 张,下一轮本 adapter 不读附件字节直接占位化,
+ * 请求总量自然回落到预算内。
+ */
+function offloadedImageBlock(block: DshContentBlock): DshContentBlock {
+  const b = block as Record<string, unknown>;
+  const att = (b["attachment"] ?? b["image"] ?? {}) as Record<string, unknown>;
+  const id = typeof att["attachmentId"] === "string" ? att["attachmentId"] : "unknown";
+  const mediaType = typeof att["mediaType"] === "string" ? att["mediaType"] : "unknown";
+  const bytes = typeof att["bytes"] === "number" ? att["bytes"] : "unknown";
+  const width = typeof att["width"] === "number" ? att["width"] : "unknown";
+  const height = typeof att["height"] === "number" ? att["height"] : "unknown";
+  const name = typeof att["name"] === "string" && att["name"] !== "" ? ` name=${att["name"]}` : "";
+  return {
+    type: "text",
+    text:
+      `[image omitted to fit request image limits; attachmentId=${id}${name} ` +
+      `mediaType=${mediaType} width=${width} height=${height} bytes=${bytes}. ` +
+      `原图仍在会话附件里，可让用户重发或按 attachmentId 找回。]`,
+  } as unknown as DshContentBlock;
+}
+
+/**
  * 把消息里的图片块解析成**内联数据 URL**(只动 image 块,其余原样返回)。
  *
  * ⚠️ 为什么必需:DSH 的图片块只带附件引用,宿主对 adapter 的图片契约
@@ -514,6 +594,13 @@ export async function resolveImagesInMessages(
         next.push(block);
         continue;
       }
+      // ⚠️ **先判 `offloaded === true` 再判 url**(2026-12-25):宿主 image-offload
+      // 插件标旧图时可能在块上同时留下 url/data_url;若先走 imageUrlOf 就会把
+      // 本该省略的整张图又读回请求里,预算永远降不下来。占位不读任何附件。
+      if ((block as { offloaded?: unknown }).offloaded === true) {
+        next.push(offloadedImageBlock(block));
+        continue;
+      }
       if (imageUrlOf(block) !== null) {
         next.push(block);
         continue;
@@ -541,6 +628,59 @@ export async function resolveImagesInMessages(
     out.push({ ...message, content: next });
   }
   return out;
+}
+
+/** 图片预算命中时交给宿主 image-offload 插件的裁决。 */
+export interface RequestImageOffloadFailure {
+  /** 需省略的**最旧**图片张数(≥1,宿主按模型请求顺序标 offloaded:true)。 */
+  offloadImages: number;
+  /** 当前请求里全部可省略图片的序列化字节合计。 */
+  totalBytes: number;
+  /** 预算上限(默认 {@link AS_ONE_REQUEST_IMAGE_BUDGET_BYTES})。 */
+  budgetBytes: number;
+}
+
+/**
+ * 请求图片总量预算检查 → 需 offload 的最旧图片张数(2026-12-25 用户定案)。
+ *
+ * 口径与 DSH 官方 base64 预算一致:按**请求顺序**收集所有可省略的图片出现 ——
+ * `role !== "assistant"` 的消息里 `type === "image"` 且 `offloaded !== true` 且
+ * `imageUrlOf(block)` 是 data URL;每张大小 = 该 data URL 字符串长度(已含派生后
+ * 版本与 base64 开销)。非 data URL(http)计 0;`offloaded:true` 块已由
+ * {@link resolveImagesInMessages} 占位化成 text,不在这里重复计数。
+ *
+ * 超预算时从**最旧**开始累减直到剩余 ≤ budget,返回需省略张数 N(至少 1);
+ * 即使把所有可省略图全减完仍超(纯文本就超预算),也返回全部张数 —— 下一轮
+ * 0 图不再报,由 413 → CONTEXT_WINDOW_EXCEEDED 走压缩路径。
+ *
+ * @param budgetBytes 预算上限;非正/非有限预算视为不限制(不报错)
+ */
+export function requestImageOffloadFailure(
+  messages: DshMessage[],
+  budgetBytes: number = AS_ONE_REQUEST_IMAGE_BUDGET_BYTES,
+): RequestImageOffloadFailure | undefined {
+  if (!Number.isFinite(budgetBytes) || budgetBytes <= 0) return undefined;
+  const sizes: number[] = [];
+  for (const message of messages ?? []) {
+    if (message.role === "assistant") continue;
+    for (const block of message.content ?? []) {
+      if (block.type !== "image") continue;
+      if ((block as { offloaded?: unknown }).offloaded === true) continue;
+      const url = imageUrlOf(block);
+      if (url === null) continue;
+      sizes.push(url.startsWith("data:") ? url.length : 0);
+    }
+  }
+  const totalBytes = sizes.reduce((a, b) => a + b, 0);
+  if (totalBytes <= budgetBytes) return undefined;
+  let remaining = totalBytes;
+  let offloadImages = 0;
+  for (const size of sizes) {
+    if (remaining <= budgetBytes) break;
+    remaining -= size;
+    offloadImages += 1;
+  }
+  return { offloadImages: Math.max(1, offloadImages), totalBytes, budgetBytes };
 }
 
 /**
@@ -1282,18 +1422,17 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
   /**
    * 本路由发出去的图片尺寸/字节目标。
    *
-   * As One **不做二次缩放**:图片原样透传给上游连接器(`toChatMessages` 把图片
-   * 块转成 `image_url` 分段),要不要压缩由各连接器自己决定。所以这里原样回传
-   * 宿主给的宽/高/字节数 —— 与宿主基类默认实现同义,但必须**显式存在**:
-   * `ctx.llm.imageRequestTarget()` 的调用处同样会对 `undefined` 抛
-   * `is not a function`。
+   * 2026-12-25 用户定案「坐标按截图像素算，分辨率不可变」:**绝不降分辨率** ——
+   * width/height 原样返回,maxImageBytes = 原图字节(硬上限不超过原图,避免宿主为
+   * 凑字节而降分辨率),imageTargetBytes = min(原图字节, 512KiB) 软字节目标
+   * (DSH 契约 "exceeding only this target does not reduce resolution")。
    *
    * ⚠️ 2026-12-14 修 DSH 0.3.0-rc.2 兼容(用户报「图片读不了」):宿主的
    * `attachments.readImageRequest(ref, target)` 内部读的是 `target.maxImageBytes`
    * 与 `target.imageTargetBytes`,而旧实现只填了 `maxBytes` ⇒ 两个字段都是
    * `undefined` ⇒ 宿主派生图片时抛错 ⇒ 图片块被换成占位文本「附件未能读取」。
-   * 宿主基类默认实现(`imageRequestTarget`)正是同时填这两个字段,这里照抄,
-   * 并保留 `maxBytes` 给旧宿主。
+   * 必须显式存在(`ctx.llm.imageRequestTarget()` 对 `undefined` 抛 is not a function),
+   * `maxBytes` 保留给仍在读旧字段的旧宿主(与原图字节一致)。
    */
   imageRequestTarget(
     _provider: string,
@@ -1304,7 +1443,7 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
       width: image.width,
       height: image.height,
       maxImageBytes: image.bytes,
-      imageTargetBytes: image.bytes,
+      imageTargetBytes: Math.min(image.bytes, AS_ONE_IMAGE_TARGET_BYTES),
       maxBytes: image.bytes,
     };
   }
@@ -1707,6 +1846,20 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
           (ref) => this.imageRequestTarget(this.provider, model, ref),
           options.signal,
         );
+    // 🖼️ 主动图片预算(2026-12-25):此时图片已按 imageRequestTarget 派生为真实
+    // 要发送的 data URL,按序列化长度做预算检查。命中即在发任何上游请求之前
+    // 抛 IMAGE_OFFLOAD_REQUIRED + offloadImages,宿主 image-offload 插件会标
+    // 最旧 N 张并自动重试(不占 provider retry 预算)。0/非正数绝不抛。
+    const offload = requestImageOffloadFailure(resolvedMessages);
+    if (offload !== undefined) {
+      throw new AsOneLlmError(
+        `请求图片总量超出预算: ${Math.round(offload.totalBytes / 1024)} KiB > ${
+          Math.round(offload.budgetBytes / 1024)
+        } KiB，需省略最早的 ${offload.offloadImages} 张图片`,
+        "IMAGE_OFFLOAD_REQUIRED",
+        { offloadImages: offload.offloadImages },
+      );
+    }
     const sessionId = rerouted
       ? `${options.sessionId ?? "anon"}:${String(options.purpose)}`
       : options.sessionId;

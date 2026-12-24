@@ -55,6 +55,11 @@ export interface DshFailure {
   status?: number;
   providerRetryAfterMs?: number;
   requestId?: string;
+  /**
+   * 图片 offload 契约(2026-12-25):`IMAGE_OFFLOAD_REQUIRED` 时告知宿主
+   * 需要把最旧的几张输入图片标 `offloaded:true` 后自动重试(正安全整数)。
+   */
+  offloadImages?: number;
 }
 
 /** 结束原因。finish 是流的**唯一**终止 chunk。 */

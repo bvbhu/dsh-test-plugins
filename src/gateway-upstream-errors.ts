@@ -89,6 +89,24 @@ export function isLocalNetworkFailure(gerr: Pick<UpstreamError, "detail">): bool
 }
 
 /**
+ * 「请求体过大」(HTTP 413)判据(2026-12-25 用户定案)。
+ *
+ * 413 是**端点侧请求体上限 / 请求大小**相关,不是端点健康问题 —— 换下一个
+ * 成员/端点可能就能装下(不同上游上限不同),且不该冷却、不记失败、不动粘性。
+ * 判据看 HTTP 状态(`statusCode ?? httpStatus === 413`,原始状态码优先 ——
+ * `UpstreamError.httpStatus` 是按 kind 派生的,upstream 恒 502 会盖掉 413)
+ * (本地 `readJsonBody` 会抛 `GatewayHttpError(413, {detail:"请求体过大"})`,
+ * 转成 UpstreamError 后可能只留 detail、不带 413 状态)。
+ */
+export function isRequestTooLargeError(
+  gerr: Pick<UpstreamError, "httpStatus" | "statusCode" | "detail">,
+): boolean {
+  const status = gerr.statusCode ?? gerr.httpStatus;
+  if (status === 413) return true;
+  return /请求体过大|Request Entity Too Large|payload too large/i.test(gerr.detail);
+}
+
+/**
  * 这次失败是不是「11128 渠道校验拦截」—— **不是账号的错**。
  *
  * 调研结论(`TROUBLESHOOTING-11-128.md`):11128 是**请求内容/客户端身份**没过
@@ -556,6 +574,14 @@ export function failoverDecision(input: {
   // 直连和逻辑模型两条分支之前统一短路,避免断网时把整条链白跑一遍。
   if (isLocalNetworkFailure(input.gerr)) {
     return { allowed: false, delayS: 0 };
+  }
+  // 🖼️ 413 请求体过大(2026-12-25 用户定案「413 换档」):端点侧请求大小上限问题,
+  // 不是端点故障 —— 立即换到下一个未试成员/端点(无等待),没有可换端点时由外层
+  // canRetryEndpoint 判 false 交回客户端。放在 direct 分支之前,让直连也走换档;
+  // 不受 provider rule retry:false 影响(规则管的是错误语义/重试,端点大小上限不是)。
+  // 调用方(gateway-upstream.ts)同时把 413 按 voidAttempt 处理:不冷却、不记失败。
+  if (isRequestTooLargeError(input.gerr)) {
+    return { allowed: true, delayS: 0 };
   }
   const ed = input.engineDecision;
   // 「规则显式裁决了 retry」:用户规则命中(matchedRule)且重试裁决来自规则层。

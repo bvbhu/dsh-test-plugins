@@ -59,10 +59,14 @@ export const CODEARTS_STS_TIMEOUT_MS = 20_000;
  *
  * 为什么不再做成设置项：这三项只有 codearts 在用，页面上的开关改完没人
  * 校验、出了问题也难查；写死成常量后，行为与源码一眼可见。
+ *
+ * ⚠️ 2026-12-25 用户定案「坐标按截图像素算，分辨率不可变」：`maxDim` 改为
+ * `Number.MAX_SAFE_INTEGER`（永不缩放），只保留同分辨率 PNG/BMP/WebP→JPEG
+ * 与质量阶梯来减小字节。CUA 按原始截图像素坐标操作，任何缩放都会让坐标错位。
  */
 export const CODEARTS_IMAGE_COMPRESS = {
   enabled: true,
-  maxDim: 1568,
+  maxDim: Number.MAX_SAFE_INTEGER,
   maxTotalBytes: 6 * 1024 * 1024,
 } as const;
 
