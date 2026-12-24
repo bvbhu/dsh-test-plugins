@@ -733,7 +733,6 @@ function RuleRow(props: {
   providerOptions: string[];
   modelOptions: string[];
   dragging: boolean;
-  dropBefore: boolean;
   onDragStart: (e: React.DragEvent<HTMLSpanElement>) => void;
   onDragEnd: (e: React.DragEvent<HTMLSpanElement>) => void;
   onPatch: (patch: Partial<TierRule>) => void;
@@ -745,8 +744,8 @@ function RuleRow(props: {
   return (
     // ⚠️ 必须是 div 而不是 li:外层 <li className="schedRowOuter"> 已经占用了列表项,
     // li 嵌 li 是非法 HTML,浏览器会把内层 li 拆出去,导致拖动落点/ref 全面错位。
+    // 落点不再画插入蓝线(2026-12-24 改为让位预览),行卡内不再需要 dropMarker。
     <div className={"rowCard ruleRowCard" + (props.dragging ? " nodeRowDragging" : "")}>
-      {props.dropBefore ? <div className="dropMarker" aria-hidden="true" /> : null}
       <div className="ruleRowLine">
         <span
           className="dragHandle"

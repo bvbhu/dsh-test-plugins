@@ -920,29 +920,13 @@ body {
   cursor: grabbing;
 }
 
-/* 插入位置指示线（逻辑模型档链用：细线，不是列表项） */
+/* 插入位置指示线（逻辑模型档链用：细线，不是列表项）。
+ * ⚠️ 调度优先级列表 2026-12-24 起不再用它 —— 改成让位预览(见 sched-rule-dnd.ts)。 */
 .dropMarker {
   height: 2px;
   margin: 0 2px;
   border-radius: 2px;
   background: var(--accent);
-}
-/* 调度列表的落点标记：画在行卡**内部顶端**，只占卡片宽度、2px 细线。
- * ⚠️ 绝不能作为 <ul> 的直接子项 —— 那会变成铺满整行的蓝色横条。 */
-.ruleRowCard > .dropMarker {
-  height: 2px;
-  margin: -1px 0 6px;
-  width: 100%;
-  border-radius: 2px;
-  background: var(--accent);
-}
-/* 拖到该段末尾：在最后一条行卡底部补一条细线（同样不走列表项）。 */
-.schedRowOuter.dropAtEnd {
-  height: 2px;
-  margin-top: -6px;
-  border-radius: 2px;
-  background: var(--accent);
-  list-style: none;
 }
 
 .nodeProvider {
@@ -2519,6 +2503,10 @@ body {
 }
 .schedRowOuter {
   list-style: none;
+  /* 让位预览(2026-12-24):拖动期间各行按 translateY 平移,160ms 平滑让位;
+   * 松手后 inline style 被清掉,transition 无目标可动,不会残留动画。 */
+  transition: transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  will-change: transform;
 }
 .sched-rows {
   /* 与 .rows 对齐:去掉默认 padding,靠 gap 分隔。 */

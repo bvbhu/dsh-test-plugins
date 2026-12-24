@@ -40,6 +40,12 @@ import {
 } from "./settings-rules";
 import type { RuleGroups, TierRule, WindowProfileRow } from "./settings-rules";
 import { moveItemTo, insertIndexAt, outsideRect } from "../components/logical-model-dnd.js";
+import {
+  previewOrderOf,
+  slotDeltasOf,
+  type PlacedRow,
+  type PreviewDelta,
+} from "../components/sched-rule-dnd.js";
 import { sanitizeBoundedInt, BOT_SETTING_FIELDS } from "../../panel/constants.js";
 import { SettingsSelect, SuggestionInput } from "../components/SettingsSelect.js";
 import { MultiValueInput } from "../components/MultiValueInput.js";
@@ -1882,6 +1888,16 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   const [dropTarget, setDropTarget] = React.useState<{ tier: TierKey; insertAt: number } | null>(null);
   const [dragOutside, setDragOutside] = React.useState(false);
 
+  /* ── 让位预览(2026-12-24 用户定案:不再画插入蓝线,改为占位让位) ──
+   * DOM 顺序不动:拖动期间每行按 slotDeltasOf 的结果挂 transform 平移 ——
+   * 源行(保持半透明)滑到目标槽,被跨过的行使位;松手后 dragMoveRule 真实
+   * 改数据,而预览顺序与落定结果逐段一致 ⇒ 松手无视觉跳变。 */
+  /** 与 .sched-rows 的 CSS gap 保持一致(槽位累加用)。 */
+  const SCHED_ROW_GAP = 8;
+  const [previewDeltas, setPreviewDeltas] = React.useState<PreviewDelta[] | null>(null);
+  /** 当前各行的 translateY(ref;bandsOf 用它抵消 transform,取「未变换位置」)。 */
+  const rowDeltasRef = React.useRef<Map<string, number>>(new Map());
+
   React.useEffect(() => {
     if (dragSrc === null) return;
     const onDocDragOver = (e: DragEvent): void => {
@@ -1921,14 +1937,76 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
    * ⚠️ 直接查 DOM 而不是按 index 存 ref:拖动重排后 index 整体错位,
    * 存下来的 ref 数组会指向旧行,落点就会算到别处(这正是"拖动有 bug"的成因)。
    * 用 `data-tier` 现查,永远与当前渲染顺序一致。
+   * ⚠️ 反馈回路:行上挂着 transform 时 getBoundingClientRect 是**变换后**位置,
+   * 直接拿它算 insertAt 会随让位动画抖动 —— 先减去当前 delta 得到未变换位置。
    */
   function bandsOf(tier: TierKey): Array<{ top: number; bottom: number }> {
     const root = schedListRef.current;
     if (root === null) return [];
     return [...root.querySelectorAll<HTMLElement>(`li[data-tier="${tier}"]`)].map((el) => {
       const r = el.getBoundingClientRect();
-      return { top: r.top, bottom: r.bottom };
+      const top = r.top - (rowDeltasRef.current.get(`${el.dataset.tier}:${el.dataset.index}`) ?? 0);
+      return { top, bottom: top + r.height };
     });
+  }
+
+  /**
+   * 测量各段各行几何(未变换 top + 实测高度),供槽位累加。
+   * 高度必须实测:带 .rule-err 的行更高,写死会在错误行上算错让位距离。
+   */
+  function measurePlaced(): Record<string, PlacedRow[]> {
+    const root = schedListRef.current;
+    if (root === null) return {};
+    const out: Record<string, PlacedRow[]> = {};
+    for (const el of [...root.querySelectorAll<HTMLElement>("li.schedRowOuter")]) {
+      const tier = el.dataset.tier;
+      const index = el.dataset.index;
+      if (tier === undefined || index === undefined) continue;
+      const r = el.getBoundingClientRect();
+      const origTop = r.top - (rowDeltasRef.current.get(`${tier}:${index}`) ?? 0);
+      (out[tier] ??= []).push({ tier, index: Number(index), height: r.height, origTop });
+    }
+    return out;
+  }
+
+  /**
+   * 按落点算让位预览并写 ref + state(每次 dragover 调)。
+   * target 为 null(拖动结束/取消)时清空;落点无效/几何缺失时不产生位移。
+   */
+  function applyPreview(target: { tier: TierKey; insertAt: number } | null): void {
+    const src = dragSrcRef.current;
+    rowDeltasRef.current = new Map();
+    setPreviewDeltas(null);
+    if (src === null || target === null) return;
+    const placed = measurePlaced();
+    const groups = Object.fromEntries(
+      (["free", "expiry", "degrade", "disabled"] as const).map((k) => [k, tierList(k)]),
+    ) as Record<string, readonly unknown[]>;
+    const orders = previewOrderOf(groups, src, target);
+    if (orders === null) return;
+    // 段起始 Y:有行 = 首行未变换 top;空段(只有分隔条)= 分隔条 bottom + gap
+    // —— 空段也能落规则:占位滑到分隔条下方,松手即落进该段。
+    const startY: Record<string, number> = {};
+    for (const tier of Object.keys(orders)) {
+      const rows = placed[tier];
+      if (rows !== undefined && rows.length > 0) {
+        startY[tier] = rows[0]!.origTop;
+        continue;
+      }
+      const sep = schedListRef.current?.querySelector<HTMLElement>(
+        `li.sched-sep[data-sep-tier="${tier}"]`,
+      );
+      startY[tier] = sep != null ? sep.getBoundingClientRect().bottom + SCHED_ROW_GAP : 0;
+    }
+    const deltas = slotDeltasOf(orders, placed, startY, SCHED_ROW_GAP);
+    rowDeltasRef.current = new Map(deltas.map((d) => [`${d.row.tier}:${d.row.index}`, d.delta]));
+    setPreviewDeltas(deltas);
+  }
+
+  /** 清掉所有 transform 预览(ref + state):松手/取消时调用,inline style 不残留。 */
+  function clearPreview(): void {
+    rowDeltasRef.current = new Map();
+    setPreviewDeltas(null);
   }
 
   function onRuleDragStart(tier: TierKey, index: number, e: React.DragEvent<HTMLSpanElement>): void {
@@ -1938,6 +2016,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     setDragSrc({ tier, index });
     setDropTarget(null);
     setDragOutside(false);
+    clearPreview();
     e.dataTransfer.effectAllowed = "move";
     e.dataTransfer.setData("text/plain", `${tier}:${index}`);
   }
@@ -1947,9 +2026,11 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     e.preventDefault();
     e.dataTransfer.dropEffect = "move";
     const insertAt = insertIndexAt(bandsOf(tier), e.clientY);
-    // state 给渲染用（画蓝线），ref 给 dragend 兜底用（state 是异步的）。
+    // state 给渲染用(让位预览),ref 给 dragend 兜底用(state 是异步的)。
     dropTargetRef.current = { tier, insertAt };
     setDropTarget({ tier, insertAt });
+    // 让位预览:几何现测(行高可变),落点换算成各行 transform。
+    applyPreview({ tier, insertAt });
   }
 
   function onSegDrop(tier: TierKey, e: React.DragEvent<HTMLElement>): void {
@@ -1971,6 +2052,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     setDragSrc(null);
     setDropTarget(null);
     setDragOutside(false);
+    clearPreview();
     if (d === null) return;
     // drop 已经处理过 → 不重复移动。
     if (d.handled) return;
@@ -1990,7 +2072,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     //
     // 用户 2026-11 报「拖动 bug 依旧」的实测成因：规则行里全是 <select>/<input>，
     // 鼠标停在它们上面松手时，**表单控件会吞掉 drop 事件**（dragend 照常到达），
-    // 于是 handled 永远是 false、顺序一点没变 —— 但蓝线指示器是正常画的
+    // 于是 handled 永远是 false、顺序一点没变 —— 但让位预览是照常画的
     // （那由 dragover 驱动），所以看起来「有反应却没效果」。
     // 这里用最后一次有效落点补做移动，不依赖 drop。
     if (pending !== null) dragMoveRule({ tier: d.tier, index: d.index }, pending);
@@ -2019,6 +2101,9 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
    * - 拖出整个列表松手 = 删除该条(与逻辑模型档链同一手势)。
    */
   function dragMoveRule(from: { tier: TierKey; index: number }, to: { tier: TierKey; insertAt: number }): void {
+    // 预览与真实落位一致(见 applyPreview),先清 transform 再改数据 ——
+    // React 会把「清 style + 新顺序」合批渲染,松手无跳变。
+    clearPreview();
     const fromList = tierList(from.tier);
     const rule = fromList[from.index];
     if (rule === undefined) return;
@@ -2129,12 +2214,20 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
       { key: "disabled", badge: "禁用", title: "禁用" },
     ];
     const rows: React.JSX.Element[] = [];
+    /** 该行当前的让位位移(无预览/位移为 0 → 不写 style,inline style 不残留)。 */
+    const previewDeltaOf = (tier: TierKey, index: number): React.CSSProperties | undefined => {
+      if (previewDeltas === null) return undefined;
+      const hit = previewDeltas.find((d) => d.row.tier === tier && d.row.index === index);
+      return hit === undefined || hit.delta === 0 ? undefined : { transform: `translateY(${hit.delta}px)` };
+    };
     for (const seg of segments) {
       const list = tierList(seg.key);
       rows.push(
         <li
           key={`sep-${seg.key}`}
           className="sched-sep"
+          // 空段的槽位起始 Y 从分隔条 rect 推算(见 applyPreview),段身份挂在它身上。
+          data-sep-tier={seg.key}
           onDragOver={(e) => onSegDragOver(seg.key, e)}
           onDrop={(e) => onSegDrop(seg.key, e)}
         >
@@ -2152,6 +2245,10 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
             key={`${seg.key}-${r.provider}-${r.model}-${i}`}
             className="schedRowOuter"
             data-tier={seg.key}
+            // 行身份(bandsOf/measurePlaced 按 tier:index 取几何与 delta)。
+            data-index={i}
+            // 让位预览:transform 平移,松手清掉(见 sched-rule-dnd.ts)。
+            style={previewDeltaOf(seg.key, i)}
             onDragOver={(e) => onSegDragOver(seg.key, e)}
             onDrop={(e) => onSegDrop(seg.key, e)}
           >
@@ -2161,7 +2258,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
               providerOptions={providerOptions}
               modelOptions={modelOptionsFor(r.provider)}
               dragging={dragSrc !== null && dragSrc.tier === seg.key && dragSrc.index === i}
-              dropBefore={dropTarget !== null && dropTarget.tier === seg.key && dropTarget.insertAt === i}
               onDragStart={(e) => onRuleDragStart(seg.key, i, e)}
               onDragEnd={onRuleDragEnd}
               onPatch={(patch) => patchTier(seg.key, i, patch)}
@@ -2169,10 +2265,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
             />
           </li>,
         );
-      }
-      // 段内末位的落点标记(拖到该段最末)。
-      if (dropTarget !== null && dropTarget.tier === seg.key && dropTarget.insertAt === list.length) {
-        rows.push(<li key={`drop-${seg.key}`} className="dropMarker" aria-hidden="true" />);
       }
     }
     out.push(
@@ -2186,9 +2278,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
           className={`rows sched-rows${dragOutside ? " schedRowsOutside" : ""}`}
           ref={(el) => {
             schedListRef.current = el;
-            if (el === null) return;
-            // 每段一个隐藏的「段容器」标记,供 bandsOf 按段取行。
-            void el;
           }}
           onDragOver={(e) => {
             // 列表空白处也接受拖动:按指针落在哪段来决定。
