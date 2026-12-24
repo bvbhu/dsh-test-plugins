@@ -1909,7 +1909,6 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     liEls: HTMLElement[];
     lastDeltas: Map<number, number>;
     target: { tier: TierKey; insertAt: number } | null;
-    clone: HTMLElement | null;
     outside: boolean;
   }
   const schedListRef = React.useRef<HTMLUListElement | null>(null);
@@ -1973,42 +1972,19 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
       liEls,
       lastDeltas: new Map<number, number>(),
       target: null,
-      clone: null,
       outside: false,
     };
   }
 
-  /** 移动超过 4px 才算起拖(点把手不误触发)。指针捕获已在 pointerdown 时设好。 */
+  /**
+   * 移动超过 4px 才算起拖(点把手不误触发)。指针捕获已在 pointerdown 时设好。
+   * v3(2026-12-24 22:20 用户反馈克隆卡仍与指针分离)不再 clone 节点:
+   * 直接让源行 `<li>` 本身 transform 跟手 —— 与让位行同一坐标系/作用域,
+   * React 控件值(select/date)也不会像 cloneNode 那样丢失。
+   */
   function startSchedDrag(d: SchedDragState): void {
     d.started = true;
-    const srcLi = d.liEls[d.srcFlat]!;
-    // 克隆源行:fixed 跟手(取代原生 drag image —— 不再双份)。
-    const clone = srcLi.cloneNode(true) as HTMLElement;
-    const r = srcLi.getBoundingClientRect();
-    clone.classList.add("schedDragClone");
-    clone.style.left = `${r.left}px`;
-    clone.style.top = `${r.top}px`;
-    clone.style.width = `${r.width}px`;
-    // ⚠️ 必须挂进 .asone-panel 作用域内,不能挂 document.body:面板 CSS 经
-    // scripts/scope-panel-css.mjs 给每条选择器加了 .asone-panel 前缀(只有
-    // portal 弹层白名单是全局)。挂 body 会让 .schedDragClone / .ruleRowCard
-    // 全部不命中 → 克隆卡变成 body 末尾的无样式裸元素(左下角),inline left/top
-    // 对 static 也无效,看起来就是「错位」。.asone-panel 自身无 transform/filter/
-    // contain,其内部 position:fixed 仍相对视口,left/top 按视口坐标正确。
-    const host = d.ul.closest(".asone-panel");
-    if (host !== null) {
-      host.appendChild(clone);
-    } else {
-      // 兜底(理论上不会走到):不在 .asone-panel 里时仍挂 body,但补 inline
-      // 基本样式,至少保证 fixed 跟手且不吃事件(作用域样式仍会缺失)。
-      clone.style.position = "fixed";
-      clone.style.zIndex = "1000";
-      clone.style.pointerEvents = "none";
-      clone.style.opacity = "0.95";
-      document.body.appendChild(clone);
-    }
-    d.clone = clone;
-    srcLi.classList.add("isDragSource");
+    d.liEls[d.srcFlat]!.classList.add("isDragSource");
     d.ul.classList.add("isDragging");
     setDragActive(true);
   }
@@ -2093,18 +2069,20 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
       startSchedDrag(d);
     }
     e.preventDefault();
+    // 视口边缘自动滚动先做:让本帧后续读到的 window.scrollY 已含本次滚动,
+    // 落点换算与源行跟随位移都用最新 Δ(列表很长时拖到上下边缘也能继续)。
+    if (e.clientY < 80) window.scrollBy(0, -12);
+    else if (e.clientY > window.innerHeight - 80) window.scrollBy(0, 12);
+    const scrollDelta = window.scrollY - d.scrollY0;
     // 指针 Y 换算到「起始视口坐标系」(与快照 items.top 同系;支持拖动中滚动)。
     d.target = tierInsertAt(d, pointerYInStartViewport(e.clientY, window.scrollY, d.scrollY0));
     writeFlatDeltas(d);
-    // 克隆跟手。
-    if (d.clone !== null) {
-      const dx = e.clientX - d.startX;
-      const dy = e.clientY - d.startY;
-      d.clone.style.transform = `translate(${dx}px, ${dy}px) scale(1.01)`;
-    }
-    // 视口边缘自动滚动(列表很长时拖到上下边缘也能继续)。
-    if (e.clientY < 80) window.scrollBy(0, -12);
-    else if (e.clientY > window.innerHeight - 80) window.scrollBy(0, 12);
+    // v3:源行 `<li>` 本身即时跟手(无过渡,见 CSS .isDragSource)。纵向补偿
+    // window 滚动 Δ —— li 的布局位置随滚动上移 Δ,translateY 要加回 Δ 才不漂。
+    // writeFlatDeltas 跳过 srcFlat,不会与这里互相覆盖。
+    const dx = e.clientX - d.startX;
+    const dy = e.clientY - d.startY + scrollDelta;
+    d.liEls[d.srcFlat]!.style.transform = `translate(${dx}px, ${dy}px) scale(1.01)`;
     // ul 自身无 transform,读它的实时 rect 不构成反馈回路;滚动后提示才准。
     const outside = outsideRect(d.ul.getBoundingClientRect(), e.clientX, e.clientY, 8);
     if (outside !== d.outside) {
@@ -2113,9 +2091,8 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     }
   }
 
-  /** 清 DOM 侧拖拽痕迹(clone/class/inline transform)。 */
+  /** 清 DOM 侧拖拽痕迹(class/inline transform;源行也在 liEls 内会被清)。 */
   function cleanupSchedDragDom(d: SchedDragState): void {
-    if (d.clone !== null) d.clone.remove();
     d.ul.classList.remove("isDragging");
     d.liEls[d.srcFlat]?.classList.remove("isDragSource");
     for (const el of d.liEls) el.style.transform = "";
@@ -2171,7 +2148,7 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     };
   }, [dragActive]);
 
-  // 组件卸载时兜底:拖动中途页面切走/卸载,clone 不能留在 body 上。
+  // 组件卸载时兜底:拖动中途页面切走/卸载,class/inline transform 不能残留在 li 上。
   React.useEffect(() => {
     return () => {
       const d = dragStateRef.current;
