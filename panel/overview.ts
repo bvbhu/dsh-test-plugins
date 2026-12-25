@@ -43,7 +43,7 @@ import { compileMessageRegex } from "@as-one/core/src/scheduler/retry-policy.js"
 // action.cooldown 时间点形态的判定复用引擎(2026-12-15 (A)),与引擎同一口径。
 import { parseCooldownOverride } from "@as-one/core/src/scheduler/cooldown-target.js";
 import { getAllConnectors } from "@as-one/core/src/connectors/index.js";
-import { CONTENT_MODES, dayKey, parseContentMode } from "@as-one/core/src/request-log/index.js";
+import { CONTENT_MODES, dayKey, parseContentMode, parseMaxTotalMb, parseRetentionDays, pruneRequestLogsNow } from "@as-one/core/src/request-log/index.js";
 import { beijingDayKey } from "@as-one/core/src/scheduler/daily-quota.js";
 import { computeTps } from "@as-one/core/src/request-log/tps.js";
 import { providerDisplayName } from "@as-one/core/src/config/provider-labels.js";
@@ -258,7 +258,12 @@ export interface OverviewDomain {
      */
     syncCommandPanel(): Promise<CommandPanelRead>;
     getRequestLog(): Promise<RequestLogStatus>;
-    setRequestLog(patch: { enabled?: boolean; content_mode?: RequestLogContentMode }): Promise<ApiResult>;
+    setRequestLog(patch: {
+      enabled?: boolean;
+      content_mode?: RequestLogContentMode;
+      retention_days?: number;
+      max_total_mb?: number;
+    }): Promise<ApiResult>;
     getDataDir(): Promise<DataDirInfo>;
   };
 }
@@ -1033,6 +1038,18 @@ function validateSettingWrites(
         continue;
       }
       writes.push({ key: spec.key, value: JSON.stringify(parsed, null, 2) });
+      continue;
+    }
+    if (spec.kind === "enum") {
+      // 枚举白名单（用户 2026-12-25 定案 gateway.mode 时补齐）：enum 此前
+      // 落到最后的 String(raw) 兜底 —— 任何乱码都能写进库，运行时再静默回退。
+      // 这里按 options 逐字校验，非法值拒绝提交。
+      const text = typeof raw === "string" ? raw : String(raw ?? "");
+      const allowed = (spec.options ?? []).map((o) => o.value);
+      if (!allowed.includes(text)) {
+        return { error: `${spec.key} 只能是 ${allowed.join(" / ")}，收到:${JSON.stringify(raw)}` };
+      }
+      writes.push({ key: spec.key, value: text });
       continue;
     }
     writes.push({ key: spec.key, value: String(raw ?? "") });
@@ -1844,6 +1861,17 @@ function validateSettingWrites(
       // 一次性把 setting 表读进 Map —— 之前每个 spec 单独 get() 是 40+ 次 SQL。
       // 用户 m02265/m02331 定案:批量读,语义不变(缺键照样播种)。
       const existing = new Map(ctx.db.setting.entries("").map((row) => [row.k, row.v]));
+      // 网关模式迁移（用户 2026-12-25 定案）：旧复选框 gateway.dsh_via_port
+      // 换成三值 gateway.mode。缺 gateway.mode 时按旧键推导一次并写回：
+      // "0" → external；"1"/缺键 → all（不破坏旧用户行为）。旧键本身保留在库里
+      // 无妨（不再被 SETTING_FIELDS 投影，也不再被运行时读取），读路径兼容见
+      // src/gateway-port-server.ts 的 parseGatewayMode。
+      if (!existing.has("gateway.mode")) {
+        const legacyViaPort = existing.get("gateway.dsh_via_port");
+        const migrated = legacyViaPort === "0" ? "external" : "all";
+        ctx.db.setting.set("gateway.mode", migrated);
+        existing.set("gateway.mode", migrated);
+      }
       for (const spec of SETTING_FIELDS) {
         let value = existing.get(spec.key) ?? null;
         if (value === null || value === "") {
@@ -2295,10 +2323,15 @@ function validateSettingWrites(
     async getRequestLog(): Promise<RequestLogStatus> {
       // 请求日志状态(`_request_log_status`)对齐:
       // enabled 只看 setting 是否就是 "1";content_mode 默认 "off";path 恒为
-      // logs 目录;size_bytes 最近 30 个日志文件求和;counters 是 stats_daily 规模。
+      // logs 目录;size_bytes = **全部**匹配文件求和(清理口径同源:保留天数
+      // 可到 365,不再截最近 30 个,免得展示与清理打架);counters 是 stats_daily 规模。
       const rawEnabled = ctx.db.setting.get("request_log.enabled")?.v ?? "1";
       const rawMode = ctx.db.setting.get("request_log.content_mode")?.v;
       const mode = parseContentMode(rawMode, "off");
+      // 滚动清理参数(用户 2026-12-25 定案):与 core/request-log/retention.ts
+      // 同一份解析(缺失/非法 → 默认 5 天 / 16MB)。
+      const retentionDays = parseRetentionDays(ctx.db.setting.get("request_log.retention_days")?.v);
+      const maxTotalMb = parseMaxTotalMb(ctx.db.setting.get("request_log.max_total_mb")?.v);
       const logsDir = join(ctx.dataDir, "logs");
       let logFiles: string[] = [];
       try {
@@ -2306,10 +2339,9 @@ function validateSettingWrites(
       } catch {
         // logs 目录尚不存在(files 空,path 照常返回)
       }
-      const recent = logFiles.slice(-30);
       let sizeBytes = 0;
       let written = 0;
-      for (const f of recent) {
+      for (const f of logFiles) {
         try {
           sizeBytes += statSync(join(logsDir, f)).size;
           written += countJsonlLines(join(logsDir, f));
@@ -2325,16 +2357,24 @@ function validateSettingWrites(
         content_modes: REQUEST_LOG_CONTENT_MODES,
         path: logsDir,
         size_bytes: sizeBytes,
+        // 滚动清理参数(卡片输入即 setRequestLog 立即生效)。
+        retention_days: retentionDays,
+        max_total_mb: maxTotalMb,
         // `written` = 日志文件里真实的**条目数**(D20:逐请求明细不入库,
         // 库里只有按天聚合的 stats_daily —— 「已写几条」只能从文件数)。
         // `log_files` 一并给出文件名,便于核对「大小与条数对不对得上」。
         counters: { ...counters, written },
-        log_files: recent,
+        log_files: logFiles,
         last_error: null,
       };
     },
 
-    async setRequestLog(patch: { enabled?: boolean; content_mode?: RequestLogContentMode }): Promise<ApiResult> {
+    async setRequestLog(patch: {
+      enabled?: boolean;
+      content_mode?: RequestLogContentMode;
+      retention_days?: number;
+      max_total_mb?: number;
+    }): Promise<ApiResult> {
       // 请求日志设置(`_request_log_set`)对齐:
       // 白名单与 core 的 CONTENT_MODES 同源(新增 metadata 档后不再在面板另抄一份,
       // 否则两处漂移会出现「面板放行、引擎回退 structure」的假成功)。
@@ -2353,6 +2393,27 @@ function validateSettingWrites(
       if (patch?.enabled !== undefined) {
         ctx.db.setting.set("request_log.enabled", patch.enabled ? "1" : "0");
       }
+      // 滚动清理参数(用户 2026-12-25 定案):整数校验 + 区间,非法值拒绝提交
+      // (不落库),与设置页草稿保存的口径一致。
+      let retentionTouched = false;
+      if (patch?.retention_days !== undefined) {
+        const days = Number(patch.retention_days);
+        if (!Number.isInteger(days) || days < 1 || days > 365) {
+          return { ok: false, message: `retention_days 必须是 1-365 的整数,收到:${patch.retention_days}` };
+        }
+        ctx.db.setting.set("request_log.retention_days", String(days));
+        retentionTouched = true;
+      }
+      if (patch?.max_total_mb !== undefined) {
+        const mb = Number(patch.max_total_mb);
+        if (!Number.isFinite(mb) || mb < 1 || mb > 4096) {
+          return { ok: false, message: `max_total_mb 必须是 1-4096 的数字,收到:${patch.max_total_mb}` };
+        }
+        ctx.db.setting.set("request_log.max_total_mb", String(mb));
+        retentionTouched = true;
+      }
+      // 保存后立即触发一次清理(绕过节流):用户刚改了保留策略,不该等 60s。
+      if (retentionTouched) pruneRequestLogsNow();
       return {
         ok: true,
         enabled: (ctx.db.setting.get("request_log.enabled")?.v ?? "1") === "1",

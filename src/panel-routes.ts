@@ -155,10 +155,7 @@ const LEGACY_ARGS: Record<string, (body: Record<string, unknown>) => unknown[]> 
   syncChannelCatalog: (b) => [String(b.provider ?? ""), Boolean(b.force)],
   checkModel: (b) => [String(b.provider ?? ""), String(b.model ?? "")],
   saveSettings: (b) => [b.updates ?? b],
-  setRequestLog: (b) => [
-    b.enabled === undefined ? undefined : Boolean(b.enabled),
-    String(b.contentMode ?? b.content_mode ?? "off"),
-  ],
+  setRequestLog: (b) => [b],
 };
 
 /** 成功 envelope。 */

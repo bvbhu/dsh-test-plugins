@@ -2,8 +2,11 @@ import { describe, expect, it, vi } from "vitest";
 import { resetMissingKeyWarning } from "@as-one/core/src/gateway/auth.js";
 
 import {
+  DEFAULT_GATEWAY_MODE,
   DEFAULT_GATEWAY_PORT,
+  parseGatewayMode,
   readGatewayHost,
+  readGatewayMode,
   readGatewayPort,
   startGatewayPortServer,
 } from "./gateway-port-server.js";
@@ -56,7 +59,7 @@ function makeCore(db: SettingStore): AsOneCoreService {
   };
 }
 
-async function startServer(db: SettingStore): Promise<{
+function startServer(db: SettingStore): Promise<{
   baseUrl: string;
   dispose: () => Promise<void>;
   loggerInfo: ReturnType<typeof vi.fn>;
@@ -73,11 +76,13 @@ async function startServer(db: SettingStore): Promise<{
     core: makeCore(db),
     logger: { info: loggerInfo, error: loggerError, warn: vi.fn() },
   });
-  for (let i = 0; i < 50 && bound === ""; i += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
-  expect(bound).not.toBe("");
-  return { baseUrl: `http://${bound}`, dispose, loggerInfo, loggerError };
+  return (async () => {
+    for (let i = 0; i < 50 && bound === ""; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(bound).not.toBe("");
+    return { baseUrl: `http://${bound}`, dispose, loggerInfo, loggerError };
+  })();
 }
 
 describe("gateway row: fixed-port server (合并进网关行)", () => {
@@ -126,5 +131,39 @@ describe("gateway row: fixed-port server (合并进网关行)", () => {
     } finally {
       await dispose();
     }
+  });
+
+  it("gateway.mode 三值解析：缺失/非法回退 all，旧键 0 → external", () => {
+    expect(parseGatewayMode("off")).toBe("off");
+    expect(parseGatewayMode("external")).toBe("external");
+    expect(parseGatewayMode("all")).toBe("all");
+    expect(parseGatewayMode(null)).toBe(DEFAULT_GATEWAY_MODE);
+    expect(parseGatewayMode("garbage")).toBe("all");
+    // 旧键迁移来源
+    expect(parseGatewayMode(null, "0")).toBe("external");
+    expect(parseGatewayMode(null, "1")).toBe("all");
+    // 新键优先于旧键
+    expect(parseGatewayMode("off", "1")).toBe("off");
+  });
+
+  it("readGatewayMode 从 db 取新键（缺新键按旧键推导）", () => {
+    expect(readGatewayMode(makeSettingStore())).toBe("all");
+    expect(readGatewayMode(makeSettingStore({ "gateway.dsh_via_port": "0" }))).toBe("external");
+    expect(readGatewayMode(makeSettingStore({ "gateway.mode": "off" }))).toBe("off");
+  });
+
+  it("gateway.mode=off：不监听端口，disposer 可安全调用", async () => {
+    const loggerInfo = vi.fn();
+    const loggerError = vi.fn();
+    const server = startGatewayPortServer({
+      core: makeCore(makeSettingStore({ "gateway.mode": "off", "gateway.port": "45681" })),
+      logger: { info: loggerInfo, error: loggerError, warn: vi.fn() },
+    });
+    expect(server.mode).toBe("off");
+    expect(server.port).toBe(45681);
+    expect(server.host).toBe("127.0.0.1");
+    expect(loggerInfo.mock.calls.some(([m]) => String(m).includes("not started"))).toBe(true);
+    await expect(server.dispose()).resolves.toBeUndefined();
+    await expect(fetch("http://127.0.0.1:45681/v1/models")).rejects.toThrow();
   });
 });

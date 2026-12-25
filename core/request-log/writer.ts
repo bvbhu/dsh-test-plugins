@@ -18,6 +18,8 @@ import {
   writeSync,
 } from "node:fs";
 import { join } from "node:path";
+import type { PrunePlan } from "./retention.js";
+import { listRequestLogFiles, planRequestLogPrune, pruneRequestLogs } from "./retention.js";
 
 // ---------------------------------------------------------------------------
 // 常量(repo.py L75/L78/L113)
@@ -42,8 +44,9 @@ export const CONTENT_MODES = ["metadata", "errors", "off", "structure", "full", 
 
 export type ContentMode = (typeof CONTENT_MODES)[number];
 
-/** 日志文件名:`requests-YYYYMMDD.jsonl`(day 为 `YYYY-MM-DD`)。 */
-const LOG_FILE_RE = /^requests-(\d{8})\.jsonl$/;
+/** 日志文件名:`requests-YYYYMMDD.jsonl`(day 为 `YYYY-MM-DD`)。
+ * 导出给 retention.ts 共用(单一真源,避免两处正则漂移)。 */
+export const LOG_FILE_RE = /^requests-(\d{8})\.jsonl$/;
 
 // ---------------------------------------------------------------------------
 // 辅助纯函数
@@ -278,6 +281,39 @@ export class RequestLogWriter {
         );
       }
     }
+  }
+
+  /**
+   * 滚动清理(用户 2026-12-25 定案):按保留天数 + 总大小上限删到期文件。
+   *
+   * 与 `prune(cutoffDay)` 的区别:prune 只按天(旧、无人调用的遗留口),本方法
+   * 额外做总量上限裁剪(最旧优先、当天活动文件永不删)。顺序是**先关句柄再删**
+   * —— Windows 上带打开句柄的文件 unlink 可能失败,句柄留着会让「删了但没删掉」。
+   */
+  pruneRetention(opts: { retentionDays?: number; maxTotalBytes?: number; now?: number } = {}): PrunePlan {
+    if (!this.root) return { deleted: [], kept: 0, totalBytes: 0 };
+    const now = opts.now ?? Date.now();
+    const retentionDays = opts.retentionDays ?? 5;
+    const maxTotalBytes = opts.maxTotalBytes ?? 16 * 1024 * 1024;
+    const todayDay = dayKey(now);
+    const cutoffDay = dayKey(now - retentionDays * 86_400_000);
+    const entries = listRequestLogFiles(this.root);
+    if (entries === null) return { deleted: [], kept: 0, totalBytes: 0 };
+    const plan = planRequestLogPrune(entries, { cutoffDay, todayDay, maxTotalBytes });
+    // 先关本 writer 持有的句柄,再让 pruneRequestLogs 统一 unlink(单一删除路径)。
+    for (const name of plan.deleted) {
+      const file = join(this.root, name);
+      const fd = this.handles.get(file);
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // 关不掉也继续(下方 unlink 会再试一次)
+        }
+        this.handles.delete(file);
+      }
+    }
+    return pruneRequestLogs(this.root, { ...opts, now });
   }
 
   /** 关闭全部句柄(atexit 同款收尾;Assembly.dispose 调用)。 */

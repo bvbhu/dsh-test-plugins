@@ -131,6 +131,39 @@ describe("saveSettings 校验(两种提交形状)", () => {
     expect((await dom.methods.saveSettings({ "gateway.port": "70000" })).ok).toBe(false);
     expect(setting.rows.size).toBe(0);
   });
+
+  it("gateway.mode 三值枚举：非法值被拒、旧键 gateway.dsh_via_port 不再是已知键", async () => {
+    const setting = makeRepo();
+    const dom = createOverviewDomain(ctxWith(setting, makeRepo()), deps);
+    for (const mode of ["off", "external", "all"]) {
+      const res = await dom.methods.saveSettings({ "gateway.mode": mode });
+      expect(res.ok).toBe(true);
+      expect(setting.rows.get("gateway.mode")).toBe(mode);
+    }
+    expect((await dom.methods.saveSettings({ "gateway.mode": "banana" })).ok).toBe(false);
+    expect(setting.rows.get("gateway.mode")).toBe("all");
+    expect((await dom.methods.saveSettings({ "gateway.dsh_via_port": "0" })).ok).toBe(false);
+  });
+
+  it("gateway.mode 迁移：缺新键时按旧键推导（0→external，其它/缺失→all）并播种", async () => {
+    for (const [legacy, expected] of [
+      ["0", "external"],
+      ["1", "all"],
+      [undefined, "all"],
+    ] as const) {
+      const seed: Record<string, string> = legacy === undefined ? {} : { "gateway.dsh_via_port": legacy };
+      const setting = makeRepo(seed);
+      const dom = createOverviewDomain(ctxWith(setting, makeRepo()), deps);
+      const read = await dom.methods.getSettings();
+      expect(read.values["gateway.mode"]).toBe(expected);
+      expect(setting.rows.get("gateway.mode")).toBe(expected);
+      // specs 里是 enum 三值，旧复选框不再渲染
+      const spec = read.specs.find((s) => s.key === "gateway.mode");
+      expect(spec?.kind).toBe("enum");
+      expect(spec?.options?.map((o) => o.value)).toEqual(["off", "external", "all"]);
+      expect(read.specs.some((s) => s.key === "gateway.dsh_via_port")).toBe(false);
+    }
+  });
 });
 
 describe("签到设备号派生开关已移除(2026-12-20 用户定案:设备号登录时确定)", () => {

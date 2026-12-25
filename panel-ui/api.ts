@@ -637,7 +637,12 @@ export function createPanelApi(): PanelRendererApi {
     async getRequestLog() {
       return call<RequestLogStatus>("getRequestLog");
     },
-    async setRequestLog(patch: { enabled?: boolean; content_mode?: RequestLogContentMode }) {
+    async setRequestLog(patch: {
+      enabled?: boolean;
+      content_mode?: RequestLogContentMode;
+      retention_days?: number;
+      max_total_mb?: number;
+    }) {
       return call<ApiResult>("setRequestLog", patch);
     },
     async getRedactStats(limit?: number) {

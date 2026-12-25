@@ -49,8 +49,10 @@ import { SensenovaAdapter } from "@as-one/core/src/connectors/sensenova.js";
 import type { SensenovaAccount } from "@as-one/core/src/connectors/sensenova.js";
 import {
   createContentModeResolver,
+  createRequestLogJanitor,
   logRequestAttemptFailure,
   logRequests,
+  setRequestLogJanitor,
   type ContentMode,
   type RequestLogRow,
 } from "@as-one/core/src/request-log/index.js";
@@ -1022,6 +1024,20 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
   const logDir = options.logDir ?? join(dataDir, "logs");
   const requestLogWriter = new RequestLogWriter(logDir);
   const requestLogMode = createContentModeResolver((key) => settingOf(db, key));
+  // 滚动清理(用户 2026-12-25 定案):初始化清一次 + 每次写明细后节流检查(≥60s)。
+  // 清理参数每次现读 setting,改设置无需重启;writer 句柄的关闭由 pruneRetention
+  // 内部统一处理(先关句柄再 unlink)。
+  const requestLogJanitor = createRequestLogJanitor(
+    (key) => settingOf(db, key),
+    (policy, now) =>
+      requestLogWriter.pruneRetention({ retentionDays: policy.retentionDays, maxTotalBytes: policy.maxTotalBytes, now }),
+  );
+  setRequestLogJanitor(requestLogJanitor);
+  try {
+    requestLogWriter.pruneRetention(); // 启动清一次:进程重启后立即把超期文件清掉
+  } catch {
+    /* 清理失败不影响启动(目录读不到/权限问题只留告警) */
+  }
 
   /**
    * 请求完成行(与 electron `logRequestDone` 同口径):
@@ -1089,6 +1105,7 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
         writer: requestLogWriter,
         getSetting: (key) => settingOf(db, key),
         getContentMode: requestLogMode,
+        janitor: requestLogJanitor,
       });
     } catch {
       /* 日志记账失败不影响请求(磁盘写失败/序列化异常) */
@@ -1124,6 +1141,7 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
         writer: requestLogWriter,
         getSetting: (key) => settingOf(db, key),
         getContentMode: requestLogMode,
+        janitor: requestLogJanitor,
       });
     } catch {
       /* attempt 记录失败不得影响 failover 请求 */
@@ -1585,6 +1603,12 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
       };
     },
     dispose() {
+      setRequestLogJanitor(null); // 先摘清理器:面板保存设置后不该再触发已卸载的清理
+      try {
+        requestLogWriter.close(); // 句柄收尾(atexit 同款;此前从未调用过,fd 会攒着)
+      } catch {
+        /* 句柄关闭失败不影响进程退出 */
+      }
       try {
         sensenovaPoolConnector.setAccounts([]);
       } catch {

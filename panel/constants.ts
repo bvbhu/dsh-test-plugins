@@ -240,13 +240,24 @@ export const SETTING_FIELDS: SettingFieldSpec[] = [
     section: "gateway",
   },
   {
-    // 2026-12-17 用户定案：DSH 模型请求默认走本地 4000 网关（让 bili/bill 识别
-    // upstreamOrigin 为 4000）。置 0 = 回退进程内直连（本键缺省按开启处理）。
-    key: "gateway.dsh_via_port",
-    def: "1",
-    kind: "bool",
-    label: "DSH 请求经本地网关端口(4000)",
+    // 网关使用方式（用户 2026-12-25 定案：取代旧复选框 gateway.dsh_via_port）：
+    // - off = 不监听 4000（本机外部请求也连不上）；
+    // - external = 监听，但 DSH 自己的请求走进程内直连；
+    // - all = 监听且 DSH 请求经本地端口（即旧「开启」）。
+    // 默认 all 与旧行为一致；旧库 gateway.dsh_via_port="0" 时 getSettings 迁移成
+    // external（见 panel/overview.ts 的迁移段）。启动时快照，改后需重载插件生效。
+    key: "gateway.mode",
+    def: "all",
+    kind: "enum",
+    label: "网关使用方式",
+    options: [
+      { value: "off", label: "关闭" },
+      { value: "external", label: "仅外部请求使用" },
+      { value: "all", label: "所有请求都使用" },
+    ],
     section: "gateway",
+    help:
+      "关闭 = 不监听网关端口（本机外部请求也连不上）；仅外部 = 端口监听但 DSH 自己的请求走进程内直连；所有 = 端口监听且 DSH 请求经本地端口。启动时读取一次，改后需重载插件生效。",
   },
   {
     key: "external_refresh.interval_hours",

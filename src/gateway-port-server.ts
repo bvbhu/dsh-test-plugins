@@ -18,8 +18,16 @@ import type { AsOneCoreService } from "./core-service.js";
 
 const GATEWAY_PORT_SETTING = "gateway.port";
 const GATEWAY_HOST_SETTING = "gateway.host";
+const GATEWAY_MODE_SETTING = "gateway.mode";
+/** 旧复选框键(2026-12-25 前的「DSH 请求经本地网关端口」),仅作迁移来源。 */
+const GATEWAY_LEGACY_MODE_SETTING = "gateway.dsh_via_port";
 export const DEFAULT_GATEWAY_PORT = 4000;
 export const DEFAULT_GATEWAY_HOST = "127.0.0.1";
+
+/** 网关使用方式(用户 2026-12-25 定案三值):off=不监听;external=监听但 DSH 直连;all=监听且 DSH 经端口。 */
+export const GATEWAY_MODES = ["off", "external", "all"] as const;
+export type GatewayMode = (typeof GATEWAY_MODES)[number];
+export const DEFAULT_GATEWAY_MODE: GatewayMode = "all";
 
 /** 只用到 db.setting 的读写口，避免把整个 AsOneDatabase 类型拖进本模块。 */
 export interface GatewaySettingAccess {
@@ -50,6 +58,25 @@ export function readGatewayHost(db: GatewaySettingAccess): string {
   const raw = db.setting.get(GATEWAY_HOST_SETTING)?.v;
   const host = typeof raw === "string" ? raw.trim() : "";
   return host.length > 0 ? host : DEFAULT_GATEWAY_HOST;
+}
+
+/**
+ * 读网关使用方式（用户 2026-12-25 定案三值）。
+ *
+ * 迁移/兼容：新键 `gateway.mode` 缺失时按旧键 `gateway.dsh_via_port` 推导
+ * （"0" → external；"1"/缺键 → all），与 getSettings 的播种迁移同口径；
+ * 非法未知值保守回退 all（不破坏旧用户行为）。启动时快照一次，改后需重载插件。
+ */
+export function parseGatewayMode(modeRaw: unknown, legacyRaw?: unknown): GatewayMode {
+  const text = typeof modeRaw === "string" ? modeRaw.trim() : "";
+  if ((GATEWAY_MODES as readonly string[]).includes(text)) return text as GatewayMode;
+  const legacy = typeof legacyRaw === "string" ? legacyRaw.trim() : "";
+  return legacy === "0" ? "external" : DEFAULT_GATEWAY_MODE;
+}
+
+/** 从 db 读网关使用方式（新键优先，旧键作迁移来源）。 */
+export function readGatewayMode(db: GatewaySettingAccess): GatewayMode {
+  return parseGatewayMode(db.setting.get(GATEWAY_MODE_SETTING)?.v, db.setting.get(GATEWAY_LEGACY_MODE_SETTING)?.v);
 }
 
 function normalizePath(raw: string | undefined): string {
@@ -84,10 +111,17 @@ export interface GatewayPortLogger {
 export function startGatewayPortServer(opts: {
   core: AsOneCoreService;
   logger?: GatewayPortLogger;
-}): { dispose: () => Promise<void>; port: number; host: string } {
+}): { dispose: () => Promise<void>; port: number; host: string; mode: GatewayMode } {
   const logger = opts.logger;
   const port = readGatewayPort(opts.core.runtime.db);
   const host = readGatewayHost(opts.core.runtime.db);
+  // 模式 off = 不起 server（用户 2026-12-25 定案）：端口/host 照样返回，
+  // disposer 是 noop —— 行卸载时可安全调用，不 EADDRINUSE。
+  const mode = readGatewayMode(opts.core.runtime.db);
+  if (mode === "off") {
+    logger?.info?.("[as-one] gateway mode is off: fixed port server not started");
+    return { dispose: async () => {}, port, host, mode };
+  }
   const routes = buildGatewayRoutes(opts.core.runtime, {
     logger: logger as unknown as Pick<Console, "warn" | "error">,
     warmup: opts.core.warmup,
@@ -135,6 +169,7 @@ export function startGatewayPortServer(opts: {
   return {
     port,
     host,
+    mode,
     dispose: async () => {
       // EADDRINUSE 时 server 从未 listen，close 回调带 ERR_SERVER_NOT_RUNNING
       // 仍会触发；把错误当「已关闭」，不让它变成卸载期 reject。

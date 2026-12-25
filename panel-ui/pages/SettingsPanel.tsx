@@ -18,7 +18,8 @@
  *   specOf 按完整键名匹配,section 由键名前缀推导(字段表见 src/main/assembly.ts SETTING_FIELDS)。
  * - 契约缺 real.wait_budget_s:「重试次数与冷却」组按现有规格渲染(pick 同款过滤),不留空位提示。
  * - RequestLogStatus.content_modes 为 {value,label}:option 显示中文 label(不再摆机器值)。
- * - 请求日志卡无「开关」(2026-10-27 用户 m17413:移除开关,档位即全部控制 —— off=不写明细,仅统计聚合)。
+ * - 请求日志卡无「开关」(2026-10-27 用户 m17413:移除开关,档位即全部控制 —— off=不写明细,仅统计聚合);
+ *   滚动清理参数(保留天数/总大小上限)2026-12-25 定案后同卡输入,立即生效。
  * - master_key 未设置 → 空态文案「未设置 ONE_API_KEY:当前无鉴权(所有请求放行)」。
  * - saveSettings → msg = r.message || "已保存";changedPayload 逐键 JSON.stringify diff。
  * - As One 的 setRequestLog 诚实返回 {ok:false}(未实现落盘):照既有交互渲染,
@@ -1600,6 +1601,40 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     }
   }
 
+  /**
+   * 滚动清理参数(用户 2026-12-25 定案):保留天数 1-365、总大小上限 1-4096 MB。
+   * 本地先校验:非法/越界直接文字报错,不发请求、不落库(与设置页草稿口径一致);
+   * 保存后立即生效(独立端点,不经 saveSettings 草稿)。
+   */
+  async function saveReqLogRetention(key: "retention_days" | "max_total_mb", raw: string): Promise<void> {
+    setBusy(true);
+    setLogMsg("");
+    try {
+      const text = raw.trim();
+      const n = Number(text);
+      const isDays = key === "retention_days";
+      const okValue = isDays
+        ? Number.isInteger(n) && n >= 1 && n <= 365
+        : Number.isFinite(n) && n >= 1 && n <= 4096;
+      if (text === "" || !okValue) {
+        setLogMsg(
+          isDays
+            ? `保留天数必须是 1-365 的整数,收到:${raw || "(空)"}`
+            : `总大小上限必须是 1-4096 的数字(MB),收到:${raw || "(空)"}`,
+        );
+        await loadReqLog();
+        return;
+      }
+      const r = await rendererApi.setRequestLog({ [key]: n });
+      setLogMsg(r.message ?? "");
+      await loadReqLog();
+    } catch (e) {
+      setLogMsg(`保存失败:${errText(e)}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   /* ── spec / 字段辅助 ── */
 
   /** 段名:契约给了 `section` 就用它(原设计把 `real.wait_budget_s` 摆在 retry 段),
@@ -2702,6 +2737,31 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                           busy={busy}
                           options={reqLog.content_modes.map((mode) => ({ value: mode.value, label: mode.label }))}
                           onChange={(next) => void saveReqLog(next as RequestLogContentMode)}
+                        />
+                      </span>
+                      {/* 滚动清理(用户 2026-12-25 定案):单位写在字段名里,输入框后面不加单位后缀 */}
+                      <span className="k">日志保留天数</span>
+                      <span className="v">
+                        <input
+                          className="input"
+                          type="number"
+                          min={1}
+                          max={365}
+                          value={reqLog.retention_days}
+                          disabled={busy}
+                          onChange={(ev) => void saveReqLogRetention("retention_days", ev.target.value)}
+                        />
+                      </span>
+                      <span className="k">日志总大小上限(MB)</span>
+                      <span className="v">
+                        <input
+                          className="input"
+                          type="number"
+                          min={1}
+                          max={4096}
+                          value={reqLog.max_total_mb}
+                          disabled={busy}
+                          onChange={(ev) => void saveReqLogRetention("max_total_mb", ev.target.value)}
                         />
                       </span>
                       {/* 落盘位置:标签左 / 内容右,**同一行**(用户 2026-11:不要分行) */}

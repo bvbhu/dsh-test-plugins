@@ -1034,7 +1034,7 @@ function fakeRuntime(chunks: ChatCompletionChunk[], captured: Captured = {}): As
     resolveUpstream: (model: string) => (model === "auto" || model === "stub/m1" ? upstream : undefined),
     // 单测默认关掉本地端口转发：本地 4000 网关可能在开发机上真的在跑，
     // 这些夹具测的是 adapter 进程内行为，不该被真实端口影响（端口用例显式开启）。
-    getSetting: (key: string) => (key === "gateway.dsh_via_port" ? "0" : null),
+    getSetting: (key: string) => (key === "gateway.mode" ? "external" : null),
     onRequestDone: (info: RequestDoneInfo) => {
       captured.done = info;
     },
@@ -1294,7 +1294,7 @@ describe("AsOneLlmAdapter", () => {
           },
         }) as unknown as Upstream,
       // 单测走进程内：本机 4000 可能在跑，别让它把这例的假上游顶掉。
-      getSetting: (key: string) => (key === "gateway.dsh_via_port" ? "0" : null),
+      getSetting: (key: string) => (key === "gateway.mode" ? "external" : null),
       onRequestDone: (info: RequestDoneInfo) => {
         captured.done = info;
       },
@@ -1316,7 +1316,7 @@ describe("AsOneLlmAdapter", () => {
       listModels: async () => [entry({ id: "auto" })],
       resolveModelEntry: (id: string) => (id === "auto" ? entry({ id: "auto" }) : undefined),
       resolveUpstream: () => { throw new Error("resolver failed"); },
-      getSetting: (key: string) => (key === "gateway.dsh_via_port" ? "0" : null),
+      getSetting: (key: string) => (key === "gateway.mode" ? "external" : null),
       onRequestDone: (info: RequestDoneInfo) => captured.push(info),
     } as unknown as AsOneRuntime;
     const adapter = new AsOneLlmAdapter(rt);
@@ -1344,7 +1344,7 @@ describe("AsOneLlmAdapter", () => {
           },
         }) as unknown as Upstream,
       // 单测走进程内：本机 4000 可能在跑，别让它把这例的假上游顶掉。
-      getSetting: (key: string) => (key === "gateway.dsh_via_port" ? "0" : null),
+      getSetting: (key: string) => (key === "gateway.mode" ? "external" : null),
       onRequestDone: (info: RequestDoneInfo) => {
         captured.done = info;
       },
@@ -1443,7 +1443,7 @@ function compactRuntime(opts: {
           : undefined,
     resolveUpstream: () => upstream,
     // 同上：compact 单测固定走进程内，不受本机 4000 是否启动影响。
-    getSetting: (key: string) => (key === "gateway.dsh_via_port" ? "0" : null),
+    getSetting: (key: string) => (key === "gateway.mode" ? "external" : null),
     onRequestDone: () => undefined,
   } as unknown as AsOneRuntime;
 }
@@ -1689,16 +1689,17 @@ describe("compactStream", () => {
   });
 });
 
-describe("DSH 请求默认走本地 4000 网关（2026-12-17 用户定案）", () => {
-  /** 端口用例显式打开转发：fixture 默认关闭以免本机真的有 4000 时干扰其它测试。 */
+describe("DSH 请求默认走本地 4000 网关（2026-12-17 用户定案；2026-12-25 改三值 gateway.mode）", () => {
+  /** 端口用例显式打开转发：fixture 默认关闭以免本机真的有 4000 时干扰其它测试。
+   *  2026-12-25：三值模式取代旧复选框 —— 转发只在 gateway.mode=all 时开。 */
   function withPortForward(rt: AsOneRuntime, key?: string): AsOneRuntime {
     return Object.assign({}, rt, {
-      getSetting: (k: string) => (k === "gateway.dsh_via_port" ? "1" : null),
+      getSetting: (k: string) => (k === "gateway.mode" ? "all" : k === "gateway.dsh_via_port" ? "1" : null),
       ...(key === undefined ? {} : { keyProvider: { getKey: () => key } }),
     }) as AsOneRuntime;
   }
 
-  it("默认把请求 POST 到 http://127.0.0.1:4000/v1/chat/completions，并带 runtime.keyProvider 的 Bearer key", async () => {
+  it("gateway.mode=all：把请求 POST 到 http://127.0.0.1:4000/v1/chat/completions，并带 runtime.keyProvider 的 Bearer key", async () => {
     const { resetLocalPortFallbackWarning } = await import("../src/port-upstream.js");
     resetLocalPortFallbackWarning();
     const calls: Array<{ url: string; body: unknown; headers?: HeadersInit }> = [];
@@ -1767,6 +1768,27 @@ describe("DSH 请求默认走本地 4000 网关（2026-12-17 用户定案）", (
       expect(captured.req).toBeUndefined();
     } finally {
       globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("gateway.mode=external / off：localPortForward=true 也不走本地 4000，直接进程内直连", async () => {
+    for (const mode of ["external", "off"] as const) {
+      const originalFetch = globalThis.fetch;
+      const fetchSpy = vi.fn(async () => {
+        throw new Error("external/off 不该发本地端口请求");
+      });
+      globalThis.fetch = fetchSpy as unknown as typeof fetch;
+      try {
+        const rt = Object.assign({}, fakeRuntime([chunk({ content: "直连回答" }, "stop")], {}), {
+          getSetting: (k: string) => (k === "gateway.mode" ? mode : null),
+        }) as AsOneRuntime;
+        const adapter = new AsOneLlmAdapter(rt, { localPortForward: true });
+        const chunks = await drain(adapter, { ...emptyOptions, messages: [] } as DshGenerateOptions);
+        expect(chunks.some((c) => c.type === "text-delta" && c.text === "直连回答")).toBe(true);
+        expect(fetchSpy).not.toHaveBeenCalled();
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
     }
   });
 });

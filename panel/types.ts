@@ -1209,8 +1209,12 @@ export interface RequestLogStatus {
    * **`written` = 日志文件里的真实条目数**(D20:逐请求明细不入库,只能从文件数)。
    */
   counters: Record<string, number> | null;
-  /** 参与上面 size/条数统计的日志文件名(最近 30 个,同名键)。 */
+  /** 参与上面 size/条数统计的日志文件名（全部匹配文件，与清理口径同源）。 */
   log_files: string[] | null;
+  /** 滚动清理保留天数（用户 2026-12-25 定案；默认 5）。 */
+  retention_days: number;
+  /** 滚动清理总大小上限 MB（默认 16）。 */
+  max_total_mb: number;
   last_error: string | null;
 }
 
@@ -1936,6 +1940,10 @@ export interface RendererApi {
   setRequestLog(patch: {
     enabled?: boolean;
     content_mode?: RequestLogContentMode;
+    /** 滚动清理保留天数（1-365 整数，默认 5）。 */
+    retention_days?: number;
+    /** 滚动清理总大小上限 MB（1-4096，默认 16）。 */
+    max_total_mb?: number;
   }): Promise<ApiResult>;
   /**
    * API key 占位替换的**只读观测**（用户 2026-12-17 定案）：

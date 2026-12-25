@@ -20,6 +20,15 @@ import {
   type ContentMode,
   type RequestLogWriter,
 } from "./writer.js";
+import {
+  createRequestLogJanitor,
+  parseMaxTotalMb,
+  parseRetentionDays,
+  pruneRequestLogs,
+  retentionPolicyOf,
+  type RequestLogJanitor,
+  type RequestLogRetentionPolicy,
+} from "./retention.js";
 
 export {
   CONTENT_MODES,
@@ -34,6 +43,15 @@ export {
   trim,
   type ContentMode,
 } from "./writer.js";
+export {
+  createRequestLogJanitor,
+  parseMaxTotalMb,
+  parseRetentionDays,
+  pruneRequestLogs,
+  retentionPolicyOf,
+  type RequestLogJanitor,
+  type RequestLogRetentionPolicy,
+} from "./retention.js";
 
 // ---------------------------------------------------------------------------
 // 完成行输入(_prepare_row 的入参,宽松形状)
@@ -513,6 +531,12 @@ export interface RequestLogDeps {
   getContentMode?: () => ContentMode;
   /** 测试注入时钟(epoch 秒)。 */
   now?: () => number;
+  /**
+   * 滚动清理节流器(用户 2026-12-25 定案):每次写明细后调 `check()`,内部
+   * 至少间隔 60s 才真扫一次目录 —— 避免每条请求都 readdir+stat。缺省不清理
+   * (Electron 等老装配点行为不变)。
+   */
+  janitor?: RequestLogJanitor;
 }
 
 /**
@@ -542,7 +566,32 @@ export function logRequests(rows: readonly RequestLogRow[], deps: RequestLogDeps
     }
     for (const [day, records] of byDay) deps.writer.write(day, records);
   }
+  // 滚动清理(用户 2026-12-25 定案):与档位无关 —— 即使 off(不写明细),
+  // 历史文件也该按保留策略清掉。节流器内部自己决定这次要不要真扫。
+  deps.janitor?.check();
   return items.length;
+}
+
+// ---------------------------------------------------------------------------
+// 滚动清理装配口（用户 2026-12-25 定案）
+// ---------------------------------------------------------------------------
+
+/**
+ * 当前装配的清理节流器（宿主 setup 阶段注入；纯面板/测试未注入 = null）。
+ *
+ * 放 core 而不是让面板直接拿 writer：writer 句柄归宿主半所有，面板只该触发
+ * 「现在清一次」，不该碰文件系统 —— 与 botBindings 同款的窄槽思路。
+ */
+let activeJanitor: RequestLogJanitor | null = null;
+
+/** 注入/摘除清理节流器（宿主 setup 调用；dispose 时传 null）。 */
+export function setRequestLogJanitor(janitor: RequestLogJanitor | null): void {
+  activeJanitor = janitor;
+}
+
+/** 立即清理一次（面板保存清理设置后调用，绕过节流；未装配时静默跳过）。 */
+export function pruneRequestLogsNow(): void {
+  activeJanitor?.checkNow();
 }
 
 /** 只写单条失败尝试；不更新成功请求聚合，且仅 errors 档启用。 */
@@ -552,5 +601,6 @@ export function logRequestAttemptFailure(row: RequestLogRow, deps: RequestLogDep
   const item = prepareRow({ ...row, ok: false });
   const fullLimit = MAX_PAYLOAD_BYTES;
   deps.writer.write(item.day, [detail(item, "errors", fullLimit)]);
+  deps.janitor?.check();
   return true;
 }

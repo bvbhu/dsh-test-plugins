@@ -47,7 +47,7 @@ import {
   wrapRedactedUpstream,
 } from "./wire.js";
 import { createLocalPortUpstream, withLocalPortFallback } from "./port-upstream.js";
-import { DEFAULT_GATEWAY_PORT, readGatewayPort } from "./gateway-port-server.js";
+import { DEFAULT_GATEWAY_PORT, parseGatewayMode, readGatewayPort } from "./gateway-port-server.js";
 import type {
   DshAttachmentService,
   DshCatalogModelInfo,
@@ -1910,10 +1910,17 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
     // bili/bill 的出口 fetch 记到 `http://127.0.0.1:4000`。这里只替换出口
     // Upstream：预热/重路由/图片/脱敏/统计仍走原进程内代码；HTTP 侧 handler
     // 再调 rt.resolveUpstream 打真实 provider，不会 self-loop。
-    // `gateway.dsh_via_port="0"` 可关（回退开关）；本地端口没起来/连接失败时
+    // 2026-12-25 用户定案三值：gateway.mode=all 才经端口；external/off 走进程内
+    // 直连（external 端口仍监听供外部请求用）。本地端口没起来/连接失败时
     // withLocalPortFallback 自动回落这条直连 upstream，只告警一次。
     const directUpstream = upstream;
-    if (this.localPortForward && this.rt.getSetting?.("gateway.dsh_via_port") !== "0") {
+    // 新键优先、旧键作迁移来源：parseGatewayMode 内部处理（"0" → external，
+    // 缺失/非法 → all）。测试里 getSetting 只给旧键时同样兼容。
+    const gatewayMode = parseGatewayMode(
+      this.rt.getSetting?.("gateway.mode") ?? null,
+      this.rt.getSetting?.("gateway.dsh_via_port"),
+    );
+    if (this.localPortForward && gatewayMode === "all") {
       // 端口取自 runtime.db 的 setting（与网关行的 gateway-port-server 同源）；
       // 测试/老装配点没有 db 时按默认 4000。
       const adapterRt = this.rt as unknown as {

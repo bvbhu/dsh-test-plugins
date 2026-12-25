@@ -1510,7 +1510,7 @@ export function dispatchPanel(panel: Panel, method: string, args: unknown[]): Pr
     case "syncCommandPanel": return panel.syncCommandPanel();
     // 请求日志
     case "getRequestLog": return panel.getRequestLog();
-    case "setRequestLog": return panel.setRequestLog((a[0] ?? {}) as { enabled?: boolean; content_mode?: "metadata" | "off" | "structure" | "full" | "edges" });
+    case "setRequestLog": return panel.setRequestLog((a[0] ?? {}) as { enabled?: boolean; content_mode?: "metadata" | "errors" | "off" | "structure" | "full" | "edges"; retention_days?: number; max_total_mb?: number });
     case "getRedactStats":
       return panel.getRedactStats(a[0] === undefined ? undefined : Number(a[0]));
     // SenseNova
