@@ -8,8 +8,10 @@
  * 语义（任务卡 §A）：
  * - 只处理 `/^requests-\d{8}\.jsonl$/` 的文件；其它文件（手动放置的说明、别的日志）
  *   **永不删**。
- * - 按天保留 `retentionDays` 天：`day < cutoffDay` 删，`cutoffDay = 本地日期(now) - retentionDays`。
- *   即保留「今天 + 前 retentionDays-1 天」（retentionDays=5 → 今天 + 前 4 天）。
+ * - 按天保留 `retentionDays` 天：`day < cutoffDay` 删，
+ *   `cutoffDay = 本地日期(now) - (retentionDays - 1)`（共用 helper `retentionCutoffDay`）。
+ *   即保留「今天 + 前 retentionDays-1 天」共 retentionDays 天
+ *   （retentionDays=5 → 今天 + 前 4 天 = 5 个文件；例：12-25 时保留 21/22/23/24/25，12-20 删）。
  * - 总量上限：先按天数删，再按文件最旧优先删历史文件，直到总量 ≤ 上限；
  *   **当天活动文件不删**（哪怕它自己就超上限）。
  * - 不在内存里读整个文件：只 `statSync` 取 size。
@@ -59,6 +61,18 @@ export function parseMaxTotalMb(raw: unknown): number {
   const n = Number(text);
   if (!Number.isFinite(n) || n < 1) return DEFAULT_MAX_TOTAL_MB;
   return Math.min(n, MAX_TOTAL_MB_LIMIT);
+}
+
+/**
+ * 保留边界日期（唯一真源）：`cutoffDay = 本地日期(now) - (retentionDays - 1)`，
+ * 删 `day < cutoffDay` → 恰好保留「今天 + 前 retentionDays-1 天」共 retentionDays 天。
+ *
+ * 2026-12-25 复核修正：此前写成 `now - retentionDays * 86400000` 会多留一天
+ * （5 天实际留 6 个文件），且 `pruneRequestLogs` 与 `writer.pruneRetention`
+ * 两处各算一遍。统一走本 helper，避免漂移。
+ */
+export function retentionCutoffDay(now: number, retentionDays: number): string {
+  return dayKey(now - Math.max(1, Math.floor(retentionDays)) * 86_400_000 + 86_400_000);
 }
 
 /** 清理策略（每次现读设置：改动后无需重启即生效）。 */
@@ -162,7 +176,7 @@ export function pruneRequestLogs(
   const entries = listRequestLogFiles(dir);
   if (entries === null) return { deleted: [], kept: 0, totalBytes: 0 };
   const todayDay = dayKey(now);
-  const cutoffDay = dayKey(now - retentionDays * 86_400_000);
+  const cutoffDay = retentionCutoffDay(now, retentionDays);
   const plan = planRequestLogPrune(entries, { cutoffDay, todayDay, maxTotalBytes });
   for (const name of plan.deleted) {
     try {

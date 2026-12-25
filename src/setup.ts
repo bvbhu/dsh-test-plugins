@@ -1034,7 +1034,10 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
   );
   setRequestLogJanitor(requestLogJanitor);
   try {
-    requestLogWriter.pruneRetention(); // 启动清一次:进程重启后立即把超期文件清掉
+    // 启动清一次必须走 janitor.checkNow() —— 它现读 db 里的保留天数/上限；
+    // 直接 pruneRetention() 会用默认 5 天/16MB，把用户调大后的日志误删。
+    // 2026-12-25 复核修复。
+    requestLogJanitor.checkNow();
   } catch {
     /* 清理失败不影响启动(目录读不到/权限问题只留告警) */
   }

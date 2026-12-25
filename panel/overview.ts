@@ -2375,10 +2375,8 @@ function validateSettingWrites(
       retention_days?: number;
       max_total_mb?: number;
     }): Promise<ApiResult> {
-      // 请求日志设置(`_request_log_set`)对齐:
-      // 白名单与 core 的 CONTENT_MODES 同源(新增 metadata 档后不再在面板另抄一份,
-      // 否则两处漂移会出现「面板放行、引擎回退 structure」的假成功)。
-      // enabled bool → "1"/"0"。
+      // 先校验全部字段再写库(2026-12-25 复核):避免 content_mode 已写入、
+      // retention_days 校验失败时造成半写。
       const mode = patch?.content_mode;
       if (mode !== undefined) {
         const text = String(mode);
@@ -2388,32 +2386,30 @@ function validateSettingWrites(
             message: `content_mode 只能是 ${CONTENT_MODES.join("/")},收到:'${text.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`,
           };
         }
-        ctx.db.setting.set("request_log.content_mode", text);
       }
-      if (patch?.enabled !== undefined) {
-        ctx.db.setting.set("request_log.enabled", patch.enabled ? "1" : "0");
-      }
-      // 滚动清理参数(用户 2026-12-25 定案):整数校验 + 区间,非法值拒绝提交
-      // (不落库),与设置页草稿保存的口径一致。
-      let retentionTouched = false;
+      let days: number | undefined;
       if (patch?.retention_days !== undefined) {
-        const days = Number(patch.retention_days);
+        days = Number(patch.retention_days);
         if (!Number.isInteger(days) || days < 1 || days > 365) {
           return { ok: false, message: `retention_days 必须是 1-365 的整数,收到:${patch.retention_days}` };
         }
-        ctx.db.setting.set("request_log.retention_days", String(days));
-        retentionTouched = true;
       }
+      let mb: number | undefined;
       if (patch?.max_total_mb !== undefined) {
-        const mb = Number(patch.max_total_mb);
+        mb = Number(patch.max_total_mb);
         if (!Number.isFinite(mb) || mb < 1 || mb > 4096) {
           return { ok: false, message: `max_total_mb 必须是 1-4096 的数字,收到:${patch.max_total_mb}` };
         }
-        ctx.db.setting.set("request_log.max_total_mb", String(mb));
-        retentionTouched = true;
       }
+      // 全部校验通过后才落库。
+      if (mode !== undefined) ctx.db.setting.set("request_log.content_mode", String(mode));
+      if (patch?.enabled !== undefined) {
+        ctx.db.setting.set("request_log.enabled", patch.enabled ? "1" : "0");
+      }
+      if (days !== undefined) ctx.db.setting.set("request_log.retention_days", String(days));
+      if (mb !== undefined) ctx.db.setting.set("request_log.max_total_mb", String(mb));
       // 保存后立即触发一次清理(绕过节流):用户刚改了保留策略,不该等 60s。
-      if (retentionTouched) pruneRequestLogsNow();
+      if (days !== undefined || mb !== undefined) pruneRequestLogsNow();
       return {
         ok: true,
         enabled: (ctx.db.setting.get("request_log.enabled")?.v ?? "1") === "1",

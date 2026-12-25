@@ -155,7 +155,22 @@ const LEGACY_ARGS: Record<string, (body: Record<string, unknown>) => unknown[]> 
   syncChannelCatalog: (b) => [String(b.provider ?? ""), Boolean(b.force)],
   checkModel: (b) => [String(b.provider ?? ""), String(b.model ?? "")],
   saveSettings: (b) => [b.updates ?? b],
-  setRequestLog: (b) => [b],
+  // 2026-12-25 复核：保留旧对象式 body 的驼峰兼容与 enabled 布尔归一，
+  // 同时支持新增的 retentionDays / maxTotalMb 驼峰写法（新客户端直接发 patch 对象）。
+  setRequestLog: (b) => [
+    {
+      ...(b.enabled === undefined ? {} : { enabled: Boolean(b.enabled) }),
+      ...(b.content_mode ?? b.contentMode) === undefined
+        ? {}
+        : { content_mode: String(b.content_mode ?? b.contentMode) },
+      ...(b.retention_days ?? b.retentionDays) === undefined
+        ? {}
+        : { retention_days: Number(b.retention_days ?? b.retentionDays) },
+      ...(b.max_total_mb ?? b.maxTotalMb) === undefined
+        ? {}
+        : { max_total_mb: Number(b.max_total_mb ?? b.maxTotalMb) },
+    },
+  ],
 };
 
 /** 成功 envelope。 */

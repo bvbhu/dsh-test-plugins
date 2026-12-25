@@ -165,4 +165,21 @@ describe("请求日志滚动清理参数(用户 2026-12-25 定案)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("setRequestLog 先校验全部字段再写库（避免半写）", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "as-one-reqlog-panel-"));
+    try {
+      const setting = makeRepo();
+      const dom = createOverviewDomain(ctxWith(setting, dir), deps);
+      const res = await dom.methods.setRequestLog({
+        content_mode: "metadata",
+        retention_days: 0,
+      });
+      expect(res.ok).toBe(false);
+      expect(setting.rows.get("request_log.content_mode")).toBeUndefined();
+      expect(setting.rows.get("request_log.retention_days")).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

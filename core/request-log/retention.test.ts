@@ -24,6 +24,7 @@ import {
   parseRetentionDays,
   planRequestLogPrune,
   pruneRequestLogs,
+  retentionCutoffDay,
   retentionPolicyOf,
   type RequestLogFileEntry,
 } from "./retention.js";
@@ -60,34 +61,56 @@ describe("planRequestLogPrune：按天边界", () => {
   const now = Date.UTC(2026, 11, 25, 12, 0, 0); // 2026-12-25 中午（本地时区无关，用 dayKey 推期望）
   const today = dayKey(now);
 
-  it("retentionDays=5：删 day < 今天-5，保留今天 + 前 4 天", () => {
+  it("retentionDays=5：删 day < 今天-4，保留今天 + 前 4 天共 5 个文件", () => {
     const days = [0, 1, 2, 3, 4, 5, 6, 10].map((k) => dayKey(now - k * 86_400_000));
-    const entries: RequestLogFileEntry[] = days.map((day, i) => ({
+    const entries: RequestLogFileEntry[] = days.map((day) => ({
       name: makeLog(day, 100),
       day,
       size: 100,
     }));
     const plan = planRequestLogPrune(entries, {
-      cutoffDay: dayKey(now - 5 * 86_400_000),
+      cutoffDay: retentionCutoffDay(now, 5), // 2026-12-21
       todayDay: today,
       maxTotalBytes: Number.MAX_SAFE_INTEGER,
     });
-    // cutoffDay = dayKey(now - 5*86400000) = days[5]（2026-12-20）；
-    // day < cutoff 删 days[6]/days[7]，days[5] 当天边界保留 → 共保留 6 个文件。
-    expect(plan.deleted).toEqual([makeLog(days[7], 100), makeLog(days[6], 100)]);
-    expect(plan.kept).toBe(6);
-    expect(plan.totalBytes).toBe(600);
+    // 12-25 时保留 21/22/23/24/25 共 5 个；12-20（days[5]）及更早删。
+    expect(retentionCutoffDay(now, 5)).toBe(dayKey(now - 4 * 86_400_000));
+    expect(plan.deleted).toEqual([makeLog(days[7], 100), makeLog(days[6], 100), makeLog(days[5], 100)]);
+    expect(plan.kept).toBe(5);
+    expect(plan.totalBytes).toBe(500);
+  });
+
+  it("retentionDays=1：只保留当天", () => {
+    const days = [0, 1, 2].map((k) => dayKey(now - k * 86_400_000));
+    const entries: RequestLogFileEntry[] = days.map((day) => ({
+      name: makeLog(day, 100),
+      day,
+      size: 100,
+    }));
+    const plan = planRequestLogPrune(entries, {
+      cutoffDay: retentionCutoffDay(now, 1),
+      todayDay: today,
+      maxTotalBytes: Number.MAX_SAFE_INTEGER,
+    });
+    expect(retentionCutoffDay(now, 1)).toBe(today);
+    expect(plan.deleted).toEqual([makeLog(days[2], 100), makeLog(days[1], 100)]);
+    expect(plan.kept).toBe(1);
   });
 
   it("文件名 day 与目录内日期一致（用真实 pruneRequestLogs 验证落盘）", () => {
     const now2 = Date.now();
-    for (const k of [0, 3, 5, 30]) makeLog(dayKey(now2 - k * 86_400_000), 100);
+    for (const k of [0, 3, 4, 5, 30]) makeLog(dayKey(now2 - k * 86_400_000), 100);
     makeOther("manual-notes.txt", 999);
     makeOther("requests-2024011.jsonl", 999); // 7 位数字：不匹配
     makeOther("requests-20240101.txt", 999); // 扩展名不对
     const plan = pruneRequestLogs(dir, { retentionDays: 5, now: now2 });
-    expect(plan.deleted).toEqual([makeLog(dayKey(now2 - 30 * 86_400_000), 100)]);
+    // 4 天前保留（今天 + 前 4 天 = 5 天）；5 天前与 30 天前删。
+    expect(plan.deleted).toEqual([
+      makeLog(dayKey(now2 - 30 * 86_400_000), 100),
+      makeLog(dayKey(now2 - 5 * 86_400_000), 100),
+    ]);
     expect(plan.kept).toBe(3);
+    expect(statSync(join(dir, makeLog(dayKey(now2 - 4 * 86_400_000), 100))).size).toBe(100);
     // 非匹配文件原样保留
     expect(statSync(join(dir, "manual-notes.txt")).size).toBe(999);
     expect(statSync(join(dir, "requests-2024011.jsonl")).size).toBe(999);
@@ -112,7 +135,7 @@ describe("planRequestLogPrune：总量上限", () => {
       size: 100,
     }));
     const plan = planRequestLogPrune(entries, {
-      cutoffDay: dayKey(now - 5 * 86_400_000),
+      cutoffDay: retentionCutoffDay(now, 5),
       todayDay: today,
       maxTotalBytes: 250,
     });
@@ -126,7 +149,7 @@ describe("planRequestLogPrune：总量上限", () => {
       { name: makeLog(today, 10_000), day: today, size: 10_000 },
     ];
     const plan = planRequestLogPrune(entries, {
-      cutoffDay: dayKey(now - 5 * 86_400_000),
+      cutoffDay: retentionCutoffDay(now, 5),
       todayDay: today,
       maxTotalBytes: 100,
     });
@@ -141,7 +164,7 @@ describe("planRequestLogPrune：总量上限", () => {
       { name: makeLog(today, 10_000), day: today, size: 10_000 },
     ];
     const plan = planRequestLogPrune(entries, {
-      cutoffDay: dayKey(now - 5 * 86_400_000),
+      cutoffDay: retentionCutoffDay(now, 5),
       todayDay: today,
       maxTotalBytes: 100,
     });
@@ -216,15 +239,17 @@ describe("pruneRequestLogs：失败不抛", () => {
 // ---------------------------------------------------------------------------
 
 describe("RequestLogWriter.pruneRetention", () => {
-  it("先关句柄再删，删完当天文件仍可续写；非匹配文件不动", () => {
+  it("先关句柄再删，删完当天文件仍可续写；非匹配文件不动；5 天前删、4 天前留", () => {
     const w = new RequestLogWriter(dir);
     const now = Date.now();
     const today = dayKey(now);
     w.write(today, [{ a: 1 }]); // 打开当天句柄
-    makeLog(dayKey(now - 6 * 86_400_000), 200); // 6 天前：到期
+    makeLog(dayKey(now - 4 * 86_400_000), 100); // 4 天前：保留
+    makeLog(dayKey(now - 5 * 86_400_000), 200); // 5 天前：到期
     makeOther("keepme.txt", 5);
     const plan = w.pruneRetention({ retentionDays: 5, now });
-    expect(plan.deleted).toEqual([makeLog(dayKey(now - 6 * 86_400_000), 200)]);
+    expect(plan.deleted).toEqual([makeLog(dayKey(now - 5 * 86_400_000), 200)]);
+    expect(statSync(join(dir, makeLog(dayKey(now - 4 * 86_400_000), 100))).size).toBe(100);
     // 当天句柄还在：续写不炸
     w.write(today, [{ b: 2 }]);
     expect(statSync(join(dir, `requests-${today.replaceAll("-", "")}.jsonl`)).size).toBeGreaterThan(0);

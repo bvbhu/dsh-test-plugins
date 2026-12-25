@@ -8,6 +8,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { invokePanel } from "@as-one/panel-ui";
 import { AsOneApiError, bindPanelBridge } from "../src/client/api.js";
+import { argsOf } from "../src/panel-routes.js";
 
 function jsonResponse(payload: unknown): Response {
   return new Response(JSON.stringify(payload), {
@@ -122,5 +123,26 @@ describe("面板数据桥(HTTP 宿主)", () => {
     const [url, init] = call0(fetchMock);
     expect(url).toBe(expectedUrl);
     expect(init.method).toBe("POST");
+  });
+
+  it("setRequestLog 旧对象式 body 保留驼峰兼容与 enabled 布尔归一", () => {
+    expect(
+      argsOf("setRequestLog", {
+        enabled: 0,
+        contentMode: "metadata",
+        retentionDays: "30",
+        maxTotalMb: "100",
+      }),
+    ).toEqual([
+      {
+        enabled: false,
+        content_mode: "metadata",
+        retention_days: 30,
+        max_total_mb: 100,
+      },
+    ]);
+    expect(argsOf("setRequestLog", { content_mode: "errors", retention_days: 7 })).toEqual([
+      { content_mode: "errors", retention_days: 7 },
+    ]);
   });
 });

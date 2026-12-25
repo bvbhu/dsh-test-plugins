@@ -715,6 +715,10 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
 
   // 请求日志(独立端点,不在 settings 字段契约里)
   const [reqLog, setReqLog] = React.useState<RequestLogStatus | null>(null);
+  // 滚动清理两个数字输入框的本地草稿(用户 2026-12-25 复核定案):
+  // onChange 只改草稿,onBlur/Enter 才提交 —— 否则把 5 改成 30 时先敲 "3"
+  // 会立刻落库 3 天并触发清理,当场删掉本不该删的日志。
+  const [reqLogDraft, setReqLogDraft] = React.useState({ retention_days: "5", max_total_mb: "16" });
   const [logMsg, setLogMsg] = React.useState("");
 
   // 会话绑定表（bot-bindings.json 唯一真源）。用户 2026-12-01 批 2 定案：页面改只读，
@@ -1307,8 +1311,20 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
     try {
       const r = await rendererApi.getRequestLog();
       setReqLog(r);
+      // 同步草稿为当前生效值(含非法/保存失败后的回填)。
+      setReqLogDraft({
+        retention_days: String(r.retention_days),
+        max_total_mb: String(r.max_total_mb),
+      });
     } catch (e) {
       setLogMsg(`读取请求日志状态失败:${errText(e)}`);
+      // 读不到生效值时也把草稿回填为当前 reqLog 的生效值,不留半成品输入。
+      if (reqLog) {
+        setReqLogDraft({
+          retention_days: String(reqLog.retention_days),
+          max_total_mb: String(reqLog.max_total_mb),
+        });
+      }
     }
   }
 
@@ -1602,34 +1618,49 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
   }
 
   /**
-   * 滚动清理参数(用户 2026-12-25 定案):保留天数 1-365、总大小上限 1-4096 MB。
-   * 本地先校验:非法/越界直接文字报错,不发请求、不落库(与设置页草稿口径一致);
-   * 保存后立即生效(独立端点,不经 saveSettings 草稿)。
+   * 滚动清理参数(用户 2026-12-25 定案 + 复核修正):保留天数 1-365、总大小上限 1-4096 MB。
+   * 只在 onBlur / Enter 时调用:与当前生效值相同不提交;非法/越界提示并回填生效值,
+   * 不落库;保存失败(含后端 ok:false 或抛错)同样回填生效值。
+   * 立即生效(独立端点,不经 saveSettings 草稿),成功后再 loadReqLog 同步草稿。
    */
-  async function saveReqLogRetention(key: "retention_days" | "max_total_mb", raw: string): Promise<void> {
+  async function commitReqLogRetention(key: "retention_days" | "max_total_mb", raw: string): Promise<void> {
+    const current = reqLog?.[key];
+    if (current === undefined) return;
+    const text = raw.trim();
+    const n = Number(text);
+    const isDays = key === "retention_days";
+    const okValue = isDays
+      ? Number.isInteger(n) && n >= 1 && n <= 365
+      : Number.isFinite(n) && n >= 1 && n <= 4096;
+
+    // 没改动:直接回填生效值,不做任何请求/清理。
+    if (text === String(current)) {
+      setReqLogDraft((d) => ({ ...d, [key]: String(current) }));
+      return;
+    }
+    if (text === "" || !okValue) {
+      setLogMsg(
+        isDays
+          ? `保留天数必须是 1-365 的整数,收到:${raw || "(空)"}（已恢复为 ${current}）`
+          : `总大小上限必须是 1-4096 的数字(MB),收到:${raw || "(空)"}（已恢复为 ${current}）`,
+      );
+      setReqLogDraft((d) => ({ ...d, [key]: String(current) }));
+      return;
+    }
+    if (n === current) {
+      setReqLogDraft((d) => ({ ...d, [key]: String(current) }));
+      return;
+    }
+
     setBusy(true);
     setLogMsg("");
     try {
-      const text = raw.trim();
-      const n = Number(text);
-      const isDays = key === "retention_days";
-      const okValue = isDays
-        ? Number.isInteger(n) && n >= 1 && n <= 365
-        : Number.isFinite(n) && n >= 1 && n <= 4096;
-      if (text === "" || !okValue) {
-        setLogMsg(
-          isDays
-            ? `保留天数必须是 1-365 的整数,收到:${raw || "(空)"}`
-            : `总大小上限必须是 1-4096 的数字(MB),收到:${raw || "(空)"}`,
-        );
-        await loadReqLog();
-        return;
-      }
       const r = await rendererApi.setRequestLog({ [key]: n });
-      setLogMsg(r.message ?? "");
-      await loadReqLog();
+      if (!r.ok) setLogMsg(r.message || "保存失败");
+      await loadReqLog(); // 成功或后端拒绝都按后端真源同步草稿
     } catch (e) {
       setLogMsg(`保存失败:${errText(e)}`);
+      setReqLogDraft((d) => ({ ...d, [key]: String(current) }));
     } finally {
       setBusy(false);
     }
@@ -2739,7 +2770,8 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                           onChange={(next) => void saveReqLog(next as RequestLogContentMode)}
                         />
                       </span>
-                      {/* 滚动清理(用户 2026-12-25 定案):单位写在字段名里,输入框后面不加单位后缀 */}
+                      {/* 滚动清理(用户 2026-12-25 定案):单位写在字段名里,输入框后面不加单位后缀。
+                          onChange 仅改本地草稿,onBlur/Enter 才提交(避免输入中途误删日志)。 */}
                       <span className="k">日志保留天数</span>
                       <span className="v">
                         <input
@@ -2747,9 +2779,18 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                           type="number"
                           min={1}
                           max={365}
-                          value={reqLog.retention_days}
+                          value={reqLogDraft.retention_days}
                           disabled={busy}
-                          onChange={(ev) => void saveReqLogRetention("retention_days", ev.target.value)}
+                          onChange={(ev) =>
+                            setReqLogDraft((d) => ({ ...d, retention_days: ev.target.value }))
+                          }
+                          onBlur={(ev) => void commitReqLogRetention("retention_days", ev.target.value)}
+                          onKeyDown={(ev) => {
+                            if (ev.key === "Enter") {
+                              ev.preventDefault();
+                              void commitReqLogRetention("retention_days", ev.currentTarget.value);
+                            }
+                          }}
                         />
                       </span>
                       <span className="k">日志总大小上限(MB)</span>
@@ -2759,9 +2800,18 @@ export function SettingsPanel({ filter }: SettingsPanelProps = {}): React.JSX.El
                           type="number"
                           min={1}
                           max={4096}
-                          value={reqLog.max_total_mb}
+                          value={reqLogDraft.max_total_mb}
                           disabled={busy}
-                          onChange={(ev) => void saveReqLogRetention("max_total_mb", ev.target.value)}
+                          onChange={(ev) =>
+                            setReqLogDraft((d) => ({ ...d, max_total_mb: ev.target.value }))
+                          }
+                          onBlur={(ev) => void commitReqLogRetention("max_total_mb", ev.target.value)}
+                          onKeyDown={(ev) => {
+                            if (ev.key === "Enter") {
+                              ev.preventDefault();
+                              void commitReqLogRetention("max_total_mb", ev.currentTarget.value);
+                            }
+                          }}
                         />
                       </span>
                       {/* 落盘位置:标签左 / 内容右,**同一行**(用户 2026-11:不要分行) */}

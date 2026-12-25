@@ -19,7 +19,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import type { PrunePlan } from "./retention.js";
-import { listRequestLogFiles, planRequestLogPrune, pruneRequestLogs } from "./retention.js";
+import { listRequestLogFiles, planRequestLogPrune, pruneRequestLogs, retentionCutoffDay } from "./retention.js";
 
 // ---------------------------------------------------------------------------
 // 常量(repo.py L75/L78/L113)
@@ -296,7 +296,7 @@ export class RequestLogWriter {
     const retentionDays = opts.retentionDays ?? 5;
     const maxTotalBytes = opts.maxTotalBytes ?? 16 * 1024 * 1024;
     const todayDay = dayKey(now);
-    const cutoffDay = dayKey(now - retentionDays * 86_400_000);
+    const cutoffDay = retentionCutoffDay(now, retentionDays);
     const entries = listRequestLogFiles(this.root);
     if (entries === null) return { deleted: [], kept: 0, totalBytes: 0 };
     const plan = planRequestLogPrune(entries, { cutoffDay, todayDay, maxTotalBytes });
