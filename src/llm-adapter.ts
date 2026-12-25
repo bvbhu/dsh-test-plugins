@@ -80,6 +80,96 @@ export const AS_ONE_PROVIDER_NAME = "As One · 合一";
  */
 export const AS_ONE_REQUEST_IMAGE_BUDGET_BYTES = 6 * 1024 * 1024;
 
+/**
+ * 单张请求图片的**总像素预算**(用户 2026-12-25 11:41 定案「本地完全可以缩小」)。
+ *
+ * 口径直接对齐 DeepSeek 官方图像理解文档:模型进入前会把更大的图保持长宽比
+ * 缩小,缩小后的总像素约相当于 1300×1300(文档原文),每张图 token 上限 1024。
+ * 既然上游最终也是按这个视觉预算看图,本地先缩到同一量级并不损失「模型实际
+ * 能用的精度」,只省掉传输体积与 prefill 成本;反过来,送 1920×1080 原图给
+ * 一个按 1300² 归一化的模型,多出来的像素只是白烧带宽。
+ *
+ * ⚠️ 这条**取代**了 2026-12-25 早间「全渠道保留原始分辨率」的临时口径:
+ * 用户看过上游文档后改判「本地可以缩」。截图的**坐标语义不变** —— DSH 的
+ * CUA 坐标按**最终编码后的尺寸**映射(`readImageRequest` 返回的宽高),不是按
+ * 原图,所以等比缩小不会让点击错位。
+ */
+export const AS_ONE_IMAGE_PIXEL_BUDGET = 1300 * 1300;
+
+/**
+ * 单张请求图片的**长边上限**(像素)。
+ *
+ * 4096 是 DeepSeek 文档里「单请求含 15 张及以上图片」时的单边硬限(单张时 8192)。
+ * 这里一律按更严的 4096 执行:会话里图片数会随轮次涨到 15 张以上,提前按更严
+ * 的限缩好,就不会出现「聊到第 16 张时同一张图突然被上游拒」的悬崖。
+ */
+export const AS_ONE_IMAGE_MAX_DIMENSION = 4096;
+
+/**
+ * 单张请求图片的**软字节目标**(2 MiB)。
+ *
+ * 与 DSH 官方 DeepSeek 适配器的 `DEFAULT_REQUEST_IMAGE_TARGET_BYTES` 一致。
+ * DSH attachment 服务自带 85/75/60 三档质量阶梯:先在**已缩好的尺寸**上按
+ * 软目标挑质量,超软目标**不会**继续缩分辨率(契约原文「exceeding only this
+ * target does not reduce resolution」)。所以这里的语义是「在 1300² 的总像素
+ * 内挑一个不太伤画质的 JPEG 质量」,不是「压到 2 MiB 为止」。
+ */
+export const AS_ONE_IMAGE_TARGET_BYTES = 2 * 1024 * 1024;
+
+/**
+ * 单张请求图片的**硬字节上限**(32 MiB),即 `maxImageBytes`。
+ *
+ * 取 DeepSeek 文档的单图硬限(内联 base64 / 外部 URL 都是 32 MiB)。只有质量
+ * 阶梯压到最低档仍然超它,宿主才会继续缩尺寸 —— 正常情况下 1300² 的 JPEG
+ * 远低于此,这条只是兜底闸。
+ */
+export const AS_ONE_IMAGE_MAX_BYTES = 32 * 1024 * 1024;
+
+/**
+ * 按上游视觉预算把一张图**等比缩小**到「总像素 ≤ maxPixels 且长边 ≤ maxSide」。
+ *
+ * 为什么是纯函数:这是每次带图请求都会走的热路径,也是「缩小会不会把图缩歪」
+ * 的唯一判据,必须有单测钉住;放在 adapter 里会让测试被迫装配整个运行时。
+ *
+ * 规则(与上游口径一致):
+ * - **小图绝不放大**(只缩不放,避免糊图);
+ * - 同时受**总像素**与**长边**两条约束,取更严的那个缩放比;
+ * - 宽高比保持不变(只受取整误差影响),且结果**永不小于 1×1**;
+ * - 宽高非正 / 非有限(宿主给了坏元数据)→ 原样返回,由调用方按原值继续,
+ *   绝不在这里抛错(图片解析失败不该阻断整条请求)。
+ *
+ * @param width 原图宽(像素)
+ * @param height 原图高(像素)
+ * @param maxPixels 总像素预算(缺省 {@link AS_ONE_IMAGE_PIXEL_BUDGET})
+ * @param maxSide 长边上限(缺省 {@link AS_ONE_IMAGE_MAX_DIMENSION})
+ * @returns 请求时要用的宽高
+ */
+export function projectRequestImageDimensions(
+  width: number,
+  height: number,
+  maxPixels: number = AS_ONE_IMAGE_PIXEL_BUDGET,
+  maxSide: number = AS_ONE_IMAGE_MAX_DIMENSION,
+): { width: number; height: number } {
+  const w = Number.isFinite(width) ? Math.floor(width) : 0;
+  const h = Number.isFinite(height) ? Math.floor(height) : 0;
+  // 坏元数据:原样交回(调用方拿到的就是它给的东西),不在解析层抛错。
+  if (w <= 0 || h <= 0) return { width, height };
+  const budget = Number.isFinite(maxPixels) && maxPixels > 0 ? maxPixels : w * h;
+  const side = Number.isFinite(maxSide) && maxSide > 0 ? maxSide : Math.max(w, h);
+  const longSide = Math.max(w, h);
+  if (w * h <= budget && longSide <= side) return { width: w, height: h };
+  const scale = Math.min(1, Math.sqrt(budget / (w * h)), side / longSide);
+  const nw = Math.max(1, Math.floor(w * scale));
+  const nh = Math.max(1, Math.floor(h * scale));
+  // 取整可能让乘积略微越线(浮点 + floor 的组合),再按长边兜一次。
+  if (nw * nh <= budget && Math.max(nw, nh) <= side) return { width: nw, height: nh };
+  const shrink = Math.min(1, Math.sqrt(budget / (nw * nh)), side / Math.max(nw, nh));
+  return {
+    width: Math.max(1, Math.floor(nw * shrink)),
+    height: Math.max(1, Math.floor(nh * shrink)),
+  };
+}
+
 // ---------------------------------------------------------------------------
 // 错误
 // ---------------------------------------------------------------------------
@@ -1349,10 +1439,17 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
   /**
    * 本路由发出去的图片尺寸/字节目标。
    *
-   * 2026-12-25 用户定案「全渠道全供应商保留原始分辨率与原始画质，不做压缩/转码」:
-   * width/height/maxImageBytes/imageTargetBytes/maxBytes 全部原样回传入参 ——
-   * 不给会触发宿主重编码的软字节目标,超量只靠 6 MiB 预算 + offload 整图省略
-   * 最旧图(最新单张高清大图豁免)。CodeArts 出站压缩已整体移除。
+   * 2026-12-25 11:41 用户定案「本地完全可以缩小」(看过 DeepSeek 图像理解文档后
+   * 改判,取代同日早间「保留原始分辨率」的临时口径):宽高按
+   * {@link projectRequestImageDimensions} 等比缩到「总像素 ≤ 1300×1300 且长边
+   * ≤ 4096」,对齐上游自己做的视觉归一化;**只缩不放**,小图原样。
+   *
+   * 画质交给宿主:DSH attachment 服务自带 85/75/60 质量阶梯,在**已缩好的尺寸**
+   * 上按 `imageTargetBytes`(2 MiB,与官方 DeepSeek 适配器同值)挑档,超软目标
+   * 不缩分辨率;只有最低档仍超 `maxImageBytes`(32 MiB,DeepSeek 单图硬限)才
+   * 继续缩尺寸。CodeArts 专用压缩器已整体移除 —— 全渠道走同一条 target。
+   *
+   * 超量兜底仍是 6 MiB 总量预算 + offload 整图省略最旧图(最新单张豁免)。
    *
    * ⚠️ 2026-12-14 修 DSH 0.3.0-rc.2 兼容(用户报「图片读不了」):宿主的
    * `attachments.readImageRequest(ref, target)` 内部读的是 `target.maxImageBytes`
@@ -1366,11 +1463,12 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
     _model: string,
     image: DshRequestImage,
   ): DshImageTarget {
+    const projected = projectRequestImageDimensions(image.width, image.height);
     return {
-      width: image.width,
-      height: image.height,
-      maxImageBytes: image.bytes,
-      imageTargetBytes: image.bytes,
+      width: projected.width,
+      height: projected.height,
+      maxImageBytes: AS_ONE_IMAGE_MAX_BYTES,
+      imageTargetBytes: AS_ONE_IMAGE_TARGET_BYTES,
       maxBytes: image.bytes,
     };
   }

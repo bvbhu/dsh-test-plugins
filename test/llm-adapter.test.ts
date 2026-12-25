@@ -32,11 +32,16 @@ import type { AsOneRuntime } from "../src/setup.js";
 import {
   AS_ONE_PROVIDER,
   AS_ONE_REQUEST_IMAGE_BUDGET_BYTES,
+  AS_ONE_IMAGE_MAX_BYTES,
+  AS_ONE_IMAGE_MAX_DIMENSION,
+  AS_ONE_IMAGE_PIXEL_BUDGET,
+  AS_ONE_IMAGE_TARGET_BYTES,
   AsOneLlmAdapter,
   AsOneLlmError,
   CAPACITY_CODE,
   finishKindOf,
   modelInfoOf,
+  projectRequestImageDimensions,
   requestImageOffloadFailure,
   resolveImagesInMessages,
   toChatMessages,
@@ -1060,34 +1065,77 @@ describe("AsOneLlmAdapter", () => {
     expect(adapter.imageRequestPricing("as-one", "auto")).toBeUndefined();
   });
 
-  it("imageRequestTarget 原图原字节直出(2026-12-25:不缩尺寸、不给软字节目标、不重编码)", () => {
+  /**
+   * 2026-12-25 11:41 用户定案「本地完全可以缩小」:看过 DeepSeek 图像理解文档
+   * (更大图片保持长宽比缩小,缩小后总像素约相当于 1300×1300)后改判 —— 本地
+   * 先缩到同一量级不损失模型实际能用的精度,只省带宽。取代同日早间「保留原始
+   * 分辨率」的临时口径。
+   */
+  it("projectRequestImageDimensions:等比缩到总像素 ≤ 1300×1300 且长边 ≤ 4096(只缩不放)", () => {
+    // 1920×1080 截图 → 1733×975(面积 1689675 ≤ 预算,长宽比保持)。
+    const hd = projectRequestImageDimensions(1920, 1080);
+    expect(hd).toEqual({ width: 1733, height: 975 });
+    expect(hd.width * hd.height).toBeLessThanOrEqual(AS_ONE_IMAGE_PIXEL_BUDGET);
+    expect(Math.abs(hd.width / hd.height - 16 / 9)).toBeLessThan(0.01);
+
+    // 小图原样(绝不放大):800×600 与 100×100。
+    expect(projectRequestImageDimensions(800, 600)).toEqual({ width: 800, height: 600 });
+    expect(projectRequestImageDimensions(100, 100)).toEqual({ width: 100, height: 100 });
+
+    // 恰好等于预算的 1300×1300 原样;多 1 像素就缩。
+    expect(projectRequestImageDimensions(1300, 1300)).toEqual({ width: 1300, height: 1300 });
+    const over = projectRequestImageDimensions(1301, 1300);
+    expect(over.width * over.height).toBeLessThanOrEqual(AS_ONE_IMAGE_PIXEL_BUDGET);
+    expect(over.width).toBeLessThanOrEqual(1301);
+
+    // 竖屏同理:1080×1920 → 975×1733(与横屏对称)。
+    expect(projectRequestImageDimensions(1080, 1920)).toEqual({ width: 975, height: 1733 });
+
+    // 极端长图:长边先撞 4096 上限(8000×500 → 4096×256)。
+    const banner = projectRequestImageDimensions(8000, 500);
+    expect(banner).toEqual({ width: 4096, height: 256 });
+    expect(Math.max(banner.width, banner.height)).toBeLessThanOrEqual(AS_ONE_IMAGE_MAX_DIMENSION);
+    expect(banner.width * banner.height).toBeLessThanOrEqual(AS_ONE_IMAGE_PIXEL_BUDGET);
+
+    // 1×1 与坏元数据:不崩溃、不越界(宽高非正/非有限原样交回)。
+    expect(projectRequestImageDimensions(1, 1)).toEqual({ width: 1, height: 1 });
+    expect(projectRequestImageDimensions(0, 100)).toEqual({ width: 0, height: 100 });
+    expect(projectRequestImageDimensions(-5, 100)).toEqual({ width: -5, height: 100 });
+    const nan = projectRequestImageDimensions(Number.NaN, 100);
+    expect(Number.isNaN(nan.width)).toBe(true);
+  });
+
+  it("imageRequestTarget:宽高按上游视觉预算缩小,字节给 2MiB 软目标 + 32MiB 硬上限", () => {
     const adapter = new AsOneLlmAdapter(fakeRuntime([]));
     expect(typeof adapter.imageRequestTarget).toBe("function");
+
+    // 小图:宽高原样,字节目标不再跟着原图(宿主按 85/75/60 质量阶梯挑档)。
     expect(adapter.imageRequestTarget("as-one", "auto", { width: 800, height: 600, bytes: 12345 })).toEqual({
       width: 800,
       height: 600,
-      maxImageBytes: 12345,
-      imageTargetBytes: 12345,
+      maxImageBytes: AS_ONE_IMAGE_MAX_BYTES,
+      imageTargetBytes: AS_ONE_IMAGE_TARGET_BYTES,
       maxBytes: 12345,
     });
-    // 1920×1080 PNG 3.1MB → 宽高与字节全部原样,不给 512KiB 软目标。
+
+    // 1920×1080 PNG 3.1MB → 缩到 1733×975,分辨率不再原样透传。
     expect(
       adapter.imageRequestTarget("as-one", "auto", { width: 1920, height: 1080, bytes: 3_100_000 }),
     ).toEqual({
-      width: 1920,
-      height: 1080,
-      maxImageBytes: 3_100_000,
-      imageTargetBytes: 3_100_000,
+      width: 1733,
+      height: 975,
+      maxImageBytes: AS_ONE_IMAGE_MAX_BYTES,
+      imageTargetBytes: AS_ONE_IMAGE_TARGET_BYTES,
       maxBytes: 3_100_000,
     });
-    // 竖屏大图同样原样。
+
+    // 竖屏大图对称。
     expect(
       adapter.imageRequestTarget("as-one", "auto", { width: 1080, height: 1920, bytes: 3_100_000 }),
-    ).toMatchObject({ width: 1080, height: 1920, maxImageBytes: 3_100_000, imageTargetBytes: 3_100_000 });
-    // 小图同样原样。
-    expect(
-      adapter.imageRequestTarget("as-one", "auto", { width: 100, height: 100, bytes: 1000 }),
-    ).toMatchObject({ width: 100, height: 100, maxImageBytes: 1000, imageTargetBytes: 1000 });
+    ).toMatchObject({ width: 975, height: 1733 });
+
+    // 软目标必须 ≤ 硬上限(宿主按这个不变量挑质量档)。
+    expect(AS_ONE_IMAGE_TARGET_BYTES).toBeLessThanOrEqual(AS_ONE_IMAGE_MAX_BYTES);
   });
 
   it("imageRequestTarget 必须填 DSH 0.3.0-rc.2 的 maxImageBytes/imageTargetBytes(用户 2026-12-14 报「图片读不了」的回归钉)", () => {
@@ -1097,8 +1145,8 @@ describe("AsOneLlmAdapter", () => {
     // 宿主基类默认实现就是同时填这两个,这里钉死 as-one 也不能少。
     const adapter = new AsOneLlmAdapter(fakeRuntime([]));
     const target = adapter.imageRequestTarget("as-one", "auto", { width: 800, height: 600, bytes: 12345 });
-    expect(target.maxImageBytes).toBe(12345);
-    expect(target.imageTargetBytes).toBe(12345);
+    expect(target.maxImageBytes).toBe(AS_ONE_IMAGE_MAX_BYTES);
+    expect(target.imageTargetBytes).toBe(AS_ONE_IMAGE_TARGET_BYTES);
     expect(target.imageTargetBytes).toBeLessThanOrEqual(target.maxImageBytes);
     // 旧宿主字段仍保留(0.2.x / 0.3.0-rc.1 读它)。
     expect(target.maxBytes).toBe(12345);
