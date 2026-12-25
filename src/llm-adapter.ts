@@ -40,8 +40,6 @@ import type { AsOneRuntime } from "./setup.js";
 import { buildMergePrompt, cleanDigest, joinDigests, needsMerge, planCompactChunks } from "./compact-chunk.js";
 import { estimateMessagesTokens } from "./gateway-upstream-context.js";
 import { rerouteModel, type RerouteSettings } from "./reroute.js";
-import { compressRequestImages, imageCompressDefaults } from "./image-compress.js";
-import type { ImageCodec } from "./image-compress.js";
 import {
   readRedactSettings,
   redactRequestForLog,
@@ -72,20 +70,6 @@ import type {
 export const AS_ONE_PROVIDER = "as-one";
 /** 选择器里显示的组名。 */
 export const AS_ONE_PROVIDER_NAME = "As One · 合一";
-
-/**
- * 宿主 `attachments.readImageRequest(ref, target)` 的**软字节目标**(2026-12-25 用户定案)。
- *
- * ⚠️ 用户定案「坐标按截图像素算，分辨率不可变」—— CUA 按原始截图像素坐标操作,
- * 任何缩放都会让坐标错位。所以 **width/height 原样返回、maxImageBytes 不超过原图
- * 字节**,只用 `imageTargetBytes` 给宿主一个软目标(512 KiB):DSH 契约文档明说
- * "exceeding only this target does not reduce resolution" —— 超过这个软目标只允许
- * 不达标(或换更省的编码),**绝不降分辨率**。
- *
- * 图片总量控制交给 6 MiB 预算 + `IMAGE_OFFLOAD_REQUIRED` 最旧优先省略整张图,
- * 以及 CodeArts 同分辨率 JPEG 质量阶梯。
- */
-export const AS_ONE_IMAGE_TARGET_BYTES = 512 * 1024; // 512 KiB 软目标(不降分辨率)
 
 /**
  * 单次请求序列化图片总预算(6 MiB base64 字符,2026-12-25 用户定案)。
@@ -649,9 +633,15 @@ export interface RequestImageOffloadFailure {
  * 版本与 base64 开销)。非 data URL(http)计 0;`offloaded:true` 块已由
  * {@link resolveImagesInMessages} 占位化成 text,不在这里重复计数。
  *
- * 超预算时从**最旧**开始累减直到剩余 ≤ budget,返回需省略张数 N(至少 1);
- * 即使把所有可省略图全减完仍超(纯文本就超预算),也返回全部张数 —— 下一轮
- * 0 图不再报,由 413 → CONTEXT_WINDOW_EXCEEDED 走压缩路径。
+ * ⚠️ **最新(最后一张)保留图永不省略**(2026-12-25 用户定案「单张大图问题面向
+ * 所有渠道和供应商」):
+ * - 单图(count==1)超预算 → 返回 undefined,不抛 IMAGE_OFFLOAD_REQUIRED,让全尺寸
+ *   原图照常发上游(不能靠 offload 省略最新图,也不能降分辨率/重压画质;若上游仍
+ *   413,由网关 413 换档找可接收的成员/端点,或映射 CONTEXT_WINDOW_EXCEEDED
+ *   触发一次摘要压缩兜底;需要逐像素细节时可对原图局部裁剪后再读,非本仓库范围)。
+ * - 多图超预算 → 从**最旧**开始省略直到剩余 ≤ budget,返回张数 N(≤ count-1);
+ *   即使减到只剩最新 1 张仍超预算也停手,返回 count-1(永不全删)。
+ * 该判据与 channel/provider 无关,对 as-one 所有模型/逻辑模型/直连成员统一生效。
  *
  * @param budgetBytes 预算上限;非正/非有限预算视为不限制(不报错)
  */
@@ -673,14 +663,17 @@ export function requestImageOffloadFailure(
   }
   const totalBytes = sizes.reduce((a, b) => a + b, 0);
   if (totalBytes <= budgetBytes) return undefined;
+  // 单图豁免:最新那张也是唯一那张,绝不 offload。
+  if (sizes.length <= 1) return undefined;
   let remaining = totalBytes;
   let offloadImages = 0;
-  for (const size of sizes) {
+  // 只省略到「还剩最新 1 张」为止(N ≤ count-1),最后一张永远保留。
+  for (let i = 0; i < sizes.length - 1; i += 1) {
     if (remaining <= budgetBytes) break;
-    remaining -= size;
+    remaining -= sizes[i]!;
     offloadImages += 1;
   }
-  return { offloadImages: Math.max(1, offloadImages), totalBytes, budgetBytes };
+  return { offloadImages, totalBytes, budgetBytes };
 }
 
 /**
@@ -857,43 +850,6 @@ export function toWireBlocks(options: DshGenerateOptions): BlockRequest {
       type: "function" as const,
       function: { name: t.name, description: t.description, parameters: t.parameters },
     }));
-}
-
-/**
- * `GenerateOptions` → 上游请求（**异步版**：先把内联图片压小再转）。
- *
- * 用户 2026-12-01 定案：bili 渠道有 8 MiB 直送闸门、而 as-one 不做图片折叠/占位，
- * 所以在请求出站前把 PNG/BMP/WebP 转成更小的 JPEG（细节见 src/image-compress.ts）。
- * **同步版 `toUpstreamRequestFromOptions` 保持原样**（测试与其它路径仍在用），
- * 异步包装只在真正发请求的那两处调用。
- *
- * fail-open：压缩模块任何异常都不会阻断请求（内部已 try 兜底）。
- */
-export async function toUpstreamRequestFromOptionsAsync(
-  options: DshGenerateOptions,
-  compress?: {
-    channel?: string;
-    logger?: { info?(message: string): void; warn?(message: string): void };
-    /** 测试注入编码器（生产走动态 import jimp；null = 明确禁用）。 */
-    codec?: ImageCodec | null;
-    maxDim?: number;
-    maxTotalBytes?: number;
-  },
-): Promise<UpstreamRequest> {
-  const request = toUpstreamRequestFromOptions(options);
-  if (compress?.channel === undefined) return request;
-  try {
-    await compressRequestImages(request, {
-      channel: compress.channel,
-      logger: compress.logger,
-      codec: compress.codec,
-      maxDim: compress.maxDim,
-      maxTotalBytes: compress.maxTotalBytes,
-    });
-  } catch {
-    // 兜底：压缩层已 try 过，这里再护一层，确保请求照常发出。
-  }
-  return request;
 }
 
 /**
@@ -1263,27 +1219,6 @@ export interface AsOneLlmAdapterOptions {
 }
 
 /**
- * 出站图片压缩的参数袋（**纯函数导出以便单测**，见 `imageCompressArgs`）。
- *
- * 用户 2026-12-13 定案：设置页撤掉图片压缩三项，**只对 CodeArts 固定开启**，
- * maxDim / maxTotalBytes 写死在连接器常量里（`core/connectors/codearts.ts` 的
- * `CODEARTS_IMAGE_COMPRESS`）。其它渠道返回 `{}` = 不压。
- */
-export function imageCompressArgsOf(channel: string): {
-  channel?: string;
-  logger?: { info?(message: string): void; warn?(message: string): void };
-  maxDim?: number;
-  maxTotalBytes?: number;
-} {
-  if (channel !== "codearts") return {};
-  return {
-    channel,
-    logger: console,
-    ...imageCompressDefaults(),
-  };
-}
-
-/**
  * 适配器本体。一个实例对应一个 As One 运行时。
  *
  * ⚠️ **不是"实现五个必需方法就行"**。宿主 `LlmAdapter` 基类虽然为 `providerInfo`
@@ -1346,14 +1281,6 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
     } catch {
       return this.provider;
     }
-  }
-
-  /**
-   * 出站图片压缩的注入参数（渠道不是 codearts → `{}` = 不压缩）。
-   * 具体透传口径见 {@link imageCompressArgsOf}。
-   */
-  private imageCompressArgs(model: string): ReturnType<typeof imageCompressArgsOf> {
-    return imageCompressArgsOf(this.channelOf(model));
   }
 
   /**
@@ -1422,10 +1349,10 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
   /**
    * 本路由发出去的图片尺寸/字节目标。
    *
-   * 2026-12-25 用户定案「坐标按截图像素算，分辨率不可变」:**绝不降分辨率** ——
-   * width/height 原样返回,maxImageBytes = 原图字节(硬上限不超过原图,避免宿主为
-   * 凑字节而降分辨率),imageTargetBytes = min(原图字节, 512KiB) 软字节目标
-   * (DSH 契约 "exceeding only this target does not reduce resolution")。
+   * 2026-12-25 用户定案「全渠道全供应商保留原始分辨率与原始画质，不做压缩/转码」:
+   * width/height/maxImageBytes/imageTargetBytes/maxBytes 全部原样回传入参 ——
+   * 不给会触发宿主重编码的软字节目标,超量只靠 6 MiB 预算 + offload 整图省略
+   * 最旧图(最新单张高清大图豁免)。CodeArts 出站压缩已整体移除。
    *
    * ⚠️ 2026-12-14 修 DSH 0.3.0-rc.2 兼容(用户报「图片读不了」):宿主的
    * `attachments.readImageRequest(ref, target)` 内部读的是 `target.maxImageBytes`
@@ -1443,7 +1370,7 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
       width: image.width,
       height: image.height,
       maxImageBytes: image.bytes,
-      imageTargetBytes: Math.min(image.bytes, AS_ONE_IMAGE_TARGET_BYTES),
+      imageTargetBytes: image.bytes,
       maxBytes: image.bytes,
     };
   }
@@ -1863,7 +1790,8 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
     const sessionId = rerouted
       ? `${options.sessionId ?? "anon"}:${String(options.purpose)}`
       : options.sessionId;
-    let request = await toUpstreamRequestFromOptionsAsync(
+    // 2026-12-25:全渠道原图直出,不再做出站压缩/转码,直接同步构造上游请求。
+    const request = toUpstreamRequestFromOptions(
       {
         ...options,
         model,
@@ -1871,12 +1799,6 @@ export class AsOneLlmAdapter implements DshLlmAdapter {
         provider: this.provider,
         sessionId,
         tools: rerouted ? undefined : options.tools,
-      },
-      {
-        // 出站图片压缩（用户 2026-12-01 定案）：渠道 = 该模型的真实 provider
-        // （ModelEntry.owned_by 对真实模型就是渠道名）；未注入设置口 = 不压。
-        ...this.imageCompressArgs(model),
-        logger: console,
       },
     );
     // 🔐 API key 占位替换（用户 2026-12-17 定案「主要识别替换 apikey」）：

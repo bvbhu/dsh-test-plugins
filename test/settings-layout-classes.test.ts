@@ -782,15 +782,8 @@ describe("设置页长标签卡片布局类", () => {
       expect(constants).not.toContain(`key: "${key}"`);
     }
     expect(css).not.toContain(".image-engine-status");
-    // 判据与参数写死到压缩层（连接器路径），不再从设置表读。
-    const compressTs = readFileSync(join(here, "..", "src", "image-compress.ts"), "utf8");
-    expect(compressTs).toContain('channel === "codearts"');
-    expect(compressTs).toContain("CODEARTS_IMAGE_COMPRESS.maxDim");
-    expect(compressTs).toContain("CODEARTS_IMAGE_COMPRESS.maxTotalBytes");
-    // 参数与开关的真正落点 = CodeArts 连接器常量（用户 2026-12-13：写死到连接器）。
-    const codeartsTs = readFileSync(join(here, "..", "core", "connectors", "codearts.ts"), "utf8");
-    expect(codeartsTs).toContain("CODEARTS_IMAGE_COMPRESS");
-    expect(codeartsTs).toContain("maxTotalBytes: 6 * 1024 * 1024");
+    // 2026-12-25:出站图片压缩已彻底移除(src/image-compress.ts、
+    // CODEARTS_IMAGE_COMPRESS),超量交给 DSH image-offload 省略旧图。
     const adapterTs = readFileSync(join(here, "..", "src", "llm-adapter.ts"), "utf8");
     expect(adapterTs).not.toContain("imageCompressSettings");
     expect(adapterTs).not.toContain("image.compress.");

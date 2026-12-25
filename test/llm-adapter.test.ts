@@ -31,7 +31,6 @@ import type {
 import type { AsOneRuntime } from "../src/setup.js";
 import {
   AS_ONE_PROVIDER,
-  AS_ONE_IMAGE_TARGET_BYTES,
   AS_ONE_REQUEST_IMAGE_BUDGET_BYTES,
   AsOneLlmAdapter,
   AsOneLlmError,
@@ -43,8 +42,6 @@ import {
   toChatMessages,
   toLlmError,
   toUpstreamRequestFromOptions,
-  toUpstreamRequestFromOptionsAsync,
-  imageCompressArgsOf,
   toWireBlocks,
   translateStream,
 } from "../src/llm-adapter.js";
@@ -915,104 +912,6 @@ describe("toUpstreamRequestFromOptions", () => {
   });
 });
 
-describe("toUpstreamRequestFromOptionsAsync（出站图片压缩，用户 2026-12-01 定案）", () => {
-  const pngUrl = `data:image/png;base64,${Buffer.alloc(20_000, 7).toString("base64")}`;
-  const withImage = {
-    provider: AS_ONE_PROVIDER,
-    model: "auto",
-    messages: [
-      { role: "user", content: [{ type: "text", text: "看图" }, { type: "image_url", image_url: { url: pngUrl } }] },
-    ],
-  } as unknown as DshGenerateOptions;
-
-  const imageUrlOf = (req: { messages: Array<{ content?: unknown }> }): string =>
-    (req.messages[0]!.content as Array<{ type: string; image_url?: { url: string } }>).find(
-      (p) => p.type === "image_url",
-    )!.image_url!.url;
-
-  it("未传 compress（无 channel）→ 与同步版完全一致，不压", async () => {
-    const sync = toUpstreamRequestFromOptions(withImage);
-    const async_ = await toUpstreamRequestFromOptionsAsync(withImage);
-    expect(async_.messages).toEqual(sync.messages);
-  });
-
-  it("渠道不是 codearts → 图片原样（用户 2026-12-13 定案：只对 codearts 固定开启）", async () => {
-    const req = await toUpstreamRequestFromOptionsAsync(withImage, {
-      channel: "trae",
-    });
-    expect(imageUrlOf(req)).toBe(pngUrl);
-  });
-
-  it("codearts + 注入编码器 → 换成 JPEG data URL", async () => {
-    const codec = {
-      async transcodeToJpeg(bytes: Uint8Array) {
-        // 省 80%：远高于 20% 阈值
-        return { bytes: new Uint8Array(Math.max(1, Math.floor(bytes.byteLength * 0.2))), width: 10, height: 10 };
-      },
-    };
-    const req = await toUpstreamRequestFromOptionsAsync(withImage, {
-      channel: "codearts",
-      codec,
-      logger: { warn: () => {}, info: () => {} },
-    });
-    const url = imageUrlOf(req);
-    expect(url.startsWith("data:image/jpeg;base64,")).toBe(true);
-    expect(Buffer.from(url.split(",")[1]!, "base64").byteLength).toBeLessThan(20_000);
-  });
-
-  it("默认参数写死并透传到压缩层（永不缩放，分辨率不可变）", async () => {
-    const seen: Array<{ maxDim: number; budget?: number }> = [];
-    const codec = {
-      async transcodeToJpeg(bytes: Uint8Array, mime: string, o: { maxDim: number; quality: number }) {
-        seen.push({ maxDim: o.maxDim });
-        return { bytes: new Uint8Array(Math.max(1, Math.floor(bytes.byteLength * 0.2))), width: 10, height: 10 };
-      },
-    };
-    await toUpstreamRequestFromOptionsAsync(withImage, {
-      channel: "codearts",
-      codec,
-      logger: { warn: () => {}, info: () => {} },
-    });
-    expect(seen[0]!.maxDim).toBe(Number.MAX_SAFE_INTEGER);
-  });
-
-  it("imageCompressArgsOf：只对 codearts 给参数，且 maxDim/maxTotalBytes 写死", () => {
-    const args = imageCompressArgsOf("codearts");
-    expect(args.channel).toBe("codearts");
-    expect(args.maxDim).toBe(Number.MAX_SAFE_INTEGER);
-    expect(args.maxTotalBytes).toBe(6 * 1024 * 1024);
-    // logger 用全局 console（同一对象引用）→ 「jimp 不可用」的进程内去重才成立。
-    expect(args.logger).toBe(console);
-    // 非 codearts → {} = 不压缩
-    expect(imageCompressArgsOf("trae")).toEqual({});
-  });
-
-  it("编码器缺失（codec:null）→ fail-open，图片原样", async () => {
-    const req = await toUpstreamRequestFromOptionsAsync(withImage, {
-      channel: "codearts",
-      codec: null,
-      logger: { warn: () => {}, info: () => {} },
-    });
-    expect(imageUrlOf(req)).toBe(pngUrl);
-  });
-
-  it("压缩层抛错也绝不影响请求（fail-open）", async () => {
-    // 注入一个必定抛错的编码器 —— 请求仍必须照常返回（图片原样）。
-    const throwingCodec = {
-      async transcodeToJpeg() {
-        throw new Error("codec boom");
-      },
-    };
-    const req = await toUpstreamRequestFromOptionsAsync(withImage, {
-      channel: "codearts",
-      codec: throwingCodec,
-      logger: { warn: () => {}, info: () => {} },
-    });
-    expect(req.messages).toHaveLength(1);
-    expect(imageUrlOf(req)).toBe(pngUrl); // 单图层面 fail-open，原样保留
-  });
-});
-
 // ---------------------------------------------------------------------------
 // 错误翻译
 // ---------------------------------------------------------------------------
@@ -1161,31 +1060,31 @@ describe("AsOneLlmAdapter", () => {
     expect(adapter.imageRequestPricing("as-one", "auto")).toBeUndefined();
   });
 
-  it("imageRequestTarget 不降分辨率(2026-12-25 用户定案:坐标按截图像素算)", () => {
+  it("imageRequestTarget 原图原字节直出(2026-12-25:不缩尺寸、不给软字节目标、不重编码)", () => {
     const adapter = new AsOneLlmAdapter(fakeRuntime([]));
     expect(typeof adapter.imageRequestTarget).toBe("function");
     expect(adapter.imageRequestTarget("as-one", "auto", { width: 800, height: 600, bytes: 12345 })).toEqual({
       width: 800,
       height: 600,
       maxImageBytes: 12345,
-      imageTargetBytes: 12345, // min(bytes, 512KiB)
+      imageTargetBytes: 12345,
       maxBytes: 12345,
     });
-    // 1920×1080 PNG 3.1MB → 宽高原样、maxImageBytes 不超过原图字节、仅给软字节目标。
+    // 1920×1080 PNG 3.1MB → 宽高与字节全部原样,不给 512KiB 软目标。
     expect(
       adapter.imageRequestTarget("as-one", "auto", { width: 1920, height: 1080, bytes: 3_100_000 }),
     ).toEqual({
       width: 1920,
       height: 1080,
       maxImageBytes: 3_100_000,
-      imageTargetBytes: AS_ONE_IMAGE_TARGET_BYTES, // 3.1MB > 512KiB → 软目标 512KiB
+      imageTargetBytes: 3_100_000,
       maxBytes: 3_100_000,
     });
-    // 竖屏大图同样不缩。
+    // 竖屏大图同样原样。
     expect(
       adapter.imageRequestTarget("as-one", "auto", { width: 1080, height: 1920, bytes: 3_100_000 }),
-    ).toMatchObject({ width: 1080, height: 1920 });
-    // 小图软目标不超过原图字节。
+    ).toMatchObject({ width: 1080, height: 1920, maxImageBytes: 3_100_000, imageTargetBytes: 3_100_000 });
+    // 小图同样原样。
     expect(
       adapter.imageRequestTarget("as-one", "auto", { width: 100, height: 100, bytes: 1000 }),
     ).toMatchObject({ width: 100, height: 100, maxImageBytes: 1000, imageTargetBytes: 1000 });
@@ -1902,29 +1801,45 @@ describe("DSH 图片 offload 契约 + 413 压缩(2026-12-25)", () => {
     ];
     expect(requestImageOffloadFailure(mixed)).toBeUndefined();
 
-    // 全减完仍超预算(文本本身超)→ 返回全部可省略张数,下一轮 0 图不再报。
+    // 最新图永不省略:预算极小时只省略到剩最新 1 张(即便最新仍超预算),N ≤ count-1。
     const tinyBudget = 10;
     const r = requestImageOffloadFailure(msgs([img(big(per)), img(big(100))]), tinyBudget);
-    expect(r?.offloadImages).toBe(2);
+    expect(r?.offloadImages).toBe(1);
+    // 单图超预算 → undefined(全渠道豁免,不抛 IMAGE_OFFLOAD_REQUIRED)。
+    expect(requestImageOffloadFailure(msgs([img(big(per))]), tinyBudget)).toBeUndefined();
     // 非 data URL(http)计 0。
     expect(requestImageOffloadFailure(msgs([{ type: "image", url: "https://example.com/a.png" }]), 10)).toBeUndefined();
   });
 
-  it("stream() 预算命中在调上游前抛 IMAGE_OFFLOAD_REQUIRED,标 offloaded 后不再抛", async () => {
+  it("stream():单张超预算大图原样发上游(全渠道豁免);多图超预算只省略旧图、保留最新图", async () => {
     const captured: Captured = {};
     const adapter = new AsOneLlmAdapter(
       fakeRuntime([chunk({ content: "ok" }, "stop")], captured),
       { resolveAttachments: () => undefined },
     );
-    const per = 3 * 1024 * 1024 - "data:image/png;base64,".length;
+    const per = 3 * 1024 * 1024 - "data:image/png;base64,".length; // 每张 3 MiB
+    const huge = 7 * 1024 * 1024 - "data:image/png;base64,".length; // 单张 7 MiB > 6 MiB
     const image = (id: string, offloaded = false) => ({
       type: "image",
       ...(offloaded ? { offloaded: true } : {}),
       url: `data:image/png;base64,${"A".repeat(per)}`,
       attachment: { attachmentId: id, mediaType: "image/png", bytes: per, width: 1920, height: 1080 },
     });
+    const singleHuge = {
+      type: "image",
+      url: `data:image/png;base64,${"A".repeat(huge)}`,
+      attachment: { attachmentId: "hd", mediaType: "image/png", bytes: huge, width: 3840, height: 2160 },
+    };
     const options = (images: unknown[]): DshGenerateOptions =>
       ({ ...emptyOptions, messages: [{ role: "user", content: [text("hi"), ...images] as never }] }) as DshGenerateOptions;
+
+    // 唯一一张 7 MiB 大图:不抛 IMAGE_OFFLOAD_REQUIRED,原 URL 原样发上游。
+    const singleChunks = await drain(adapter, options([singleHuge]));
+    expect(singleChunks.some((c) => c.type === "text-delta" && c.text === "ok")).toBe(true);
+    expect(captured.req).toBeDefined();
+    const singleContent = captured.req!.messages[0]?.content as unknown as Array<{ type: string; image_url?: { url: string } }>;
+    expect(singleContent.find((p) => p.type === "image_url")?.image_url?.url).toBe(singleHuge.url);
+    captured.req = undefined;
 
     // 3 张 3 MiB = 9 MiB > 6 MiB → 省略最旧 1 张(剩 6 MiB)。
     await expect(drain(adapter, options([image("a"), image("b"), image("c")]))).rejects.toMatchObject({

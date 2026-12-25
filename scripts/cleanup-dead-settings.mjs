@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env node
+#!/usr/bin/env node
 /**
  * 清理 as-one.db 里不再被代码读取的设置键（用户 2026-12-13 定案）。
  *
@@ -36,7 +36,8 @@ const DEAD_SETTING_KEYS = [
   "channel.enabled.sensenova",
   "channel.enabled.trae",
   "channel.enabled.workbuddy",
-  // 图片压缩三项：2026-12-13 设置页撤除，行为写死到 CODEARTS_IMAGE_COMPRESS。
+  // 图片压缩三项：2026-12-13 设置页撤除；2026-12-25 出站压缩功能整体移除，
+  // 全渠道原图直出，超量交给 DSH image-offload（最新单张大图豁免）。
   "image.compress.codearts",
   "image.compress.maxDim",
   "image.compress.maxTotalBytes",

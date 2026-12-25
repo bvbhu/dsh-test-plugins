@@ -99,8 +99,8 @@ const SECTION_TITLES: Record<string, { title: string }> = {
   ui: {
     title: "界面",
   },
-  // (出站图片压缩的「image」设置卡已随三项开关于 2026-12-13 整体移除:
-  //  只对 codearts 固定开启，参数写死在 src/image-compress.ts。)
+  // (出站图片压缩的「image」设置卡已随三项开关于 2026-12-13 移除;
+  //  2026-12-25 压缩功能整体移除，全渠道原图直出 + image-offload 省略旧图。)
 };
 
 /**
