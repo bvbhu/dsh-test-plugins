@@ -444,6 +444,10 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
     // 每个渠道的「打上游取状态」fetcher + 按日缓存(2026-11-07 性能定案):
     // 签到一天一次,同周期内重复进页面不再打上游;失败只缓存 1 分钟。
     // fetcher 返回 CheckinChannelStatus,failed 由 error 字段有无决定。
+    //
+    // ⚠️ fetcher 必须是**惰性 thunk**(2026-12-25 用户报「页面签到状态没有缓存」):
+    // 调用方若先 `await` 求值出结果再包一层 `async () => row`,上游就在查缓存
+    // **之前**被打了一遍 —— 命中路径形同虚设。所有调用点一律传 `() => 取数(...)`。
     const cachedChannel = async (
       provider: string,
       /**
@@ -506,10 +510,15 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
       //
       // 这里改成：绑定到插件且插件有 `auth.checkin` 钩子 → 直接读插件的签到状态，
       // 渲染成一行；未绑定 / 插件没钩子 → 落回原生判定（**行为逐字不变**）。
-      const pluginRow = await pluginCheckinRowOf(pid);
+      //
+      // ⚠️ 2026-12-25 用户报「页面签到状态没有缓存」：`pluginCheckinRowOf` 必须
+      // 以 **thunk** 传进 `cachedChannel`（`() => pluginCheckinRowOf(pid)`），
+      // 不能先求值再包一层 `async () => pluginRow` —— 后者会让逐账号查上游在
+      // **查缓存之前**就发生，缓存命中路径等于没有缓存（概览页每次打开都重打一轮）。
+      // thunk 让「先查缓存、命中直接返回」真正成立：命中时零上游调用。
+      const pluginRow = await cachedChannel(pid, () => pluginCheckinRowOf(pid));
       if (pluginRow !== null) {
-        const row = await cachedChannel(pid, async () => pluginRow);
-        if (row !== null) channels.push(row);
+        channels.push(pluginRow);
         continue;
       }
       if (!pdef || !checkinSupported(protocol)) {
@@ -829,10 +838,10 @@ export function createPanel(ctx: PanelContext, deps: PanelDeps): PanelBundle {
     const nativeCheckinIds = new Set<string>(CHECKIN_PROVIDERS);
     for (const pid of pluginChannelIds()) {
       if (nativeCheckinIds.has(pid)) continue;
-      const pluginRow = await pluginCheckinRowOf(pid);
-      if (pluginRow === null) continue;
-      const row = await cachedChannel(pid, async () => pluginRow);
-      if (row !== null) channels.push(row);
+      // ⚠️ 同上（2026-12-25）：thunk 惰性取数 —— 缓存命中时 `pluginCheckinRowOf`
+      // 一次都不执行（零上游）；未命中才逐账号查并写缓存。
+      const pluginRow = await cachedChannel(pid, () => pluginCheckinRowOf(pid));
+      if (pluginRow !== null) channels.push(pluginRow);
     }
 
     return { channels };

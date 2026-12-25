@@ -1756,7 +1756,17 @@ export function createChannelsMethods(ctx: PanelContext, deps: ChannelsMethodsDe
           confirm,
           pluginTargets.map((a) => a.username),
         );
-        if (pluginClaim !== undefined) return pluginClaim;
+        if (pluginClaim !== undefined) {
+          // ⚠️ 2026-12-25：插件分支在这里直接 return，**到不了**下方原生分支的
+          // `invalidateCheckinCache(pid)`（原生路径只在 `confirm && claimedN > 0`
+          // 时打缓存）。不打缓存的话概览在本周期内继续命中「签之前」的旧值 ——
+          // 正是「刚签完概览还显示未签」。
+          // ⚠️ 与原生的一处**有意差异**：插件没有干跑语义（`pluginCheckinClaimOf`
+          // 恒以 claim=true 调 `auth.checkin`，`confirm` 只改文案），所以只要
+          // ok 就打缓存，不看 confirm。
+          if (pluginClaim.ok) invalidateCheckinCache(pid);
+          return pluginClaim;
+        }
       }
       // ⚠️ 插件渠道**没有带令牌的账号**时:不算失败,按「无账号可签」如实说。
       // （原生路径下方对 `accounts.length === 0` 也是这个口径。）

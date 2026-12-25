@@ -197,3 +197,87 @@ describe("checkinOverview / checkinAll 覆盖插件渠道", () => {
     }
   });
 });
+
+// ── 2026-12-25 用户报「页面签到状态没有缓存」──────────────────────────────────
+//
+// 根因：`checkinOverviewImpl` 里的 `pluginCheckinRowOf(pid)` 在 `cachedChannel`
+// **之前**就被求值执行了（先 `await` 出结果、再包一层 `async () => row`），
+// 所以缓存命中路径仍然逐账号打上游 —— 概览页每次打开都重打一轮，按日缓存形同虚设。
+// 修法：把取数改成 thunk 传进 `cachedChannel`（先查缓存、命中零上游）。
+describe("签到总览命中按日缓存（插件渠道零上游重复）", () => {
+  it("同一插件渠道连续两次 checkinOverview：只查一次上游，第二次零调用", async () => {
+    const { panel, pluginCheckin, ctx } = await makeHost({ provider: "workrally" });
+    try {
+      const first = await panel.checkinOverview();
+      const row = first.channels.find((c) => c.provider === "workrally");
+      expect(row).toBeDefined();
+      // 首次：逐账号查一次（claim=false，带 username）。
+      expect(pluginCheckin).toHaveBeenCalledWith("workrally", false, "user-1");
+      const callsAfterFirst = pluginCheckin.mock.calls.length;
+      expect(callsAfterFirst).toBe(1);
+
+      const second = await panel.checkinOverview();
+      // ⚠️ 关键验收：缓存有效期内第二次概览**一次上游都不打**（命中零调用）。
+      expect(pluginCheckin.mock.calls.length).toBe(callsAfterFirst);
+      // 命中的是同一份读数（不是重新算出来的另一份）。
+      expect(second.channels.find((c) => c.provider === "workrally")).toEqual(row);
+    } finally {
+      ctx.db.close();
+    }
+  });
+
+  it("原生已 plugin-bound 的渠道（走 CHECKIN_PROVIDERS 循环）同样只查一次", async () => {
+    const { panel, pluginCheckin, ctx } = await makeHost({ provider: "workbuddy" });
+    try {
+      await panel.checkinOverview();
+      expect(pluginCheckin.mock.calls.filter((c) => c[0] === "workbuddy")).toHaveLength(1);
+      // 第二次概览：缓存命中 ⇒ 仍为 1 次（修复前会是 2 次）。
+      await panel.checkinOverview();
+      expect(pluginCheckin.mock.calls.filter((c) => c[0] === "workbuddy")).toHaveLength(1);
+    } finally {
+      ctx.db.close();
+    }
+  });
+
+  it("插件渠道 checkinClaim 成功后 invalidate：概览重读真的重新查（不再命中旧缓存）", async () => {
+    const { panel, pluginCheckin, ctx } = await makeHost({ provider: "workrally" });
+    // ⚠️ 假钩子要有「状态」：真插件签完后再查 claim=false 会回 claimed。
+    // 默认桩是无状态的（每次都回 ineligible），表达不了「签完之后」的读数。
+    let claimed = false;
+    pluginCheckin.mockImplementation(async (_pid, claim) => {
+      if (claim) {
+        claimed = true;
+        return { ok: true, outcome: "claimed", credit: 75, message: "签到成功" };
+      }
+      return claimed
+        ? { ok: true, outcome: "claimed", credit: 75, message: "今日已签" }
+        : { ok: true, outcome: "ineligible", credit: null, message: "今日可领 75" };
+    });
+    try {
+      // 首次概览：未签（statusOutcome 默认 ineligible）。
+      const before = await panel.checkinOverview();
+      expect(before.channels.find((c) => c.provider === "workrally")).toMatchObject({
+        checkedIn: 0,
+        pending: 1,
+      });
+      const statusCalls = () => pluginCheckin.mock.calls.filter((c) => c[1] === false).length;
+      expect(statusCalls()).toBe(1);
+
+      // 真签到：插件分支直接 return（修复前不到原生 invalidate）。
+      const claim = await panel.checkinClaim("workrally", true);
+      expect(claim.ok).toBe(true);
+      expect(pluginCheckin.mock.calls.filter((c) => c[1] === true)).toHaveLength(1);
+
+      // 重读概览：缓存已被打掉 ⇒ 重新逐账号查，并拿到「已签」的新读数。
+      const after = await panel.checkinOverview();
+      expect(after.channels.find((c) => c.provider === "workrally")).toMatchObject({
+        checkedIn: 1,
+        pending: 0,
+        dailyCredit: 75,
+      });
+      expect(statusCalls()).toBe(2);
+    } finally {
+      ctx.db.close();
+    }
+  });
+});
