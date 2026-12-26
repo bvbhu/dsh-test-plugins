@@ -613,3 +613,74 @@ describe("宿主只读能力注入（2026-12-20，插件迁出）", () => {
     host.close();
   });
 });
+
+/**
+ * magpie client 注入（2026-12-26，trae 社区插件续期落库）：宿主把 magpie 契约的
+ * `client`（auth.get/set）经工厂 options 注入 —— trae 社区包从工厂第一参解构
+ * `client`，续期后 `client.auth.set` 写回 credential 行。老宿主不注入时插件
+ * 拿不到 client（续期只在内存），插件侧据此降级。
+ *
+ * 纪律：假插件把 options.client 的形状反射进 loader.headers，零网络、零 vault。
+ */
+describe("magpie client 注入（2026-12-26，trae 续期落库）", () => {
+  /** 假插件把 options.client 的形状写进 loader 返回的 headers。 */
+  function writeClientInspectPlugin(name: string): string {
+    const path = join(dir, `${name}.mjs`);
+    writeFileSync(
+      path,
+      [
+        `export default async (_input, options) => ({`,
+        `  auth: {`,
+        `    loader: async () => {`,
+        `      const client = options?.client;`,
+        `      return {`,
+        `        baseURL: "http://127.0.0.1:9/v1",`,
+        `        headers: {`,
+        `          "x-has-client": String(!!client),`,
+        `          "x-has-client-auth": String(!!client?.auth),`,
+        `          "x-has-set": String(typeof client?.auth?.set),`,
+        `          "x-has-get": String(typeof client?.auth?.get),`,
+        `        },`,
+        `        fetch: async () => new Response("ok"),`,
+        `      };`,
+        `    },`,
+        `  },`,
+        `});`,
+        ``,
+      ].join("\n"),
+      "utf8",
+    );
+    return path;
+  }
+
+  it("注入 clientOf → 插件拿到带 auth.get/set 的 magpie client", async () => {
+    setConfig({ p: { spec: writeClientInspectPlugin("client-injected") } });
+    const host = await createPluginHost(db, {
+      baseDir: dir,
+      clientOf: () => ({
+        auth: {
+          get: async () => ({ access: "x" }),
+          set: async () => undefined,
+        },
+      }),
+    });
+    const hooks = host.hooksOf("p");
+    const loaded = await hooks?.auth?.loader?.(async () => ({}));
+    const headers = loaded?.headers as Record<string, string> | undefined;
+    expect(headers?.["x-has-client"]).toBe("true");
+    expect(headers?.["x-has-client-auth"]).toBe("true");
+    expect(headers?.["x-has-set"]).toBe("function");
+    expect(headers?.["x-has-get"]).toBe("function");
+    host.close();
+  });
+
+  it("未注入 clientOf → 插件拿不到 client（旧行为不变）", async () => {
+    setConfig({ p: { spec: writeClientInspectPlugin("client-absent") } });
+    const host = await createPluginHost(db, { baseDir: dir });
+    const hooks = host.hooksOf("p");
+    const loaded = await hooks?.auth?.loader?.(async () => ({}));
+    const headers = loaded?.headers as Record<string, string> | undefined;
+    expect(headers?.["x-has-client"]).toBe("false");
+    host.close();
+  });
+});

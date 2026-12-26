@@ -35,6 +35,7 @@ import {
   type PluginModelMap,
 } from "@as-one/core/src/connectors/plugin-bridge.js";
 import { descriptorOf } from "@as-one/core/src/plugin-protocol/normalize.js";
+import type { MagpieClient } from "@as-one/core/src/plugin-protocol/magpie-client.js";
 import type { WireFamily } from "@as-one/core/src/wire/index.js";
 import { BunPluginHost, findBunExecutable } from "./plugin-bun-host.js";
 // 插件出口代理（2026-12-13）：注入到插件工厂的 options.fetch（见 withProxyFetchOptions）。
@@ -485,6 +486,13 @@ async function withProxyFetchOptions(
   settingOf?: (key: string) => string | null,
   /** 只读宿主能力（2026-12-20）：sensenova 冻结开关 + 额度重置时刻查询。 */
   caps?: PluginHostCaps,
+  /**
+   * magpie client 通道（2026-12-26，trae 续期落库用）：插件工厂第一参的
+   * `client`（OpenCode 契约）由宿主注入，插件续期后调 `client.auth.set`
+   * 落库。没有注入 = 插件拿不到 client（续期只在内存，重启即丢）。
+   * 与 renewCredential 同为宿主能力，永远覆盖配置表同名字段。
+   */
+  client?: MagpieClient,
 ): Promise<Record<string, unknown>> {
   const base = options ?? {};
   // 用户已显式给了 options.fetch 时不覆盖（插件作者/用户的自定义优先），
@@ -505,6 +513,7 @@ async function withProxyFetchOptions(
     ...setting,
     sensenovaLoginFrozen: hostCaps.sensenovaLoginFrozen,
     resetAtOf: hostCaps.resetAtOf,
+    ...(client ? { client } : {}),
   };
   if (typeof base.fetch === "function") return { ...base, ...injected };
   const proxyFetch = await pluginProxyFetch();
@@ -533,6 +542,8 @@ async function loadOne(
   settingOf?: (key: string) => string | null,
   /** 只读宿主能力（2026-12-20）：随工厂 options 传给插件。 */
   caps?: PluginHostCaps,
+  /** magpie client 工厂（2026-12-26）：每次加载构造一份，随 options 注入。 */
+  clientOf?: () => MagpieClient,
 ): Promise<{ hooks: PluginBridgeHooks; bunHost?: BunPluginHost }> {
   const entry = resolveEntry(config.spec, baseDir);
   const runtime = config.runtime ?? "auto";
@@ -557,6 +568,7 @@ async function loadOne(
         renewCredentialOf,
         settingOf,
         caps,
+        clientOf?.(),
       );
       return { hooks: await resolveHooks(mod, withProxy) };
     } catch (err) {
@@ -614,11 +626,18 @@ export async function createPluginHost(
      * 未注入 = 插件拿不到 `options.renewCredential`（退回逐字旧行为）。
      */
     renewCredentialOf?: PluginCredentialRenewer;
+    /**
+     * magpie client 工厂（2026-12-26，trae 续期落库）：setup 用 vault 造一份
+     * magpie 契约的 client，随工厂 options 注入；插件续期后 `client.auth.set`
+     * 写回 credential 行。未注入 = 插件拿不到 client（续期只在内存）。
+     */
+    clientOf?: () => MagpieClient;
   } = {},
 ): Promise<PluginHost> {
   const baseDir = opts.baseDir ?? process.cwd();
   const credentialsOf = opts.credentialsOf;
   const renewCredentialOf = opts.renewCredentialOf;
+  const clientOf = opts.clientOf;
   /**
    * 宿主设置只读通道（2026-12-16）：`(key) => setting 表当前值 | null`。
    * 由 db 闭包构造，随 withProxyFetchOptions 并进插件工厂 options —— 自带
@@ -657,7 +676,7 @@ export async function createPluginHost(
     for (const [provider, config] of Object.entries(raw)) {
       configs.set(provider, config);
       try {
-        const one = await loadOne(config, baseDir, bust, provider, renewCredentialOf, settingOf, caps);
+        const one = await loadOne(config, baseDir, bust, provider, renewCredentialOf, settingOf, caps, clientOf);
         loaded.set(provider, {
           config,
           hooks: one.hooks,
@@ -691,7 +710,7 @@ export async function createPluginHost(
     for (const [provider, config] of Object.entries(raw)) {
       configs.set(provider, config);
       try {
-        const one = await loadOne(config, baseDir, bust, provider, renewCredentialOf, settingOf, caps);
+        const one = await loadOne(config, baseDir, bust, provider, renewCredentialOf, settingOf, caps, clientOf);
         loaded.set(provider, {
           config,
           hooks: one.hooks,

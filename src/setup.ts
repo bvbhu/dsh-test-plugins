@@ -25,6 +25,7 @@ import { ProviderRegistry, type RegistrySnapshot } from "@as-one/core/src/config
 import { defaultConcurrencyOf } from "@as-one/core/src/config/concurrency-defaults.js";
 import { CredentialVault } from "@as-one/core/src/config/credentials.js";
 import { DbCredentialBackend } from "@as-one/core/src/db/credential-backend.js";
+import { createMagpieClientOf } from "./plugin-magpie-client.js";
 import { snapshotFromDb } from "@as-one/core/src/db/registry-projection.js";
 import { Scheduler, splitModelId } from "@as-one/core/src/scheduler/engine.js";
 import { RetryPolicy } from "@as-one/core/src/scheduler/backoff.js";
@@ -1207,6 +1208,13 @@ export async function setupAsOne(options: SetupAsOneOptions): Promise<AsOneRunti
       }
       return out;
     },
+    /**
+     * magpie client 通道（2026-12-26，trae 社区插件续期落库）：vault 实现的
+     * magpie client 随工厂 options 注入 —— 插件续期后 `client.auth.set` 写回
+     * credential 行，重启后账号不再变死号。映射与多账号匹配细节见
+     * src/plugin-magpie-client.ts（可单测，不埋装配层）。
+     */
+    clientOf: createMagpieClientOf(vault),
     /**
      * 插件 401/403 → 自动续期（2026-12-16，用户报「minimax 为什么老是账号登录失效」）。
      *
