@@ -1,0 +1,60 @@
+{
+  "name": "dsh-bsk-and-search-with-decision-model",
+  "version": "0.1.0",
+  "description": "Browser operation tasks for DeepSeek Harness: a decision-model (JEV / TypeSafe System One) + BrowserSkill loop, free search provider takeover (AnySearch, DuckDuckGo, Bing, SearXNG, optional DeepSeek Search API), HTTP-first page fetching with browser routing, reverse image search as a decision-driven action, evidence packs and settings page.",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./settings": "./src/settings/bridge.mjs",
+    "./search": "./src/search/pool.mjs",
+    "./client": "./client/settings.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "README.md",
+    "DETAILS.md",
+    "PLAN.md",
+    "src/",
+    "client/",
+    "locale/",
+    "icon.svg",
+    "cordis.patch.yml"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "browser-task",
+    "browserskill",
+    "decision-model",
+    "system-one",
+    "jev",
+    "web-search",
+    "anysearch",
+    "image-search"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
+        "@deepseek-ai/dsh-client-ui-renderer"
+      ]
+    },
+    "engines": {
+      "dsh": ">=0.2.1-rc.2 <0.5.0-0"
+    }
+  }
+}

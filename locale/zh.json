@@ -1,0 +1,16 @@
+{
+  "meta": {
+    "title": "浏览器操作任务",
+    "description": "用决策模型（JEV / TypeSafe System One）+ BrowserSkill 完成多步浏览器操作：给一句自然语言目标与候选数据（文本、URL、图片、视频），决策模型自主选择打开/点击/填写/翻页/读取，或按图搜来源；用 result 指定返回 text/url/boolean/page，特殊情况下返回 needs_human 与接管/批准请求。同时接管官方 web_search（免 key 引擎 + AnySearch + 可选 DeepSeek Search API，输出格式不变）与 web_fetch（HTTP 优先，抓不到或浏览器已打开该页时走浏览器）。设置页可配决策模型、引擎、bsk 路径、图搜与凭据。"
+  },
+  "settings": {
+    "title": "浏览器操作任务",
+    "hint": "决策模型 + BrowserSkill 多步操作；搜索与抓取由本插件接管，抓不到时自动改用浏览器。",
+    "privacy": "页面正文、截图与图片会发往你启用的搜索引擎、决策模型接口与图搜站点；不要处理不能外传的数据。",
+    "save": "保存",
+    "saved": "已保存",
+    "reload": "刷新",
+    "probe": "探活",
+    "keys": "凭据中心"
+  }
+}

@@ -1,0 +1,14 @@
+# dsh-bsk-and-search-with-decision-model — bundle composition.
+#
+# One row: the bundle itself. Its `name` is exactly the package name, which is
+# the only row the client module loader mounts the host half on:
+#   · tools        — browser_task (registered from src/index.mjs)
+#   · web providers — search provider `browser-task` + fetch provider `browser-task-fetch`
+#   · webServer    — settings bridge at /api/dsh-bsk-and-search/*
+#
+# Settings live in <root>/settings.json (root defaults to
+# ~/.dsh/browser-task, overridable with DSH_BROWSER_TASK_ROOT or `root` here).
+- insert:
+    - id: browser-task
+      name: 'dsh-bsk-and-search-with-decision-model'
+      config: {}
