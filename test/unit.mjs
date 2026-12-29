@@ -13,6 +13,7 @@ import { mergeResults, normalizeUrl, toCoreSources, classifyError, looksRelevant
 import { extractPage, textPage, looksLikeWall } from '../src/fetch/extract.mjs'
 import { createPageFetcher } from '../src/fetch/page.mjs'
 import { createBskCli } from '../src/fetch/browser.mjs'
+import { createBskAdapter } from '../src/browser/bsk-adapter.js'
 import { createDecisionClient, DecisionError } from '../src/decision/client.mjs'
 import { wrapLoopResult } from '../src/tools/browser-task.mjs'
 import { candidatesToImages } from '../src/image/runner.mjs'
@@ -268,6 +269,20 @@ test('credentials resolve and describe via ctx', async () => {
   assert.equal(await resolveKey(ctx, 'ANYSEARCH_API_KEY'), 'k1')
   const info = await keyInfo(ctx, 'ANYSEARCH_API_KEY')
   assert.equal(info.configured, true)
+})
+
+test('bsk adapter reads volatile config on every call', async () => {
+  const calls = []
+  let config = { rpcTimeoutMs: 111, sessionStartTimeoutMs: 222 }
+  const adapter = createBskAdapter({
+    daemon: { async call(method, params, opts) { calls.push({ method, opts }); return {} } },
+    getConfig: () => config,
+  })
+  await adapter.click('s1', { ref: '@e1' })
+  config = { ...config, rpcTimeoutMs: 333 }
+  await adapter.click('s1', { ref: '@e1' })
+  assert.equal(calls[0].opts.timeoutMs, 111 + 10000)
+  assert.equal(calls[1].opts.timeoutMs, 333 + 10000)
 })
 
 const failures = []

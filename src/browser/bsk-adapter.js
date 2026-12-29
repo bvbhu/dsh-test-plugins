@@ -3,8 +3,9 @@
  * crates/bsk-protocol/src/method.rs). Every method here maps to one daemon
  * `IpcEnvelope` request; no CLI process is involved.
  */
-export function createBskAdapter({ daemon, config = {} }) {
-  const rpcTimeout = config.rpcTimeoutMs || 30000
+export function createBskAdapter({ daemon, config = {}, getConfig }) {
+  const readConfig = () => (typeof getConfig === 'function' ? getConfig() : config)
+  const rpcTimeout = () => readConfig().rpcTimeoutMs || 30000
 
   async function startSession({ browser, taskName, controller }) {
     const params = {
@@ -13,7 +14,7 @@ export function createBskAdapter({ daemon, config = {} }) {
       task_name: taskName,
     }
     if (browser) params.browser_instance_id = browser
-    const result = await daemon.call('session.start', params, { timeoutMs: config.sessionStartTimeoutMs || 70000 })
+    const result = await daemon.call('session.start', params, { timeoutMs: readConfig().sessionStartTimeoutMs || 70000 })
     if (!result || typeof result.session_id !== 'string' || !result.session_id) {
       throw new Error('BrowserSkill 没有返回 session_id（浏览器扩展可能未连接）')
     }
@@ -29,7 +30,7 @@ export function createBskAdapter({ daemon, config = {} }) {
     // notices". Omit the field instead: the protocol treats a missing
     // max_tokens as unbounded.
     if (Number.isFinite(maxTokens) && maxTokens > 0) params.max_tokens = Math.trunc(maxTokens)
-    const result = await daemon.call('tool.observe', params, { timeoutMs: rpcTimeout })
+    const result = await daemon.call('tool.observe', params, { timeoutMs: readConfig().rpcTimeoutMs || 30000 })
     return {
       text: typeof result?.text === 'string' ? result.text : '',
       observationId: result?.observation_id,
@@ -45,7 +46,7 @@ export function createBskAdapter({ daemon, config = {} }) {
       action: 'sync',
       control_policy: 'target',
       timeout_ms: 5000,
-    }, { timeoutMs: rpcTimeout })
+    }, { timeoutMs: rpcTimeout() })
 
     const contextId = result?.context_id
     const tabId = result?.tab_id ?? result?.observation?.tab_id
@@ -81,32 +82,32 @@ export function createBskAdapter({ daemon, config = {} }) {
     const params = { session_id: sessionId, url, wait_until: 'load', timeout_ms: timeoutMs }
     if (tabId != null) params.tab_id = tabId
     if (contextId) params.context_id = contextId
-    return daemon.call('tool.navigate', params, { timeoutMs: rpcTimeout + timeoutMs })
+    return daemon.call('tool.navigate', params, { timeoutMs: rpcTimeout() + timeoutMs })
   }
 
   async function back(sessionId, { tabId, contextId, timeoutMs = 15000 } = {}) {
     const params = { session_id: sessionId, wait_until: 'load', timeout_ms: timeoutMs }
     if (tabId != null) params.tab_id = tabId
     if (contextId) params.context_id = contextId
-    return daemon.call('tool.navigate_back', params, { timeoutMs: rpcTimeout + timeoutMs })
+    return daemon.call('tool.navigate_back', params, { timeoutMs: rpcTimeout() + timeoutMs })
   }
 
   async function click(sessionId, { tabId, ref, contextId, timeoutMs = 10000 } = {}) {
     const params = { session_id: sessionId, ref, context_id: contextId, timeout_ms: timeoutMs }
     if (tabId != null) params.tab_id = tabId
-    return daemon.call('tool.click', params, { timeoutMs: rpcTimeout + timeoutMs })
+    return daemon.call('tool.click', params, { timeoutMs: rpcTimeout() + timeoutMs })
   }
 
   async function fill(sessionId, { tabId, ref, value, contextId, timeoutMs = 10000 } = {}) {
     const params = { session_id: sessionId, ref, value, context_id: contextId, timeout_ms: timeoutMs }
     if (tabId != null) params.tab_id = tabId
-    return daemon.call('tool.fill', params, { timeoutMs: rpcTimeout + timeoutMs })
+    return daemon.call('tool.fill', params, { timeoutMs: rpcTimeout() + timeoutMs })
   }
 
   async function press(sessionId, { tabId, ref, key, contextId, timeoutMs = 10000 } = {}) {
     const params = { session_id: sessionId, ref, key, context_id: contextId, timeout_ms: timeoutMs }
     if (tabId != null) params.tab_id = tabId
-    return daemon.call('tool.press', params, { timeoutMs: rpcTimeout + timeoutMs })
+    return daemon.call('tool.press', params, { timeoutMs: rpcTimeout() + timeoutMs })
   }
 
   async function wheel(sessionId, { tabId, deltaY, ref, observationId, contextId, timeoutMs = 10000 } = {}) {
@@ -114,11 +115,11 @@ export function createBskAdapter({ daemon, config = {} }) {
     if (tabId != null) params.tab_id = tabId
     if (ref) params.ref = ref
     else if (observationId) params.observation_id = observationId
-    return daemon.call('tool.wheel', params, { timeoutMs: rpcTimeout + timeoutMs })
+    return daemon.call('tool.wheel', params, { timeoutMs: rpcTimeout() + timeoutMs })
   }
 
   async function wait(durationMs) {
-    return daemon.call('tool.wait_ms', { duration_ms: Math.max(0, Math.min(25000, Math.trunc(durationMs))) }, { timeoutMs: rpcTimeout })
+    return daemon.call('tool.wait_ms', { duration_ms: Math.max(0, Math.min(25000, Math.trunc(durationMs))) }, { timeoutMs: rpcTimeout() })
   }
 
   /** Viewport PNG (base64) of the session's current tab. Read-only. */
@@ -127,7 +128,7 @@ export function createBskAdapter({ daemon, config = {} }) {
     if (tabId != null) params.tab_id = tabId
     if (ref) params.ref = ref
     if (contextId) params.context_id = contextId
-    return daemon.call('tool.screenshot', params, { timeoutMs: rpcTimeout })
+    return daemon.call('tool.screenshot', params, { timeoutMs: rpcTimeout() })
   }
 
   async function stopSession(sessionId) {

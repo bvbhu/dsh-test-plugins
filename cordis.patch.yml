@@ -4,10 +4,11 @@
 # the only row the client module loader mounts the host half on:
 #   · tools        — browser_task (registered from src/index.mjs)
 #   · web providers — search provider `browser-task` + fetch provider `browser-task-fetch`
-#   · webServer    — settings bridge at /api/dsh-bsk-and-search/*
+#   · Config       — DSH profile configuration; volatile fields are the default
+#                    settings form. This plugin writes no settings file of its own.
 #
-# Settings live in <root>/settings.json (root defaults to
-# ~/.dsh/browser-task, overridable with DSH_BROWSER_TASK_ROOT or `root` here).
+# `config` below is the composition layer. User edits are persisted by DSH's
+# config editor (the profile's cordis.patch.yml), not by this bundle.
 - insert:
     - id: browser-task
       name: 'dsh-bsk-and-search-with-decision-model'

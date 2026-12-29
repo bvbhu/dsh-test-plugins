@@ -168,13 +168,13 @@
 
 ```
 src/
-  index.mjs                  入口：tools + search provider + settings bridge + skill
+  index.mjs                  入口：tools + web providers + 接管 + Config
   tools/browser-task.mjs     browser_task：参数校验、结果类型产出、证据组装、output schema
   web/search-provider.mjs    ctx.web.registerSearchProvider('browser-task')，输出保持核心格式
   engines/registry.mjs       引擎元数据：id / 需 key 的 env 名 / 时间过滤 / 语言池 / 成本档
   engines/{ddg-lite,bing,searxng,anysearch,deepseek-search}.mjs
   engines/keyed/{exa,tavily,keenable,parallel}.mjs      // 有 key 才启用，默认关
-  search/pool.mjs            并发、回退链、分类冷却、去重（诊断只进日志/设置页）
+  search/pool.mjs            并发、回退链、分类冷却、去重（诊断只进日志）
   decision/client.mjs        JEV 客户端：sensenova | aliyun | custom（含图片输入）
   decision/prompt.mjs        观察文本裁剪、候选元素、问题集（choice/noul/score）
   decision/loop.mjs          观察→决策→动作→取证（复核、排除、卡住判定）
@@ -183,9 +183,9 @@ src/
   fetch/browser.mjs          bsk 适配（Tier 2）
   image/                     从 dsh-image-search 搬入：saucenao/iqdb/tracemoe/ascii2d/yandex/lens + 抽帧
   cache/                     结果缓存（TTL + 条数上限）
-  settings/bridge.mjs        /api/dsh-bsk-and-search/{state,save,key,probe,cache/clear,diagnostics}
-client/settings.js           设置卡片（plugins.row.config）
-locale/{zh,en}.json          名称/描述/字段标签
+  config.mjs                 DSH Config（Schemastery，用户字段 .volatile()）
+client/settings.js            DSH 配置表单 + 凭据中心状态区
+locale/{zh,en}.json          名称与描述
 ```
 
 ### 2.1 搜索层（只服务 `web_search` 接管）
@@ -288,7 +288,7 @@ locale/{zh,en}.json          名称/描述/字段标签
 | 图搜 | `imageEngines`、`ffmpegPath`、`videoFrameCount`、`crop` |
 | 缓存/预算 | `cacheEnabled`、`cacheTtlHours`（默认 72）、`cacheMaxEntries`、`maxSearchesPerTurn`、`maxFetchesPerTurn`、`maxCharsPerTurn` |
 
-凭据（`ctx.credentials`，优先级：凭据中心 → 设置页字段 → 环境变量）：
+凭据（`ctx.credentials`，优先级：凭据中心 → 环境变量）：
 
 | 引用 | 用途 | 必需 |
 | --- | --- | --- |
@@ -298,8 +298,7 @@ locale/{zh,en}.json          名称/描述/字段标签
 | `EXA_API_KEY`、`TAVILY_API_KEY`、`KEENABLE_API_KEY`、`PARALLEL_API_KEY` | 增强引擎 | 否 |
 | `SAUCENAO_API_KEY` | 图搜 API 档（匿名 HTML 档免 key） | 否 |
 
-设置页（`plugins.row.config`）：左侧分组 + 右侧表单；顶部隐私提示（图片/正文/截图会发往哪些第三方）；
-每项 key 只显示掩码 + 「保存到凭据中心」；底部「探活/测速」「导出脱敏诊断」「清空缓存」。
+设置页（`plugins.row.config` / `plugins.bundle.config`）：用 DSH 默认 `SettingsForm` 渲染 `Config` 的 volatile 字段，保存由 `form.mutate()` 写入 profile 配置；顶部有隐私提示。凭据区通过 `ctx.remote.credentials.describe/set/unset` 只显示状态并设置 key，不回显明文。设置保存在 profile 配置，不再写插件自己的 `settings.json`。
 
 ---
 
@@ -307,10 +306,10 @@ locale/{zh,en}.json          名称/描述/字段标签
 
 | 阶段 | 内容 | 验收 |
 | --- | --- | --- |
-| M1 | 包骨架、`web_search` provider（免 key 引擎池 + AnySearch + 接管）、`web_fetch` provider + 浏览器路由（tab list / borrow / 兜底）、输出保持核心格式、缓存、设置桥最小版 | 单测 30+；3 个真实 query 有结果；3 个真实页正文 ≥400 字；已打开标签页能被复用 |
+| M1 | 包骨架、`web_search` provider（免 key 引擎池 + AnySearch + 接管）、`web_fetch` provider + 浏览器路由（tab list / borrow / 兜底）、输出保持核心格式、缓存、DSH Config 最小版 | 单测 30+；3 个真实 query 有结果；3 个真实页正文 ≥400 字；已打开标签页能被复用 |
 | M2 | JEV 决策客户端（sensenova/aliyun/custom）、`browser_task` 工具、loop、bsk 接入、`result` 类型产出、特殊请求 | 假 bsk 单测全过；真实 example.com 读取 1 次决策完成；真实 Bing 任务完成；bool/url/text 三种返回值各有用例 |
 | M3 | 图搜动作（6 引擎 + 抽帧 + deepseek-image）、按图路由判定、`observationMode: text+image` | fixture 全过；真实动漫截图命中；`video`+`at` 抽帧成功 |
-| M4 | 完整设置页、locale、图标、README/DETAILS、真实链路实测、提交 | 装到 web profile 后 `web_search` 由本插件服务；卡片可保存；文档齐 |
+| M4 | 完整设置页、locale、图标、README/DETAILS、真实链路实测、提交 | 装到 web profile 后 `web_search` 由本插件服务；DSH 配置表单可保存并即时生效；文档齐 |
 
 `README.md` 只留四样（标题 / 一行简介 / 安装命令 / DETAILS 链接）；完整说明进 `DETAILS.md`。
 

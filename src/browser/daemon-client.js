@@ -161,16 +161,17 @@ function delay(ms) {
  * `call()` speaks the daemon IPC directly; only daemon startup (if needed)
  * spawns the bsk binary, and that child stays alive for the host's lifetime.
  */
-export function createDaemonManager({ config = {}, logger } = {}) {
+export function createDaemonManager({ config = {}, getConfig, logger } = {}) {
   const env = process.env
-  const bskHome = resolveBskHome(config, env)
+  const readConfig = () => (typeof getConfig === 'function' ? getConfig() : config)
+  const currentBskHome = () => resolveBskHome(readConfig(), env)
   const log = (message) => logger?.info?.(`[browserskill-decision] ${message}`)
   let ownedChild = null
   let starting = null
   let disposed = false
 
   async function ping(timeoutMs = 2000) {
-    const info = readDaemonInfo(bskHome)
+    const info = readDaemonInfo(currentBskHome())
     if (!info) return null
     try {
       await rpcOnce(info, 'system.ping', {}, timeoutMs)
@@ -184,12 +185,14 @@ export function createDaemonManager({ config = {}, logger } = {}) {
     if (disposed) throw new DaemonUnavailableError('BrowserSkill daemon manager is disposed')
     const existing = await ping()
     if (existing) return existing
-    if (config.manageDaemon === false) {
+    const cfg = readConfig()
+    const bskHome = currentBskHome()
+    if (cfg.manageDaemon === false) {
       throw new DaemonUnavailableError(`BrowserSkill daemon 未运行（${bskHome} 无响应）。请先运行 "bsk daemon start --foreground"，或启用 manageDaemon。`)
     }
     if (starting) return starting
     starting = (async () => {
-      const executable = resolveBskExecutable(config.bskPath || 'bsk', env)
+      const executable = resolveBskExecutable(cfg.bskPath || 'bsk', env)
       if (!executable) {
         throw new DaemonUnavailableError('找不到 bsk 可执行文件。请安装 BrowserSkill CLI（https://github.com/Tencent/BrowserSkill），或配置 config.bskPath / config.bskHome。')
       }
@@ -204,14 +207,14 @@ export function createDaemonManager({ config = {}, logger } = {}) {
         ownedChild.unref()
         log(`started bsk daemon (pid ${ownedChild.pid ?? '?'})`)
       }
-      const deadline = Date.now() + (config.daemonReadyTimeoutMs || 15000)
+      const deadline = Date.now() + (cfg.daemonReadyTimeoutMs || 15000)
       while (Date.now() < deadline) {
         await delay(250)
         const info = await ping(1500)
         if (info) return info
         if (ownedChild && ownedChild.exitCode !== null) break
       }
-      throw new DaemonUnavailableError(`BrowserSkill daemon did not become ready within ${config.daemonReadyTimeoutMs || 15000}ms`)
+      throw new DaemonUnavailableError(`BrowserSkill daemon did not become ready within ${cfg.daemonReadyTimeoutMs || 15000}ms`)
     })()
     try {
       return await starting
@@ -221,8 +224,8 @@ export function createDaemonManager({ config = {}, logger } = {}) {
   }
 
   async function call(method, params, { timeoutMs } = {}) {
-    const timeout = timeoutMs ?? config.rpcTimeoutMs ?? 30000
-    const info = readDaemonInfo(bskHome)
+    const timeout = timeoutMs ?? readConfig().rpcTimeoutMs ?? 30000
+    const info = readDaemonInfo(currentBskHome())
     if (info) {
       try {
         return await rpcOnce(info, method, params, timeout)
@@ -238,7 +241,7 @@ export function createDaemonManager({ config = {}, logger } = {}) {
     call,
     ensureDaemon,
     ping,
-    bskHome,
+    get bskHome() { return currentBskHome() },
     get ownedPid() { return ownedChild?.pid ?? null },
     dispose() {
       disposed = true

@@ -1,16 +1,6 @@
 {
   "meta": {
     "title": "Browser task",
-    "description": "Multi-step browser tasks with a decision model (JEV / TypeSafe System One) + BrowserSkill: give a natural-language goal and candidate data (text, URLs, images, videos); the decision model chooses open/click/fill/scroll/read actions, or image-source lookup when images are supplied. Use result to request text/url/boolean/page; special cases return needs_human with a takeover/approval request. Also takes over the official web_search (free engines + AnySearch + optional DeepSeek Search API, same output format) and web_fetch (HTTP first, browser fallback when fetching fails or the page is already open in the browser). Settings cover the decision model, engines, bsk path, image search and credentials."
-  },
-  "settings": {
-    "title": "Browser task",
-    "hint": "Decision-model + BrowserSkill multi-step tasks; this plugin takes over web_search and web_fetch with a browser fallback.",
-    "privacy": "Page text, screenshots and images are sent to the search engines, decision endpoint and image-search sites you enable.",
-    "save": "Save",
-    "saved": "Saved",
-    "reload": "Reload",
-    "probe": "Probe",
-    "keys": "Credential center"
+    "description": "Multi-step browser tasks with a decision model (JEV / TypeSafe System One) + BrowserSkill: give a natural-language goal and candidate data (text, URLs, images, videos); the decision model chooses open/click/fill/scroll/read actions, or image-source lookup when images are supplied. Use result to request text/url/boolean/page; special cases return needs_human with a takeover/approval request. Also takes over the official web_search (free engines + AnySearch + optional DeepSeek Search API, same output format) and web_fetch (HTTP first, browser fallback when fetching fails or the page is already open in the browser). Settings use the default DSH configuration form and live in the profile configuration; credentials are managed in the DSH credential center."
   }
 }

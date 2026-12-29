@@ -1,12 +1,12 @@
 // Host-side registration tests with a fake Cordis context (no DSH runtime).
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from '../src/index.mjs'
+import { Config } from '../src/config.mjs'
 import { browserTaskTool } from '../src/tools/browser-task.mjs'
 import { createSearchProvider } from '../src/web/search-provider.mjs'
-import { PREFIX } from '../src/settings/bridge.mjs'
 
 const tests = []
 function test(name, fn) { tests.push({ name, fn }) }
@@ -87,7 +87,18 @@ test('tool schemas stay inside the DSH JSON Schema subset', () => {
   assert.equal(typeof tool.output.render, 'function')
 })
 
-test('apply registers browser_task, both web providers and settings routes', () => {
+test('Config exposes volatile fields for the default DSH settings form', () => {
+  const cfg = Config({})
+  assert.equal(typeof cfg.engines.get, 'function')
+  assert.deepEqual(cfg.engines.get(), ['ddg-lite', 'bing', 'searxng', 'anysearch'])
+  assert.equal(typeof cfg.decision.get, 'function')
+  assert.equal(cfg.decision.get().preset, 'sensenova')
+  assert.equal(typeof cfg.root, 'string')
+  assert.equal(typeof cfg.root.get, 'undefined')
+  assert.ok(JSON.stringify(Config.toJSON()).includes('volatile'))
+})
+
+test('apply registers browser_task and both web providers without a settings bridge', () => {
   const root = mkdtempSync(join(tmpdir(), 'bt-host-'))
   try {
     const f = fakeCtx()
@@ -98,8 +109,7 @@ test('apply registers browser_task, both web providers and settings routes', () 
     assert.equal(f.searchProviders[0].id, 'browser-task')
     assert.equal(f.fetchProviders.length, 1)
     assert.equal(f.fetchProviders[0].id, 'browser-task-fetch')
-    assert.ok(f.routes.length >= 5)
-    assert.ok(f.routes.every((r) => r.path.startsWith(PREFIX)))
+    assert.equal(f.routes.length, 0)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -143,36 +153,25 @@ test('search provider returns the core source format', async () => {
   assert.deepEqual(Object.keys(out.sources[0]).sort(), ['publishedAt', 'snippet', 'summary', 'title', 'url'])
 })
 
-test('settings bridge routes enforce method, origin and JSON', async () => {
+test('settings are not written to a plugin-owned file or HTTP bridge', () => {
   const root = mkdtempSync(join(tmpdir(), 'bt-host4-'))
   try {
     const f = fakeCtx()
-    apply(f.ctx, { root })
-    const find = (suffix) => f.routes.find((r) => r.path === `${PREFIX}${suffix}`)
-    const call = async (route, { method = 'GET', headers = {}, body } = {}) => {
-      const chunks = body !== undefined ? [Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))] : []
-      const req = { method, headers: { host: '127.0.0.1:1', ...headers }, async *[Symbol.asyncIterator]() { for (const c of chunks) yield c } }
-      let status = 0; let text = ''
-      const res = { writeHead(s) { status = s }, end(p) { text = p } }
-      await route.handler(req, res)
-      return { status, body: JSON.parse(text) }
-    }
-    const state = await call(find('/state'))
-    assert.equal(state.status, 200)
-    assert.equal(state.body.ok, true)
-    assert.equal(state.body.keys.anysearch.configured, true)
-    const cross = await call(find('/state'), { headers: { 'sec-fetch-site': 'cross-site' } })
-    assert.equal(cross.status, 403)
-    const wrong = await call(find('/save'), { method: 'GET' })
-    assert.equal(wrong.status, 405)
-    const bad = await call(find('/save'), { method: 'POST', body: '{bad json' })
-    assert.equal(bad.status, 400)
-    const saved = await call(find('/save'), { method: 'POST', body: { settings: { maxSteps: 20, takeoverSearch: false } } })
-    assert.equal(saved.status, 200)
-    assert.equal(saved.body.settings.maxSteps, 20)
-    assert.equal(saved.body.settings.takeoverSearch, false)
-    const health = await call(find('/health'))
-    assert.equal(health.body.ok, true)
+    apply(f.ctx, { root, maxSteps: 7, takeoverSearch: false })
+    assert.equal(f.routes.length, 0)
+    assert.equal(existsSync(join(root, 'settings.json')), false)
+    const index = readFileSync(new URL('../src/index.mjs', import.meta.url), 'utf8')
+    assert.ok(!index.includes('applySettingsBridge'))
+    assert.ok(!index.includes('saveConfig'))
+    const client = readFileSync(new URL('../client/settings.js', import.meta.url), 'utf8')
+    assert.ok(!client.includes('/api/dsh-bsk-and-search'))
+    assert.ok(client.includes('configForms'))
+    assert.ok(client.includes('form.mutate'))
+    assert.ok(client.includes('remote:credentials'))
+    assert.ok(client.includes('credentials.describe'))
+    const imageConfig = readFileSync(new URL('../src/image/config.mjs', import.meta.url), 'utf8')
+    assert.ok(!imageConfig.includes('writeFileSync'))
+    assert.ok(!imageConfig.includes('settingsPath'))
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

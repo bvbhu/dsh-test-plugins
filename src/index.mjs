@@ -4,10 +4,11 @@
  * One bundle row registers:
  *   · tools         — `browser_task`
  *   · web providers — search `browser-task` and fetch `browser-task-fetch` (+ takeover when unset/factory)
- *   · webServer     — settings bridge at /api/dsh-bsk-and-search/*
+ *   · Config        — DSH profile configuration (volatile fields are the
+ *                     default Settings form; no plugin-owned settings file)
  */
 
-import { defaultRoot, loadConfig, normalizeConfig, saveConfig } from './config.mjs'
+import { Config, normalizeConfig } from './config.mjs'
 import { createSearchPool } from './search/pool.mjs'
 import { createDecisionClient } from './decision/client.mjs'
 import { createDaemonManager } from './browser/daemon-client.js'
@@ -17,10 +18,10 @@ import { createPageFetcher } from './fetch/page.mjs'
 import { createSearchProvider } from './web/search-provider.mjs'
 import { createFetchProvider } from './web/fetch-provider.mjs'
 import { browserTaskTool } from './tools/browser-task.mjs'
-import { applySettingsBridge } from './settings/bridge.mjs'
 
 export const name = 'dsh-bsk-and-search-with-decision-model'
 export const inject = ['tools']
+export { Config }
 
 const OFFICIAL_SEARCH_IDS = new Set(['deepseek-search-api', 'deepseek-official'])
 
@@ -44,26 +45,29 @@ function shouldTakeOverFetch(current) {
   return !current || current === 'http' || current === 'deepseek-fetch-api'
 }
 
-export function apply(ctx, rawConfig = {}) {
-  rawConfig = rawConfig || {}
-  const root = typeof rawConfig.root === 'string' && rawConfig.root.trim() ? rawConfig.root.trim() : defaultRoot()
-  let config = rawConfig && Object.keys(rawConfig).length > 1 ? normalizeConfig({ ...rawConfig, root }) : loadConfig(root)
-  // Persist the normalized shape once so the settings page can edit it.
-  try { config = saveConfig(root, config) } catch { /* read-only root is fine */ }
-
-  const getConfig = () => config
-  const setConfig = (next) => {
-    config = saveConfig(root, normalizeConfig({ ...next, root }))
-    return config
+/** Resolve DSH's volatile Config references into plain values. */
+function plainConfig(config) {
+  const input = config && typeof config === 'object' ? config : {}
+  const out = {}
+  for (const [key, value] of Object.entries(input)) {
+    out[key] = value && typeof value === 'object' && typeof value.get === 'function' ? value.get() : value
   }
+  return out
+}
+
+export function apply(ctx, config = {}) {
+  // `config` holds DSH volatile references (or plain values in tests). Read
+  // them on every call so Settings edits take effect without a remount.
+  const getConfig = () => normalizeConfig(plainConfig(config))
+  const initial = getConfig()
   const logger = ctx.logger
 
   const decision = createDecisionClient({ getConfig, ctx, logger })
   const pool = createSearchPool({ getConfig, ctx, logger, getDecision: async () => decision })
   const bskCli = createBskCli({ getConfig, logger })
   const pageFetcher = createPageFetcher({ ctx, getConfig, logger, bskCli })
-  const daemon = createDaemonManager({ config: { ...config }, logger })
-  const bsk = createBskAdapter({ daemon, config })
+  const daemon = createDaemonManager({ getConfig, logger })
+  const bsk = createBskAdapter({ daemon, getConfig })
 
   // ---- tool ----
   ctx.inject(['tools'], (sctx) => {
@@ -127,8 +131,5 @@ export function apply(ctx, rawConfig = {}) {
     }, 'browser-task: web providers')
   })
 
-  // ---- settings bridge ----
-  applySettingsBridge(ctx, { getConfig, setConfig, bskCli })
-
-  logger?.info?.(`[browser-task] ready (root ${config.root}, decision ${config.decision.preset}:${config.decision.model})`)
+  logger?.info?.(`[browser-task] ready (root ${initial.root}, decision ${initial.decision.preset}:${initial.decision.model})`)
 }

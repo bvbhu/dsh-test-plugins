@@ -1,12 +1,11 @@
 {
   "name": "dsh-bsk-and-search-with-decision-model",
   "version": "0.1.0",
-  "description": "Browser operation tasks for DeepSeek Harness: a decision-model (JEV / TypeSafe System One) + BrowserSkill loop, free search provider takeover (AnySearch, DuckDuckGo, Bing, SearXNG, optional DeepSeek Search API), HTTP-first page fetching with browser routing, reverse image search as a decision-driven action, evidence packs and settings page.",
+  "description": "Browser operation tasks for DeepSeek Harness: a decision-model (JEV / TypeSafe System One) + BrowserSkill loop, free search provider takeover (AnySearch, DuckDuckGo, Bing, SearXNG, optional DeepSeek Search API), HTTP-first page fetching with browser routing, reverse image search as a decision-driven action, evidence packs and a DSH Config settings form.",
   "type": "module",
   "main": "./src/index.mjs",
   "exports": {
     ".": "./src/index.mjs",
-    "./settings": "./src/settings/bridge.mjs",
     "./search": "./src/search/pool.mjs",
     "./client": "./client/settings.js",
     "./locale/*.json": "./locale/*.json",
@@ -26,6 +25,12 @@
   ],
   "engines": {
     "node": ">=20"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/schemastery": ">=3.18.4 <4"
+  },
+  "devDependencies": {
+    "@deepseek-ai/schemastery": "^3.21.0"
   },
   "license": "MIT",
   "keywords": [
@@ -50,7 +55,9 @@
       "immediately": true,
       "inject": [
         "@deepseek-ai/dsh-client-ui-plugin-manager",
-        "@deepseek-ai/dsh-client-ui-renderer"
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-api-remotes"
       ]
     },
     "engines": {

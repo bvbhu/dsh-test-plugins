@@ -26,7 +26,7 @@
 ### 接管 `web_search` 与 `web_fetch`
 
 - 注册搜索 provider `browser-task` 与抓取 provider `browser-task-fetch`；在 `web.searchProvider` / `web.fetchProvider` 为空或出厂默认（`deepseek-search-api` / `deepseek-official` / `http` / `deepseek-fetch-api`）时用 `ctx.settings.mutate('web', …)` 接管，显式选择了别的 provider 不抢。开关：`takeoverSearch` / `takeoverFetch`。
-- **`web_search` 输出保持核心格式**：只返回 `{sources, truncated}`，来源字段 `{url, title?, snippet?, summary?, publishedAt?}`；不追加引擎注记或证据摘要。诊断只进日志与设置页。
+- **`web_search` 输出保持核心格式**：只返回 `{sources, truncated}`，来源字段 `{url, title?, snippet?, summary?, publishedAt?}`；不追加引擎注记或证据摘要。诊断只进日志。
 - `web_fetch` 返回 `{url, statusCode, body:{kind, content}, truncated}`（`kind: 'text'`，内容是抽好的正文）。
 
 ## 搜索引擎（`web_search` 后端）
@@ -70,7 +70,9 @@
 
 ## 配置与凭据
 
-配置存 `<root>/settings.json`（root 默认 `~/.dsh/browser-task`，`DSH_BROWSER_TASK_ROOT` 或行配置 `root` 可改）。设置页（`plugins.row.config` 插槽，key `dsh-bsk-and-search-with-decision-model#browser-task`）通过 `/api/dsh-bsk-and-search/{state,save,key,cache/clear,health,probe}` 读写。
+设置使用 DSH 默认机制：`src/index.mjs` 导出 `Config`（Schemastery），用户可编辑字段全部 `.volatile()`；宿主通过稳定引用读取，设置页通过 `ctx.configForms.get('browser-task')` 的 `form.state` / `form.mutate()` 读写，由 DSH 配置编辑器持久化到当前 profile 的 `cordis.patch.yml`。本插件不创建、不读取、不重写自己的 `settings.json`；`root`（默认 `~/.dsh/browser-task`，可用 `DSH_BROWSER_TASK_ROOT` 或行配置 `root` 修改）只用于搜索/图搜缓存和截图等运行产物。
+
+设置页同时注册 `plugins.row.config`（key `dsh-bsk-and-search-with-decision-model#browser-task`）和 `plugins.bundle.config`（key `dsh-bsk-and-search-with-decision-model`）；页面用 DSH 官方 `SettingsForm` / `SettingsValueField` 原语渲染，字段来自上面的 `Config`。凭据区域通过客户端 `ctx.remote.credentials.describe/set/unset` 读取和修改 DSH 凭据中心，只显示状态、不回显明文；凭据不进入 `Config`，也不写入 profile 配置。
 
 凭据引用（`ctx.credentials`，优先级：凭据中心 → 环境变量）：
 
@@ -84,11 +86,12 @@
 
 ## 验证状态（2026-12-29）
 
-- 单元测试 19/19、宿主注册测试 6/6 通过（`node test/unit.mjs`、`node test/host.mjs`）。
+- 单元测试 20/20、宿主注册测试 7/7 通过（`node test/unit.mjs`、`node test/host.mjs`）。
 - 真实联网 smoke（`node test/smoke.mjs`）：Bing 5 条、AnySearch 5 条（凭据中心 key）、ddg-lite/searxng 本机超时被冷却；example.com 抓取 200 / 156 字 / `tier=http`；SenseNova Decision 返回 `done=0.985`。
 - 真实浏览器 + 决策模型（`node test/live-browser.mjs`）：`browser_task` 打开 example.com、读标题，2 步 / 1 次决策 / 3,244 input tokens，`status: done`，`result.value` 为 VOM 文本。
-- web profile（DSH 0.4.0-rc.1）实测：插件加载、设置桥 state 正常（`anysearchConfigured=true`、`bsk=true`）；自动接管写入 `searchProvider: browser-task`、`fetchProvider: browser-task-fetch`；用「拼好模」模型在 Web UI 调用 `web_search` 搜索 DeepSeek V4 得到 `DeepSeek | Into the Unknown`（与搜索池首条一致）；调用 `browser_task` 打开 example.com 并回答标题 `Example Domain`（2 步 / 1 次决策 / 3,244 tokens）。
-- 实测中修复的两个问题：`browser_task` 非 needs_human 时返回 `request: null` 触发 DSH 输出校验（改为仅 needs_human 时给出 + schema 可空）；`web_fetch` 接管后调用 `ctx.web.fetch()` 造成自我递归（改为内置 HTTP），以及 `findOpenTab` 不再为查标签页而启动会话。
+- web profile（DSH 0.4.0-rc.1）实测：插件加载；自动接管写入 `searchProvider: browser-task`、`fetchProvider: browser-task-fetch`；用「拼好模」模型在 Web UI 调用 `web_search` 搜索 DeepSeek V4 得到 `DeepSeek | Into the Unknown`（与搜索池首条一致）；调用 `browser_task` 打开 example.com 并回答标题 `Example Domain`（2 步 / 1 次决策 / 3,244 tokens）；`web_fetch` 获取 example.com 返回 `Example Domain`。
+- 设置迁移实测：在设置页把 `maxSteps` 改为 9、把 `screenshots` 改为 `none` 并保存，profile 的 `cordis.patch.yml` 出现 `browser-task.config.maxSteps: 9` / `screenshots: none`，旧的 `<root>/settings.json` 未被改写；不传 `screenshot` 参数调用 `browser_task` 时不再截图，恢复默认后重新截图，证明 volatile 配置即时生效；点击「恢复默认」并保存后 `browser-task` 覆盖项从 profile 配置中移除。凭据区域显示 `ANYSEARCH_API_KEY` / `DEEPSEEK_API_KEY` / `SENSENOVA_DECISION_API_KEY` 已配置，其余未配置；此前全部显示「未配置」是旧设置桥把 `KEY_REFS` 的短名当作状态对象的键、而前端按环境变量名取值导致的错位。
+- 实测中修复的问题：`browser_task` 非 needs_human 时返回 `request: null` 触发 DSH 输出校验（改为仅 needs_human 时给出 + schema 可空）；`web_fetch` 接管后调用 `ctx.web.fetch()` 造成自我递归（改为内置 HTTP）；`findOpenTab` 不再为查标签页而启动会话；`bsk-adapter` 改为每次调用读取当前配置（避免 volatile 更新后仍用旧超时）。
 
 ## 已知限制
 
@@ -104,8 +107,8 @@
 
 ```
 src/
-  index.mjs                 入口：工具 + web providers + 接管 + 设置桥
-  config.mjs                默认值、归一化、settings.json
+  index.mjs                 入口：工具 + web providers + 接管 + Config
+  config.mjs                DSH Config schema、默认值、归一化
   credentials.mjs           ctx.credentials 封装（多 key 解析）
   tools/browser-task.mjs    browser_task 工具
   web/search-provider.mjs   web_search provider
@@ -118,8 +121,7 @@ src/
   decision/client.mjs       JEV 决策客户端
   browser/                  从 dsh-BrowserSkill-with-decision-model 复制的循环、prompt、bsk 适配、daemon、截图
   image/                    从 dsh-image-search 复制的图搜引擎、抽帧、缓存
-  settings/bridge.mjs       /api/dsh-bsk-and-search/*
-client/settings.js          设置卡片
+client/settings.js          DSH 配置表单 + 凭据中心状态区
 locale/{zh,en}.json         名称与描述
 test/{unit,host,smoke,live-browser}.mjs
 ```

@@ -1,13 +1,14 @@
 /**
- * Plugin configuration: defaults, normalization, on-disk settings store.
+ * Plugin configuration.
  *
- * Settings live in `<root>/settings.json` (root defaults to
- * `~/.dsh/browser-task`, overridable with DSH_BROWSER_TASK_ROOT or the bundle
- * row's `root` config). Secrets are NOT stored here: they come from the DSH
- * credential center, the settings-page key fields, or the environment.
+ * The DSH profile configuration is the single source of truth: the Host entry
+ * declares `Config` below, and every user-editable field is `.volatile()` so
+ * the Settings form can edit it live through the config editor. Nothing in
+ * this plugin writes a settings file of its own. Secrets are NOT configuration;
+ * they stay in the DSH credential center (`ctx.credentials`).
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import z from '@deepseek-ai/schemastery'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
@@ -43,11 +44,9 @@ export const DEFAULT_CONFIG = {
   blockedDomains: [],
   deepseekSearch: { enabled: false, maxPerCall: 1, decideByModel: true },
   takeoverSearch: true,
-  providerId: 'browser-task',
 
   // Fetch + browser routing
   takeoverFetch: true,
-  fetchProviderId: 'browser-task-fetch',
   browserRouting: {
     enabled: true,
     reuseOpenTab: true,
@@ -108,6 +107,124 @@ export const DEFAULT_CONFIG = {
   maxCharsPerTurn: 0,
 }
 
+/**
+ * DSH plugin Config schema. Fields marked `.volatile()` are shown in the
+ * default Settings form and update in place without restarting the plugin.
+ * The values are read through the stable references in `apply`.
+ */
+export const Config = z.object({
+  root: z.string().default('').description('Runtime data directory; empty = DSH_BROWSER_TASK_ROOT or ~/.dsh/browser-task'),
+
+  engines: z.array(z.string()).default([...DEFAULT_CONFIG.engines]).volatile()
+    .description('Search engines used by web_search (ddg-lite, bing, searxng, anysearch, deepseek-search, ...)'),
+  fallbackOrder: z.array(z.string()).default([...DEFAULT_CONFIG.fallbackOrder]).volatile()
+    .description('Fallback order when a search engine fails'),
+  searchBudgetMs: z.number().default(DEFAULT_CONFIG.searchBudgetMs).volatile()
+    .description('Total search budget per call (ms)'),
+  engineTimeoutMs: z.number().default(DEFAULT_CONFIG.engineTimeoutMs).volatile()
+    .description('Timeout per search engine (ms)'),
+  blockedDomains: z.array(z.string()).default([]).volatile()
+    .description('Domains excluded from web_search results'),
+  deepseekSearch: z.object({
+    enabled: z.boolean().default(false).description('Use the paid DeepSeek Search API as a fallback'),
+    maxPerCall: z.number().default(1).description('Maximum paid fallback calls per web_search'),
+    decideByModel: z.boolean().default(true).description('Let the decision model decide whether to fall back'),
+  }).default({}).volatile().description('DeepSeek Search API fallback'),
+  takeoverSearch: z.boolean().default(true).volatile()
+    .description('Register this plugin as the web_search provider when the profile has no explicit choice'),
+
+  takeoverFetch: z.boolean().default(true).volatile()
+    .description('Register this plugin as the web_fetch provider when the profile has no explicit choice'),
+  browserRouting: z.object({
+    enabled: z.boolean().default(true).description('Enable browser routing'),
+    reuseOpenTab: z.boolean().default(true).description('Reuse an already-open tab for the same URL'),
+    fallbackOnHttpFailure: z.boolean().default(true).description('Use the browser when HTTP fails or the page is too short'),
+    minChars: z.number().default(400).description('Minimum extracted text length before using the browser'),
+    browserWaitMs: z.number().default(1500).description('Extra wait after the browser reaches the page (ms)'),
+  }).default({}).volatile().description('Browser routing for web_fetch'),
+  maxCharsPerPage: z.number().default(DEFAULT_CONFIG.maxCharsPerPage).volatile()
+    .description('Maximum characters returned for one fetched page'),
+
+  decision: z.object({
+    preset: z.string().default('sensenova').description('Decision endpoint preset: sensenova, aliyun or custom'),
+    endpoint: z.string().default('').description('Decision endpoint; empty uses the preset default'),
+    model: z.string().default('').description('Decision model name; empty uses the preset default'),
+    keyRef: z.string().default('').description('Credential reference; empty uses the preset default'),
+    workspaceId: z.string().default('').description('Aliyun WorkspaceId (aliyun preset only)'),
+    region: z.string().default('cn-beijing').description('Aliyun region (aliyun preset only)'),
+    timeoutMs: z.number().default(20000).description('Decision request timeout (ms)'),
+  }).default({}).volatile().description('Decision model (JEV / TypeSafe System One)'),
+  observationMode: z.string().default('text').volatile()
+    .description('Observation mode: text or text+image'),
+  doneThreshold: z.number().default(DEFAULT_CONFIG.doneThreshold).volatile()
+    .description('Done probability threshold'),
+  minConfidence: z.number().default(DEFAULT_CONFIG.minConfidence).volatile()
+    .description('Minimum action confidence'),
+
+  bskPath: z.string().default('bsk').volatile()
+    .description('Path to the BrowserSkill executable'),
+  bskHome: z.string().default('').volatile()
+    .description('BSK_HOME directory; empty uses the default'),
+  manageDaemon: z.boolean().default(true).volatile()
+    .description('Start the bsk daemon automatically when it is not running'),
+  keepOpen: z.boolean().default(false).volatile()
+    .description('Keep the browser session open after a task'),
+  screenshots: z.string().default('final').volatile()
+    .description('Screenshot mode: final, every or none'),
+  pageTree: z.boolean().default(true).volatile()
+    .description('Return the page tree with browser_task results'),
+  maxSteps: z.number().default(DEFAULT_CONFIG.maxSteps).volatile()
+    .description('Maximum browser_task steps'),
+  maxDurationMs: z.number().default(DEFAULT_CONFIG.maxDurationMs).volatile()
+    .description('Maximum browser_task duration (ms)'),
+  maxObservationChars: z.number().default(DEFAULT_CONFIG.maxObservationChars).volatile()
+    .description('Maximum observation characters per step'),
+  maxFinalChars: z.number().default(DEFAULT_CONFIG.maxFinalChars).volatile()
+    .description('Maximum final result characters'),
+  maxTargets: z.number().default(DEFAULT_CONFIG.maxTargets).volatile()
+    .description('Maximum interactive targets kept in an observation'),
+  maxValues: z.number().default(DEFAULT_CONFIG.maxValues).volatile()
+    .description('Maximum candidate values'),
+  allowRiskyActions: z.boolean().default(false).volatile()
+    .description('Allow risky browser actions without asking the user'),
+  rpcTimeoutMs: z.number().default(DEFAULT_CONFIG.rpcTimeoutMs).volatile()
+    .description('BrowserSkill RPC timeout (ms)'),
+  sessionStartTimeoutMs: z.number().default(DEFAULT_CONFIG.sessionStartTimeoutMs).volatile()
+    .description('BrowserSkill session start timeout (ms)'),
+  daemonReadyTimeoutMs: z.number().default(DEFAULT_CONFIG.daemonReadyTimeoutMs).volatile()
+    .description('Daemon startup timeout (ms)'),
+  browser: z.string().default('').volatile()
+    .description('Browser instance id; empty uses the default'),
+
+  imageEngines: z.array(z.string()).default([...DEFAULT_CONFIG.imageEngines]).volatile()
+    .description('Reverse image search engines'),
+  imageMaxResults: z.number().default(DEFAULT_CONFIG.imageMaxResults).volatile()
+    .description('Maximum image search results'),
+  imageTimeoutMs: z.number().default(DEFAULT_CONFIG.imageTimeoutMs).volatile()
+    .description('Image search timeout (ms)'),
+  imageMinConfidence: z.number().default(DEFAULT_CONFIG.imageMinConfidence).volatile()
+    .description('Minimum image match confidence'),
+  imageCrop: z.string().default('full').volatile()
+    .description('Image crop mode: full or top'),
+  ffmpegPath: z.string().default('').volatile()
+    .description('ffmpeg executable path; empty auto-detects'),
+  proxyUrl: z.string().default('').volatile()
+    .description('Proxy URL used by image search'),
+
+  cacheEnabled: z.boolean().default(true).volatile()
+    .description('Enable search and image result caches'),
+  cacheTtlHours: z.number().default(DEFAULT_CONFIG.cacheTtlHours).volatile()
+    .description('Cache lifetime (hours)'),
+  cacheMaxEntries: z.number().default(DEFAULT_CONFIG.cacheMaxEntries).volatile()
+    .description('Maximum cache entries'),
+  maxSearchesPerTurn: z.number().default(0).volatile()
+    .description('Maximum web_search calls per turn; 0 = unlimited'),
+  maxFetchesPerTurn: z.number().default(0).volatile()
+    .description('Maximum web_fetch calls per turn; 0 = unlimited'),
+  maxCharsPerTurn: z.number().default(0).volatile()
+    .description('Maximum fetched characters per turn; 0 = unlimited'),
+})
+
 const LIMITS = {
   searchBudgetMs: [1000, 120000],
   engineTimeoutMs: [1000, 60000],
@@ -160,11 +277,7 @@ export function defaultRoot() {
   return process.env.DSH_BROWSER_TASK_ROOT || join(homedir(), '.dsh', 'browser-task')
 }
 
-export function settingsPath(root) {
-  return join(root, 'settings.json')
-}
-
-/** Normalize a raw config/settings object into the complete shape. */
+/** Normalize a raw config object into the complete runtime shape. */
 export function normalizeConfig(raw = {}) {
   const input = raw && typeof raw === 'object' ? raw : {}
   const d = input.decision && typeof input.decision === 'object' ? input.decision : {}
@@ -194,10 +307,7 @@ export function normalizeConfig(raw = {}) {
       decideByModel: bool(ds.decideByModel, true),
     },
     takeoverSearch: bool(input.takeoverSearch, true),
-    providerId: str(input.providerId, 'browser-task') || 'browser-task',
-
     takeoverFetch: bool(input.takeoverFetch, true),
-    fetchProviderId: str(input.fetchProviderId, 'browser-task-fetch') || 'browser-task-fetch',
     browserRouting: {
       enabled: bool(br.enabled, true),
       reuseOpenTab: bool(br.reuseOpenTab, true),
@@ -253,22 +363,4 @@ export function normalizeConfig(raw = {}) {
     maxFetchesPerTurn: clampInt(input.maxFetchesPerTurn, 0, LIMITS.maxFetchesPerTurn),
     maxCharsPerTurn: clampInt(input.maxCharsPerTurn, 0, LIMITS.maxCharsPerTurn),
   }
-}
-
-export function loadConfig(root) {
-  const file = settingsPath(root)
-  if (!existsSync(file)) return normalizeConfig({ root })
-  try {
-    return normalizeConfig({ ...JSON.parse(readFileSync(file, 'utf8')), root })
-  } catch {
-    // A hand-edited file with a typo must not take the plugin down.
-    return normalizeConfig({ root })
-  }
-}
-
-export function saveConfig(root, raw) {
-  const config = normalizeConfig({ ...raw, root })
-  mkdirSync(root, { recursive: true })
-  writeFileSync(settingsPath(root), `${JSON.stringify(config, null, 2)}\n`, 'utf8')
-  return config
 }
