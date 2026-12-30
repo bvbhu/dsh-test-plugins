@@ -231,6 +231,42 @@ test('decision client reports missing key and bad answers', async () => {
   await assert.rejects(() => client.ask({ state: 's', questions: { q: { type: 'noul' } } }), (e) => e instanceof DecisionError && e.code === 'NO_API_KEY')
 })
 
+test('decision client sends images as SenseNova Decision assets', async () => {
+  const config = normalizeConfig({ decision: { preset: 'custom', endpoint: 'https://decision.test/systemone', model: 'm1', keyRef: 'TEST_DECISION_KEY' } })
+  const ctx = { get: (name) => (name === 'credentials' ? { resolve: async (ref) => (ref === 'TEST_DECISION_KEY' ? { value: 'secret' } : undefined) } : undefined) }
+  const original = globalThis.fetch
+  let captured
+  globalThis.fetch = async (url, init) => {
+    captured = { url, init }
+    return new Response(JSON.stringify({ model: 'm1', answers: { done: { type: 'noul', noul: 0.8 } }, usage: { input_tokens: 20 } }), { status: 200, headers: { 'content-type': 'application/json' } })
+  }
+  try {
+    const client = createDecisionClient({ getConfig: () => config, ctx })
+    const result = await client.ask({
+      state: '页面标题：Example Domain',
+      questions: { done: { type: 'noul', instructions: 'done?' } },
+      images: [{ id: 'screenshot', format: 'png', dataBase64: 'data:image/png;base64,AAAA' }],
+    })
+    const body = JSON.parse(captured.init.body)
+    assert.deepEqual(body.assets, { screenshot: { type: 'image', format: 'png', data_base64: 'AAAA' } })
+    assert.equal(captured.init.headers['SenseNova-Danger-Zone-Images'], 'true')
+    assert.match(body.state, /<asset:screenshot>/)
+    assert.equal('image' in body, false)
+    assert.equal('images' in body, false)
+    assert.equal(result.usage.output_tokens, 0)
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('decision client rejects more than four images', async () => {
+  const config = normalizeConfig({ decision: { preset: 'custom', endpoint: 'https://decision.test/systemone', model: 'm1', keyRef: 'TEST_DECISION_KEY' } })
+  const ctx = { get: (name) => (name === 'credentials' ? { resolve: async () => ({ value: 'secret' }) } : undefined) }
+  const client = createDecisionClient({ getConfig: () => config, ctx })
+  const images = Array.from({ length: 5 }, (_, i) => ({ id: `i${i}`, format: 'png', dataBase64: 'AAAA' }))
+  await assert.rejects(() => client.ask({ state: 's', questions: { q: { type: 'noul' } }, images }), (e) => e instanceof DecisionError && e.code === 'BAD_IMAGE')
+})
+
 test('wrapLoopResult maps status, result types and request', () => {
   const loop = { ok: true, status: 'done', summary: 'ok', steps: 2, trace: [{ step: 0, action: 'open' }], usage: { calls: 1, input_tokens: 5, output_tokens: 0 }, final: { url: 'https://x.test', title: 'X', pageTree: 'tree text', pageTreeTruncated: false }, screenshots: [{ path: 'C:/a.png' }] }
   const bool = wrapLoopResult(loop, 'boolean', '测试流程是否正常')

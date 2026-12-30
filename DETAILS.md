@@ -63,7 +63,7 @@
 
 ## 决策模型（JEV / TypeSafe System One）
 
-`POST {endpoint}` body `{model, state, questions, image?}`；`questions` 支持 `choice / noul / score`；返回 `answers`（`choice / noul / score / probabilities / confidence / legend`）与 `usage`。
+`POST {endpoint}` body `{model, state, questions, assets?}`；`questions` 支持 `choice / noul / score / box`；返回 `answers`（`choice / noul / score / probabilities / confidence / legend / box`）与 `usage`。图片按 [SenseNova Decision 文档](https://platform.sensenova.cn/docs) 的 `assets` 格式发送：`assets.<id> = {type:'image', format:'png'|'jpg'|'jpeg', data_base64}`（不含 Data URL 前缀），`state` 里用 `<asset:id>` 引用；带图片的请求附加 `SenseNova-Danger-Zone-Images: true` 请求头。每次最多 4 张，单张 ≤16 MiB，请求体 ≤32 MiB。
 
 | 预设 | endpoint | model | keyRef |
 | --- | --- | --- | --- |
@@ -72,7 +72,7 @@
 | `custom` | 自填 | 自填 | 自填 |
 
 - 凭据中心里一个引用可存多把 key（换行/逗号/空格分隔），客户端按顺序轮换（401/403/429/5xx 换下一把）。
-- `observationMode: text`（默认，VOM 文本）或 `text+image`（可附视口截图；JEV 支持 `image` / `images`）。
+- `observationMode: text`（默认，VOM 文本）或 `text+image`（每次决策前抓当前视口截图，按上面的 `assets` 格式作为 `<asset:screenshot>` 发给决策模型；会增加 token 与截图外发，按需开启）。
 
 ## 图搜
 
@@ -104,6 +104,13 @@
 - desktop profile（DSH 0.4.0-rc.2）实测：卸载 `dsh-browserskill-decision` 与 `dsh-free-search`，安装本插件，`web.searchProvider` / `web.fetchProvider` 指向 `browser-task` / `browser-task-fetch`；`web_search`、`web_fetch`、`browser_task` 均正常。旧 provider id 失效时，插件会在接管阶段识别并替换为自身 id。
 - 实测中修复的问题：`browser_task` 非 needs_human 时返回 `request: null` 触发 DSH 输出校验（改为仅 needs_human 时给出 + schema 可空）；`web_fetch` 接管后调用 `ctx.web.fetch()` 造成自我递归（改为内置 HTTP）；`findOpenTab` 不再为查标签页而启动会话；`bsk-adapter` 改为每次调用读取当前配置（避免 volatile 更新后仍用旧超时）。
 
+### SenseNova Decision 配置（2026-12-30）
+
+- 对照 <https://platform.sensenova.cn/docs> 核对：`POST https://token.sensenova.cn/sensenova-decision/v1/systemone`，`model: sensenova-decision`，`Authorization: Bearer <key>`；请求 `{model, state, questions, assets?}`，响应 `{model, answers, usage:{input_tokens, output_tokens}}`。预设 `sensenova` 的 endpoint / model / keyRef 与文档一致。
+- desktop profile 的 `cordis.patch.yml` 显式写入 `browser-task.config.decision: {preset: sensenova, endpoint, model, keyRef: SENSENOVA_DECISION_API_KEY}`；凭据中心该引用下存有 3 把 `sk-` 开头的 Key（多 key 轮换）。
+- 真实调用：文本 `noul` 返回 HTTP 200；带 238 KB PNG 的 `assets` 调用返回 HTTP 200（`input_tokens` 1143，说明图像被处理）；`browser_task` 打开 example.com 读标题，2 步 / 1 次决策 / 3,244 input tokens。
+- `observationMode: text+image` 实测：同一任务 2 步 / 1 次决策 / 8,024 input tokens（截图经 `assets` 生效）；默认仍为 `text`，可在设置页「决策模型 → 观察模式」切换。
+
 ## 已知限制
 
 - `web_search` 的 schema 固定为 `queries`，不能传图；图片输入只存在于 `browser_task` 的 `data.images`。
@@ -112,7 +119,7 @@
 - `searxng` / `ddg-lite` 依赖公共实例与出口网络，本机实测超时；Bing / AnySearch 较稳。
 - 图搜任务判定先问一次决策模型 `image_task`，模型误判时可能走错路径（可用 `result` 或更明确的 goal 引导）。
 - 浏览器路由复用标签页需要用户已连接 bsk 扩展且该页在浏览器中打开；`tab borrow` 可能触发扩展确认（最长 65s）。
-- `text+image` 观察模式已实现协议支持，但决策循环尚未把截图送入 JEV 请求（仅文本 VOM 用于循环）。
+- `text+image` 每步决策前额外抓一次视口截图，token 与带宽开销明显更高（示例任务约 2.5 倍输入 token）；`box`（单图定位）问题类型已透传但决策循环未使用。
 
 ## 目录
 

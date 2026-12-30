@@ -137,6 +137,7 @@ export async function runBrowserTask({
   const startedAt = now()
   const limit = Math.max(1, Math.min(30, Number(maxSteps) || config.maxSteps || 12))
   const shotMode = ['final', 'every', 'none'].includes(screenshots) ? screenshots : config.screenshots || 'final'
+  const observeImages = config.observationMode === 'text+image'
   const includePageTree = pageTree === undefined ? config.pageTree !== false : pageTree !== false
   const keepSessionOpen = keepOpen === undefined ? config.keepOpen === true : keepOpen === true
   const trace = []
@@ -184,6 +185,21 @@ export async function runBrowserTask({
       // Screenshot failure must never fail the task: the page tree and trace
       // are still valid evidence.
       logger?.warn?.(`[browserskill-decision] screenshot failed: ${error?.message || error}`)
+      return null
+    }
+  }
+
+  // text+image observation: the decision model gets the current viewport as a
+  // SenseNova Decision asset (see src/decision/client.mjs). Kept out of the
+  // saved-screenshot list so this does not change the screenshot setting.
+  const viewportImage = async () => {
+    if (!observeImages || typeof bsk.screenshot !== 'function' || !sessionId) return null
+    try {
+      const shot = await bsk.screenshot(sessionId, { tabId: obs?.tabId })
+      if (!shot?.image_base64) return null
+      return { id: 'screenshot', format: 'png', dataBase64: shot.image_base64 }
+    } catch (error) {
+      logger?.warn?.(`[browserskill-decision] viewport screenshot failed: ${error?.message || error}`)
       return null
     }
   }
@@ -309,9 +325,18 @@ export async function runBrowserTask({
       }
       const { questions } = buildStepQuestions({ refs: candidateRefs, values, urls })
 
+      let images = []
+      if (observeImages) {
+        const shot = await viewportImage()
+        if (shot) {
+          images = [shot]
+          state += '\n当前视口截图：<asset:screenshot>（页面可见区域，用于判断视觉位置、遮挡和布局）'
+        }
+      }
+
       let decisionResult
       try {
-        decisionResult = await decision.ask({ state, questions })
+        decisionResult = await decision.ask({ state, questions, images })
       } catch (error) {
         result = errorResult(error, trace, usage)
         break
@@ -334,7 +359,7 @@ export async function runBrowserTask({
         escalateRetried = true
         const retryState = `${state}\n\n注意：上一步没有给出可执行的指令。页面观测文本已经包含页面内容，读取/查看类任务不需要额外动作；如果目标已达成请选择 done，只有确实无法继续时才选择 escalate。`
         try {
-          const retry = await decision.ask({ state: retryState, questions })
+          const retry = await decision.ask({ state: retryState, questions, images })
           usage.calls += 1
           usage.input_tokens += retry.usage?.input_tokens || 0
           usage.output_tokens += retry.usage?.output_tokens || 0
@@ -360,7 +385,7 @@ export async function runBrowserTask({
         confidenceRetried = true
         const retryState = `${state}\n\n注意：你上一次选择的动作（${action}）置信度只有 ${actionConfidence.toFixed(2)}，低于阈值 ${config.minConfidence}。请重新判断：如果页面已经显示任务所需的信息（读取/查看类任务），请选择 read 或 done；否则请选择更有把握的下一步动作。`
         try {
-          const retry = await decision.ask({ state: retryState, questions })
+          const retry = await decision.ask({ state: retryState, questions, images })
           usage.calls += 1
           usage.input_tokens += retry.usage?.input_tokens || 0
           usage.output_tokens += retry.usage?.output_tokens || 0
@@ -384,7 +409,7 @@ export async function runBrowserTask({
       if (action === 'done' && doneProb < doneThreshold) {
         const verifyState = `${state}\n\n注意：你上一次选择了 done，但完成概率只有 ${doneProb.toFixed(2)}，低于阈值 ${doneThreshold}。如果任务尚未真正完成，请选择下一步操作；如果确实已完成，请再次选择 done。`
         try {
-          const verify = await decision.ask({ state: verifyState, questions })
+          const verify = await decision.ask({ state: verifyState, questions, images })
           usage.calls += 1
           usage.input_tokens += verify.usage?.input_tokens || 0
           usage.output_tokens += verify.usage?.output_tokens || 0
