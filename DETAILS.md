@@ -82,7 +82,7 @@
 
 设置使用 DSH 默认机制：`src/index.mjs` 导出 `Config`（Schemastery），用户可编辑字段全部 `.volatile()`；宿主通过稳定引用读取，设置页通过 `ctx.configForms.get('browser-task')` 的 `form.state` / `form.mutate()` 读写，由 DSH 配置编辑器持久化到当前 profile 的 `cordis.patch.yml`。本插件不创建、不读取、不重写自己的 `settings.json`；`root`（默认 `~/.dsh/browser-task`，可用 `DSH_BROWSER_TASK_ROOT` 或行配置 `root` 修改）只用于搜索/图搜缓存和截图等运行产物。
 
-设置页同时注册 `plugins.row.config`（key `dsh-bsk-and-search-with-decision-model#browser-task`）和 `plugins.bundle.config`（key `dsh-bsk-and-search-with-decision-model`）；页面用 DSH 官方 `SettingsForm` / `SettingsValueField` 原语渲染，字段来自上面的 `Config`。凭据区域通过客户端 `ctx.remote.credentials.describe/set/unset` 读取和修改 DSH 凭据中心，只显示状态、不回显明文；凭据不进入 `Config`，也不写入 profile 配置。
+设置页同时注册 `plugins.row.config`（key `dsh-bsk-and-search-with-decision-model#browser-task`）和 `plugins.bundle.config`（key `dsh-bsk-and-search-with-decision-model`）。页面参考 `dsh-free-search` 的组织方式：顶部 4 个概览卡片（搜索引擎 / 决策模型 / 抓取路由 / 缓存），6 个顶层 Tab（搜索引擎、抓取路由、决策模型、浏览器、图搜、缓存与凭据），字段按卡片分组，底部固定保存栏（未保存/已保存、撤销、保存）。字段来自上面的 `Config`，读写仍走 `form.state` / `form.mutate()`。凭据区域通过客户端 `ctx.remote.credentials.describe/set/unset` 读取和修改 DSH 凭据中心，只显示状态、不回显明文；凭据不进入 `Config`，也不写入 profile 配置。
 
 凭据引用（`ctx.credentials`，优先级：凭据中心 → 环境变量）：
 
