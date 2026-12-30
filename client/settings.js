@@ -28,7 +28,7 @@ window.__ModuleLoader__.load({
 
     const L = zh
       ? {
-          title: '浏览器操作任务',
+          title: '基于决策模型的浏览器控制与搜索',
           summary: '决策模型 + BrowserSkill 多步操作；接管 web_search / web_fetch。',
           hint: '这些设置保存在 DSH 的 profile 配置中，保存后立即生效。API Key 等凭据请在 DSH 凭据中心管理，不要写进设置。',
           privacy: '页面正文、截图与图片会发往你启用的搜索引擎、决策模型接口与图搜站点；不要处理不能外传的数据。',
@@ -116,7 +116,7 @@ window.__ModuleLoader__.load({
           credentialUnsupported: '当前版本不支持从页面清除凭据',
         }
       : {
-          title: 'Browser task',
+          title: 'Browser control and search with a decision model',
           summary: 'Decision-model + BrowserSkill multi-step tasks; takes over web_search / web_fetch.',
           hint: 'These settings live in the DSH profile configuration and take effect immediately after saving. API keys and other credentials belong in the DSH credential center, not here.',
           privacy: 'Page text, screenshots and images are sent to the search engines, decision endpoint and image-search sites you enable.',
