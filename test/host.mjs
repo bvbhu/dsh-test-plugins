@@ -143,6 +143,44 @@ test('provider takeover does not override an explicit provider', async () => {
   }
 })
 
+test('provider takeover replaces a stale configured provider id', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'bt-host5-'))
+  try {
+    const f = fakeCtx()
+    f.services.settings.describe = () => [{ ns: 'web', value: { searchProvider: 'ddg', fetchProvider: 'fs-quality-fetch' } }]
+    f.services.web.listProviders = () => ({
+      search: [{ id: 'browser-task' }],
+      fetch: [{ id: 'browser-task-fetch' }],
+    })
+    apply(f.ctx, { root })
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(f.mutations.length, 1)
+    assert.deepEqual(
+      f.mutations[0].ops.map((op) => `${op.path[0]}=${op.value}`).sort(),
+      ['fetchProvider=browser-task-fetch', 'searchProvider=browser-task'],
+    )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('provider takeover leaves another registered provider selected', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'bt-host6-'))
+  try {
+    const f = fakeCtx()
+    f.services.settings.describe = () => [{ ns: 'web', value: { searchProvider: 'free-search', fetchProvider: 'fs-quality-fetch' } }]
+    f.services.web.listProviders = () => ({
+      search: [{ id: 'free-search' }, { id: 'browser-task' }],
+      fetch: [{ id: 'fs-quality-fetch' }, { id: 'browser-task-fetch' }],
+    })
+    apply(f.ctx, { root })
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(f.mutations.length, 0)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('search provider returns the core source format', async () => {
   const provider = createSearchProvider({
     getConfig: () => ({ providerId: 'browser-task' }),

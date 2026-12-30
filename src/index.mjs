@@ -37,12 +37,16 @@ function readWebSelection(ctx) {
   }
 }
 
-function shouldTakeOverSearch(current) {
-  return !current || OFFICIAL_SEARCH_IDS.has(current)
+function shouldTakeOverSearch(current, registered) {
+  if (!current || OFFICIAL_SEARCH_IDS.has(current)) return true
+  // A configured id that no longer names a registered provider is stale (for
+  // example after uninstalling the plugin that supplied it); replace it.
+  return registered.size > 0 && !registered.has(current)
 }
 
-function shouldTakeOverFetch(current) {
-  return !current || current === 'http' || current === 'deepseek-fetch-api'
+function shouldTakeOverFetch(current, registered) {
+  if (!current || current === 'http' || current === 'deepseek-fetch-api') return true
+  return registered.size > 0 && !registered.has(current)
 }
 
 /** Resolve DSH's volatile Config references into plain values. */
@@ -103,15 +107,28 @@ export function apply(ctx, config = {}) {
         logger?.warn?.(`[browser-task] fetch provider registration failed: ${error?.message || error}`)
       }
 
-      // Take over only when the current selection is unset or a factory default.
+      const registered = (() => {
+        try {
+          const list = sctx.web.listProviders?.()
+          return {
+            search: new Set((list?.search || []).map((provider) => provider.id)),
+            fetch: new Set((list?.fetch || []).map((provider) => provider.id)),
+          }
+        } catch {
+          return { search: new Set(), fetch: new Set() }
+        }
+      })()
+
+      // Take over when the selection is unset, a factory default, or a stale id
+      // whose provider is no longer registered.
       const takeover = () => {
         const cfg = getConfig()
         const { searchProvider: currentSearch, fetchProvider: currentFetch, settings } = readWebSelection(ctx)
         const ops = []
-        if (cfg.takeoverSearch !== false && shouldTakeOverSearch(currentSearch) && currentSearch !== searchProvider.id) {
+        if (cfg.takeoverSearch !== false && shouldTakeOverSearch(currentSearch, registered.search) && currentSearch !== searchProvider.id) {
           ops.push({ op: 'set', path: ['searchProvider'], value: searchProvider.id })
         }
-        if (cfg.takeoverFetch !== false && shouldTakeOverFetch(currentFetch) && currentFetch !== fetchProvider.id) {
+        if (cfg.takeoverFetch !== false && shouldTakeOverFetch(currentFetch, registered.fetch) && currentFetch !== fetchProvider.id) {
           ops.push({ op: 'set', path: ['fetchProvider'], value: fetchProvider.id })
         }
         if (ops.length > 0 && settings?.mutate) {
