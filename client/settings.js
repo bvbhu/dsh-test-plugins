@@ -389,7 +389,7 @@ window.__ModuleLoader__.load({
       { id: 'anysearch', label: 'AnySearch', badge: 'Key' },
       { id: 'deepseek-search', label: 'DeepSeek Search API', badge: zh ? '付费' : 'Paid' },
       { id: 'exa', label: 'Exa', badge: zh ? '预留' : 'Reserved' },
-      { id: 'tavily', label: 'Tavily', badge: zh ? '预留' : 'Reserved' },
+      { id: 'tavily', label: 'Tavily', badge: zh ? 'Key·免费额度' : 'Key·free tier' },
       { id: 'keenable', label: 'Keenable', badge: zh ? '预留' : 'Reserved' },
       { id: 'parallel', label: 'Parallel', badge: zh ? '预留' : 'Reserved' },
     ]
@@ -403,7 +403,7 @@ window.__ModuleLoader__.load({
     ]
     const CREDENTIAL_GROUPS = [
       { id: 'search', title: 'credSearch', refs: ['ANYSEARCH_API_KEY', 'DEEPSEEK_API_KEY', 'EXA_API_KEY', 'TAVILY_API_KEY', 'KEENABLE_API_KEY', 'PARALLEL_API_KEY'] },
-      { id: 'decision', title: 'credDecision', refs: ['SENSENOVA_DECISION_API_KEY', 'DASHSCOPE_API_KEY'] },
+      { id: 'decision', title: 'credDecision', refs: ['SENSENOVA_DECISION_API_KEY', 'TYPESAFE_API_KEY', 'DASHSCOPE_API_KEY'] },
       { id: 'image', title: 'credImage', refs: ['SAUCENAO_API_KEY'] },
     ]
     const CREDENTIAL_REFS = CREDENTIAL_GROUPS.flatMap((group) => group.refs)
@@ -453,7 +453,7 @@ window.__ModuleLoader__.load({
         title: 'decision',
         hint: 'decisionHint',
         fields: [
-          { key: 'decision.preset', path: ['decision', 'preset'], type: 'select', label: 'preset', hint: 'presetHint', options: [{ id: 'sensenova', label: 'sensenova' }, { id: 'aliyun', label: 'aliyun' }, { id: 'custom', label: 'custom' }] },
+      { key: 'decision.preset', path: ['decision', 'preset'], type: 'select', label: 'preset', hint: 'presetHint', options: [{ id: 'sensenova', label: 'sensenova' }, { id: 'typesafe', label: 'typesafe (Jev)' }, { id: 'aliyun', label: 'aliyun' }, { id: 'custom', label: 'custom' }] },
           { key: 'decision.endpoint', path: ['decision', 'endpoint'], type: 'text', label: 'endpoint', hint: 'endpointHint', wide: true },
           { key: 'decision.model', path: ['decision', 'model'], type: 'text', label: 'model', hint: 'modelHint' },
           { key: 'decision.keyRef', path: ['decision', 'keyRef'], type: 'text', label: 'keyRef', hint: 'keyRefHint' },

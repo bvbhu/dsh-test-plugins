@@ -48,7 +48,8 @@
 | `searxng` | — | 开 | 公共实例轮询（searx.be / search.inetol.net / priv.au / searx.tiekoetter.com），单实例超时 = 总超时 / 实例数 |
 | `anysearch` | `ANYSEARCH_API_KEY`（可选） | 开 | **有 key 带 Bearer，没有就走匿名档**；key 被拒只忽略同一把坏 key 并回落匿名 |
 | `deepseek-search` | `DEEPSEEK_API_KEY` | 关 | 官方 Search API（`/v1/tools/search`），收费 5 元/1000 次；开启后仅在免费结果不足时由决策模型问 `need_paid`（>0.6），每次调用最多 1 次 |
-| `exa` / `tavily` / `keenable` / `parallel` | 各自 env | 关 | 仅登记元数据，未实现适配（M1 范围外） |
+| `tavily` | `TAVILY_API_KEY` | 关 | Tavily Search API（`POST https://api.tavily.com/search`，Bearer key）；免费档 1,000 credits/月、注册无需绑卡 |
+| `exa` / `keenable` / `parallel` | 各自 env | 关 | 仅登记元数据，未实现适配（M1 范围外） |
 
 流程：启用引擎并发 → URL 归一化去重（去 utm/ref、host 小写去 www、去尾斜杠）→ 黑名单过滤 → 合并排序 → `sources`。失败按 `auth / quota / bot-wall / transient / invalid-response` 冷却。结果缓存 `<root>/search-cache.json`（TTL 小时）。
 
@@ -68,6 +69,7 @@
 | 预设 | endpoint | model | keyRef |
 | --- | --- | --- | --- |
 | `sensenova` | `https://token.sensenova.cn/sensenova-decision/v1/systemone` | `sensenova-decision` | `SENSENOVA_DECISION_API_KEY` |
+| `typesafe` | `https://api.typesafe.ai/v1/systemone` | `jev-latest` | `TYPESAFE_API_KEY` |
 | `aliyun` | `https://{WorkspaceId}.{region}.maas.aliyuncs.com/compatible-mode/v1/systemone` | `decision-model` | `DASHSCOPE_API_KEY` |
 | `custom` | 自填 | 自填 | 自填 |
 
@@ -90,7 +92,7 @@
 | --- | --- |
 | `ANYSEARCH_API_KEY` | AnySearch（有 key 带 key，无 key 匿名） |
 | `DEEPSEEK_API_KEY` | DeepSeek Search API（可选收费兜底） |
-| `SENSENOVA_DECISION_API_KEY` / `DASHSCOPE_API_KEY` | 决策模型 |
+| `SENSENOVA_DECISION_API_KEY` / `TYPESAFE_API_KEY` / `DASHSCOPE_API_KEY` | 决策模型（TypeSafe Jev 为付费自助 API） |
 | `SAUCENAO_API_KEY` | SauceNAO API 档 |
 | `EXA_API_KEY` / `TAVILY_API_KEY` / `KEENABLE_API_KEY` / `PARALLEL_API_KEY` | 预留 |
 
@@ -116,7 +118,7 @@
 ## 已知限制
 
 - `web_search` 的 schema 固定为 `queries`，不能传图；图片输入只存在于 `browser_task` 的 `data.images`。
-- `exa / tavily / keenable / parallel` 仅登记，未实现请求适配。
+- `exa / keenable / parallel` 仅登记，未实现请求适配；`tavily` 已接入（免费档需在凭据中心配置 `TAVILY_API_KEY`）。
 - `deepseek-image` 图搜引擎未接入；DeepSeek Search API 图搜未用。
 - `searxng` / `ddg-lite` 依赖公共实例与出口网络，本机实测超时；Bing / AnySearch 较稳。
 - 图搜任务判定先问一次决策模型 `image_task`，模型误判时可能走错路径（可用 `result` 或更明确的 goal 引导）。

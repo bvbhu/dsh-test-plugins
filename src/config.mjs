@@ -21,6 +21,11 @@ export const DECISION_PRESETS = {
     model: 'sensenova-decision',
     keyRef: 'SENSENOVA_DECISION_API_KEY',
   },
+  typesafe: {
+    endpoint: 'https://api.typesafe.ai/v1/systemone',
+    model: 'jev-latest',
+    keyRef: 'TYPESAFE_API_KEY',
+  },
   aliyun: {
     endpoint: '',
     model: 'decision-model',
@@ -281,7 +286,7 @@ export function defaultRoot() {
 export function normalizeConfig(raw = {}) {
   const input = raw && typeof raw === 'object' ? raw : {}
   const d = input.decision && typeof input.decision === 'object' ? input.decision : {}
-  const preset = ['sensenova', 'aliyun', 'custom'].includes(d.preset) ? d.preset : 'sensenova'
+  const preset = ['sensenova', 'typesafe', 'aliyun', 'custom'].includes(d.preset) ? d.preset : 'sensenova'
   const br = input.browserRouting && typeof input.browserRouting === 'object' ? input.browserRouting : {}
   const ds = input.deepseekSearch && typeof input.deepseekSearch === 'object' ? input.deepseekSearch : {}
   const presetDefaults = DECISION_PRESETS[preset] || DECISION_PRESETS.sensenova

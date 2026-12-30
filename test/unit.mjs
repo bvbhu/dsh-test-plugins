@@ -9,6 +9,7 @@ import { parseResults as bingParse } from '../src/engines/bing.mjs'
 import { parseResults as searxParse } from '../src/engines/searxng.mjs'
 import { parseResults as anyParse } from '../src/engines/anysearch.mjs'
 import { parseResults as dsParse } from '../src/engines/deepseek-search.mjs'
+import { parseResults as tavilyParse } from '../src/engines/tavily.mjs'
 import { mergeResults, normalizeUrl, toCoreSources, classifyError, looksRelevant, createSearchPool } from '../src/search/pool.mjs'
 import { extractPage, textPage, looksLikeWall } from '../src/fetch/extract.mjs'
 import { createPageFetcher } from '../src/fetch/page.mjs'
@@ -26,7 +27,11 @@ test('config normalizes defaults and clamps', () => {
   const c = normalizeConfig({})
   assert.equal(c.decision.preset, 'sensenova')
   assert.equal(c.decision.endpoint, 'https://token.sensenova.cn/sensenova-decision/v1/systemone')
-  assert.equal(c.decision.keyRef, 'SENSENOVA_DECISION_API_KEY')
+assert.equal(c.decision.keyRef, 'SENSENOVA_DECISION_API_KEY')
+const ts = normalizeConfig({ decision: { preset: 'typesafe' } })
+assert.equal(ts.decision.endpoint, 'https://api.typesafe.ai/v1/systemone')
+assert.equal(ts.decision.model, 'jev-latest')
+assert.equal(ts.decision.keyRef, 'TYPESAFE_API_KEY')
   assert.deepEqual(c.engines, ['ddg-lite', 'bing', 'searxng', 'anysearch'])
   assert.equal(c.maxSteps, 12)
   assert.equal(c.browserRouting.reuseOpenTab, true)
@@ -90,6 +95,13 @@ test('deepseek parser maps summary/date/score', () => {
   assert.equal(results[0].summary, 'long')
   assert.equal(results[0].publishedAt, '2026-06-01T08:00:00+08:00')
   assert.equal(results[0].score, 2.4)
+})
+
+test('tavily parser maps content to snippet and limits results', () => {
+  const results = tavilyParse({ results: [{ url: 'https://a.test', title: 'A', content: 'x'.repeat(400) }, { url: '' }, { url: 'https://b.test', title: 'B' }] }, 5)
+  assert.equal(results.length, 2)
+  assert.equal(results[0].snippet.length, 300)
+  assert.equal(results[1].title, 'B')
 })
 
 test('normalizeUrl and mergeResults dedupe and filter blocked domains', () => {

@@ -15,6 +15,7 @@ export const KEY_REFS = {
   parallel: 'PARALLEL_API_KEY',
   saucenao: 'SAUCENAO_API_KEY',
   sensenova: 'SENSENOVA_DECISION_API_KEY',
+  typesafe: 'TYPESAFE_API_KEY',
   aliyun: 'DASHSCOPE_API_KEY',
 }
 

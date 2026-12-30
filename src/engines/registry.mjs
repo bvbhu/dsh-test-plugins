@@ -28,6 +28,7 @@ export async function loadEngine(id) {
     case 'searxng': return import('./searxng.mjs')
     case 'anysearch': return import('./anysearch.mjs')
     case 'deepseek-search': return import('./deepseek-search.mjs')
+    case 'tavily': return import('./tavily.mjs')
     default: return null
   }
 }
