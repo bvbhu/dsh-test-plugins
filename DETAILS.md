@@ -2,7 +2,7 @@
 
 浏览器操作任务插件：决策模型（JEV / TypeSafe System One）+ BrowserSkill 多步操作；接管官方 `web_search` / `web_fetch`（输出格式不变）；支持按图搜来源与证据包返回。
 
-安装：`dsh plugin --profile web add github:bvbhu/dsh-test-plugins#dsh-bsk-and-search-with-decision-model`
+安装：`dsh plugin --profile desktop add github:bvbhu/dsh-test-plugins#dsh-bsk-and-search-with-decision-model`
 
 ## 前置条件
 
