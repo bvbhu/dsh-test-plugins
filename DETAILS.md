@@ -110,6 +110,8 @@
 - desktop profile 的 `cordis.patch.yml` 显式写入 `browser-task.config.decision: {preset: sensenova, endpoint, model, keyRef: SENSENOVA_DECISION_API_KEY}`；凭据中心该引用下存有 3 把 `sk-` 开头的 Key（多 key 轮换）。
 - 真实调用：文本 `noul` 返回 HTTP 200；带 238 KB PNG 的 `assets` 调用返回 HTTP 200（`input_tokens` 1143，说明图像被处理）；`browser_task` 打开 example.com 读标题，2 步 / 1 次决策 / 3,244 input tokens。
 - `observationMode: text+image` 实测：同一任务 2 步 / 1 次决策 / 8,024 input tokens（截图经 `assets` 生效）；默认仍为 `text`，可在设置页「决策模型 → 观察模式」切换。
+- 会话内功能实测（2026-12-30）：`web_search` 正常（Bing / AnySearch 有结果，ddg-lite / searxng 本机超时）；`web_fetch` 抓 example.com 正常，SPA 页面经浏览器回退读取；`browser_task` 的 text / boolean / url / page 四种返回、点击跳转、`data.values` 填写 + 回车、按图搜来源（返回 10 条候选）均通过。
+- 实测中修复：`web_fetch` 的浏览器回退/标签复用静默失败，原因是 fetch 适配器调用 `bsk session start` 时缺少必填的 `--agent-name`，且默认 `bsk` 不在 PATH（实际位于 `~/.local/bin`）；现已补 `--agent-name` 并复用 `resolveBskExecutable` 自动探测可执行文件。
 
 ## 已知限制
 

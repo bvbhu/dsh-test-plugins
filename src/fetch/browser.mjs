@@ -7,11 +7,12 @@
  */
 
 import { execFile } from 'node:child_process'
+import { resolveBskExecutable } from '../browser/daemon-client.js'
 
 function execBsk(bskPath, args, { timeoutMs = 20000, cwd } = {}) {
   return new Promise((resolve) => {
     execFile(bskPath, args, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, windowsHide: true, ...(cwd ? { cwd } : {}) }, (error, stdout, stderr) => {
-      resolve({ ok: !error, code: error?.code ?? 0, stdout: String(stdout || ''), stderr: String(stderr || '') })
+      resolve({ ok: !error, code: error?.code ?? 0, stdout: String(stdout || ''), stderr: String(stderr || ''), error: error?.message || '' })
     })
   })
 }
@@ -98,7 +99,9 @@ function urlMatches(target, candidate) {
 }
 
 export function createBskCli({ getConfig, logger } = {}) {
-  const bskPath = () => String(getConfig?.().bskPath || 'bsk')
+  // Reuse the daemon client's resolver: an explicit bskPath (file or dir) wins,
+  // otherwise look on PATH and in the installer's ~/.local/bin directory.
+  const bskPath = () => resolveBskExecutable(getConfig?.().bskPath || 'bsk') || String(getConfig?.().bskPath || 'bsk')
   const baseArgs = () => {
     const cfg = getConfig?.() || {}
     const args = []
@@ -111,7 +114,7 @@ export function createBskCli({ getConfig, logger } = {}) {
     const full = [...baseArgs(), ...args, '--json']
     const result = await execBsk(bskPath(), full, { timeoutMs })
     if (!result.ok) {
-      logger?.debug?.(`[browser-task] bsk ${args.join(' ')} failed: ${(result.stderr || result.stdout || '').slice(0, 200)}`)
+      logger?.debug?.(`[browser-task] bsk ${args.join(' ')} failed: ${(result.stderr || result.stdout || result.error || '').slice(0, 200)}`)
       return null
     }
     return parseJson(result.stdout)
@@ -128,7 +131,10 @@ export function createBskCli({ getConfig, logger } = {}) {
   }
 
   async function startSession(taskName = 'browser-task') {
-    const out = await run(['session', 'start', '--name', taskName, '--project', 'browser_task'], 70000)
+    // `bsk session start` requires --agent-name (shown in the browser control
+    // overlay); without it the CLI exits with invalid_params and every
+    // web_fetch browser fallback/tab reuse silently failed.
+    const out = await run(['session', 'start', '--agent-name', 'DSH Browser Task', '--name', taskName, '--project', 'browser_task'], 70000)
     const id = out?.session_id || out?.sessionId || out?.session?.session_id || out?.session?.id
     return id ? String(id) : ''
   }
