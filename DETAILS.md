@@ -101,6 +101,7 @@
 - 真实浏览器 + 决策模型（`node test/live-browser.mjs`）：`browser_task` 打开 example.com、读标题，2 步 / 1 次决策 / 3,244 input tokens，`status: done`，`result.value` 为 VOM 文本。
 - web profile（DSH 0.4.0-rc.1）实测：插件加载；自动接管写入 `searchProvider: browser-task`、`fetchProvider: browser-task-fetch`；用「拼好模」模型在 Web UI 调用 `web_search` 搜索 DeepSeek V4 得到 `DeepSeek | Into the Unknown`（与搜索池首条一致）；调用 `browser_task` 打开 example.com 并回答标题 `Example Domain`（2 步 / 1 次决策 / 3,244 tokens）；`web_fetch` 获取 example.com 返回 `Example Domain`。
 - 设置迁移实测：在设置页把 `maxSteps` 改为 9、把 `screenshots` 改为 `none` 并保存，profile 的 `cordis.patch.yml` 出现 `browser-task.config.maxSteps: 9` / `screenshots: none`，旧的 `<root>/settings.json` 未被改写；不传 `screenshot` 参数调用 `browser_task` 时不再截图，恢复默认后重新截图，证明 volatile 配置即时生效；点击「恢复默认」并保存后 `browser-task` 覆盖项从 profile 配置中移除。凭据区域显示 `ANYSEARCH_API_KEY` / `DEEPSEEK_API_KEY` / `SENSENOVA_DECISION_API_KEY` 已配置，其余未配置；此前全部显示「未配置」是旧设置桥把 `KEY_REFS` 的短名当作状态对象的键、而前端按环境变量名取值导致的错位。
+- desktop profile（DSH 0.4.0-rc.2）实测：卸载 `dsh-browserskill-decision` 与 `dsh-free-search`，安装本插件，`web.searchProvider` / `web.fetchProvider` 指向 `browser-task` / `browser-task-fetch`；`web_search`、`web_fetch`、`browser_task` 均正常。旧 provider id 失效时，插件会在接管阶段识别并替换为自身 id。
 - 实测中修复的问题：`browser_task` 非 needs_human 时返回 `request: null` 触发 DSH 输出校验（改为仅 needs_human 时给出 + schema 可空）；`web_fetch` 接管后调用 `ctx.web.fetch()` 造成自我递归（改为内置 HTTP）；`findOpenTab` 不再为查标签页而启动会话；`bsk-adapter` 改为每次调用读取当前配置（避免 volatile 更新后仍用旧超时）。
 
 ## 已知限制
