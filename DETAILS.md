@@ -4,6 +4,16 @@
 
 安装：`dsh plugin --profile web add github:bvbhu/dsh-test-plugins#dsh-bsk-and-search-with-decision-model`
 
+## 前置条件
+
+本插件**不包含** bsk CLI，也**不包含** BrowserSkill 的浏览器控制 skill，二者需要单独安装：
+
+1. 安装 BrowserSkill CLI（`bsk`），参见 <https://github.com/Tencent/BrowserSkill>；确保 `bsk` 在 `PATH` 中，或在设置里填写 `bskPath`。
+2. 安装对应的 BrowserSkill skill（例如按 BrowserSkill 文档执行 `bsk install-skill`），否则 agent 侧不会加载浏览器控制技能。
+3. 在浏览器中连接 BrowserSkill 扩展；`manageDaemon: true` 时插件会尝试启动 bsk daemon。
+
+插件只提供 `browser_task` 工具、`web_search` / `web_fetch` provider 和决策循环，不发布上述外部组件。
+
 ## 模型可见的东西
 
 ### `browser_task`（唯一工具）
