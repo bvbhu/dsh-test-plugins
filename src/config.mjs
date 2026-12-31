@@ -12,7 +12,7 @@ import z from '@deepseek-ai/schemastery'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
-export const SEARCH_ENGINE_IDS = ['ddg-lite', 'bing', 'searxng', 'anysearch', 'deepseek-search', 'exa', 'tavily', 'keenable', 'parallel']
+export const SEARCH_ENGINE_IDS = ['ddg-lite', 'bing', 'searxng', 'anysearch', 'deepseek-search', 'exa', 'tavily', 'serper', 'firecrawl', 'searchapi', 'keenable', 'parallel']
 export const IMAGE_ENGINE_IDS = ['saucenao', 'iqdb', 'tracemoe', 'ascii2d', 'yandex', 'lens', 'deepseek-image']
 
 export const DECISION_PRESETS = {

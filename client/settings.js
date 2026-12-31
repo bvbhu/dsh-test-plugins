@@ -388,8 +388,11 @@ window.__ModuleLoader__.load({
       { id: 'searxng', label: 'SearXNG', badge: zh ? '免费' : 'Free' },
       { id: 'anysearch', label: 'AnySearch', badge: 'Key' },
       { id: 'deepseek-search', label: 'DeepSeek Search API', badge: zh ? '付费' : 'Paid' },
-      { id: 'exa', label: 'Exa', badge: zh ? '预留' : 'Reserved' },
+      { id: 'exa', label: 'Exa', badge: zh ? 'Key·每月$10' : 'Key·$10/mo' },
       { id: 'tavily', label: 'Tavily', badge: zh ? 'Key·免费额度' : 'Key·free tier' },
+      { id: 'serper', label: 'Serper', badge: zh ? 'Key·2500 免费' : 'Key·2,500 free' },
+      { id: 'firecrawl', label: 'Firecrawl', badge: zh ? 'Key·每月1000' : 'Key·1,000/mo' },
+      { id: 'searchapi', label: 'SearchApi.io', badge: zh ? 'Key·100 免费' : 'Key·100 free' },
       { id: 'keenable', label: 'Keenable', badge: zh ? '预留' : 'Reserved' },
       { id: 'parallel', label: 'Parallel', badge: zh ? '预留' : 'Reserved' },
     ]
@@ -402,7 +405,7 @@ window.__ModuleLoader__.load({
       { id: 'lens', label: 'Google Lens', badge: 'URL' },
     ]
     const CREDENTIAL_GROUPS = [
-      { id: 'search', title: 'credSearch', refs: ['ANYSEARCH_API_KEY', 'DEEPSEEK_API_KEY', 'EXA_API_KEY', 'TAVILY_API_KEY', 'KEENABLE_API_KEY', 'PARALLEL_API_KEY'] },
+      { id: 'search', title: 'credSearch', refs: ['ANYSEARCH_API_KEY', 'DEEPSEEK_API_KEY', 'EXA_API_KEY', 'TAVILY_API_KEY', 'SERPER_API_KEY', 'FIRECRAWL_API_KEY', 'SEARCHAPI_API_KEY', 'KEENABLE_API_KEY', 'PARALLEL_API_KEY'] },
       { id: 'decision', title: 'credDecision', refs: ['SENSENOVA_DECISION_API_KEY', 'TYPESAFE_API_KEY', 'DASHSCOPE_API_KEY'] },
       { id: 'image', title: 'credImage', refs: ['SAUCENAO_API_KEY'] },
     ]

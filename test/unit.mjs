@@ -10,6 +10,10 @@ import { parseResults as searxParse } from '../src/engines/searxng.mjs'
 import { parseResults as anyParse } from '../src/engines/anysearch.mjs'
 import { parseResults as dsParse } from '../src/engines/deepseek-search.mjs'
 import { parseResults as tavilyParse } from '../src/engines/tavily.mjs'
+import { parseResults as exaParse } from '../src/engines/exa.mjs'
+import { parseResults as serperParse } from '../src/engines/serper.mjs'
+import { parseResults as firecrawlParse } from '../src/engines/firecrawl.mjs'
+import { parseResults as searchapiParse } from '../src/engines/searchapi.mjs'
 import { mergeResults, normalizeUrl, toCoreSources, classifyError, looksRelevant, createSearchPool } from '../src/search/pool.mjs'
 import { extractPage, textPage, looksLikeWall } from '../src/fetch/extract.mjs'
 import { createPageFetcher } from '../src/fetch/page.mjs'
@@ -102,6 +106,32 @@ test('tavily parser maps content to snippet and limits results', () => {
   assert.equal(results.length, 2)
   assert.equal(results[0].snippet.length, 300)
   assert.equal(results[1].title, 'B')
+})
+
+test('exa parser maps highlights and skips empty urls', () => {
+  const results = exaParse({ results: [{ url: 'https://a.test', title: 'A', highlights: ['h'.repeat(400)], publishedDate: '2026-01-01T00:00:00Z' }, { url: '' }] }, 5)
+  assert.equal(results.length, 1)
+  assert.equal(results[0].snippet.length, 300)
+  assert.equal(results[0].publishedAt, '2026-01-01T00:00:00Z')
+})
+
+test('serper parser maps organic results and date', () => {
+  const results = serperParse({ organic: [{ link: 'https://a.test', title: 'A', snippet: 's', date: 'Jan 1, 2026' }, { link: '' }] }, 5)
+  assert.equal(results.length, 1)
+  assert.equal(results[0].url, 'https://a.test')
+  assert.equal(results[0].publishedAt, 'Jan 1, 2026')
+})
+
+test('firecrawl parser accepts v2 web group and legacy data array', () => {
+  assert.equal(firecrawlParse({ data: { web: [{ url: 'https://a.test', title: 'A', description: 'd' }] } }, 5)[0].snippet, 'd')
+  assert.equal(firecrawlParse({ data: [{ url: 'https://b.test', title: 'B' }] }, 5)[0].title, 'B')
+  assert.equal(firecrawlParse({ success: false, data: {} }, 5).length, 0)
+})
+
+test('searchapi parser maps organic_results', () => {
+  const results = searchapiParse({ organic_results: [{ link: 'https://a.test', title: 'A', snippet: 's' }, { link: '' }] }, 5)
+  assert.equal(results.length, 1)
+  assert.equal(results[0].title, 'A')
 })
 
 test('normalizeUrl and mergeResults dedupe and filter blocked domains', () => {
